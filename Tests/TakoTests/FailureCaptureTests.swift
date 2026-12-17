@@ -45,7 +45,16 @@ final class FailureCaptureTests: XCTestCase {
         try capture(VStack(spacing: Space.m) {
             InlineErrorRow(message: "Couldn't restore the files: the checkpoint is gone.", retry: {})
             InlineErrorRow(message: "git push failed: the remote rejected the branch (non-fast-forward).", retry: {})
-        }.padding(Space.m), size: NSSize(width: 360, height: 150), name: "inline-error", output: output)
+        }.padding(Space.m).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top),
+                    size: NSSize(width: 360, height: 150), name: "inline-error", output: output)
+        // Quick Ask's floating material doesn't draw offscreen (quick-ask.png is blank too), so
+        // its two block rows are captured on their own as well.
+        try capture(VStack(spacing: Space.m) {
+            LaunchBlockRow(block: .noFolderYet) {}
+            LaunchBlockRow(block: .notInstalled(.agy)) {}
+            LaunchBlockRow(block: .signedOut(.claude, account: "Work")) {}
+        }.padding(Space.m).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top),
+                    size: NSSize(width: 640, height: 220), name: "launch-blocked-rows", output: output)
 
         try capture(EmptyStateView(preview: .init(installed: [.codex], signedIn: [], agentStarted: false)),
                     size: NSSize(width: 1060, height: 900), name: "first-run-checklist", output: output)
