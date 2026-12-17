@@ -9,7 +9,7 @@ usage: ht <command>
   ls [--json]                      list terminals with status, summary, ports
   send @label <text> [--no-enter]  type a message into a terminal and submit it
   read @label [-n lines]           print a terminal's recent output (default 60 lines)
-  new <claude|codex|shell|server|browser> [@label] [--cwd dir] [--worktree] [--account name] [--task "…"] [-- command…]
+  new <claude|codex|agy|shell|server|browser> [@label] [--cwd dir] [--worktree] [--account name] [--task "…"] [-- command…]
   approve|always|deny @label        answer the prompt an agent is waiting on
   status <text>                    set this agent's card status (inside an agent terminal)
   key @label <key>…                press keys, e.g. `ht key @api down enter` (enter, esc, tab,
@@ -105,7 +105,7 @@ case "read":
     print(requireOK(request(.read) { $0.target = target; $0.lines = lines }).text ?? "")
 
 case "new":
-    guard let kind = args.first else { fail("usage: ht new <claude|codex|shell|server|browser> [@label] [--cwd dir] [--account name] [-- command…]") }
+    guard let kind = args.first else { fail("usage: ht new <claude|codex|agy|shell|server|browser> [@label] [--cwd dir] [--account name] [-- command…]") }
     var rest = Array(args.dropFirst())
     var commandParts: [String] = []
     if let dash = rest.firstIndex(of: "--") {
@@ -170,6 +170,23 @@ case "whoami":
     guard let label = env["HT_LABEL"] else { fail("not running inside Tako") }
     print("@" + label)
 
+case "hook" where args.first == "agy":
+    // agy's events, translated into the names Tako reads (AgyHooks); it always gets `{}` back.
+    if callerSession != nil {
+        let payload = FileHandle.standardInput.readDataToEndOfFile()
+        if let json = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
+           let event = AgyHooks.translate(json),
+           let data = try? JSONSerialization.data(withJSONObject: event) {
+            var req = ControlRequest(cmd: .hook)
+            req.source = "agy"
+            req.payload = String(decoding: data, as: UTF8.self)
+            req.sentAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            _ = try? sendControlRequest(req, timeout: 5)
+        }
+    }
+    print(AgyHooks.reply)
+    exit(0)
+
 case "hook":
     // Hooks must never block or fail the agent: swallow every error and exit 0.
     let source = args.first ?? "unknown"
@@ -217,9 +234,11 @@ case "statusline":
     exit(0)
 
 case "mcp":
+    if args.contains("--only-in-tako"), callerSession == nil { runIdleMCPServer(name: "tako") }
     runMCPServer()
 
 case "browser-mcp":
+    if args.contains("--only-in-tako"), callerSession == nil { runIdleMCPServer(name: "browser") }
     let port = args.first.flatMap(Int.init) ?? 9339
     runBrowserMCP(port: port)
 
