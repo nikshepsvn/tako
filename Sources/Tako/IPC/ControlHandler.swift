@@ -624,11 +624,11 @@ struct ControlHandler {
         }
     }
 
-    /// A Claude or Codex conversation Tako never ran (say from the CLI on its own), resumed as
+    /// A Claude, Codex or agy conversation Tako never ran (say from the CLI on its own), resumed as
     /// a proper agent: hooks, state, sleep and messages all work, unlike a bare process.
     private func resumeConversation(_ request: ControlRequest) -> ControlResponse {
         guard let kind = SessionKind(rawValue: request.kind ?? "claude"), kind.isAgent else {
-            return .failure("kind must be claude or codex")
+            return .failure("kind must be claude, codex or agy")
         }
         guard let id = request.target, isSafeIdentifier(id) else { return .failure("give the conversation id") }
         if let open = store.sessions.first(where: { $0.spec.agentSessionId == id }) {
