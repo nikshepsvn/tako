@@ -193,6 +193,10 @@ final class BridgeTests: XCTestCase {
         XCTAssertTrue(wrapper.contains(CodexAdapter.hookHash(event: "stop", command: "/home/user/.tako/bin/ht hook codex", timeout: 10)))
         XCTAssertFalse(wrapper.contains("command=\"$HT_DIR"), "no Mac paths")
         XCTAssertEqual(Set(config.files().map(\.path)), ["/home/user/.tako/bin/ht", "/home/user/.tako/bin/claude", "/home/user/.tako/bin/codex",
-                                                          "/home/user/.tako/claude-settings.json", "/home/user/.tako/mcp.json"])
+                                                          "/home/user/.tako/claude-settings.json", "/home/user/.tako/mcp.json",
+                                                          // agy, added with the cloud branch
+                                                          "/home/user/.tako/bin/agy", "/home/user/.tako/agy-mcp.json",
+                                                          "/home/user/.tako/agy/.agents/plugins/tako/plugin.json",
+                                                          "/home/user/.tako/agy/.agents/plugins/tako/hooks.json"])
     }
 }
