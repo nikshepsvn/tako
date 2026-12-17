@@ -24,6 +24,11 @@ enum FolderTrust {
         case .codex:
             let text = (try? String(contentsOf: home.homeDirectory.appendingPathComponent("config.toml"), encoding: .utf8)) ?? ""
             return codexTrusts(folder, config: text)
+        case .agy:
+            // agy records trust in its CLI settings; one account only.
+            let file = home.homeDirectory.appendingPathComponent("antigravity-cli/settings.json")
+            let json = (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            return agyTrusts(folder, settings: json ?? [:])
         default:
             return nil
         }
@@ -35,6 +40,12 @@ enum FolderTrust {
         return candidates(folder, home: home).contains { path in
             (projects[path] as? [String: Any])?["hasTrustDialogAccepted"] as? Bool == true
         }
+    }
+
+    /// `trustedWorkspaces` holds the folder or a parent below home.
+    static func agyTrusts(_ folder: String, settings: [String: Any], home: String = NSHomeDirectory()) -> Bool {
+        let trusted = Set((settings["trustedWorkspaces"] as? [String] ?? []).map { (expandTilde($0) as NSString).standardizingPath })
+        return candidates(folder, home: home).contains(where: trusted.contains)
     }
 
     /// `[projects."<path>"]` with `trust_level = "trusted"`, for the folder or a parent below home.

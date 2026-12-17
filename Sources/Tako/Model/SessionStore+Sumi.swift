@@ -1,6 +1,6 @@
 import Foundation
 
-/// Sumi: one agent (Claude or Codex) behind the round button in the window's corner that
+/// Sumi: one agent (Claude, Codex or agy) behind the round button in the window's corner that
 /// runs the user's other sessions. It starts agents in any project, arranges the tiles, and closes
 /// what's done. It takes no tile and no card; its terminal opens in a floating panel.
 extension SessionStore {
@@ -27,7 +27,9 @@ extension SessionStore {
     /// Where the choice is kept. A variable so tests can use their own suite.
     static var sumiDefaults = UserDefaults.standard
 
-    /// The CLIs that can run Sumi: every agent kind.
+    /// The CLIs that can run Sumi: every agent kind. Each reaches Sumi's tools through `ht mcp`,
+    /// hears from Tako by typed messages, and runs with full access, so nothing waits on a hook's
+    /// approval.
     static var sumiChoices: [SessionKind] { SessionKind.allCases.filter(\.isAgent) }
 
     /// The CLI the user picked to run Sumi; nil until they first do.
@@ -35,10 +37,11 @@ extension SessionStore {
         sumiDefaults.string(forKey: sumiKindKey).flatMap(SessionKind.init(rawValue:)).flatMap { $0.isAgent ? $0 : nil }
     }
 
-    /// Which CLI runs Sumi: Claude unless the user switched it in its header, or only Codex is
-    /// installed. Phone Mode rides on Claude's Remote Control, so Claude is the default.
+    /// Which CLI runs Sumi: Claude unless the user switched it in its header, or Claude isn't
+    /// installed (then Codex, then agy). Phone Mode rides on Claude's Remote Control, so Claude is
+    /// the default.
     static var sumiKind: SessionKind {
-        get { chosenSumiKind ?? (InstalledAgents.shared.isInstalled(.claude) ? .claude : .codex) }
+        get { chosenSumiKind ?? sumiChoices.first(where: InstalledAgents.shared.isInstalled) ?? .claude }
         set { sumiDefaults.set(newValue.rawValue, forKey: sumiKindKey) }
     }
 
@@ -58,7 +61,8 @@ extension SessionStore {
         var id: String { name ?? "" }
     }
 
-    /// The CLI's default first. Codex's names come from its model catalog (`codex debug models`).
+    /// The CLI's default first. Codex's names come from its model catalog (`codex debug models`),
+    /// agy's from `agy models`.
     static func sumiModels(for kind: SessionKind) -> [SumiModel] {
         switch kind {
         case .claude: return [
@@ -69,6 +73,12 @@ extension SessionStore {
         case .codex: return [
             SumiModel(name: nil, title: "Codex's default", detail: "Its strongest model."),
             SumiModel(name: "gpt-6-luna", title: "GPT-6-Luna", detail: "Fast and affordable; misses more."),
+        ]
+        case .agy: return [
+            SumiModel(name: nil, title: "Antigravity's default", detail: "The model agy is set to use."),
+            SumiModel(name: "gemini-pro-orchestrator-neon", title: "Orchestrator (Neon)", detail: "agy's Orchestrator model, as `agy models` lists it."),
+            SumiModel(name: "claude-opus-5-5-high", title: "Claude Opus 5.5 (High)", detail: "Through agy's Claude quota, which is separate from Gemini's."),
+            SumiModel(name: "gemini-4-neon-low", title: "Gemini 4 Neon (Low)", detail: "Less reasoning: quicker; misses more."),
         ]
         default: return []
         }

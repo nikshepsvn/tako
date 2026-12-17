@@ -166,13 +166,13 @@ struct ControlHandler {
         case .subscribe:
             guard let agent = callerAgent, agent.kind == .claude else { reply(.success()); return }
             store.subscribeChannel(agent, acks: request.acks, reply: reply)
-        case .new where callerSumi != nil && (request.kind == SessionKind.claude.rawValue || request.kind == SessionKind.codex.rawValue):
+        case .new where callerSumi != nil && Self.isAgentKind(request.kind):
             startAgentForSumi(request, reply: reply)
         case .close where callerSumi != nil:
             closeForSumi(request, reply: reply)
         case .new where callerAgent != nil && request.kind == SessionKind.server.rawValue:
             startServerForAgent(request, reply: reply)
-        case .new where callerAgent != nil && (request.kind == SessionKind.claude.rawValue || request.kind == SessionKind.codex.rawValue):
+        case .new where callerAgent != nil && Self.isAgentKind(request.kind):
             startAgentForAgent(request, reply: reply)
         case .new:
             create(request, reply: reply)
@@ -316,6 +316,11 @@ struct ControlHandler {
         }
     }
 
+    /// A kind name for an agent CLI ("claude", "codex", "agy").
+    static func isAgentKind(_ name: String?) -> Bool {
+        name.flatMap(SessionKind.init(rawValue:))?.isAgent ?? false
+    }
+
     func resolve(_ target: String?) -> TerminalSession? {
         guard let target, !target.isEmpty else { return nil }
         return store.find(target)
@@ -336,7 +341,7 @@ struct ControlHandler {
     /// the window stays responsive; everything else starts at once as before.
     private func create(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         guard let kind = SessionKind(rawValue: request.kind ?? "shell") else {
-            return reply(.failure("kind must be one of: claude, codex, shell, server"))
+            return reply(.failure("kind must be one of: claude, codex, agy, shell, server, browser"))
         }
         if !isUser {
             guard callerAgent != nil else { return reply(.failure("not allowed from a detached process")) }
@@ -408,7 +413,7 @@ struct ControlHandler {
     /// choices (never more), gets its own worktree by default, and is asked to report back.
     private func startAgentForAgent(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         guard let parent = callerAgent, let kind = SessionKind(rawValue: request.kind ?? ""), kind.isAgent else {
-            reply(.failure("kind must be claude or codex"))
+            reply(.failure("kind must be claude, codex or agy"))
             return
         }
         if request.command?.isEmpty == false {
@@ -455,7 +460,7 @@ struct ControlHandler {
     /// whatever folder it names, isolated in a worktree where the folder is a repo.
     private func startAgentForSumi(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         guard let kind = SessionKind(rawValue: request.kind ?? ""), kind.isAgent else {
-            reply(.failure("kind must be claude or codex"))
+            reply(.failure("kind must be claude, codex or agy"))
             return
         }
         if request.command?.isEmpty == false {
@@ -598,7 +603,8 @@ struct ControlHandler {
             for spec in specs {
                 let (opened, note) = store.reopenExplained(spec)
                 guard let session = opened else {
-                    lines.append(store.lastError ?? "@\(spec.label) couldn't be reopened")
+                    // The detail names the agent and why; the headline would only repeat it.
+                    lines.append(store.lastError?.detail ?? "@\(spec.label) couldn't be reopened")
                     continue
                 }
                 reopened.append(session)
@@ -619,11 +625,11 @@ struct ControlHandler {
         }
     }
 
-    /// A Claude or Codex conversation Tako never ran (say from the CLI on its own), resumed as
+    /// A Claude, Codex or agy conversation Tako never ran (say from the CLI on its own), resumed as
     /// a proper agent: hooks, state, sleep and messages all work, unlike a bare process.
     private func resumeConversation(_ request: ControlRequest) -> ControlResponse {
         guard let kind = SessionKind(rawValue: request.kind ?? "claude"), kind.isAgent else {
-            return .failure("kind must be claude or codex")
+            return .failure("kind must be claude, codex or agy")
         }
         guard let id = request.target, isSafeIdentifier(id) else { return .failure("give the conversation id") }
         if let open = store.sessions.first(where: { $0.spec.agentSessionId == id }) {
@@ -1003,7 +1009,7 @@ struct ControlHandler {
             // Queued behind a dialog, the message waits on whoever answers it: say so, with the
             // choices, so Sumi answers the dialog instead of assuming the message went through.
             if sender.isSumi, result.lowercased().hasPrefix("queued"), target.dialogOnScreen {
-                let menu = PromptScreen.menu(target.surface.readViewport())
+                let menu = PromptScreen.menu(target.surface.readViewport(), kind: target.kind)
                 let choices = menu.isEmpty ? "" : " Its choices: " + menu.map { "\($0.number). \($0.text)" }.joined(separator: "; ") + "."
                 return .success(text: result + ". @\(target.label) is showing a dialog, so the message waits until it's answered."
                     + choices + " Answer it with choose_option or press_keys, or read_terminal to see it.")
@@ -1034,7 +1040,7 @@ struct ControlHandler {
     /// tail from the transcript above the screen.
     private func withConversation(of target: TerminalSession, screen: String, lines: Int) -> String {
         let shown = screen.split(separator: "\n", omittingEmptySubsequences: false).count
-        guard lines > shown + 1, target.kind.adapter != nil,
+        guard !target.spec.isCloud, lines > shown + 1, target.kind.adapter != nil,
               let id = target.spec.agentSessionId else { return screen }
         let root = (AccountStore.shared.account(target.spec.account, kind: target.kind)
             ?? AgentAccount(id: AgentAccount.defaultID, kind: target.kind, name: "Default")).homeDirectory

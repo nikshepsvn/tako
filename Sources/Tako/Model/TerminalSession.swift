@@ -46,6 +46,9 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published var delegation: Delegation?
     /// True while a PermissionRequest hook is held open, so approvals go through the CLI's API.
     @Published var hasHookApproval = false
+    /// A held request nobody answered in time: Tako let go of it, and the agent's own prompt is
+    /// what is left. Shown until the agent stops waiting.
+    @Published var expiredRequest: ExpiredRequest?
     /// The tool call the held hook asks about, so a parallel tool finishing doesn't release it.
     var heldToolCall: HeldToolCall?
     @Published var git: GitInfo?
@@ -144,6 +147,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         self.spec = spec
         self.surface = TerminalSessionFactory.makeSurface(spec: spec)
         self.surface.events = self
+        guardTyping()
         self.summary = spec.summary.flatMap { $0.hasPrefix("~") || $0.count < 3 ? nil : $0 }
         if !spec.kind.isAgent { state = .running }
         // A known id makes resume independent of hooks reporting it.
@@ -159,6 +163,17 @@ final class TerminalSession: ObservableObject, Identifiable {
         }
         bindBrowser()
     }
+
+    /// A cloud pane takes typing from Tako only while mosh or ssh holds it: at any other moment
+    /// the text would go to something on this Mac.
+    private func guardTyping() {
+        guard spec.isCloud, let terminal = surface as? TerminalSurfaceView else { return }
+        let id = self.id
+        terminal.acceptsTyping = { CloudSessions.attached(id) }
+    }
+
+    /// Whether what Tako types reaches the agent: always on this Mac, only while attached on Cloud.
+    var reachable: Bool { !spec.isCloud || CloudSessions.attached(id) }
 
     /// A browser's page is its status: the title becomes its summary, the address is persisted
     /// so it reopens there.
@@ -198,7 +213,14 @@ final class TerminalSession: ObservableObject, Identifiable {
         guard let input = pendingInput else { return }
         pendingInput = nil
         shellAtPrompt = false
-        surface.sendText(input.trimmingCharacters(in: .newlines))
+        let line = input.trimmingCharacters(in: .newlines)
+        // The launch line is for the shell, before there is anything to attach to.
+        if spec.isCloud, let terminal = surface as? TerminalSurfaceView {
+            terminal.typeText(line)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak terminal] in terminal?.typeReturn() }
+            return
+        }
+        surface.sendText(line)
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in
             self?.surface.sendReturn()
         }
@@ -223,6 +245,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         surface = TerminalSessionFactory.makeSurface(spec: spec)
         surface.events = self
         bindBrowser()
+        guardTyping()
         scheduleInitialInput(resume: true)
         ports = []
         agentProcessSeen = false
@@ -387,6 +410,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         let next = force ?? reduceState(state, kind: kind, event: event)
         guard next != state else { return }
         if !next.needsAttention { pendingRequest = nil; pendingQuestion = nil }
+        expiredRequest = ExpiredRequest.reduce(expiredRequest, .stateChanged(needsAttention: next.needsAttention))
         if next == .idle || next == .exited(0) { activity = nil }
         if next != .idle { finishedUnseen = false }
         // A CLI that exited or relaunched took its subagents with it.
@@ -431,14 +455,14 @@ final class TerminalSession: ObservableObject, Identifiable {
         guard let marker = kind.adapter?.promptMarker else { return false }
         let screen = surface.readViewport()
         let prompt = screen.split(separator: "\n").contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix(marker) }
-        return prompt && PromptScreen.menu(screen).isEmpty && !dialogOnScreen
+        return prompt && PromptScreen.menu(screen, kind: kind).isEmpty && !dialogOnScreen
     }
 
     /// A selection dialog (permission prompt, question, menu) is on screen.
     var dialogOnScreen: Bool {
         let screen = surface.readViewport()
         // Trust and sign-in screens too: a queued message's Return there would answer them.
-        return PromptScreen.hasDialog(screen) || PromptScreen.hasTrustDialog(screen) || PromptScreen.hasSignIn(screen, kind: kind)
+        return PromptScreen.hasDialog(screen, kind: kind) || PromptScreen.hasTrustDialog(screen) || PromptScreen.hasSignIn(screen, kind: kind)
             || PromptScreen.autoModeOfferKeys(screen) != nil
     }
 
@@ -564,7 +588,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// agent CLI is running (they'd run as shell commands), not after it exited. Codex stays
     /// "starting" until its first turn, so a running CLI counts as ready.
     var atRest: Bool {
-        if isAsleep { return false }
+        if isAsleep || !reachable { return false }
         switch state {
         case .idle, .failed: return true
         // Claude reports SessionStart once up; before that, a running CLI may still be on a
@@ -583,6 +607,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// a stale "needs you" can never become stray keystrokes.
     func answerPromptByKeys(_ answer: PromptAnswer) -> Result<String, PromptError> {
         guard kind.isAgent, state.needsAttention else { return .failure(.notWaiting(label)) }
+        guard reachable else { return .failure(.noPromptOnScreen(label)) }
         let screen = surface.readViewport()
         guard let keys = PromptScreen.keys(for: answer, screen: screen, kind: kind) else {
             return .failure(.noPromptOnScreen(label))
@@ -722,6 +747,9 @@ final class TerminalSession: ObservableObject, Identifiable {
             // A confirming poller hasn't said it reached Claude yet; Tako types it if it doesn't.
             return (store?.channelConfirms(self) == true ? "sent to @" : "delivered to @") + "\(label) (channel)"
         }
+        if !reachable {
+            return queuedReply(enqueue(text, from: sender), "isn't connected to its cloud box; it gets the message once it is")
+        }
         if kind.isAgent && (state.needsAttention || dialogOnScreen || !inputIsEmpty) {
             return queuedReply(enqueue(text, from: sender), "is busy at a prompt; it gets the message as soon as that clears")
         }
@@ -768,7 +796,7 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// Sends a queued message right away instead of waiting for the turn to end.
     func sendQueuedNow(at index: Int) {
-        guard queue.indices.contains(index), atRest || state == .working, !submitInFlight, !dialogOnScreen, inputIsEmpty else { return }
+        guard queue.indices.contains(index), reachable, atRest || state == .working, !submitInFlight, !dialogOnScreen, inputIsEmpty else { return }
         land(queue.remove(at: index))
     }
 
@@ -836,6 +864,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     private var submitInFlight = false
 
     private func type(_ text: String, submit: Bool, countsAsWork: Bool = true) {
+        guard reachable else { return }
         if submit, countsAsWork { lastPrompt = summarize(text) ?? text }
         // A message ending in "@name" leaves Claude Code's mention picker open, and the picker
         // takes the Return; a trailing space closes it.
@@ -846,6 +875,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         // Let the paste land before Return so TUIs don't treat it as part of the paste.
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
             self?.submitInFlight = false
+            guard self?.reachable == true else { return }
             self?.surface.sendReturn()
             if countsAsWork, self?.kind.isAgent == true { self?.apply(.userSubmitted, source: "message") }
         }
@@ -897,10 +927,14 @@ extension TerminalSession: TerminalSurfaceEvents {
         if hasHookApproval { return }
         apply(.terminalNotification(title: title, body: body), source: "osc9")
         if kind == .codex, !body.isEmpty { summary = summarize(body) }
-        store?.sessionWantsAttention(self, title: title.isEmpty ? "@\(label)" : title, body: body)
+        // agy's notices name only itself; the tool call its hook reported says what it asks.
+        let shown = kind == .agy && AgyAdapter.waitsOnUser(body) ? pendingRequest.map { "Wants to run \($0)" } ?? body : body
+        store?.sessionWantsAttention(self, title: title.isEmpty ? "@\(label)" : title, body: shown)
     }
 
     func surfaceBell() {
+        // agy rings along with each OSC 9 notification, which already says what it wants.
+        if kind == .agy { return }
         store?.sessionWantsAttention(self, title: "@\(label)", body: "Bell")
     }
 
@@ -1003,11 +1037,13 @@ enum PromptScreen {
         guard answer != .always else { return nil }
         guard answer == .approve else { return ["esc"] }
         let lines = screen.split(separator: "\n", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
-        guard let cursor = lines.firstIndex(where: { $0.hasPrefix("❯") || $0.hasPrefix("›") }) else { return nil }
+        // agy marks its choice with a plain ">" ("> Yes, I trust this folder").
+        guard let cursor = lines.firstIndex(where: { $0.hasPrefix("❯") || $0.hasPrefix("›") })
+            ?? lines.firstIndex(where: { $0.hasPrefix("> ") }) else { return nil }
         var start = cursor, end = cursor
         while start > 0, !lines[start - 1].isEmpty { start -= 1 }
         while end + 1 < lines.count, !lines[end + 1].isEmpty { end += 1 }
-        let items = lines[start...end].map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "❯› ")).lowercased() }
+        let items = lines[start...end].map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "❯›> ")).lowercased() }
         guard let yes = items.firstIndex(where: { $0.hasPrefix("yes") || $0.hasPrefix("trust") }) else { return nil }
         let steps = yes - (cursor - start)
         return Array(repeating: steps > 0 ? "down" : "up", count: abs(steps)) + ["enter"]
@@ -1038,8 +1074,9 @@ enum PromptScreen {
     /// The numbered menu under the selection cursor: the options counting down to 1 above it and up
     /// from it below, so a numbered list in the agent's own reply above the dialog is never mistaken
     /// for one of its choices.
-    static func menu(_ screen: String) -> [(number: Int, text: String)] {
-        let parsed = screen.split(separator: "\n", omittingEmptySubsequences: false).map { menuLine(String($0)) }
+    static func menu(_ screen: String, kind: SessionKind? = nil) -> [(number: Int, text: String)] {
+        let cursors = cursorMarkers(kind)
+        let parsed = screen.split(separator: "\n", omittingEmptySubsequences: false).map { menuLine(String($0), cursors: cursors) }
         guard let cursor = parsed.lastIndex(where: { $0?.selected == true }), let current = parsed[cursor] else { return [] }
         var items = [(number: current.number, text: current.text)]
         var expect = current.number - 1
@@ -1066,10 +1103,15 @@ enum PromptScreen {
         return items
     }
 
-    private static func menuLine(_ raw: String) -> (number: Int, text: String, selected: Bool)? {
+    /// The selection cursors of `kind`'s menus; Claude's and Codex's when the kind isn't known.
+    static func cursorMarkers(_ kind: SessionKind?) -> [String] {
+        kind?.adapter?.menuCursors ?? ["❯", "›"]
+    }
+
+    private static func menuLine(_ raw: String, cursors: [String]) -> (number: Int, text: String, selected: Bool)? {
         var line = raw.trimmingCharacters(in: .whitespaces)
         var selected = false
-        if let marker = ["❯", "›"].first(where: line.hasPrefix) {
+        if let marker = cursors.first(where: line.hasPrefix) {
             line = String(line.dropFirst(marker.count)).trimmingCharacters(in: .whitespaces)
             selected = true
         }
@@ -1111,18 +1153,19 @@ enum PromptScreen {
 
     /// A live dialog draws its selection cursor on one option; an agent's reply that asks "Would you
     /// like me to…" over a numbered list has none, and must not hold messages back while it's on screen.
-    static func hasDialog(_ screen: String) -> Bool {
+    static func hasDialog(_ screen: String, kind: SessionKind? = nil) -> Bool {
         let lower = screen.lowercased()
         let asks = lower.contains("do you want") || lower.contains("would you like") || lower.contains("allow command")
             || lower.contains("proceed?") || lower.contains("trust this folder") || lower.contains("enter to confirm")
             || lower.contains("press enter to continue") || lower.contains("update available")
-        return asks && options(screen).count >= 2 && hasSelectedOption(screen)
+            || AgyAdapter.dialogMarkers.contains(where: lower.contains)
+        return asks && options(screen).count >= 2 && hasSelectedOption(screen, cursors: cursorMarkers(kind))
     }
 
-    private static func hasSelectedOption(_ screen: String) -> Bool {
+    private static func hasSelectedOption(_ screen: String, cursors: [String]) -> Bool {
         screen.split(separator: "\n").contains { raw in
             let line = raw.trimmingCharacters(in: .whitespaces)
-            guard let marker = ["❯", "›"].first(where: line.hasPrefix) else { return false }
+            guard let marker = cursors.first(where: line.hasPrefix) else { return false }
             let rest = line.dropFirst(marker.count).trimmingCharacters(in: .whitespaces)
             return rest.first.map { ("1"..."9").contains($0) } == true && rest.dropFirst().hasPrefix(".")
         }
@@ -1176,7 +1219,9 @@ enum PromptScreen {
         let marker = kind.adapter?.promptMarker ?? "❯"
         let lines = screen.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         guard let prompt = lines.last(where: { $0.hasPrefix(marker) }) else { return false }
-        return prompt.dropFirst(marker.count).trimmingCharacters(in: .whitespaces).isEmpty
+        let rest = prompt.dropFirst(marker.count).trimmingCharacters(in: .whitespaces)
+        // agy's empty input shows its mode as a placeholder ("Auto mode: … (shift+tab to cycle)").
+        return rest.isEmpty || (kind == .agy && rest.hasSuffix("(shift+tab to cycle)"))
     }
 
     static func inputIsEmpty(_ screen: String, kind: SessionKind) -> Bool {
@@ -1193,10 +1238,10 @@ enum PromptScreen {
     static func keys(for answer: PromptAnswer, screen: String, kind: SessionKind) -> [String]? {
         // Only the block under the cursor: a "1. …" line in the agent's reply above the dialog must
         // never be what "deny" presses. Codex menus drawn without a cursor fall back to every line.
-        let underCursor = menu(screen)
+        let underCursor = menu(screen, kind: kind)
         let options = underCursor.isEmpty && kind.adapter?.optionsAloneMakeDialog == true ? options(screen) : underCursor
         if options.isEmpty, hasTrustDialog(screen) { return trustKeys(for: answer, screen: screen) }
-        guard hasDialog(screen) || kind.adapter?.optionsAloneMakeDialog == true, !options.isEmpty else { return nil }
+        guard hasDialog(screen, kind: kind) || kind.adapter?.optionsAloneMakeDialog == true, !options.isEmpty else { return nil }
         func pick(_ predicate: (String) -> Bool) -> [String]? {
             options.first { predicate($0.text.lowercased()) }.map { keys(toOption: $0.number, screen: screen, kind: kind) }
         }

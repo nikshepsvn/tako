@@ -10,6 +10,21 @@ struct NewSessionDraft {
     var account: String?
     /// Agents: permission mode, model and effort.
     var options = AgentOptions(mode: AppSettings.defaultMode)
+    /// Agents: run this one in the cloud (true) or on this Mac (false). nil: as the project is set.
+    var cloud: Bool?
+
+    /// What the choice shows: the user's own, else the project's setting.
+    func runsInCloud(project: Bool) -> Bool { cloud ?? project }
+
+    /// The session to launch. The project's own setting is never changed by this choice.
+    var spec: LaunchSpec {
+        var spec = LaunchSpec(label: label, kind: kind, cwd: cwd, command: command)
+        guard kind.isAgent else { return spec }
+        if let account { spec.account = account }
+        if !options.isEmpty { spec.options = options }
+        spec.cloud = cloud
+        return spec
+    }
 }
 
 /// A sheet for starting anything: an agent, a shell, a server, a browser.
@@ -20,17 +35,38 @@ struct NewSessionView: View {
     let defaultName: String
     let onCreate: (NewSessionDraft) -> Void
     let onCancel: () -> Void
+    /// Opens a terminal that signs the account in.
+    var onSignIn: (AgentAccount) -> Void = { _ in }
+    /// Which agents are installed, for previews; nil asks the PATH.
+    var installedKinds: Set<SessionKind>? = nil
+    @ObservedObject private var installed = InstalledAgents.shared
+    @ObservedObject private var cloud = CloudAvailability.shared
+    /// The folder's project is set to Cloud.
+    @State private var projectInCloud = false
     @FocusState private var focus: Field?
 
     private enum Field { case label, command }
 
     private var canCreate: Bool {
-        !(draft.kind == .server && draft.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        launchBlock?.preventsLaunch != true && !(draft.kind == .server && draft.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    /// The account the agent will start on: the one picked, else the one new agents use.
+    private var account: AgentAccount? {
+        AccountStore.shared.account(draft.account ?? AccountStore.shared.preferredID(for: draft.kind), kind: draft.kind)
+    }
+
+    private var launchBlock: LaunchBlock? {
+        let account = self.account
+        return LaunchBlock.check(kind: draft.kind,
+                                 installed: installedKinds.map { $0.contains(draft.kind) } ?? installed.isInstalled(draft.kind),
+                                 accountName: account?.name ?? "Default", isDefaultAccount: account?.isDefault ?? true,
+                                 signedIn: account.map { AccountStore.signedInEmail($0) != nil } ?? true)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.l) {
-            Text("New Session").font(Typeface.title)
+            Text("New Terminal").font(Typeface.title)
 
             HStack(spacing: Space.xs) {
                 ForEach(SessionKind.allCases) { kind in
@@ -44,22 +80,25 @@ struct NewSessionView: View {
 
             VStack(alignment: .leading, spacing: Space.m) {
                 FieldRow(title: "Name") {
+                    // A name, not code: the proportional face, like the sidebar shows it.
                     TextField("", text: $draft.label, prompt: Text(labelPlaceholder))
                         .textFieldStyle(.roundedBorder)
-                        .font(Typeface.code)
+                        .font(Typeface.body)
                         .focused($focus, equals: .label)
-                        .accessibilityLabel("Session name")
+                        .accessibilityLabel("Name")
                 }
                 FieldRow(title: "Folder") {
-                    Menu {
-                        ForEach(recentDirectories, id: \.self) { dir in
-                            Button(abbreviateHome(dir)) { draft.cwd = dir }
+                    // A pop-up like Permissions below it (same chevron, same width), with
+                    // "Choose Folder…" as its last item.
+                    Picker("Folder", selection: folderChoice) {
+                        ForEach(folderOptions, id: \.self) { dir in
+                            Text(abbreviateHome(dir)).lineLimit(1).truncationMode(.head).tag(dir)
                         }
-                        if !recentDirectories.isEmpty { Divider() }
-                        Button("Choose Folder…") { chooseFolder() }
-                    } label: {
-                        Text(abbreviateHome(draft.cwd)).lineLimit(1).truncationMode(.head)
+                        Divider()
+                        Text("Choose Folder…").tag(Self.chooseFolderTag)
                     }
+                    .labelsHidden()
+                    .frame(width: Size.picker, alignment: .leading)
                     .help(draft.cwd)
                     .accessibilityLabel("Working folder")
                 }
@@ -75,19 +114,23 @@ struct NewSessionView: View {
                 }
             }
 
-            Text(hint)
-                .font(Typeface.callout)
-                .foregroundStyle(Tone.muted)
-                .fixedSize(horizontal: false, vertical: true)
+            if let launchBlock {
+                LaunchBlockRow(block: launchBlock) { launchBlock.perform(signIn: onSignIn, account: account) }
+            } else {
+                Text(hint)
+                    .font(Typeface.callout)
+                    .foregroundStyle(Tone.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack(spacing: Space.s) {
                 Spacer()
                 Button("Cancel", role: .cancel, action: onCancel)
                     .keyboardShortcut(.cancelAction)
-                    .buttonStyle(PanelButtonStyle())
+                    .buttonStyle(.secondaryAction)
                 Button("Create") { onCreate(draft) }
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(PanelButtonStyle(prominent: true))
+                    .buttonStyle(.primaryAction)
                     .disabled(!canCreate)
             }
         }
@@ -96,13 +139,22 @@ struct NewSessionView: View {
         .foregroundStyle(Tone.text)
         .background(Tone.deep)
         .tint(Palette.accent)
-        .onAppear { focus = draft.kind == .server || draft.kind == .browser ? .command : .label }
+        .onAppear {
+            focus = draft.kind == .server || draft.kind == .browser ? .command : .label
+            if installedKinds == nil { installed.refresh() }
+        }
+        .task { await cloud.refresh() }
+        .task(id: draft.cwd) {
+            let folder = draft.cwd
+            let set = await Task.detached { CloudSettings.isCloud(folder: folder) }.value
+            if !Task.isCancelled { projectInCloud = set }
+        }
     }
 
     @ViewBuilder private var agentFields: some View {
         if AccountStore.shared.accounts(for: draft.kind).count > 1 {
             FieldRow(title: "Account") {
-                Picker("", selection: Binding(
+                Picker("Account", selection: Binding(
                     get: { draft.account ?? AccountStore.shared.preferredID(for: draft.kind) },
                     set: { draft.account = $0 })) {
                     ForEach(AccountStore.shared.accounts(for: draft.kind)) { account in
@@ -111,16 +163,32 @@ struct NewSessionView: View {
                     }
                 }
                 .labelsHidden()
+                .frame(width: Size.picker, alignment: .leading)
                 .accessibilityLabel("Account")
             }
         }
+        if cloud.hasKey {
+            FieldRow(title: "Runs On") {
+                Picker("Runs On", selection: Binding(
+                    get: { draft.runsInCloud(project: projectInCloud) },
+                    set: { draft.cloud = $0 })) {
+                    Text("This Mac").tag(false)
+                    Text("Cloud").tag(true)
+                }
+                .labelsHidden()
+                .frame(width: Size.picker, alignment: .leading)
+                .help("Where this agent runs. The project's own setting is in the Run menu.")
+                .accessibilityLabel("Runs on")
+            }
+        }
         FieldRow(title: "Permissions") {
-            Picker("", selection: $draft.options.mode) {
-                Text("As Configured").tag(PermissionMode?.none)
+            Picker("Permissions", selection: $draft.options.mode) {
+                Text("Use the agent's own").tag(PermissionMode?.none)
                 Divider()
                 ForEach(PermissionMode.allCases) { Text($0.title).tag(PermissionMode?.some($0)) }
             }
             .labelsHidden()
+            .frame(width: Size.picker, alignment: .leading)
             .help(draft.options.mode?.detail ?? "Use the agent's own permission settings")
             .accessibilityLabel("Permissions")
         }
@@ -146,8 +214,8 @@ struct NewSessionView: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                 }
-                if draft.kind == .codex {
-                    Picker("", selection: $draft.options.effort) {
+                if draft.kind == .codex || draft.kind == .agy {
+                    Picker("Reasoning effort", selection: $draft.options.effort) {
                         Text("Default Effort").tag(ReasoningEffort?.none)
                         ForEach(ReasoningEffort.allCases) { Text("\($0.title) Effort").tag(ReasoningEffort?.some($0)) }
                     }
@@ -164,6 +232,19 @@ struct NewSessionView: View {
         }
     }
 
+    private static let chooseFolderTag = "\u{0}choose"
+
+    /// The recent folders, with the current one first if it isn't among them.
+    private var folderOptions: [String] {
+        recentDirectories.contains(draft.cwd) ? recentDirectories : [draft.cwd] + recentDirectories
+    }
+
+    private var folderChoice: Binding<String> {
+        Binding(get: { draft.cwd }, set: { choice in
+            if choice == Self.chooseFolderTag { chooseFolder() } else { draft.cwd = choice }
+        })
+    }
+
     private var labelPlaceholder: String {
         let folder = URL(fileURLWithPath: expandTilde(draft.cwd)).lastPathComponent.lowercased()
         switch draft.kind {
@@ -174,7 +255,7 @@ struct NewSessionView: View {
 
     private var commandTitle: String {
         switch draft.kind {
-        case .claude, .codex: return "Arguments"
+        case .claude, .codex, .agy: return "Arguments"
         case .server: return "Command"
         case .shell: return "Run"
         case .browser: return "Address"
@@ -183,7 +264,7 @@ struct NewSessionView: View {
 
     private var commandPlaceholder: String {
         switch draft.kind {
-        case .claude, .codex, .shell: return "Optional"
+        case .claude, .codex, .agy, .shell: return "Optional"
         case .server: return "pnpm dev"
         case .browser: return "localhost:3000"
         }
@@ -194,6 +275,7 @@ struct NewSessionView: View {
         switch draft.kind {
         case .claude: return "Runs Claude Code as \(label). Other agents can message it by that name."
         case .codex: return "Runs Codex as \(label). Agents reach it through Tako's tools."
+        case .agy: return "Runs Antigravity (agy) as \(label). Agents reach it through Tako's tools."
         case .server: return "Runs the command as \(label). Its ports show in the sidebar; agents can read its logs and restart it."
         case .shell: return "A login shell named \(label)."
         case .browser: return "A Chromium browser named \(label) that agents can drive. It shares logins with your other Tako browsers."

@@ -24,14 +24,28 @@ enum Attachments {
             } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                 group.enter()
                 provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                    if let data, let path = save(imageData: data) { found.add(index, path) }
+                    do {
+                        guard let data else { throw SaveError.unreadable }
+                        found.add(index, try save(imageData: data))
+                    } catch {
+                        found.fail(error)
+                    }
                     group.leave()
                 }
             }
         }
         group.notify(queue: .main) {
-            let ordered = found.ordered
-            MainActor.assumeIsolated { completion(ordered) }
+            let ordered = found.ordered, failures = found.failures
+            MainActor.assumeIsolated {
+                // A dropped image that couldn't be kept is left out of the message: say so.
+                if let first = failures.first {
+                    let count = failures.count == 1 ? "An image" : "\(failures.count) images"
+                    TerminalSessionFactory.store?.report(UserFacingError(
+                        headline: "\(count) couldn't be attached.",
+                        detail: "Saving to \(abbreviateHome(directory.path)) failed: \(first.localizedDescription)"))
+                }
+                completion(ordered)
+            }
         }
         return !providers.isEmpty
     }
@@ -40,6 +54,19 @@ enum Attachments {
     private final class Found: @unchecked Sendable {
         private let lock = NSLock()
         private var items: [(Int, String)] = []
+        private var errors: [Error] = []
+
+        func fail(_ error: Error) {
+            lock.lock()
+            errors.append(error)
+            lock.unlock()
+        }
+
+        var failures: [Error] {
+            lock.lock()
+            defer { lock.unlock() }
+            return errors
+        }
 
         func add(_ index: Int, _ path: String) {
             lock.lock()
@@ -54,13 +81,20 @@ enum Attachments {
         }
     }
 
+    enum SaveError: LocalizedError {
+        case unreadable
+
+        var errorDescription: String? { "the image couldn't be read" }
+    }
+
     /// Writes image data as a PNG and returns its path.
-    static func save(imageData: Data) -> String? {
+    static func save(imageData: Data) throws -> String {
         guard let image = NSImage(data: imageData), let tiff = image.tiffRepresentation,
-              let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { return nil }
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+              let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { throw SaveError.unreadable }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent("image-\(UUID().uuidString.prefix(8)).png")
-        return (try? png.write(to: url)) != nil ? url.path : nil
+        try png.write(to: url)
+        return url.path
     }
 
     /// Paths as they go into a prompt: quoted when they contain spaces.

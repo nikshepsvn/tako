@@ -18,7 +18,7 @@ extension SessionStore {
     /// Where `session` works, as known without asking Git: hooks keep it current, so an agent
     /// started after a claim, or whose worktree Git reported later, is checked too.
     func registerClaimWorkspace(_ session: TerminalSession) {
-        guard session.kind.isAgent, !claimIndex.isEmpty else { return }
+        guard session.kind.isAgent, !session.spec.isCloud, !claimIndex.isEmpty else { return }
         let path = session.spec.workPath
         let project = session.git?.mainRoot ?? agentTools.projectKeys[path] ?? path
         claimIndex.register(session.id, ClaimIndex.Workspace(project: project, root: workspaceRoot(of: session)))

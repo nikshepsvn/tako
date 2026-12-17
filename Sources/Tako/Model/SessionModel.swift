@@ -1,7 +1,7 @@
 import Foundation
 
 enum SessionKind: String, Codable, CaseIterable, Identifiable {
-    case claude, codex, shell, server, browser
+    case claude, codex, agy, shell, server, browser
 
     var id: String { rawValue }
 
@@ -9,6 +9,7 @@ enum SessionKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .claude: return "Claude Code"
         case .codex: return "Codex"
+        case .agy: return "Antigravity"
         case .shell: return "Shell"
         case .server: return "Server"
         case .browser: return "Browser"
@@ -19,13 +20,14 @@ enum SessionKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .claude: return "claude"
         case .codex: return "codex"
+        case .agy: return "agy"
         case .shell: return "sh"
         case .server: return "srv"
         case .browser: return "web"
         }
     }
 
-    var isAgent: Bool { self == .claude || self == .codex }
+    var isAgent: Bool { self == .claude || self == .codex || self == .agy }
 }
 
 /// What a session is doing. Liveness, turn status, and pending user requests collapse into one
@@ -157,14 +159,21 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     var memory: SessionMemory?
     /// Agents: asleep (CLI quit to free memory), so a restore leaves it asleep instead of relaunching.
     var asleep: Bool?
+    /// Agents: runs on the project's cloud box (true) or this Mac (false), decided when it is
+    /// created and kept from then on. Nil: not decided yet, or saved before the choice existed,
+    /// which is this Mac.
+    var cloud: Bool?
 
     /// `sumi` keeps its old saved name, so sessions.json from before the rename still loads.
     enum CodingKeys: String, CodingKey {
         case id, label, labelSource, previousLabels, kind, cwd, command, agentSessionId, summary
         case worktreeBranch, worktreeName, baseBranch, port, portSlot, url, owner, minimized
-        case account, accountKind, options, forkOf, race, memory, asleep, createdAt
+        case account, accountKind, options, forkOf, race, memory, asleep, cloud, createdAt
         case sumi = "organizer"
     }
+
+    /// Runs on a cloud box. Never Sumi, which drives the user's own sessions.
+    var isCloud: Bool { kind.isAgent && sumi != true && cloud == true }
 
     /// Where the agent's files actually live.
     var workPath: String {

@@ -16,7 +16,8 @@ jobs:
   # script changes; otherwise this job just confirms the cache is there.
   ghosttykit:
     name: libghostty
-    runs-on: macos-15
+    # Machines come from repo variables (Namespace runners); GitHub's hosted macOS is the fallback.
+    runs-on: ${{ vars.MACOS_15_RUNNER || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -47,11 +48,13 @@ jobs:
       matrix:
         include:
           - os: macos-15
+            runner: MACOS_15_RUNNER
             xcode: Xcode_16
           # Xcode 26 compiles the Liquid Glass paths (#if compiler(>=6.2)).
           - os: macos-26
+            runner: MACOS_26_RUNNER
             xcode: Xcode_26
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ vars[matrix.runner] || matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

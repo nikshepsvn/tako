@@ -41,7 +41,9 @@ struct SidebarView: View {
                         if store.sessions.isEmpty && store.recentlyClosed.isEmpty {
                             Text("Agents you start appear here, grouped by project.")
                                 .font(Typeface.callout)
-                                .foregroundStyle(Tone.faint)
+                                .foregroundStyle(Tone.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, Space.s)
                                 .padding(.top, Space.l)
                         }
@@ -103,6 +105,13 @@ struct SidebarView: View {
 
 // MARK: - Rows
 
+/// How many times agent rows ran their body: one integer, read by the test that keeps a store
+/// change from redrawing rows it doesn't concern.
+@MainActor
+enum SidebarRenderCounter {
+    static var agentRows = 0
+}
+
 /// The row behind a session: selection fill, hover, click, context menu.
 private struct RowChrome: ViewModifier {
     let selected: Bool
@@ -123,7 +132,7 @@ private struct RowChrome: ViewModifier {
             // and a soft shadow. Every other row stays flat.
             .background(Palette.attention.opacity(waiting ? 0.06 : 0), in: shape)
             .overlay(shape.strokeBorder(Palette.attention.opacity(0.5), lineWidth: Size.hairline).opacity(waiting ? 1 : 0))
-            .shadow(color: .black.opacity(waiting ? 0.35 : 0), radius: 8, y: 3)
+            .shadow(color: Tone.shadow.opacity(waiting ? 0.35 : 0), radius: 8, y: 3)
             .zIndex(waiting ? 1 : 0)
             .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
             .onHover { hovering = $0 }
@@ -141,6 +150,7 @@ struct AgentRow: View {
     private var selected: Bool { store.selectedID == session.id }
 
     var body: some View {
+        let _ = SidebarRenderCounter.agentRows += 1
         VStack(alignment: .leading, spacing: Space.xs) {
             HStack(spacing: Space.s) {
                 AgentAvatar(kind: session.kind, dimmed: isExited)
@@ -170,6 +180,9 @@ struct AgentRow: View {
                     if let screen = startupScreen {
                         Text("Waiting on " + screen).font(Typeface.callout).foregroundStyle(Palette.attention).lineLimit(1)
                     }
+                    if let expired = session.expiredRequest {
+                        ExpiredRequestNote(expired: expired, compact: true) { store.select(session) }
+                    }
                     ApprovalStrip(session: session, store: store, actions: actions)
                 } else if let line = detailLine {
                     Text(line.text)
@@ -180,7 +193,7 @@ struct AgentRow: View {
                 }
                 if let reset = store.rateLimitReset(for: session), session.resumeAt == nil {
                     Button("Continue at \(reset.formatted(date: .omitted, time: .shortened))") { store.continueAtReset(session) }
-                        .buttonStyle(PanelButtonStyle())
+                        .buttonStyle(.secondaryAction)
                         .help("Tell the agent to carry on once the usage limit resets")
                 }
                 badges
@@ -259,13 +272,14 @@ struct AgentRow: View {
                     Tag(text: "Parked").help("Minimized off the canvas. Click to bring it back.")
                 }
                 if let delegation {
-                    Tag(text: "Sumi", tint: Palette.accent).help(delegation.help)
+                    // Indigo, like any work in progress: vermilion on a chip read as a failure.
+                    Tag(text: "Sumi", tint: Palette.working).help(delegation.help)
                 }
                 if let overlap {
                     Tag(text: overlap.title, tint: Palette.attention).help(overlap.detail)
                 }
                 if racing > 0 {
-                    Tag(text: "Racing \(racing + 1)", tint: Palette.accent)
+                    Tag(text: "Racing \(racing + 1)")
                         .help("Started with \(racing) other agent\(racing == 1 ? "" : "s") on the same task. Right-click → Pick This One to keep its work.")
                 }
                 if let review {
@@ -319,7 +333,7 @@ private struct StartupExitCard: View {
                     .help(tail.joined(separator: "\n"))
             }
             Button("Restart", action: restart)
-                .buttonStyle(PanelButtonStyle())
+                .buttonStyle(.secondaryAction)
                 .help("Start the agent again in this terminal (⌘R)")
         }
         .accessibilityElement(children: .contain)
@@ -489,10 +503,10 @@ private struct ApprovalStrip: View {
             }
             HStack(spacing: Space.xs) {
                 Button(session.pendingPlan != nil ? "Approve Plan" : asksTrust ? "Trust Folder" : "Allow") { answer(.approve) }
-                    .buttonStyle(PanelButtonStyle(prominent: true, tint: Palette.attention))
+                    .buttonStyle(.primaryAction)
                     .help(session.pendingPlan != nil ? "Approve the plan and let the agent start (⌥⌘Y)" : "Allow once (⌥⌘Y)")
                 Button(session.pendingPlan != nil ? "Keep Planning" : "Deny") { answer(.deny) }
-                    .buttonStyle(PanelButtonStyle())
+                    .buttonStyle(.secondaryAction)
                     .help("⌥⌘N")
                 Spacer(minLength: 0)
                 Menu {
@@ -603,7 +617,7 @@ private struct QuestionCard: View {
 
     private func terminalButton(_ title: String) -> some View {
         Button(title) { store.select(session) }
-            .buttonStyle(PanelButtonStyle())
+            .buttonStyle(.secondaryAction)
             .help("Show the terminal to answer there")
     }
 
@@ -893,15 +907,19 @@ private struct SidebarFooter: View {
             Hairline()
             WindowControls(store: store, actions: actions)
                 .padding(.horizontal, Space.m)
-            // Both meters stack when Claude and Codex are both in use; each is labeled then. The
-            // machine button sits at the row's end, where there's room at any sidebar width.
+            // The meters stack when several CLIs are in use; each is labeled then. A lone Codex or
+            // Antigravity meter is labeled too: an unlabeled one reads as Claude's. The machine
+            // button sits at the row's end, where there's room at any sidebar width.
             HStack(alignment: .center, spacing: Space.s) {
                 VStack(alignment: .leading, spacing: Space.s) {
-                    let both = store.rateLimits != nil && store.codexRateLimits != nil
-                    if let limits = store.rateLimits { UsageMeter(limits: limits, label: both ? "Claude" : nil) }
-                    if let limits = store.codexRateLimits { UsageMeter(limits: limits, label: both || store.rateLimits == nil ? "Codex" : nil) }
+                    let meters = [("Claude", store.rateLimits), ("Codex", store.codexRateLimits), ("Antigravity", store.agyRateLimits)]
+                        .compactMap { name, limits in limits.map { (name: name, limits: $0) } }
+                    ForEach(meters, id: \.name) { meter in
+                        UsageMeter(limits: meter.limits, label: meters.count > 1 || meter.name != "Claude" ? meter.name : nil)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                // Here rather than in the controls above, which already fill a narrow sidebar.
                 MachineButton(steward: .shared, store: store)
             }
             // Sumi's mark floats in this corner (SumiDock), so the row starts past it
@@ -926,7 +944,7 @@ private struct WindowControls: View {
 
     var body: some View {
         HStack(spacing: Space.xs) {
-            IconButton(symbol: "magnifyingglass", help: "Search sessions and run commands (⌘P)") {
+            IconButton(symbol: "magnifyingglass", help: "Go to a terminal or run a command (⌘P)") {
                 NSApp.sendAction(#selector(AppDelegate.showSwitcher(_:)), to: nil, from: nil)
             }
             IconButton(symbol: "play", help: "Run a project action: tests, dev server, build", action: actions.showProjectActions)
@@ -1053,8 +1071,8 @@ private struct WaitingBadge: View {
         }
         .buttonStyle(.plain)
         .help((count == 1 ? "1 needs you" : "\(count) need you") + " · go to the one that has waited longest (⌘J); ⌥-click for standup (⌥⌘J)" + who)
-        .accessibilityLabel(count == 1 ? "1 session needs you" : "\(count) sessions need you")
-        .accessibilityHint("Goes to the session that has waited longest")
+        .accessibilityLabel(count == 1 ? "1 agent needs you" : "\(count) agents need you")
+        .accessibilityHint("Goes to the agent that has waited longest")
         .popover(isPresented: $showsStandup, arrowEdge: .top) {
             StandupView(store: store) { showsStandup = false }
         }
@@ -1085,8 +1103,8 @@ struct CanvasBandControls: View {
                     .background(Palette.attention.opacity(0.12), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .help("Go to the session that has waited longest (⌘J)")
-                .accessibilityLabel(waiting == 1 ? "1 session needs you" : "\(waiting) sessions need you")
+                .help("Go to the agent that has waited longest (⌘J)")
+                .accessibilityLabel(waiting == 1 ? "1 agent needs you" : "\(waiting) agents need you")
             }
         }
         .fixedSize()

@@ -257,8 +257,18 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
 
     // MARK: - Host-driven input
 
+    /// Whether text may be typed in now. A cloud pane says no unless it is attached to its box
+    /// (TerminalSession.guardTyping); keys the user presses don't come this way.
+    var acceptsTyping: () -> Bool = { true }
+
     /// Inserts text as a paste (bracketed when the program enabled it).
     func sendText(_ text: String) {
+        guard acceptsTyping() else { return }
+        typeText(text)
+    }
+
+    /// `sendText` without asking `acceptsTyping`: for a session's own launch line.
+    func typeText(_ text: String) {
         guard let surface else { return }
         let length = text.utf8.count
         text.withCString { ghostty_surface_text(surface, $0, UInt(length)) }
@@ -266,6 +276,11 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
 
     /// Presses Return, encoded by libghostty for the current terminal mode.
     func sendReturn() {
+        guard acceptsTyping() else { return }
+        typeReturn()
+    }
+
+    func typeReturn() {
         guard let surface else { return }
         var event = ghostty_input_key_s()
         event.action = GHOSTTY_ACTION_PRESS
@@ -285,7 +300,7 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
 
     /// Presses a named key ("enter", "down", "esc", "y", "ctrl-c"). Returns false for unknown names.
     func pressKey(named raw: String) -> Bool {
-        guard let surface, let key = NamedKey(raw) else { return false }
+        guard acceptsTyping(), let surface, let key = NamedKey(raw) else { return false }
         var event = ghostty_input_key_s()
         event.keycode = UInt32(key.keyCode)
         var mods = GHOSTTY_MODS_NONE.rawValue

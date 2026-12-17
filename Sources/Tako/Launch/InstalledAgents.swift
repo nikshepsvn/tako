@@ -15,7 +15,7 @@ final class InstalledAgents: ObservableObject {
     func refresh() {
         Task {
             let path = await Task.detached(priority: .userInitiated) { Self.loginPATH() }.value
-            kinds = Self.installed(SessionStore.sumiChoices, path: path ?? ProcessInfo.processInfo.environment["PATH"] ?? "",
+            kinds = Self.installed(SessionKind.allCases.filter(\.isAgent), path: path ?? ProcessInfo.processInfo.environment["PATH"] ?? "",
                                    skipping: AgentIntegration.binDirectory.path,
                                    ControlPaths.legacySupportDirectory.appendingPathComponent("bin").path)
         }
@@ -32,7 +32,7 @@ final class InstalledAgents: ObservableObject {
 
     /// The interactive login shell's PATH, as agents' terminals get it. rc files may print, so
     /// the value follows a marker.
-    private nonisolated static func loginPATH() -> String? {
+    nonisolated static func loginPATH() -> String? {
         let shell = ProcessInfo.processInfo.environment["SHELL"].flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil } ?? "/bin/zsh"
         let marker = "__KURONAMI_PATH__"
         guard let output = runProcess(shell, ["-lic", "printf '\(marker)%s' \"$PATH\""], timeout: 10),

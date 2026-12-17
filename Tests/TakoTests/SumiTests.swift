@@ -407,7 +407,38 @@ final class SumiTests: XCTestCase {
     func testSumiChoicesAreTheAgentKinds() {
         XCTAssertEqual(SessionStore.sumiChoices, SessionKind.allCases.filter(\.isAgent))
         XCTAssertTrue(SessionStore.sumiChoices.contains(.claude))
+        XCTAssertTrue(SessionStore.sumiChoices.contains(.agy))
         XCTAssertFalse(SessionStore.sumiChoices.contains(.shell))
+    }
+
+    func testSumiRunsOnAgyWithAgysOwnModels() {
+        withOwnDefaults { _ in
+            // Names as `agy models` lists them (agy 1.5.32).
+            XCTAssertTrue(SessionStore.isSumiModel("gemini-pro-orchestrator-neon", of: .agy))
+            XCTAssertTrue(SessionStore.isSumiModel("claude-opus-5-5-high", of: .agy))
+            XCTAssertFalse(SessionStore.isSumiModel("haiku", of: .agy), "Claude Code's alias isn't an agy model")
+            XCTAssertFalse(SessionStore.isSumiModel("gemini-pro-orchestrator-neon", of: .codex))
+
+            let store = SessionStore(previewSessions: [], previewLayout: .grid)
+            SessionStore.sumiKind = .claude
+            store.chooseSumiModel("gemini-pro-orchestrator-neon", for: .agy)
+            XCTAssertEqual(SessionStore.sumiKind, .agy)
+            XCTAssertEqual(SessionStore.sumiModel(for: .agy), "gemini-pro-orchestrator-neon")
+            XCTAssertEqual(AgyAdapter().arguments(for: AgentOptions(mode: .fullAccess, model: SessionStore.sumiModel(for: .agy))),
+                           ["--model", "gemini-pro-orchestrator-neon", "--dangerously-skip-permissions"])
+            XCTAssertFalse(store.phoneModeAvailable, "Phone Mode rides on Claude's Remote Control")
+        }
+    }
+
+    func testAgySumiTrustsItsOwnFolderAndNoOtherSessionDoes() {
+        var sumi = LaunchSpec(label: "sumi", kind: .agy, cwd: "/Users/me/.tako/organizer")
+        sumi.sumi = true
+        XCTAssertEqual(AgentIntegration.surfaceLaunch(for: sumi).environment[AgyLaunch.trustVariable], "/Users/me/.tako/organizer")
+        let worker = LaunchSpec(label: "api", kind: .agy, cwd: "/Users/me/api")
+        XCTAssertNil(AgentIntegration.surfaceLaunch(for: worker).environment[AgyLaunch.trustVariable])
+        var codexSumi = LaunchSpec(label: "sumi", kind: .codex, cwd: "/Users/me/.tako/organizer")
+        codexSumi.sumi = true
+        XCTAssertNil(AgentIntegration.surfaceLaunch(for: codexSumi).environment[AgyLaunch.trustVariable])
     }
 
     func testInstalledCLIsComeFromThePATHWithoutKuronamisWrappers() {

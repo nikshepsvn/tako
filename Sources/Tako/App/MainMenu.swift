@@ -60,6 +60,8 @@ enum MainMenu {
         menu.addItem(item("New Shell Here", #selector(AppDelegate.newShellHere(_:)), "t", target: target))
         menu.addItem(item("New Claude Code Here", #selector(AppDelegate.newClaudeHere(_:)), "c", [.command, .shift], target: target))
         menu.addItem(item("New Codex Here", #selector(AppDelegate.newCodexHere(_:)), "x", [.command, .shift], target: target))
+        // ⇧⌘A is free here: ⌘A alone is Select All.
+        menu.addItem(item("New Antigravity Here", #selector(AppDelegate.newAgyHere(_:)), "a", [.command, .shift], target: target))
         menu.addItem(item("New Browser", #selector(AppDelegate.newBrowser(_:)), "b", [.command, .shift], target: target))
         menu.addItem(.separator())
         menu.addItem(item("Rename…", #selector(AppDelegate.renameSession(_:)), "r", [.command, .shift], target: target))
@@ -142,7 +144,7 @@ enum MainMenu {
 
     private static func goMenu(_ target: AppDelegate) -> NSMenu {
         let menu = NSMenu(title: "Go")
-        menu.addItem(item("Go to Terminal…", #selector(AppDelegate.showSwitcher(_:)), "p", target: target))
+        menu.addItem(item("Go to…", #selector(AppDelegate.showSwitcher(_:)), "p", target: target))
         menu.addItem(item("Next Waiting on You", #selector(AppDelegate.nextWaiting(_:)), "j", target: target))
         menu.addItem(item("Standup", #selector(AppDelegate.showStandup(_:)), "j", [.command, .option], target: target))
         menu.addItem(item("Allow Next Request", #selector(AppDelegate.allowNext(_:)), "y", [.command, .option], target: target))

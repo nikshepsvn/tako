@@ -13,12 +13,18 @@ struct BrailleSpinner: NSViewRepresentable {
 
     func updateNSView(_ view: SpinnerView, context: Context) { view.reduceMotion = reduceMotion }
 
+    /// One glyph's size, whatever is offered: left flexible, the view took the row's spare width
+    /// and drew its glyph centered in it, a speck far from the text it belongs to.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: SpinnerView, context: Context) -> CGSize? {
+        nsView.intrinsicContentSize
+    }
+
     final class SpinnerView: NSView {
         static let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
         /// One full turn: ten frames at 10 Hz, as the TimelineView it replaces stepped them.
         static let period: CFTimeInterval = 1
         static let animationKey = "frames"
-        private static let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        private static let font = Typeface.codeSmallNS
         private static let color = Ink.working
 
         private let glyph = CALayer()

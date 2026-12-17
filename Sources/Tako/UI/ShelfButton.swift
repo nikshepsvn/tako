@@ -164,10 +164,10 @@ private struct ServerChip: View {
                     showing = false
                     store.select(session)
                 }
-                .buttonStyle(PanelButtonStyle(prominent: true))
+                .buttonStyle(.primaryAction)
                 .keyboardShortcut(.defaultAction)
             }
-            .buttonStyle(PanelButtonStyle())
+            .buttonStyle(.secondaryAction)
         }
         .padding(Space.l)
         .frame(width: 520)

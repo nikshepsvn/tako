@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Theme.load(from: GhosttyRuntime.shared.config)
         AppSettings.settleAutoSleepDefault(existingInstall: SessionStore.hasSavedState)
+        FirstRun.settle(existingInstall: SessionStore.hasSavedState)
         // Marks each run in events.jsonl, so `ht doctor` can count sweeps per launch.
         EventLog.record("launch", "Tako started", fields: ["pid": Int(getpid())])
         // Sessions restore once both the sweep and the rest of launch are done.
@@ -187,15 +188,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startHookServer() {
         let store = self.store
+        // The same listener is the bridge agents on cloud boxes reach Tako through (Bridge.swift).
+        let bridge = BridgeRouter(store: store)
         let server = HookServer(advisor: { sessionID, body in
             store.adviseEditHook(sessionID: sessionID, payload: body)
-        }) { source, sessionID, body, sentAt in
+        }, router: { bridge.route($0, session: $1, connection: $2) }) { source, sessionID, body, sentAt in
             store.receiveHook(source: source, sessionID: sessionID, payload: body, sentAt: sentAt)
         }
         do {
             try server.start()
             hookServer = server
             AgentIntegration.hookPort = server.port
+            Bridge.port = server.port
         } catch {
             NSLog("tako: hook listener failed: %@", String(describing: error))
         }
@@ -241,6 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastBrowserTidy = Date()
             store.tidyBrowsers()
         }
+        CloudSessions.active?.tick(store.sessions)
         for session in store.sessions {
             correctStaleWorking(session)
             // Before the queue, so a message is never typed into the trust prompt.
@@ -337,7 +342,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the shell stays. Hooks report this for Claude; this covers Codex and crashes.
     private func trackAgentProcess(_ session: TerminalSession, _ snapshot: ProcessSnapshot?) {
         guard let adapter = session.kind.adapter else { return }
-        let alive = snapshot?.agentCLIs.contains(adapter.command) ?? false
+        // Cloud seam: the CLI runs on the box; its tmux session there (polled) stands in for it.
+        let cloud = CloudSessions.active?.isCloud(session.id) == true
+        let alive = (snapshot?.agentCLIs.contains(adapter.command) ?? false) || (cloud && CloudSessions.active?.remoteAlive(session.id) == true)
         if session.isAsleep {
             if alive, let since = session.fellAsleepAt, Date().timeIntervalSince(since) > 8 { session.abortSleep() }
             if !alive { session.cliExitSeen() }
@@ -359,7 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // or already at work on the task it was started with.
             // Its app-server runs before the TUI draws, so a live process alone isn't ready: wait
             // for the prompt, with no menu (trust, update, sign-in) over it.
-            if !adapter.reportsStart, session.state == .starting, session.showsAgentPrompt {
+            if !adapter.reportsStart || cloud, session.state == .starting, session.showsAgentPrompt {
                 let hasTask = session.timeline.contains { $0.kind == .prompt }
                 session.apply(.processStarted, source: "process", force: hasTask ? .working : .idle)
             }
@@ -475,6 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func newShellHere(_ sender: Any?) { windowController?.quickCreate(.shell) }
     @objc func newClaudeHere(_ sender: Any?) { windowController?.quickCreate(.claude) }
     @objc func newCodexHere(_ sender: Any?) { windowController?.quickCreate(.codex) }
+    @objc func newAgyHere(_ sender: Any?) { windowController?.quickCreate(.agy) }
 
     @objc func closeSession(_ sender: Any?) {
         // ⌘W in Settings, a preview or any other window closes that window, not a terminal. A
@@ -517,10 +525,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func installCLI(_ sender: Any?) {
         let alert = NSAlert()
         alert.messageText = "Use ht from any terminal"
-        alert.informativeText = "Add this line to your ~/.zshrc:\n\nexport PATH=\"$HOME/.tako/bin:$PATH\"\n\nThen run `ht ls` to list terminals or `ht send @api \"…\"` to message one. The Claude and Codex wrappers in that folder add Tako's hooks automatically."
+        alert.informativeText = "Add this line to your ~/.zshrc:\n\nexport PATH=\"$HOME/.tako/bin:$PATH\"\n\nThen run `ht ls` to list terminals or `ht send @api \"…\"` to message one. The claude, codex and agy wrappers in that folder add Tako's hooks automatically."
         alert.addButton(withTitle: "Copy Line")
         alert.addButton(withTitle: "Done")
-        if alert.runModal() == .alertFirstButtonReturn {
+        // On the window it was asked from (Settings › Integrations, or the main window).
+        presentAlert(alert, in: nil) { response in
+            guard response == .alertFirstButtonReturn else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString("export PATH=\"$HOME/.tako/bin:$PATH\"", forType: .string)
         }

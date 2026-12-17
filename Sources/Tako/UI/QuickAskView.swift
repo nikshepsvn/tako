@@ -7,8 +7,22 @@ struct QuickAskView: View {
     let dismiss: () -> Void
     @AppStorage("quickAskKind") private var kindName = SessionKind.claude.rawValue
     @AppStorage("quickAskFolder") private var savedFolder = ""
+    /// Which agents are installed, for previews; nil asks the PATH.
+    var installedKinds: Set<SessionKind>? = nil
+    @ObservedObject private var installed = InstalledAgents.shared
     @State private var text = ""
     @FocusState private var focused: Bool
+
+    /// The saved folder, if it still exists, or the newest one a terminal works in.
+    private var knownFolder: String? {
+        if !savedFolder.isEmpty, FileManager.default.fileExists(atPath: expandTilde(savedFolder)) { return savedFolder }
+        return folders.first
+    }
+
+    private var launchBlock: LaunchBlock? {
+        LaunchBlock.quickAsk(kind: kind, installed: installedKinds.map { $0.contains(kind) } ?? installed.isInstalled(kind),
+                             hasFolder: knownFolder != nil)
+    }
 
     private var kind: SessionKind { SessionKind(rawValue: kindName).flatMap { $0.isAgent ? $0 : nil } ?? .claude }
 
@@ -17,10 +31,7 @@ struct QuickAskView: View {
         return Array(NSOrderedSet(array: roots).array as? [String] ?? [])
     }
 
-    private var folder: String {
-        if !savedFolder.isEmpty, FileManager.default.fileExists(atPath: expandTilde(savedFolder)) { return savedFolder }
-        return folders.first ?? NSHomeDirectory()
-    }
+    private var folder: String { knownFolder ?? NSHomeDirectory() }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
@@ -35,7 +46,7 @@ struct QuickAskView: View {
                     .acceptsAttachments($text)
             }
             HStack(spacing: Space.s) {
-                SegmentedTabs(options: [(SessionKind.claude.rawValue, "Claude Code"), (SessionKind.codex.rawValue, "Codex")],
+                SegmentedTabs(options: [(SessionKind.claude.rawValue, "Claude Code"), (SessionKind.codex.rawValue, "Codex"), (SessionKind.agy.rawValue, "Antigravity")],
                               selection: $kindName)
                     .fixedSize()
                 Menu {
@@ -51,25 +62,40 @@ struct QuickAskView: View {
                 .help(abbreviateHome(folder))
                 Spacer()
                 HStack(spacing: Space.xs) { KeyboardHint(keys: "↵"); Text("Start") }
+                    .opacity(launchBlock == nil ? 1 : 0.4)
+                    .accessibilityLabel(launchBlock == nil ? "Return starts the agent" : "Start is unavailable")
                 HStack(spacing: Space.xs) { KeyboardHint(keys: "esc"); Text("Close") }
             }
             .font(Typeface.caption)
             .foregroundStyle(Tone.muted)
+            if let launchBlock {
+                LaunchBlockRow(block: launchBlock) { launchBlock.perform(newAgent: newAgent) }
+            }
         }
         .padding(Space.l)
         .frame(width: 640)
         .foregroundStyle(Tone.text)
         .floatingSurface(fallback: Tone.deep)
-        .onAppear { focused = true }
+        .onAppear {
+            focused = true
+            if installedKinds == nil { installed.refresh() }
+        }
         .onKeyPress(.escape) { dismiss(); return .handled }
     }
 
     private func submit() {
         let task = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !task.isEmpty else { return }
+        guard !task.isEmpty, launchBlock == nil else { return }
         // Settings ▸ "New agents start with" covers agents started from here too.
         store.dispatch(task, kinds: [kind], cwd: folder, options: AppSettings.defaultMode.map { AgentOptions(mode: $0) })
         text = ""
         dismiss()
+    }
+
+    /// Brings Tako forward with the New Terminal sheet, to pick the first agent's folder.
+    private func newAgent() {
+        dismiss()
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.sendAction(#selector(AppDelegate.newSession(_:)), to: nil, from: nil)
     }
 }

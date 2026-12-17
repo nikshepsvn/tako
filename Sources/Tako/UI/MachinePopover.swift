@@ -28,7 +28,7 @@ struct MachineButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(heavy ? "Tako itself is using a lot of memory. Restart it when nothing is mid-task; sessions resume. Click for the machine."
+        .help(heavy ? "Tako itself is using a lot of memory. Restart it when nothing is mid-task; agents pick up where they left off. Click for the machine."
                     : "Machine: Tako's memory, the browser, agents, MCP helpers and stray processes")
         .accessibilityLabel("Machine")
         .accessibilityValue(heavy ? "Tako is using a lot of memory" : "")
@@ -113,7 +113,7 @@ struct MachinePopover: View {
                     .padding(.leading, Self.labelWidth + Space.s)
             }
             if heavy {
-                Text("Restart Tako when nothing is mid-task; sessions resume.")
+                Text("Restart Tako when nothing is mid-task; agents pick up where they left off.")
                     .font(Typeface.caption).foregroundStyle(Palette.attention)
                     .padding(.leading, Self.labelWidth + Space.s)
             }
@@ -158,15 +158,19 @@ struct MachinePopover: View {
 
     private var doctorSection: some View {
         VStack(alignment: .leading, spacing: Space.s) {
+            SectionHeader("Health checks") { Text("last 24 h") }
+            Text("Whether hooks, messages, launches and cleanup have been working.")
+                .font(Typeface.caption)
+                .foregroundStyle(Tone.faint)
+                .fixedSize(horizontal: false, vertical: true)
             if let doctor {
-                SectionHeader("Doctor") { Text("last 24 h") }
                 Text(doctor)
                     .font(Typeface.codeSmall)
                     .foregroundStyle(Tone.muted)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                ActionRow(symbol: "stethoscope", title: runningDoctor ? "Checking…" : "Run Doctor",
+                ActionRow(symbol: "stethoscope", title: runningDoctor ? "Checking…" : "Run Health Checks",
                           detail: "ht doctor") { runDoctor() }
                     .help("Tako's health over the last day: hooks, messages, launches, gc, footprint, helpers, channels")
                     .disabled(runningDoctor)

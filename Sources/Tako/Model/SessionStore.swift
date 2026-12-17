@@ -75,8 +75,8 @@ final class SessionStore: ObservableObject {
         return parts.joined(separator: " · ")
     }
 
-    /// Shown once by the window, then cleared.
-    @Published var lastError: String?
+    /// Shown once by the window, then cleared once it has been shown.
+    @Published var lastError: UserFacingError?
     /// Agents closed recently, newest first, so a closed conversation is one click from coming back.
     @Published var recentlyClosed: [LaunchSpec] = SessionStore.loadRecentlyClosed()
     /// Serializes checkpoint captures within a repository, so turns stay ordered, while separate
@@ -89,6 +89,8 @@ final class SessionStore: ObservableObject {
     @Published var rateLimits: RateLimits?
     /// The same for Codex, from the session log of the most recent Codex turn.
     @Published var codexRateLimits: RateLimits?
+    /// agy's quota (`agy usage`), read after each of its turns.
+    @Published var agyRateLimits: RateLimits?
     /// Usage windows per account ("claude/work", "codex/default"), so the Accounts window can
     /// show which account still has room.
     @Published var accountLimits: [String: RateLimits] = [:]
@@ -389,6 +391,7 @@ final class SessionStore: ObservableObject {
         if let task, !task.isEmpty { session.record(.prompt, task) }
         session.store = self
         sessions.append(session)
+        if session.kind.isAgent, !session.isSumi { FirstRun.noteAgentStarted() }
         childCancellables[session.id] = session.objectWillChange.sink { [weak self] _ in
             self?.childWillChange()
         }
@@ -452,6 +455,7 @@ final class SessionStore: ObservableObject {
             if sumiHears { addToSumiDigest(SumiEvent(label: session.label, kind: .stoppedHandling("it was closed"))) }
         }
         session.terminate()
+        CloudSessions.active?.sessionClosed(session.spec)
         collectWorktree(afterClosing: session.spec)
         codexServers.removeValue(forKey: session.id)?.close()
         codexHeldRequests[session.id] = nil
@@ -719,6 +723,8 @@ final class SessionStore: ObservableObject {
         decoder.dateDecodingStrategy = .iso8601
         guard let data = try? Data(contentsOf: stateFile),
               let specs = try? decoder.decode([LaunchSpec].self, from: data), !specs.isEmpty else { return false }
+        CloudSessions.restoring = true
+        defer { CloudSessions.restoring = false }
         // Drop summaries derived from the old title-only heuristic.
         Self.ownedDevServers(specs).map { spec -> LaunchSpec in
             var spec = spec
@@ -810,7 +816,7 @@ struct SessionLabelReservations {
 struct PreparedSessionLaunch {
     let spec: LaunchSpec
     let config: ProjectConfig?
-    let error: String?
+    let error: UserFacingError?
 }
 
 /// Git worktree operations must be serialized, and none of this preparation touches UI state.
@@ -843,7 +849,7 @@ enum SessionLaunchPreparation {
     private static func resolve(_ original: LaunchSpec, resume: Bool, worktree: Bool,
                                 isolateIfPossible: Bool) -> PreparedSessionLaunch {
         var spec = original
-        var errorMessage: String?
+        var errorMessage: UserFacingError?
         if !resume, worktree || isolateIfPossible {
             switch Workspaces.prepare(spec: spec) {
             case .success(let prepared):
@@ -855,9 +861,15 @@ enum SessionLaunchPreparation {
                 if case .notARepo = error { optionalNonRepository = isolateIfPossible && !worktree }
                 else { optionalNonRepository = false }
                 if !optionalNonRepository {
-                    errorMessage = "Worktree not created: \(error.description). Started in \(abbreviateHome(spec.cwd)) instead."
+                    errorMessage = UserFacingError(headline: "Worktree not created.",
+                                                   detail: "\(error.description.capitalizedFirst). Started in \(abbreviateHome(spec.cwd)) instead.")
                 }
             }
+        }
+        // Cloud or this Mac is settled here, once, and saved: restoring and reattaching follow it
+        // even when the project's setting changes later.
+        if !resume, spec.cloud == nil, spec.sumi != true, CloudSettings.anyCloud {
+            spec.cloud = CloudSettings.isCloud(folder: original.cwd) || CloudSettings.isCloud(folder: spec.cwd)
         }
         let config = !resume || spec.port == nil ? ProjectConfig.load(for: expandTilde(spec.cwd)) : nil
         return PreparedSessionLaunch(spec: spec, config: config, error: errorMessage)

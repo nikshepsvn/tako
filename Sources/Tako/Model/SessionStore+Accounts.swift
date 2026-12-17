@@ -12,7 +12,7 @@ extension SessionStore {
             ?? accounts.accounts(for: session.kind)[0]
         guard current.id != account.id else { return false }
         var carried = false
-        if let conversation = session.spec.agentSessionId {
+        if !session.spec.isCloud, let conversation = session.spec.agentSessionId {
             carried = AccountStore.copyConversation(conversation, from: current, to: account)
         }
         session.spec.account = account.isDefault ? nil : account.id

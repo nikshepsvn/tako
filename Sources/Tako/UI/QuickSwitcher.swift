@@ -34,7 +34,7 @@ enum SwitcherModel {
             let session = result.session
             return SwitcherItem(id: session.id.uuidString, title: session.label,
                                 subtitle: [session.statusWord, session.summary ?? shortPath(session.spec.cwd)].joined(separator: " · "),
-                                symbol: session.kind.symbol, tint: session.kind.tint, kind: .session(session), group: "Sessions",
+                                symbol: session.kind.symbol, tint: session.kind.tint, kind: .session(session), group: "Terminals",
                                 mark: session.kind)
         }
         return sessions + (query.hasPrefix("@") ? [] : actions(search, store: store, quickCreate: quickCreate))
@@ -102,9 +102,9 @@ enum SwitcherModel {
 
     private static func layoutDescription(_ mode: LayoutMode) -> String {
         switch mode {
-        case .focus: return "One session at a time"
+        case .focus: return "One terminal at a time"
         case .split: return "Your two most recent, side by side"
-        case .grid: return "Every live session in view"
+        case .grid: return "Every live terminal in view"
         }
     }
 
@@ -152,12 +152,12 @@ struct QuickSwitcherView: View {
                 Image(systemName: "magnifyingglass")
                     .font(Typeface.title.weight(.regular))
                     .foregroundStyle(Tone.faint)
-                TextField("Go to a session, run a command, or @name a message", text: $query)
+                TextField("Go to a terminal, run a command, or @name a message", text: $query)
                     .textFieldStyle(.plain)
                     .font(Typeface.title.weight(.regular))
                     .focused($focused)
                     .onSubmit { run(selection, in: results) }
-                    .accessibilityLabel("Search sessions and commands")
+                    .accessibilityLabel("Search terminals and commands")
             }
             .padding(.horizontal, Space.l)
             .frame(height: 52)
@@ -167,7 +167,7 @@ struct QuickSwitcherView: View {
                     LazyVStack(spacing: 0) {
                         if results.isEmpty {
                             EmptyMessage(symbol: "magnifyingglass", title: "No matches",
-                                         detail: "Try a session name, an action, or a layout.")
+                                         detail: "Try a terminal's name, an action, or a layout.")
                         }
                         ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
                             if index == 0 || results[index - 1].group != item.group {

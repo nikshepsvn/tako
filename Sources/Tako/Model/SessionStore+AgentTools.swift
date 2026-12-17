@@ -254,18 +254,18 @@ extension SessionStore {
         let shown = board.notes.enumerated().dropFirst(max(0, since)).suffix(50)
         if board.notes.isEmpty {
             lines.append("No notes on the \(Self.projectName(key)) board yet.")
-        } else if shown.isEmpty {
-            lines.append("No notes after \(since) (there are \(board.notes.count)).")
-        } else {
-            lines.append("Notes \(shown.first!.offset + 1)–\(board.notes.count) on the \(Self.projectName(key)) board:")
+        } else if let first = shown.first {
+            lines.append("Notes \(first.offset + 1)–\(board.notes.count) on the \(Self.projectName(key)) board:")
             for (index, note) in shown {
                 lines.append("\(index + 1). @\(note.author), \(note.date.formatted(date: .abbreviated, time: .shortened)): \(note.text)")
             }
+        } else {
+            lines.append("No notes after \(since) (there are \(board.notes.count)).")
         }
         let byOwner = Dictionary(grouping: board.claims, by: \.ownerLabel)
         lines.append(byOwner.isEmpty ? "No files claimed." : "Claims:")
-        for owner in byOwner.keys.sorted() {
-            lines.append("  @\(owner)\(owner == session.label ? " (you)" : ""): " + byOwner[owner]!.map(\.path).joined(separator: ", "))
+        for (owner, claims) in byOwner.sorted(by: { $0.key < $1.key }) {
+            lines.append("  @\(owner)\(owner == session.label ? " (you)" : ""): " + claims.map(\.path).joined(separator: ", "))
         }
         return lines.joined(separator: "\n")
     }

@@ -19,6 +19,9 @@ final class TileView: NSView {
     private let headerUnderline = CALayer()
     private let sweep = CAGradientLayer()
     private var recapHost: NSHostingView<RecapBanner>?
+    /// Pending timers this tile owns, cancelled when it leaves its window or replays them.
+    private var sweepEnd: DispatchWorkItem?
+    private var recapFade: DispatchWorkItem?
     private var closeBarHost: NSHostingView<CloseBar>?
     private var searchHost: NSHostingView<SearchBar>?
     let search = SearchModel()
@@ -126,7 +129,7 @@ final class TileView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer?.zPosition = lifted ? 100 : 0
-        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowColor = Ink.shadow.cgColor
         layer?.shadowOffset = CGSize(width: 0, height: -6)
         layer?.shadowRadius = lifted ? 20 : 0
         layer?.shadowOpacity = lifted ? 0.45 : 0
@@ -213,6 +216,7 @@ final class TileView: NSView {
             chrome.attention ? (NSColor(Palette.attention), 0.7)
             : chrome.finished ? (NSColor(Palette.running), 0.6) : nil
         headerUnderline.isHidden = tint == nil || !chrome.header
+        sweepEnd?.cancel()
         sweep.removeAllAnimations()
         sweep.isHidden = true
         if let tint {
@@ -239,10 +243,13 @@ final class TileView: NSView {
         sweep.position.x = bounds.width + half
         sweep.add(slide, forKey: "sweep")
         // Hide it once it has left, so it never rests at the edge.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.3) { [weak self] in
+        sweepEnd?.cancel()
+        let end = DispatchWorkItem { [weak self] in
             guard let self, self.sweep.animation(forKey: "sweep") == nil else { return }
             self.sweep.isHidden = true
         }
+        sweepEnd = end
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.3, execute: end)
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -266,7 +273,8 @@ final class TileView: NSView {
         content.addSubview(host, positioned: .above, relativeTo: nil)
         recapHost = host
         needsLayout = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self, weak host] in
+        recapFade?.cancel()
+        let fade = DispatchWorkItem { [weak self, weak host] in
             guard let self, let host, self.recapHost === host else { return }
             NSAnimationContext.runAnimationGroup { $0.duration = 0.3; host.animator().alphaValue = 0 } completionHandler: {
                 MainActor.assumeIsolated {
@@ -275,6 +283,8 @@ final class TileView: NSView {
                 }
             }
         }
+        recapFade = fade
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: fade)
     }
 
     /// The question before closing something that holds work; replaces any earlier one.
@@ -430,7 +440,9 @@ struct TileHeader: View {
                 .font(Typeface.callout.weight(.semibold))
                 .foregroundStyle(model.focused ? Tone.text : Tone.muted)
                 .lineLimit(1)
+                .truncationMode(.middle)
                 .layoutPriority(1)
+                .help(snapshot.label)
             if !compact, let summary = snapshot.summary {
                 Text(summary)
                     .font(Typeface.caption)
@@ -439,16 +451,17 @@ struct TileHeader: View {
                     .truncationMode(.tail)
             }
             Spacer(minLength: Space.xs)
+            // Narrow tiles keep the name: the pill shrinks to its glyph before the label truncates.
             if snapshot.state.needsAttention {
-                StatusPill(text: "Needs you", symbol: AgentState.needsInput("").glyph, tint: Palette.attention)
+                StatusPill(text: "Needs you", symbol: AgentState.needsInput("").glyph, tint: Palette.attention, iconOnly: compact)
             } else if snapshot.finished {
-                StatusPill(text: "Done", symbol: "checkmark.circle.fill", tint: Palette.running)
+                StatusPill(text: "Done", symbol: "checkmark.circle.fill", tint: Palette.running, iconOnly: compact)
             }
             if let overlap = snapshot.overlap, !compact {
                 Tag(text: overlap.title, tint: Palette.attention).help(overlap.detail)
             }
             if let delegation = snapshot.delegation, !compact {
-                Tag(text: "Sumi", tint: Palette.accent).help(delegation)
+                Tag(text: "Sumi", tint: Palette.working).help(delegation)
             }
             if !snapshot.ports.isEmpty, !compact { PortChips(ports: snapshot.ports, compact: true) }
             if snapshot.kind == .browser {
@@ -462,7 +475,8 @@ struct TileHeader: View {
             }
         }
         .padding(.leading, Space.m)
-        .padding(.trailing, Space.xs)
+        // As much room at the end as the controls' own inset, so a trailing tag never meets the edge.
+        .padding(.trailing, Space.s)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // The fill is the host's layer (TileView.applyTheme), so a theme change needs no re-render.
         .contentShape(Rectangle())
@@ -516,18 +530,21 @@ private struct StatusPill: View {
     /// The same glyph the sidebar shows for the state, so shape agrees everywhere.
     let symbol: String
     let tint: Color
+    var iconOnly = false
 
     var body: some View {
         Label(text, systemImage: symbol)
-            .labelStyle(CompactLabelStyle())
+            .labelStyle(CompactLabelStyle(iconOnly: iconOnly))
             .font(Typeface.caption.weight(.semibold))
             .foregroundStyle(tint)
-            .padding(.horizontal, Space.s)
+            .padding(.horizontal, iconOnly ? Space.xs : Space.s)
             .padding(.vertical, 1)
             .background(tint.opacity(0.15), in: Capsule())
             .lineLimit(1)
             .fixedSize()
             .layoutPriority(2)
+            .help(iconOnly ? text : "")
+            .accessibilityLabel(text)
     }
 }
 
@@ -562,6 +579,6 @@ struct RecapBanner: View {
         }
         .padding(Space.m)
         .floatingSurface()
-        .shadow(color: .black.opacity(0.3), radius: Space.m, y: Space.xs)
+        .shadow(color: Tone.shadow.opacity(0.3), radius: Space.m, y: Space.xs)
     }
 }
