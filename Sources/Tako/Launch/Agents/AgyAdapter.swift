@@ -76,7 +76,11 @@ struct AgyAdapter: AgentAdapter {
     /// folder exists). Written only when something changed: agy sessions reload the file on change.
     static func registerMCP(ht: String, browserPort: Int, file: URL = mcpConfigFile) {
         guard FileManager.default.fileExists(atPath: file.deletingLastPathComponent().path) else { return }
+        // An atomic write would replace a symlink (a dotfiles setup) with a plain file.
+        let file = file.resolvingSymlinksInPath()
         let existing = try? Data(contentsOf: file)
+        // There but unreadable isn't the same as absent: writing would wipe the user's servers.
+        if existing == nil, FileManager.default.fileExists(atPath: file.path) { return }
         guard let merged = mergedMCPConfig(existing: existing, ht: ht, browserPort: browserPort) else { return }
         try? merged.write(to: file, options: .atomic)
     }
@@ -90,6 +94,7 @@ struct AgyAdapter: AgentAdapter {
             guard let data = existing, let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
             config = parsed
         }
+        if let current = config["mcpServers"], !(current is [String: Any]) { return nil }
         var servers = config["mcpServers"] as? [String: Any] ?? [:]
         let ours: [String: [String: Any]] = [
             "tako": ["command": ht, "args": ["mcp", onlyInTako]],
@@ -97,8 +102,8 @@ struct AgyAdapter: AgentAdapter {
         ]
         var changed = false
         for (name, server) in ours {
-            if let current = servers[name] as? [String: Any] {
-                guard isOurs(current) else { continue }
+            if let entry = servers[name] {
+                guard let current = entry as? [String: Any], isOurs(current) else { continue }
                 if NSDictionary(dictionary: current).isEqual(to: server) { continue }
             }
             servers[name] = server

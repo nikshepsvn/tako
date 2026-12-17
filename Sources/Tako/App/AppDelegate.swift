@@ -519,7 +519,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func installCLI(_ sender: Any?) {
         let alert = NSAlert()
         alert.messageText = "Use ht from any terminal"
-        alert.informativeText = "Add this line to your ~/.zshrc:\n\nexport PATH=\"$HOME/.tako/bin:$PATH\"\n\nThen run `ht ls` to list terminals or `ht send @api \"…\"` to message one. The Claude and Codex wrappers in that folder add Tako's hooks automatically."
+        alert.informativeText = "Add this line to your ~/.zshrc:\n\nexport PATH=\"$HOME/.tako/bin:$PATH\"\n\nThen run `ht ls` to list terminals or `ht send @api \"…\"` to message one. The claude, codex and agy wrappers in that folder add Tako's hooks automatically."
         alert.addButton(withTitle: "Copy Line")
         alert.addButton(withTitle: "Done")
         // On the window it was asked from (Settings › Integrations, or the main window).

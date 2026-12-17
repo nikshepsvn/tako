@@ -341,7 +341,7 @@ struct ControlHandler {
     /// the window stays responsive; everything else starts at once as before.
     private func create(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         guard let kind = SessionKind(rawValue: request.kind ?? "shell") else {
-            return reply(.failure("kind must be one of: claude, codex, shell, server"))
+            return reply(.failure("kind must be one of: claude, codex, agy, shell, server, browser"))
         }
         if !isUser {
             guard callerAgent != nil else { return reply(.failure("not allowed from a detached process")) }
