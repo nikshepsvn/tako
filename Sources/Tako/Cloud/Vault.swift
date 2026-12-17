@@ -38,6 +38,20 @@ enum Vault {
         return value.isEmpty ? nil : value
     }
 
+    /// Whether a boat key is stored, without reading it: asking for attributes alone never raises
+    /// the "allow access" dialog. Still a Keychain call, so off the main thread.
+    static func hasBoatKey() -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: boatService,
+            kSecAttrAccount as String: NSUserName(),
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        return SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess
+    }
+
     /// The Mac's GitHub CLI token, for cloning private repos and pushing from the box.
     static func githubToken() -> String? {
         let candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"]

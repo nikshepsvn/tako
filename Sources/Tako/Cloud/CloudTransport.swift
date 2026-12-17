@@ -90,15 +90,28 @@ enum CloudTransport {
         return "TAKO_BOX=\(shellQuote(endpoint.boxID))\nTAKO_MOSH=\(shellQuote(mosh ?? ""))\nTAKO_SSH=\(shellQuote(ssh ?? ""))\n"
     }
 
-    /// The line typed into the pane's shell.
-    static func launchLine(scriptPath: String, sessionID: String) -> String {
-        "\(shellQuote(scriptPath)) \(sessionID)\n"
+    /// The line typed into the pane's shell. `exec`, so no shell is left behind the attach loop:
+    /// whatever later reaches this pane, text can't run as a command on the Mac. `mayStart`: the
+    /// user asked for this agent, so a stopped box may be started for it.
+    static func launchLine(scriptPath: String, sessionID: String, mayStart: Bool) -> String {
+        "exec \(shellQuote(scriptPath)) \(sessionID) \(mayStart ? "start" : "attach")\n"
+    }
+
+    /// The line for a cloud agent that can't be launched: says why and starts nothing. Also
+    /// `exec`, so the pane holds no shell that could be taken for the agent.
+    static func failureLine(_ message: String) -> String {
+        let script = "printf '\\033[2m[tako] %s\\033[0m\\n' \(shellQuote("Cloud: " + message)) "
+            + "'Nothing was started. Restart this terminal once that is fixed, or press Return to close it.'; read -r _; exit 0"
+        return "exec /bin/sh -c \(shellQuote(script))\n"
     }
 
     /// The local attach loop (POSIX sh). It asks Tako for the box by dropping a request file,
     /// waits for Tako's answer (`<id>.ready.<nonce>` or `<id>.error.<nonce>`), attaches, and on
     /// an unexpected exit says so on one line and asks again with backoff: tmux keeps the agent
-    /// alive meanwhile. A clean exit (the agent ended its tmux session) ends the pane.
+    /// alive meanwhile. After a clean exit (the agent ended, or tmux was detached) it waits for
+    /// Return. Only the first request of a launch and Return ask for a stopped box to be started;
+    /// every other attempt says "attach". `<id>.attached` exists only while mosh or ssh runs:
+    /// Tako types into the pane only then.
     static let attachScript = #"""
     #!/bin/sh
     # Tako cloud pane, written by Tako on every launch: do not edit.
@@ -108,10 +121,26 @@ enum CloudTransport {
     req="$dir/requests"
     mkdir -p "$st" "$req"
     echo $$ > "$st/$id.pid"
-    trap 'rm -f "$st/$id.pid" "$req/$id"' EXIT
+    rm -f "$st/$id.attached"
+    trap 'if [ "$(cat "$st/$id.pid" 2>/dev/null)" = "$$" ]; then rm -f "$st/$id.pid" "$st/$id.attached" "$req/$id"; fi' EXIT
     trap 'exit 130' INT TERM HUP
     say() { printf '\033[2m[tako] %s\033[0m\r\n' "$*"; }
-    pause() { say "$1"; read -r _ || exit 1; }
+    # Lines typed for an agent that is gone are dropped, so only a fresh Return counts. Return is
+    # the user asking, so it may start a stopped box.
+    pause() {
+      while read -r -t 1 _ 2>/dev/null; do :; done
+      say "$1"
+      read -r _ || exit 1
+      may=start
+    }
+    attach() {
+      printf '%s' "$$" > "$st/$id.attached"
+      eval "$1"
+      rc=$?
+      rm -f "$st/$id.attached"
+    }
+    may=attach
+    [ "${2:-}" = start ] && may=start
     n=0
     delay=1
     use_ssh=0
@@ -119,8 +148,9 @@ enum CloudTransport {
       n=$((n + 1))
       nonce="$$-$n"
       rm -f "$st/$id".ready.* "$st/$id".error.* "$st/$id.stopped"
-      printf '%s %s\n' "$nonce" "$use_ssh" > "$req/$id.tmp" && mv "$req/$id.tmp" "$req/$id"
-      if [ "$n" -eq 1 ]; then say "Starting this project's cloud box..."; else say "Reattaching..."; fi
+      printf '%s %s %s\n' "$nonce" "$use_ssh" "$may" > "$req/$id.tmp" && mv "$req/$id.tmp" "$req/$id"
+      if [ "$n" -gt 1 ]; then say "Reattaching..."; elif [ "$may" = start ]; then say "Starting this project's cloud box..."; else say "Connecting to this project's cloud box..."; fi
+      may=attach
       i=0
       while [ ! -f "$st/$id.ready.$nonce" ] && [ ! -f "$st/$id.error.$nonce" ] && [ "$i" -lt 1200 ]; do
         sleep 0.5
@@ -140,15 +170,13 @@ enum CloudTransport {
       . "$st/$id.ready.$nonce"
       started=$(date +%s)
       if [ "$use_ssh" -eq 0 ] && [ -n "$TAKO_MOSH" ]; then
-        eval "$TAKO_MOSH"
-        rc=$?
+        attach "$TAKO_MOSH"
         if [ "$rc" -ne 0 ] && [ $(($(date +%s) - started)) -lt 20 ] && [ ! -f "$st/$id.stopped" ]; then
           use_ssh=1
           say "mosh couldn't connect (exit $rc); using ssh."
         fi
       elif [ -n "$TAKO_SSH" ]; then
-        eval "$TAKO_SSH"
-        rc=$?
+        attach "$TAKO_SSH"
       else
         pause "No route to box $TAKO_BOX (no IPv6 for mosh, no IPv4 for ssh). Press Return to try again."
         continue
@@ -161,7 +189,12 @@ enum CloudTransport {
         delay=1
         continue
       fi
-      [ "$rc" -eq 0 ] && exit 0
+      if [ "$rc" -eq 0 ]; then
+        say "The agent ended, or this pane was detached from it."
+        pause "Press Return to open it again."
+        delay=1
+        continue
+      fi
       [ $(($(date +%s) - started)) -gt 60 ] && delay=1
       say "Connection lost (exit $rc). Reattaching in ${delay}s."
       sleep "$delay"
@@ -177,6 +210,7 @@ enum CloudTransport {
         guard let info = GitInspector.query(spec.workPath) ?? GitInspector.query(expandTilde(spec.cwd)) else {
             return .failure(.command("Cloud runs git projects only: \(abbreviateHome(spec.cwd)) isn't a git repository"))
         }
+        guard spec.forkOf == nil else { return .failure(.command("a conversation on a box can't be forked yet")) }
         let root = info.mainRoot
         let name = (root as NSString).lastPathComponent
         guard isSafePathPart(name) else { return .failure(.command("Cloud can't name a folder after \(name) yet")) }
@@ -205,7 +239,7 @@ enum CloudTransport {
     }
 
     /// git reports real paths (/private/var/…); the spec may hold a symlinked one.
-    private static func realPath(_ path: String) -> String {
+    static func realPath(_ path: String) -> String {
         guard let resolved = realpath(path, nil) else { return path }
         defer { free(resolved) }
         return String(cString: resolved)

@@ -194,7 +194,7 @@ final class CloudBridgeTests: XCTestCase {
         let manager = BoxManager(provider: provider, directory: directory, now: { Date() }, pause: { _ in },
                                  idleMinutes: { 20 }, publicKey: { "ssh-ed25519 AAAApub me@mac" })
         let project = CloudProject(root: "/Users/me/Code/web", name: "web")
-        let endpoint = try await manager.ensureRunning(project)
+        let endpoint = try await manager.ensureRunning(project, mayStart: true)
         let extended = await manager.extend([project.key, "not-running"], ttlSeconds: BoxManager.maxTTL)
         XCTAssertEqual(extended, [endpoint.boxID])
         XCTAssertEqual(provider.calls.last, "extend \(endpoint.boxID) ttl=7200")

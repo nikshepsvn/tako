@@ -124,48 +124,82 @@ final class CloudTransportTests: XCTestCase {
 
     func testAttachScriptParses() throws {
         XCTAssertNoThrow(try sh("sh -n \"$1\"", file: CloudTransport.attachScript))
-        XCTAssertEqual(CloudTransport.launchLine(scriptPath: "/Users/me/My Data/tako-cloud-attach", sessionID: "ABC"),
-                       "'/Users/me/My Data/tako-cloud-attach' ABC\n")
+        XCTAssertEqual(CloudTransport.launchLine(scriptPath: "/Users/me/My Data/tako-cloud-attach", sessionID: "ABC", mayStart: true),
+                       "exec '/Users/me/My Data/tako-cloud-attach' ABC start\n")
+        XCTAssertTrue(CloudTransport.launchLine(scriptPath: "/x", sessionID: "ABC", mayStart: false).hasSuffix(" ABC attach\n"))
     }
 
-    /// The real attach loop against a fake Tako: a dropped link is retried, a clean exit ends it.
-    func testAttachLoopReattachesAfterAFailureAndEndsOnACleanExit() throws {
+    /// The failure line takes the shell's place, says why, and ends without running anything.
+    func testAFailedLaunchReplacesTheShellAndSaysWhy() throws {
+        let line = CloudTransport.failureLine("it's broken; $(touch /tmp/no) `id`")
+        let output = try sh(". \"$1\"; echo STILL A SHELL", file: line)
+        XCTAssertTrue(output.contains("[tako] Cloud: it's broken; $(touch /tmp/no) `id`"), output)
+        XCTAssertTrue(output.contains("Nothing was started"), output)
+        XCTAssertFalse(output.contains("STILL A SHELL"), "no shell is left behind")
+    }
+
+    /// The real attach loop against a fake Tako, typed into a real shell: a dropped link is retried
+    /// without asking for the box to be started, a clean exit waits for Return, and nothing typed
+    /// at any point reaches a shell on the Mac.
+    func testAttachLoopNeverLeavesAShellAndOnlyReturnStartsABox() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("attach-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
-        try FileManager.default.createDirectory(at: dir.appendingPathComponent("requests"), withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: dir.appendingPathComponent("sessions"), withIntermediateDirectories: true)
+        for name in ["requests", "sessions"] {
+            try FileManager.default.createDirectory(at: dir.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
         let script = dir.appendingPathComponent("tako-cloud-attach")
         try CloudTransport.attachScript.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         let id = UUID().uuidString
+        func file(_ suffix: String) -> URL { dir.appendingPathComponent("sessions/\(id).\(suffix)") }
+        let marks = dir.appendingPathComponent("marks").path, pwned = dir.appendingPathComponent("pwned")
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = [script.path, id]
-        let out = Pipe()
+        let input = Pipe(), out = Pipe()
+        process.standardInput = input
         process.standardOutput = out
         process.standardError = out
-        process.standardInput = FileHandle.nullDevice
         try process.run()
-        // Fake Tako: the first answer's link fails with 255 (ssh's network error), the second ends cleanly.
-        var answers = ["TAKO_BOX='bx_t'\nTAKO_MOSH=''\nTAKO_SSH='sh -c \"exit 255\"'\n", "TAKO_BOX='bx_t'\nTAKO_MOSH=''\nTAKO_SSH='true'\n"]
+        func type(_ text: String) { input.fileHandleForWriting.write(Data(text.utf8)) }
+        type(CloudTransport.launchLine(scriptPath: script.path, sessionID: id, mayStart: true))
+
+        // Each answer's link notes whether the pane counts as attached while it runs.
+        let seen = "cat \"\(file("attached").path)\" >> \(marks); echo >> \(marks); exit "
+        func answer(_ code: Int) -> String { "TAKO_BOX='bx_t'\nTAKO_MOSH=''\nTAKO_SSH=\(shellQuote("sh -c " + shellQuote(seen + "\(code)")))\n" }
+        var answers = [answer(255), answer(0), answer(0)]
+        var asked: [Bool] = []
         let request = dir.appendingPathComponent("requests/\(id)")
-        let deadline = Date().addingTimeInterval(15)
-        while process.isRunning, Date() < deadline {
-            if let line = try? String(contentsOf: request, encoding: .utf8), !answers.isEmpty {
+        let deadline = Date().addingTimeInterval(30)
+        while asked.count < 3, process.isRunning, Date() < deadline {
+            if let line = try? String(contentsOf: request, encoding: .utf8) {
                 try? FileManager.default.removeItem(at: request)
-                let nonce = line.split(separator: " ")[0]
-                try answers.removeFirst().write(to: dir.appendingPathComponent("sessions/\(id).ready.\(nonce)"), atomically: true, encoding: .utf8)
+                let parsed = CloudSessions.attachRequest(line)
+                asked.append(parsed.mayStart)
+                try answers.removeFirst().write(to: file("ready.\(parsed.nonce)"), atomically: true, encoding: .utf8)
+                if asked.count == 2 {
+                    // The agent ended. Let the pane settle, then type as a late message would,
+                    // and press Return.
+                    Thread.sleep(forTimeInterval: 3)
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: file("attached").path), "nothing to type into")
+                    type("touch '\(pwned.path)'\n")
+                }
             }
             Thread.sleep(forTimeInterval: 0.1)
         }
-        XCTAssertFalse(process.isRunning, "the loop ends once the agent exits cleanly")
-        if process.isRunning { process.terminate() }
+        XCTAssertEqual(asked, [true, false, true], "launch asks, the retry doesn't, Return does")
+        Thread.sleep(forTimeInterval: 2)
+        XCTAssertTrue(process.isRunning, "the pane stays after the agent ends")
+        XCTAssertEqual(try String(contentsOf: file("pid"), encoding: .utf8), "\(process.processIdentifier)\n", "the loop took the shell's place")
+        try input.fileHandleForWriting.close()
         process.waitUntilExit()
         let output = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        XCTAssertEqual(process.terminationStatus, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pwned.path), "typed text never runs on the Mac")
         XCTAssertTrue(output.contains("Connection lost (exit 255). Reattaching in 1s."), output)
-        XCTAssertTrue(output.contains("Reattaching..."), output)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("sessions/\(id).pid").path),
-                       "the pid file goes with the loop, so Tako sees the agent end")
+        XCTAssertTrue(output.contains("Press Return to open it again."), output)
+        XCTAssertEqual(try String(contentsOfFile: marks, encoding: .utf8).split(separator: "\n").map(String.init),
+                       Array(repeating: "\(process.processIdentifier)", count: 3), "attached exactly while a link runs")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("pid").path), "the pid file goes with the loop")
     }
 
     // MARK: - Helpers

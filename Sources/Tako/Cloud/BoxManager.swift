@@ -87,19 +87,26 @@ actor BoxManager {
         save()
     }
 
-    /// Resumes the project's box, or creates one, and returns how to reach it. Concurrent
-    /// calls for one project share the same attempt.
-    func ensureRunning(_ project: CloudProject) async throws -> BoxEndpoint {
-        if let task = inFlight[project.key] { return try await task.value }
-        let task = Task { try await self.bringUp(project) }
-        inFlight[project.key] = task
-        defer { inFlight[project.key] = nil }
+    /// Returns how to reach the project's box. With `mayStart` (the user asked for it) a stopped
+    /// box is resumed and a missing one created; without, either throws `BoxError.stopped`, so
+    /// nothing automatic ever starts a machine. Concurrent calls of one kind share an attempt.
+    func ensureRunning(_ project: CloudProject, mayStart: Bool) async throws -> BoxEndpoint {
+        let attempt = project.key + (mayStart ? "+start" : "")
+        if let task = inFlight[attempt] { return try await task.value }
+        let task = Task { try await self.bringUp(project, mayStart: mayStart) }
+        inFlight[attempt] = task
+        defer { inFlight[attempt] = nil }
         return try await task.value
     }
 
-    private func bringUp(_ project: CloudProject) async throws -> BoxEndpoint {
+    private func bringUp(_ project: CloudProject, mayStart: Bool) async throws -> BoxEndpoint {
+        // Before anything that could cost money: without the key the box would be unreachable.
+        guard let key = publicKey() else {
+            throw BoxError.command("No SSH key at \(CloudTransport.keyPath): Tako connects to boxes with it")
+        }
         var info = try await existingBox(for: project)
         if info == nil {
+            guard mayStart else { throw BoxError.stopped }
             info = try await provider.create(BoxCreateRequest(name: "tako-\(project.name)", ttlSeconds: ttlSeconds,
                                                               labels: [Self.labelKey: project.key, "tako": "1"]))
         }
@@ -108,13 +115,10 @@ actor BoxManager {
             records[project.key] = BoxRecord(boxID: box.id, bootstrapVersion: nil)
             save()
         }
-        box = try await waitUntilUp(box)
+        box = try await waitUntilUp(box, mayStart: mayStart)
         running.insert(project.key)
         lastActive[project.key] = now()
         lastExtended[project.key] = now()
-        guard let key = publicKey() else {
-            throw BoxError.command("No SSH key at \(CloudTransport.keyPath): Tako connects to boxes with it")
-        }
         let access = try await provider.authorizeSSH(box.id, publicKey: key)
         return try endpoint(box: box, access: access)
     }
@@ -135,13 +139,14 @@ actor BoxManager {
             .first { $0.state != .cancelled }
     }
 
-    /// Polls until the box accepts SSH, resuming it once if it is stopped.
-    private func waitUntilUp(_ start: BoxInfo) async throws -> BoxInfo {
+    /// Polls until the box accepts SSH, resuming it once if it is stopped and `mayStart`.
+    private func waitUntilUp(_ start: BoxInfo, mayStart: Bool) async throws -> BoxInfo {
         var box = start
         var resumed = false
         let deadline = now().addingTimeInterval(upTimeout)
         while !box.state.isUp {
             if box.state == .cancelled { throw BoxError.command("boat cancelled box \(box.id): it could not get a machine") }
+            if box.state.isStopped && !mayStart { throw BoxError.stopped }
             if box.state.isStopped && !resumed {
                 do {
                     try await provider.resume(box.id, ttlSeconds: ttlSeconds)
@@ -184,6 +189,16 @@ actor BoxManager {
     static func splitHostPort(_ value: String) -> (host: String, port: Int)? {
         guard let colon = value.lastIndex(of: ":"), let port = Int(value[value.index(after: colon)...]) else { return nil }
         return (String(value[..<colon]), port)
+    }
+
+    /// Whether the box runs, from the provider; nil when it can't say.
+    func isUp(_ project: CloudProject) async -> Bool? {
+        guard let id = records[project.key]?.boxID else { return false }
+        do {
+            return try await provider.info(id).state.isUp
+        } catch {
+            return (error as? BoxError)?.isNotFound == true ? false : nil
+        }
     }
 
     // MARK: - Idle

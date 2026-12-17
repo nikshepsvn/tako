@@ -1,6 +1,14 @@
 # Tako v3: cloud backend
 
-Status: plan, 2026-12-17. Branch `feat/cloud` (worktree `~/Code/tako-cloud`). agy support lands separately on `feat/agy` and merges first.
+Status, 2026-12-17: **phases 1 and 2 are built; phases 3, 4 and 5 are not.** Cloud is **off by default**: every agent runs on this Mac unless its project, or that one agent, is set to Cloud. Sections 1 to 8 are the whole plan, including the parts not built; what exists is under "Phase 2 as built" and "What a box may do" at the end.
+
+| Phase | | State |
+|---|---|---|
+| 1 | Boxes, panes, reconnect, idle stop | Built |
+| 2 | Bridge: hooks, status, approvals, messages, Tako's tools | Built |
+| 3 | Signing agents in, golden box, syncing skills and `.env` | Not built |
+| 4 | Dev ports in the browser, machine popover, `ht doctor` | Not built (agy's hooks and wrapper came with phase 2) |
+| 5 | Local composer, cost in the sidebar | Not built |
 
 ## Goal
 
@@ -65,7 +73,7 @@ Idempotent script pushed and run on create, fork and Tako update:
 
 ### 4. Bridge (`Cloud/Bridge.swift`, `ht` HTTP MCP)
 - One control `ssh` per box (ControlMaster) carries `-R <bridge>` back to the Mac and `-L` for dev ports.
-- Tako's `HookServer` is already HTTP; it gains the MCP endpoint. `ht mcp` gets a Streamable HTTP transport, served by Tako on the bridge port, so every Tako tool (`send_message`, `list_terminals`, `set_status`, `team_board`, browser tools) works unchanged for remote agents.
+- Tako's `HookServer` is already HTTP; it gains the MCP endpoint. `ht mcp` gets a Streamable HTTP transport, served by Tako on the bridge port. (As built, a box gets a short list of tools: see "What a box may do".)
 - Identity: today the control socket trusts local process trees. Remote calls carry the per-session `HT_HOOK_TOKEN` as a bearer token; Tako maps token to session. Nothing on the bridge answers without a valid token.
 
 ### 5. State, messaging, approvals
@@ -79,7 +87,7 @@ Idempotent script pushed and run on create, fork and Tako update:
 - Claude: `claude setup-token` once. Accounts → Cloud → "Connect Claude" opens a local pane running it, then a secure field takes the token into the Keychain. Tako passes `CLAUDE_CODE_OAUTH_TOKEN` in the env when it attaches. Nothing on disk.
 - Codex: copy `~/.codex/auth.json` to the golden box once (or an `OPENAI_API_KEY`); forks inherit it.
 - agy: `boat ai sign-in` on the golden box once; forks inherit it.
-- GitHub: `gh auth token` from the Mac, passed as `GH_TOKEN` at attach, so agents can push and open PRs.
+- GitHub (built): `gh auth token` from the Mac, passed as `GH_TOKEN` at attach, so agents can push and open PRs. Only when "Let Cloud Agents Use My GitHub Sign-In" is on (Run menu, off by default).
 - Project secrets (`.env`): pushed per project on box create with `boat env set-file`, since dev servers need them on disk.
 - Accounts view gets a "Cloud" row per agent: signed in / not, with one button to fix it.
 
@@ -91,7 +99,7 @@ Idempotent script pushed and run on create, fork and Tako update:
 - Machine popover shows the box's CPU, memory and cost instead of the Mac's.
 
 ### 8. Local mode
-Kept as a per-project switch (Local / Cloud, default Cloud) for offline work and for things that need the Mac (Claude in Chrome, computer use, iOS builds). Same code path below the transport.
+The default. Cloud is a per-project switch (Run menu, "Run New Agents in the Cloud") and a choice per agent in New Terminal ("Runs On"), which starts on the project's setting and doesn't change it. The choice is saved with the agent, so a restart or reattach keeps it. Both show only when a boat key is in the Keychain. Local is for offline work and for things that need the Mac (Claude in Chrome, computer use, iOS builds). Same code path below the transport.
 
 ## Code map
 New: `Sources/Tako/Cloud/{BoxProvider,BoatProvider,BoxManager,BoxBootstrap,CloudTransport,ControlLink,Bridge,RemoteProcessInspector,Vault}.swift`, `Sources/ht` HTTP MCP transport.
@@ -100,11 +108,11 @@ Unchanged: UI layout, design system, libghostty, sidebar, status reducer, approv
 
 ## Phases (each ends with something you can use)
 0. Spikes, half a day: mosh over IPv6 to a boat box; HTTP MCP and hooks from the box through `-R`; `setup-token` login on the box; `boat fork` time from a golden box.
-1. Boxes and panes: open a project, its box resumes, panes attach through mosh/tmux, reconnect after sleep, idle stop. Agents run but Tako tools are not wired yet.
-2. Bridge: hooks, status, approvals, `send_message`, Tako MCP tools for Claude and Codex on the box.
-3. Signed in and synced: vault, golden box, skills/CLAUDE.md sync, `GH_TOKEN`, project `.env`.
-4. agy on cloud (merge `feat/agy`), dev ports into the browser, machine popover, `ht doctor` checks.
-5. Polish: local composer if still needed, cost in the sidebar, tests for token auth and remote launch, README.
+1. (Built) Boxes and panes: open a project, its box resumes, panes attach through mosh/tmux, reconnect after sleep, idle stop. Agents run but Tako tools are not wired yet.
+2. (Built) Bridge: hooks, status, approvals, `send_message`, Tako MCP tools for Claude and Codex on the box.
+3. (Not built) Signed in and synced: vault, golden box, skills/CLAUDE.md sync, `GH_TOKEN`, project `.env`.
+4. (Not built) agy on cloud (merge `feat/agy`), dev ports into the browser, machine popover, `ht doctor` checks.
+5. (Not built) Polish: local composer if still needed, cost in the sidebar, tests for token auth and remote launch, README.
 
 Each phase is built by Opus subagents from a brief, reviewed and checked by the lead session.
 Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the bridge core of phase 2 (HTTP MCP transport in `ht`, token-auth MCP route in Tako) on `feat/cloud-bridge` (`~/Code/tako-bridge`), since it touches different files. agy continues on `feat/agy`. Merge order: agy → bridge → cloud.
@@ -124,7 +132,7 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
 - Provider: boat first, behind a provider protocol.
 - One box per project, worktree per agent on the box.
 - mosh first for latency; local composer only if needed.
-- Local mode kept as a fallback, default Cloud.
+- Local is the default everywhere; Cloud is chosen per project or per agent.
 - Secrets live in the Mac Keychain and reach boxes as env at attach; only Codex/agy logins and project `.env` sit on box disk.
 
 ## Phase 2 as built: bridge, status, lid closed
@@ -140,9 +148,9 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
   also the ControlMaster for a `tmux list-panes` poll every 15 s. Boxes get sshd keepalives
   (`/etc/ssh/sshd_config.d/tako.conf`) so a tunnel left by a Mac that vanished frees port 47830 within
   a minute.
-- **Tokens survive restarts.** HookServer's secret is created once and kept in the Keychain
+- **Tokens survive restarts.** The secret for cloud sessions' tokens is created at the first cloud launch and kept in the Keychain
   (service `tako-hook-secret`, account = the Tako home folder), so agents already running on a box
-  keep a valid `HT_HOOK_TOKEN` after Tako restarts.
+  keep a valid `HT_HOOK_TOKEN` after Tako restarts. Local agents' tokens use another secret, new each launch and only in memory.
 - **Status.** A cloud agent's state comes from its hooks only. Whether it still runs comes from the
   poll: once its tmux session has been seen, its absence means the agent exited. agy's approval card
   shows only as OSC 9, which tmux swallows, so Tako reads the card off the pane (the box's screen) and
@@ -155,7 +163,7 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
   to the 2 h ceiling. On every link reconnect (wake, new network, restart) Tako extends it again.
   The boat API key never leaves the Mac.
 
-- **Live check.** `Tests/CloudHarness/run.sh bridge <repo> <box>` runs all of this against a real box
+- **Live check.** `TAKO_TEST_BOX=<box> Tests/CloudHarness/run.sh bridge <repo>` runs all of this against a real box
   with the generated `ht` standing in for an agent: hooks (Claude's and agy's), an approval, MCP
   calls, the sleep TTL, a killed link, a taken port, and a crash and relaunch of Tako. Not yet seen
   with a signed-in Claude, Codex or agy on the box (phase 3 signs them in). boat's `default` box
@@ -171,3 +179,30 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
 - While the Mac is away nothing reaches it. Hooks, approvals and tool calls fail within about a
   minute and never fail the agent, so an agent that needs an approval waits for it on the box. Status catches up from the
   next hook after reconnect.
+
+## What a box may do
+
+A box runs whatever its repository and packages bring along, so Tako trusts it less than an agent on
+this Mac.
+
+- **No shell behind the pane.** The attach loop replaces the pane's shell (`exec`) and never ends on
+  its own: when the agent ends or tmux is detached it waits for Return. Tako types into the pane only
+  while mosh or ssh holds it (`<id>.attached`); otherwise messages wait in the queue.
+- **Cloud never turns into local.** If a cloud agent can't be launched, its pane says why and nothing
+  starts.
+- **Only the user starts a box.** Launching, restarting or reopening an agent, or pressing Return in
+  its pane, may start or create one. Restoring Tako, reattaching and the bridge link never do.
+- **The bridge serves live cloud sessions only**, never Sumi. A local agent's token opens one route,
+  `POST /hook/claude`.
+- **Its own project's cloud agents, and no more** (`IPC/BridgeScope.swift`). Tools: `list_terminals`,
+  `send_message`, `read_terminal`, `wait_for` (no pattern), `set_status`, `rename_terminal`,
+  `notify_user`. Everything else is refused until it is added there. `agent_changes` is out because it
+  reads the Mac's checkout, not the box's.
+- **Nothing it sends is looked up on this Mac.** Hook kinds and fields are allowlisted
+  (`RemoteHooks`), so paths are dropped, and its conversation ids are never used to find transcripts,
+  usage or checkpoints here. Its rate limits stay on its own card.
+- **It can't stall Tako.** Bodies are capped at 1 MB, JSON-RPC ids at 256 bytes, and answers are
+  written off the main thread with a timeout.
+
+Known gaps: a box can still hold many connections open at once (each is bounded, their number isn't),
+and one that always claims to be working keeps its box from stopping on idle.

@@ -6,10 +6,13 @@ import Foundation
 /// process, and the bridge for agents on other machines (Bridge.swift: MCP, permission requests,
 /// statusline). One request per connection. Each request names its session (`X-HT-Session`) and
 /// carries that session's token (`Authorization: Bearer`), both read from the agent's own
-/// environment; tokens are derived from a secret only Tako reads (kept in the Keychain, so agents
-/// on a cloud box keep theirs across a restart: HookSecret), so a token can't be forged for another session. A missing or wrong token gets 401 before the body is
-/// read. `POST /hook/<kind>` (Claude's `"type": "http"` hooks, and `curl` from a remote wrapper
-/// for every kind) is answered here, before the store sees the event: these events carry no
+/// environment. A missing or wrong token gets 401 before the body is read.
+///
+/// An agent on this Mac may use one route, `POST /hook/claude`: local processes can read each
+/// other's environment, so a token alone must not stand for a session here (the control socket
+/// asks the kernel instead). Everything else is for live cloud sessions only (CloudRegistry),
+/// whose tokens come from their own secret and are never put in a local agent's environment.
+/// `POST /hook/<kind>` is answered here, before the store sees the event: these events carry no
 /// decision. The one thing a reply may carry is the advisor's heads-up for an edit inside another
 /// agent's file claim (ClaimAdvisor). Every other bridge path goes to `router`.
 final class HookServer: @unchecked Sendable {
@@ -23,12 +26,26 @@ final class HookServer: @unchecked Sendable {
 
     static let path = "/hook/claude"
     private static let maxRequestBytes = 16_000_000
-    /// Cloud seam: the secret outlives a launch (HookSecret); harnesses swap in a throwaway one.
-    nonisolated(unsafe) static var loadSecret: () -> SymmetricKey = { HookSecret.load() }
-    private static let secret = loadSecret()
+    /// What a box may send in one request, and what anyone may send before the headers end.
+    static let maxRemoteBytes = 1_000_000
+    private static let maxHeadBytes = 64_000
 
-    /// The token a session's agent sends; set as HT_HOOK_TOKEN in its environment.
-    static func token(for sessionID: String) -> String {
+    /// This Mac's agents: a new secret each launch, only ever in memory.
+    private static let secret = SymmetricKey(size: .bits256)
+    /// Cloud sessions: kept in the Keychain, so agents on a box keep a valid token across a
+    /// restart (HookSecret). Read the first time a cloud session needs it, never on main;
+    /// harnesses swap in a throwaway one.
+    nonisolated(unsafe) static var loadRemoteSecret: () -> SymmetricKey = { HookSecret.load() }
+    private static let remoteSecret = loadRemoteSecret()
+
+    /// The token a local session's agent sends; set as HT_HOOK_TOKEN in its environment.
+    static func token(for sessionID: String) -> String { token(for: sessionID, secret: secret) }
+
+    /// The token a cloud session's agent sends from its box. Call off the main thread: the first
+    /// call reads the Keychain.
+    static func remoteToken(for sessionID: String) -> String { token(for: sessionID, secret: remoteSecret) }
+
+    private static func token(for sessionID: String, secret: SymmetricKey) -> String {
         HMAC<SHA256>.authenticationCode(for: Data(sessionID.utf8), using: secret)
             .map { String(format: "%02x", $0) }.joined()
     }
@@ -42,23 +59,26 @@ final class HookServer: @unchecked Sendable {
         return (1...40).contains(kind.count) && kind.allSatisfy(allowed.contains) ? String(kind) : nil
     }
 
-    /// Whether `method path` is one of the bridge's routes; nothing else is authorized.
+    /// Whether `method path` is one of the bridge's routes; a cloud session gets no other.
     static func isBridgeRoute(method: String, path: String) -> Bool {
         switch method {
         case "POST":
-            return path == "/mcp" || path == "/statusline" || kind(in: path, under: "/hook/") != nil
-                || kind(in: path, under: "/permission/") != nil
+            return path == "/mcp" || path == "/statusline"
+                || kind(in: path, under: "/hook/").map(RemoteHooks.hookKinds.contains) == true
+                || kind(in: path, under: "/permission/").map(RemoteHooks.permissionKinds.contains) == true
         case "GET", "DELETE": return path == "/mcp"
         default: return false
         }
     }
 
-    /// The session a request is for, when it is a bridge request with that session's token.
+    /// The session a request is for, when it carries that session's token and the session may
+    /// use the route.
     static func authorizedSession(_ request: HookHTTPRequest) -> String? {
-        guard isBridgeRoute(method: request.method, path: request.route),
-              let session = request.headers["x-ht-session"], UUID(uuidString: session) != nil,
+        guard let session = request.headers["x-ht-session"], UUID(uuidString: session) != nil else { return nil }
+        let remote = CloudRegistry.contains(session)
+        guard remote ? isBridgeRoute(method: request.method, path: request.route) : request.method == "POST" && request.route == path,
               let auth = request.headers["authorization"], auth.hasPrefix("Bearer ") else { return nil }
-        let given = Array(auth.dropFirst("Bearer ".count).utf8), expected = Array(token(for: session).utf8)
+        let given = Array(auth.dropFirst("Bearer ".count).utf8), expected = Array((remote ? remoteToken(for: session) : token(for: session)).utf8)
         guard given.count == expected.count else { return nil }
         return zip(given, expected).reduce(0) { $0 | ($1.0 ^ $1.1) } == 0 ? session : nil
     }
@@ -123,6 +143,7 @@ final class HookServer: @unchecked Sendable {
         guard client >= 0 else { return }
         var noSigPipe: Int32 = 1
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        HTTPConnection.limitWrites(client)
         readQueue.async { [weak self] in self?.serve(client) }
     }
 
@@ -167,11 +188,15 @@ final class HookServer: @unchecked Sendable {
         // Queued before the reply: Claude sends its next event only once this one is answered,
         // so the serial queue gets them in the order they were sent.
         let handler = self.handler
-        let body = request.body
+        let remote = CloudRegistry.contains(session)
+        // A box's event loses every field Tako doesn't show; nil says nothing Tako uses.
+        guard let body = remote ? RemoteHooks.normalize(source: source, body: request.body) : request.body else {
+            return reply(client, status: "200 OK")
+        }
         // Stamped on the serial queue, so stamps rise in the order the store gets them: a slow
         // read finishing late isn't dropped as older than events queued before it.
         ioQueue.async { handler(source, session, body, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
-        reply(client, status: "200 OK", body: advisor?(session, body))
+        reply(client, status: "200 OK", body: remote ? nil : advisor?(session, body))
     }
 
     /// Reads one request until its Content-Length has arrived or `deadline` (uptime ns) passes.
@@ -182,13 +207,14 @@ final class HookServer: @unchecked Sendable {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
         var headChecked = false
+        var limit = maxHeadBytes
         while true {
             switch HookHTTPRequest.parse(data) {
             case .complete(let request): return .request(request)
             case .invalid: return .malformed
             case .incomplete: break
             }
-            guard data.count <= maxRequestBytes else { return .tooLarge }
+            guard data.count <= limit else { return .tooLarge }
             let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
             guard now < deadline else { return .timedOut }
             var poller = pollfd(fd: client, events: Int16(POLLIN), revents: 0)
@@ -201,8 +227,11 @@ final class HookServer: @unchecked Sendable {
             data.append(contentsOf: buffer[0..<n])
             // Auth comes from the headers, so an unauthorized sender is dropped before its body is read.
             if !headChecked, let head = HookHTTPRequest.parseHead(data) {
-                guard authorizedSession(head) != nil else { return .unauthorized }
+                guard let session = authorizedSession(head) else { return .unauthorized }
                 headChecked = true
+                let body = CloudRegistry.contains(session) ? maxRemoteBytes : maxRequestBytes
+                guard Int(head.headers["content-length"] ?? "0").map({ $0 <= body }) ?? false else { return .tooLarge }
+                limit = body + maxHeadBytes
             }
         }
     }
@@ -223,14 +252,29 @@ final class HTTPConnection: @unchecked Sendable {
 
     deinit { close() }
 
-    /// A complete response, then the connection is closed.
+    /// How long one write may make no progress, and how long a whole answer may take: the client
+    /// decides how fast it reads, so neither is left to it.
+    static let stallSeconds = 5
+    static let answerSeconds: UInt64 = 20
+    private static let writeQueue = DispatchQueue(label: "dev.tako.http.write", qos: .userInitiated, attributes: .concurrent)
+
+    static func limitWrites(_ fd: Int32) {
+        var timeout = timeval(tv_sec: stallSeconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    /// A complete response, then the connection is closed. Written on a background queue: this is
+    /// called on main, and a client that doesn't read must not hold it.
     func respond(status: String, contentType: String? = nil, headers: [String: String] = [:], body: Data? = nil) {
         lock.lock()
         defer { lock.unlock() }
         guard !closed else { return }
-        _ = Self.write(fd, Self.response(status: status, contentType: contentType, headers: headers, body: body))
         closed = true
-        Darwin.close(fd)
+        let data = Self.response(status: status, contentType: contentType, headers: headers, body: body)
+        Self.writeQueue.async { [fd] in
+            Self.write(fd, data)
+            Darwin.close(fd)
+        }
     }
 
     /// Starts a response whose body runs until the connection closes (an SSE stream).
@@ -266,15 +310,18 @@ final class HTTPConnection: @unchecked Sendable {
         return message
     }
 
-    /// Writes all of `data`, through partial writes; false when the peer is gone.
+    /// Writes all of `data`, through partial writes; false when the peer is gone or too slow.
     @discardableResult
     static func write(_ fd: Int32, _ data: Data) -> Bool {
         data.withUnsafeBytes { raw in
             guard var base = raw.baseAddress else { return true }
             var left = raw.count
+            let deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + answerSeconds * 1_000_000_000
             while left > 0 {
+                guard clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline else { return false }
                 let n = Darwin.write(fd, base, left)
-                if n < 0, errno == EINTR || errno == EAGAIN { continue }
+                // EAGAIN is the send timeout (SO_SNDTIMEO): the client stopped reading.
+                if n < 0, errno == EINTR { continue }
                 guard n > 0 else { return false }
                 left -= n
                 base += n

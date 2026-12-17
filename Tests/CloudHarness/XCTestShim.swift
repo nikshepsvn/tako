@@ -1,5 +1,5 @@
 // Minimal XCTest stand-in for machines with only the Command Line Tools (no XCTest.framework).
-import Foundation
+@_exported import Foundation
 
 public enum XCTestShim {
     nonisolated(unsafe) public static var failures: [String] = []

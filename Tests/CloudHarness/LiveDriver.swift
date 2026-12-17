@@ -1,5 +1,5 @@
 // Live driver: runs Tako's real CloudSessions coordinator outside the app.
-// usage: Live <projectDir> <sessionUUID> [--box bx_…]   (env: HT_HOME, TAKO_CLOUD=1)
+// usage: Live <projectDir> <sessionUUID>   (env: HT_HOME; TAKO_TEST_BOX to use that box)
 // Control files in $HT_HOME/cloud/ctl: "stop" → idle heartbeat + detach panes; "delete" → delete the box.
 import Foundation
 @testable import Tako
@@ -21,10 +21,10 @@ try! keyProcess.run()
 let boatKey = String(decoding: keyPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
 keyProcess.waitUntilExit()
 CloudSessions.makeProvider = { BoatProvider(apiKey: { boatKey }) }
-if let i = args.firstIndex(of: "--box") {
+if let box = ProcessInfo.processInfo.environment["TAKO_TEST_BOX"], !box.isEmpty {
     let root = GitInspector.query(projectDir)!.mainRoot
     let project = CloudProject(root: root, name: (root as NSString).lastPathComponent)
-    let records = [project.key: BoxRecord(boxID: args[i + 1], bootstrapVersion: nil)]
+    let records = [project.key: BoxRecord(boxID: box, bootstrapVersion: nil)]
     try! JSONEncoder().encode(records).write(to: cloud.appendingPathComponent("boxes.json"))
 }
 let remote = #"echo TAKO_REMOTE_READY $(hostname) $$; while read -r x; do [ "$x" = quit ] && exit 0; echo "echo:$x"; done"#
@@ -32,7 +32,9 @@ let remote = #"echo TAKO_REMOTE_READY $(hostname) $$; while read -r x; do [ "$x"
 MainActor.assumeIsolated {
     var spec = LaunchSpec(label: "cloudprobe", kind: .codex, cwd: projectDir)
     spec.id = id
-    guard let line = CloudSessions.shared.launchLine(for: spec, resume: false, task: nil) else { print("NOT CLOUD"); exit(2) }
+    spec.cloud = true
+    let line = CloudSessions.shared.launchLine(for: spec, resume: false, task: nil)
+    guard line.contains("tako-cloud-attach") else { print("NOT CLOUD \(line)"); exit(2) }
     let planURL = cloud.appendingPathComponent("sessions/\(id.uuidString).json")
     var plan = try! JSONDecoder().decode(CloudSessionPlan.self, from: Data(contentsOf: planURL))
     plan.command = remote

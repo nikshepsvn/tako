@@ -3,17 +3,31 @@ import XCTest
 
 /// The bridge for agents on cloud boxes: token auth, MCP over HTTP with the same tool table as
 /// `ht mcp`, hooks and permission requests for any agent kind, and the generated box files.
+/// Who may use it, and what a cloud agent may reach, is in CloudSafetyTests.
 @MainActor
 final class BridgeTests: XCTestCase {
+    nonisolated(unsafe) private var registered: [UUID] = []
+
+    override func setUp() {
+        super.setUp()
+        TestSecret.install()
+    }
+
     override func tearDown() {
+        registered.forEach(CloudRegistry.remove)
+        registered = []
         SessionStore.channelsEnabledOverride = nil
         super.tearDown()
     }
 
     private func fixture() throws -> (SessionStore, TerminalSession, HookServer, Received) {
         SessionStore.channelsEnabledOverride = true
-        let api = TerminalSession(spec: LaunchSpec(label: "api", kind: .claude, cwd: "/workspace/atlas"), resume: false)
+        var spec = LaunchSpec(label: "api", kind: .claude, cwd: "/workspace/atlas")
+        spec.cloud = true
+        let api = TerminalSession(spec: spec, resume: false)
         api.apply(.processStarted, source: "test", force: .idle)
+        CloudRegistry.add(api.id, project: "atlas")
+        registered.append(api.id)
         let store = SessionStore(previewSessions: [api], previewLayout: .grid)
         api.store = store
         let received = Received()
@@ -62,7 +76,7 @@ final class BridgeTests: XCTestCase {
     func testOnlyTheSessionsOwnTokenGetsIn() async throws {
         let (_, api, server, _) = try fixture()
         defer { server.stop() }
-        let id = api.id.uuidString, token = HookServer.token(for: id)
+        let id = api.id.uuidString, token = HookServer.remoteToken(for: id)
         let initialize = rpc(1, "initialize", ["protocolVersion": "2025-06-18"])
         let valid = try await post(server, "/mcp", session: id, token: token, body: initialize)
         XCTAssertEqual(valid.0, 200)
@@ -90,10 +104,10 @@ final class BridgeTests: XCTestCase {
 
     // MARK: - MCP
 
-    func testInitializeAndToolsListMatchTheStdioServer() async throws {
+    func testInitializeAndToolsListComeFromTheSharedTable() async throws {
         let (_, api, server, _) = try fixture()
         defer { server.stop() }
-        let id = api.id.uuidString, token = HookServer.token(for: id)
+        let id = api.id.uuidString, token = HookServer.remoteToken(for: id)
         let (_, initData) = try await post(server, "/mcp", session: id, token: token, body: rpc(1, "initialize", ["protocolVersion": "2025-06-18"]))
         let initialized = result(initData)
         XCTAssertEqual(initialized["protocolVersion"] as? String, "2025-06-18")
@@ -103,8 +117,9 @@ final class BridgeTests: XCTestCase {
 
         let (_, listData) = try await post(server, "/mcp", session: id, token: token, body: rpc(2, "tools/list"))
         let tools = result(listData)["tools"] as? [[String: Any]] ?? []
-        XCTAssertEqual(canonical(tools), canonical(mcpToolList(isSumi: false)), "the same table `ht mcp` lists")
-        XCTAssertEqual(tools.count, 14)
+        let shared = mcpToolList(isSumi: false).filter { BridgeScope.tools.contains($0["name"] as? String ?? "") }
+        XCTAssertEqual(canonical(tools), canonical(shared), "the same definitions `ht mcp` lists, for the tools a box has")
+        XCTAssertEqual(tools.count, 7)
 
         let (status, body) = try await post(server, "/mcp", session: id, token: token, body: ["jsonrpc": "2.0", "method": "notifications/initialized"])
         XCTAssertEqual(status, 202)
@@ -114,7 +129,7 @@ final class BridgeTests: XCTestCase {
     func testAToolCallActsAsTheTokensSession() async throws {
         let (_, api, server, _) = try fixture()
         defer { server.stop() }
-        let id = api.id.uuidString, token = HookServer.token(for: id)
+        let id = api.id.uuidString, token = HookServer.remoteToken(for: id)
         let (_, data) = try await post(server, "/mcp", session: id, token: token,
                                        body: rpc(3, "tools/call", ["name": "set_status", "arguments": ["text": "migrating"]]))
         XCTAssertEqual(result(data)["isError"] as? Bool, false)
@@ -128,7 +143,7 @@ final class BridgeTests: XCTestCase {
     func testToolsThatWouldRunOnTheMacAreRefused() async throws {
         let (store, api, server, _) = try fixture()
         defer { server.stop() }
-        let id = api.id.uuidString, token = HookServer.token(for: id)
+        let id = api.id.uuidString, token = HookServer.remoteToken(for: id)
         let before = store.sessions.count
         let (_, data) = try await post(server, "/mcp", session: id, token: token,
                                        body: rpc(5, "tools/call", ["name": "start_server", "arguments": ["label": "x", "command": "true"]]))
@@ -142,7 +157,7 @@ final class BridgeTests: XCTestCase {
         let (_, api, server, received) = try fixture()
         defer { server.stop() }
         let id = api.id.uuidString
-        let (status, _) = try await post(server, "/hook/codex", session: id, token: HookServer.token(for: id), body: ["hook_event_name": "Stop"])
+        let (status, _) = try await post(server, "/hook/codex", session: id, token: HookServer.remoteToken(for: id), body: ["hook_event_name": "Stop"])
         XCTAssertEqual(status, 200)
         try await Task.sleep(nanoseconds: 300_000_000)
         XCTAssertTrue(received.all.contains { $0.0 == "codex" && $0.1 == id && $0.2.contains("Stop") })
@@ -157,7 +172,7 @@ final class BridgeTests: XCTestCase {
             _ = store.answer(api, .approve)
         }
         let payload = ["hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": ["command": "pnpm test"]] as [String: Any]
-        let (status, data) = try await post(server, "/permission/claude", session: id, token: HookServer.token(for: id), body: payload)
+        let (status, data) = try await post(server, "/permission/claude", session: id, token: HookServer.remoteToken(for: id), body: payload)
         XCTAssertEqual(status, 200)
         XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("allow"))
     }

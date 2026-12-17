@@ -1040,7 +1040,7 @@ struct ControlHandler {
     /// tail from the transcript above the screen.
     private func withConversation(of target: TerminalSession, screen: String, lines: Int) -> String {
         let shown = screen.split(separator: "\n", omittingEmptySubsequences: false).count
-        guard lines > shown + 1, target.kind.adapter != nil,
+        guard !target.spec.isCloud, lines > shown + 1, target.kind.adapter != nil,
               let id = target.spec.agentSessionId else { return screen }
         let root = (AccountStore.shared.account(target.spec.account, kind: target.kind)
             ?? AgentAccount(id: AgentAccount.defaultID, kind: target.kind, name: "Default")).homeDirectory

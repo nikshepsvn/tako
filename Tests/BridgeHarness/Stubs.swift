@@ -18,7 +18,7 @@ enum SessionKind: String { case claude, codex, shell, server
     var isAgent: Bool { self == .claude || self == .codex }
 }
 
-struct Spec { var workPath: String }
+struct Spec { var workPath: String; var previousLabels: [String]? }
 
 final class TerminalSession {
     let id: UUID; let label: String; let kind: SessionKind; var spec: Spec; var isSumi = false

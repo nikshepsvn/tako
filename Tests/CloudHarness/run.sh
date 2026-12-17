@@ -1,12 +1,12 @@
 #!/bin/sh
 # Cloud harness for Macs without Xcode (Command Line Tools only). It builds the whole Tako
 # target with SwiftPM (libghostty unresolved at link: -undefined dynamic_lookup, never called),
-# runs the five Cloud XCTest classes through a tiny XCTest stand-in, and optionally drives a
+# runs the Cloud and bridge XCTest classes through a tiny XCTest stand-in, and optionally drives a
 # real boat box end to end. CI with Xcode runs the same tests with real XCTest.
 #   Tests/CloudHarness/run.sh               unit tests
-#   Tests/CloudHarness/run.sh live existing <repo> <box>   attach to that box over mosh (stops/resumes it)
+#   Tests/CloudHarness/run.sh live existing <repo>   attach to $TAKO_TEST_BOX over mosh (stops/resumes it)
 #   Tests/CloudHarness/run.sh live create <repo>     create one box, ssh fallback, then delete it
-#   Tests/CloudHarness/run.sh bridge <repo> <box>    the bridge end to end on a box: hooks, MCP, approvals,
+#   Tests/CloudHarness/run.sh bridge <repo>    the bridge end to end on $TAKO_TEST_BOX: hooks, MCP, approvals,
 #                                           poll, sleep TTL, a killed link, a taken port, a Tako restart
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -22,7 +22,8 @@ printf 'module GhosttyKit {\n  header "ghostty.h"\n  export *\n}\n' > "$W/Source
 cp "$H/XCTestShim.swift" "$W/Sources/XCTest/XCTest.swift"
 cp "$H/LiveDriver.swift" "$W/Sources/Live/main.swift"
 cp "$H/BridgeLive.swift" "$W/Sources/BridgeLive/main.swift"
-for t in BoatProviderTests BoxManagerTests CloudTransportTests BoxBootstrapTests CloudBridgeTests; do
+rm -f "$W"/Sources/Runner/*Tests.swift
+for t in BoatProviderTests BoxManagerTests CloudTransportTests BoxBootstrapTests CloudBridgeTests CloudSafetyTests BridgeTests; do
   ln -sfn "$ROOT/Tests/TakoTests/$t.swift" "$W/Sources/Runner/$t.swift"
 done
 cat > "$W/Package.swift" <<PKG
@@ -48,16 +49,18 @@ PKG
 cd "$W"
 sh "$H/gen-runner.sh" Sources/Runner/*Tests.swift
 if [ "${1:-}" = bridge ]; then
+  : "${TAKO_TEST_BOX:?set TAKO_TEST_BOX to a box you may stop and start}"
+  export TAKO_TEST_BOX
   swift build --product BridgeLive
   rm -rf "$W/bridge-home"; mkdir -p "$W/bridge-home"
-  export HT_HOME="$W/bridge-home" XCTestConfigurationFilePath=harness TAKO_CLOUD=1 TAKO_CLOUD_TRANSPORT=ssh
+  export HT_HOME="$W/bridge-home" XCTestConfigurationFilePath=harness TAKO_CLOUD_TRANSPORT=ssh
   # Two launches: the first dies without cleaning up, the second picks its agent up again.
-  .build/debug/BridgeLive "$2" --box "$3"
-  exec .build/debug/BridgeLive "$2" --box "$3" --restarted
+  .build/debug/BridgeLive "$2"
+  exec .build/debug/BridgeLive "$2" --restarted
 fi
 if [ "${1:-}" = live ]; then
   swift build --product Live
-  HARNESS_DIR="$W" exec python3 "$H/e2e.py" "$2" "$3" "${4:-}"
+  HARNESS_DIR="$W" exec python3 "$H/e2e.py" "$2" "$3"
 fi
 swift build --product Runner
-HT_HOME="$W/home" exec .build/debug/Runner
+HT_HOME="$W/home" XCTestConfigurationFilePath=harness exec .build/debug/Runner

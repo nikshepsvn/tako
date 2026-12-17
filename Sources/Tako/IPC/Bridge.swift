@@ -21,15 +21,10 @@ import Foundation
 ///   Claude channel messages (`notifications/claude/channel`). No Mcp-Session-Id: the token
 ///   says who is calling, so the server keeps no per-connection state.
 ///
-/// A token stands for its session exactly as the session's process tree does on the control
-/// socket, with two limits: only agent sessions are served, and tools that would run something
-/// on the Mac for the remote agent (`Bridge.refusedTools`) are refused.
+/// Only live cloud sessions are served (CloudRegistry), never Sumi, and a session reaches only
+/// the cloud sessions of its own project, through the few tools BridgeScope allows.
 enum Bridge {
     nonisolated(unsafe) static var port: UInt16?
-
-    /// Tools a remote agent may not call yet: start_server would run its command on this Mac,
-    /// start_agent would start an agent here, both in a folder that exists only on the box.
-    static let refusedTools: Set<String> = ["start_server", "start_agent"]
 }
 
 /// Answers the bridge's routes other than hooks, as the session the token proved.
@@ -57,7 +52,7 @@ final class BridgeRouter: @unchecked Sendable {
         if let kind = HookServer.kind(in: path, under: "/permission/") {
             var permission = ControlRequest(cmd: .permission)
             permission.source = kind
-            permission.payload = String(decoding: request.body, as: UTF8.self)
+            permission.payload = String(decoding: RemoteHooks.normalizePermission(request.body), as: UTF8.self)
             return onMain(session, connection) { handler in
                 handler.handle(permission) { response in
                     let decision = response.text.flatMap { $0.isEmpty ? nil : Data($0.utf8) }
@@ -75,13 +70,13 @@ final class BridgeRouter: @unchecked Sendable {
         connection.respond(status: "404 Not Found")
     }
 
-    /// Runs `body` on main with a handler acting as `session`, when it is a live agent session;
+    /// Runs `body` on main with a handler acting as `session`, when it is a live cloud agent;
     /// otherwise answers 403 (when there's a connection to answer).
     private func onMain(_ session: String, _ connection: HTTPConnection?, _ body: @escaping @MainActor (ControlHandler) -> Void) {
         let store = self.store
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
-                guard let agent = store.session(forEnvironmentID: session), agent.kind.isAgent else {
+                guard let agent = store.session(forEnvironmentID: session), Self.serves(agent) else {
                     connection?.respond(status: "403 Forbidden")
                     return
                 }
@@ -90,52 +85,80 @@ final class BridgeRouter: @unchecked Sendable {
         }
     }
 
+    @MainActor private static func serves(_ agent: TerminalSession) -> Bool {
+        agent.kind.isAgent && !agent.isSumi && CloudRegistry.project(of: agent.id) != nil
+    }
+
     // MARK: - MCP
+
+    /// A JSON-RPC id worth echoing: a string or a number, and short.
+    static func validID(_ id: Any?) -> Bool {
+        if let text = id as? String { return text.utf8.count <= 256 }
+        guard let number = id as? NSNumber else { return false }
+        return CFGetTypeID(number) != CFBooleanGetTypeID() && number.stringValue.utf8.count <= 256
+    }
+
+    private static func rejection(_ code: Int, _ message: String) -> Data {
+        json(["jsonrpc": "2.0", "id": NSNull(), "error": ["code": code, "message": message]])
+    }
 
     private func mcp(_ body: Data, session: String, connection: HTTPConnection) {
         guard let message = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
-            let error = ["jsonrpc": "2.0", "id": NSNull(), "error": ["code": -32700, "message": "send one JSON-RPC message as a JSON object"]] as [String: Any]
-            return connection.respond(status: "400 Bad Request", contentType: "application/json", body: Self.json(error))
+            return connection.respond(status: "400 Bad Request", contentType: "application/json",
+                                      body: Self.rejection(-32700, "send one JSON-RPC message as a JSON object"))
         }
         // Notifications and responses need no answer.
         guard message["id"] != nil, message["method"] != nil else { return connection.respond(status: "202 Accepted") }
+        guard Self.validID(message["id"]) else {
+            return connection.respond(status: "400 Bad Request", contentType: "application/json",
+                                      body: Self.rejection(-32600, "id must be a string or a number, at most 256 bytes"))
+        }
         let store = self.store
         onMain(session, connection) { handler in
-            let caller = store.session(forEnvironmentID: session)
+            guard let caller = store.session(forEnvironmentID: session) else { return connection.respond(status: "403 Forbidden") }
+            let scope = BridgeScope(store: store, caller: caller)
+            // Every request a cloud agent makes passes here, whatever tool it came from.
             let send: (ControlRequest, @escaping (Result<ControlResponse, Error>) -> Void) -> Void = { request, done in
                 DispatchQueue.main.async {
-                    MainActor.assumeIsolated { handler.handle(request) { done(.success($0)) } }
+                    MainActor.assumeIsolated {
+                        switch scope.scoped(request) {
+                        case .failure(let refusal): done(.success(.failure(refusal.message)))
+                        case .success(let request):
+                            handler.handle(request) { response in
+                                DispatchQueue.main.async {
+                                    MainActor.assumeIsolated { done(.success(scope.filtered(response, for: request))) }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            let cwd = caller?.spec.workPath ?? NSHomeDirectory()
-            let core = MCPServerCore(sessionID: session, selfLabel: caller?.label, cwd: cwd, heavyCommand: nil, send: send)
+            let core = MCPServerCore(sessionID: session, selfLabel: caller.label, cwd: caller.spec.workPath, heavyCommand: nil, send: send)
             let me: (@escaping (SessionInfo?) -> Void) -> Void = { found in
                 send(ControlRequest(cmd: .list)) { found((try? $0.get())?.sessions?.first { $0.id == session }) }
             }
             let answer: ([String: Any]?) -> Void = { reply in
-                guard let reply else { return connection.respond(status: "202 Accepted") }
+                guard let reply = reply.map(Self.forBox) else { return connection.respond(status: "202 Accepted") }
                 connection.respond(status: "200 OK", contentType: "application/json", body: Self.json(reply))
             }
-            if let refused = Self.refusal(message, cwd: cwd) { return answer(refused) }
-            core.handle(message, isSumi: caller?.isSumi == true, me: me, respond: answer)
+            if let refused = BridgeScope.refusal(message) { return answer(refused) }
+            core.handle(message, isSumi: false, me: me, respond: answer)
         }
     }
 
-    /// The tool result for a call a remote agent may not make, or nil when it may. `cwd` is
-    /// where the call's relative paths resolve on this Mac.
-    static func refusal(_ message: [String: Any], cwd: String) -> [String: Any]? {
-        guard message["method"] as? String == "tools/call", let id = message["id"],
-              let params = message["params"] as? [String: Any], let name = params["name"] as? String else { return nil }
-        let text: String
-        if Bridge.refusedTools.contains(name) {
-            text = "\(name) isn't available to agents on a cloud box yet: it would run on the user's Mac, not here"
-        } else if name == "open_in_browser", let target = (params["arguments"] as? [String: Any])?["target"] as? String,
-                  BrowserTarget.fileURL(target, cwd: cwd) != nil {
-            text = "open_in_browser takes a URL here: files on this machine aren't on the user's Mac"
-        } else {
-            return nil
+    /// The server's answer with only the tools a cloud agent has, and instructions that say so.
+    static func forBox(_ reply: [String: Any]) -> [String: Any] {
+        guard var result = reply["result"] as? [String: Any] else { return reply }
+        if let tools = result["tools"] as? [[String: Any]] {
+            result["tools"] = tools.filter { ($0["name"] as? String).map(BridgeScope.tools.contains) == true }
         }
-        return ["jsonrpc": "2.0", "id": id, "result": ["content": [["type": "text", "text": text]], "isError": true]]
+        if let instructions = result["instructions"] as? String {
+            result["instructions"] = instructions + "\n\nYou run on this project's cloud box, not on the user's Mac. You can "
+                + "see and message only the other agents on it, with the tools listed here; the rest above doesn't apply."
+        }
+        var reply = reply
+        reply["result"] = result
+        return reply
     }
 
     // MARK: - Channel stream
@@ -147,7 +170,7 @@ final class BridgeRouter: @unchecked Sendable {
         let store = self.store
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
-                guard let agent = store.session(forEnvironmentID: session), agent.kind == .claude, SessionStore.channelsEnabled else {
+                guard let agent = store.session(forEnvironmentID: session), Self.serves(agent), agent.kind == .claude, SessionStore.channelsEnabled else {
                     return connection.respond(status: "405 Method Not Allowed", headers: ["Allow": "POST"])
                 }
                 let generation = UUID()
@@ -165,7 +188,7 @@ final class BridgeRouter: @unchecked Sendable {
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 guard self.lock.withLock({ self.streams[session] == generation }),
-                      let agent = store.session(forEnvironmentID: session) else { return connection.close() }
+                      let agent = store.session(forEnvironmentID: session), Self.serves(agent) else { return connection.close() }
                 store.subscribeChannel(agent, acks: acks) { response in
                     self.streamQueue.async {
                         guard let written = Self.write(response, to: connection) else {

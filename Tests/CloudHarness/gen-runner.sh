@@ -6,7 +6,7 @@ out=Sources/Runner/main.swift
   echo 'import XCTest'
   echo '@testable import Tako'
   echo 'var passed = 0, failed = 0'
-  echo 'func run<T: XCTestCase>(_ name: String, _ make: () -> T, _ body: (T) async throws -> Void) async {'
+  echo '@MainActor func run<T: XCTestCase>(_ name: String, _ make: @MainActor () -> T, _ body: @MainActor (T) async throws -> Void) async {'
   echo '  let before = XCTestShim.failures.count; let t = make(); t.setUp()'
   echo '  do { try await body(t) } catch { XCTestShim.failures.append("\(name): threw \(error)") }'
   echo '  t.tearDown()'

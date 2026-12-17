@@ -1,6 +1,6 @@
 // Bridge live check: the real hook listener + BridgeRouter + CloudSessions in one process, a real
 // box, and the box's generated `ht` shim standing in for an agent CLI (no CLI is signed in there).
-// usage: BridgeLive <projectDir> --box bx_… [--restarted]   (env: HT_HOME, TAKO_CLOUD=1, TAKO_CLOUD_TRANSPORT=ssh)
+// usage: BridgeLive <projectDir> [--restarted]   (env: TAKO_TEST_BOX, HT_HOME, TAKO_CLOUD_TRANSPORT=ssh)
 // The first launch runs every check, then dies as a crash would (its ssh left running). The
 // second (--restarted) must reclaim that ssh and hear the same agent with the token it was
 // started with. Prints RESULT OK or RESULT FAIL with each check.
@@ -25,7 +25,7 @@ try! keyProcess.run()
 let boatKey = String(decoding: keyPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
 keyProcess.waitUntilExit()
 CloudSessions.makeProvider = { BoatProvider(apiKey: { boatKey }) }
-let boxID = args[args.firstIndex(of: "--box")! + 1]
+guard let boxID = ProcessInfo.processInfo.environment["TAKO_TEST_BOX"], !boxID.isEmpty else { print("set TAKO_TEST_BOX"); exit(2) }
 let root = GitInspector.query(projectDir)!.mainRoot
 let project = CloudProject(root: root, name: (root as NSString).lastPathComponent)
 try! JSONEncoder().encode([project.key: BoxRecord(boxID: boxID, bootstrapVersion: nil)]).write(to: cloud.appendingPathComponent("boxes.json"))
@@ -38,7 +38,8 @@ H="$HOME/.tako/bin/ht"
 printf '{"hook_event_name":"UserPromptSubmit","session_id":"probe","prompt":"hi"}' | "$H" hook claude; sleep 5
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_status","arguments":{"text":"hello from the box"}}}' \
-  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_terminals","arguments":{}}}' | "$H" mcp > /tmp/probe-mcp.out
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_terminals","arguments":{}}}' \
+  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"restart_server","arguments":{"terminal":"x"}}}' | "$H" mcp > /tmp/probe-mcp.out
 printf '{"hook_event_name":"PermissionRequest","session_id":"probe","tool_name":"Bash","tool_input":{"command":"make deploy"}}' | "$H" permission claude > /tmp/probe-permission.out
 printf '{"hook_event_name":"Stop","session_id":"probe"}' | "$H" hook claude; sleep 4
 printf '{"hookEventName":"PreInvocation","conversationId":"agy-1","invocationNum":0,"lastUserInput":"go"}' | "$H" hook agy > /tmp/probe-agy.out; sleep 4
@@ -95,6 +96,7 @@ func linkPID() -> pid_t? {
     var spec = LaunchSpec(label: "bridgeprobe", kind: .claude, cwd: projectDir)
     if restarted { spec.id = UUID(uuidString: try! String(contentsOf: idFile, encoding: .utf8))! }
     try! spec.id.uuidString.write(to: idFile, atomically: true, encoding: .utf8)
+    spec.cloud = true
     spec.agentSessionId = UUID().uuidString.lowercased()
     let session = TerminalSession(spec: spec, resume: false)
     let store = SessionStore(previewSessions: [session])
@@ -103,7 +105,6 @@ func linkPID() -> pid_t? {
     // The app's listener, as AppDelegate.startHookServer builds it.
     let server = HookServer(advisor: { _, _ in nil }, router: { print("bridge \($0.method) \($0.route)"); bridge.route($0, session: $1, connection: $2) }) { source, sessionID, body, sentAt in
         if body.range(of: Data("beat ".utf8)) != nil { DispatchQueue.main.async { beats += 1 } } else { print("hook \(source) \(String(decoding: body, as: UTF8.self).prefix(120))") }
-        guard let body = RemoteHooks.normalize(source: source, body: body) else { return }
         store.receiveHook(source: source, sessionID: sessionID, payload: body, sentAt: sentAt)
     }
     try! server.start()
@@ -111,7 +112,8 @@ func linkPID() -> pid_t? {
     let orphan = restarted ? linkPID() : nil
 
     let sessions = CloudSessions.shared
-    guard sessions.launchLine(for: spec, resume: restarted, task: nil) != nil else { print("NOT CLOUD"); exit(2) }
+    let launch = sessions.launchLine(for: spec, resume: restarted, task: nil)
+    guard launch.contains("tako-cloud-attach") else { print("NOT CLOUD: \(launch)"); exit(2) }
     let planURL = cloud.appendingPathComponent("sessions/\(spec.id.uuidString).json")
     var plan = try! JSONDecoder().decode(CloudSessionPlan.self, from: Data(contentsOf: planURL))
     plan.command = restarted ? "echo 'the agent was not kept'; sleep 600" : probe
@@ -128,7 +130,9 @@ func linkPID() -> pid_t? {
         }
     }
     // Stand in for the pane's attach loop: ask for the session once.
-    try! "1-1 1".write(to: cloud.appendingPathComponent("requests/\(spec.id.uuidString)"), atomically: true, encoding: .utf8)
+    // Only the first launch may start the box; the second finds it running, as a restore does.
+    try! "\(getpid())".write(to: cloud.appendingPathComponent("sessions/\(spec.id.uuidString).pid"), atomically: true, encoding: .utf8)
+    try! "1-1 1 \(restarted ? "attach" : "start")".write(to: cloud.appendingPathComponent("requests/\(spec.id.uuidString)"), atomically: true, encoding: .utf8)
 
     func onBox(_ command: String) async -> String {
         (try? await sessions.provider.run(boxID, command: command, env: [:], stdin: nil, timeoutSeconds: 30))?.stdout ?? "?"
@@ -165,6 +169,7 @@ func linkPID() -> pid_t? {
     let side = await onBox("cat /tmp/probe-mcp.out /tmp/probe-permission.out; echo; cat /tmp/probe-agy.out; env | grep -ci boat_api || true")
     print("box side:\n\(side)")
     check("the box got the approval and the tool answers", side.contains("\"allow\"") && side.contains("bridgeprobe"))
+    check("a tool that works on the Mac is refused", side.contains("works on the user's Mac"))
     check("hooks keep arriving", await wait(20) { beats >= 2 })
 
     // The link dies.

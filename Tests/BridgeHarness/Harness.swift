@@ -58,11 +58,12 @@ func runChecks(scratch: String) async throws {
     let api = TerminalSession(label: "api", kind: .claude, cwd: "/work/atlas")
     let shellSession = TerminalSession(label: "sh", kind: .shell, cwd: "/work")
     store.sessions = [api, shellSession]
+    CloudRegistry.add(api.id, project: "atlas")
     let hooks = Hooks()
     let server = try makeServer(store, hooks: hooks)
     defer { server.stop() }
     let port = server.port!
-    let id = api.id.uuidString, token = HookServer.token(for: id)
+    let id = api.id.uuidString, token = HookServer.remoteToken(for: id)
 
     // 1. Token auth.
     let initialize = rpc(1, "initialize", ["protocolVersion": "2025-06-18"])
@@ -80,8 +81,8 @@ func runChecks(scratch: String) async throws {
     check(status == 401, "path outside the bridge: 401", "\(status)")
     (status, _, _) = try await post(port, "/mcp", session: id, token: token, body: initialize, origin: "http://evil.example")
     check(status == 403, "foreign Origin: 403", "\(status)")
-    (status, _, _) = try await post(port, "/mcp", session: shellSession.id.uuidString, token: HookServer.token(for: shellSession.id.uuidString), body: initialize)
-    check(status == 403, "a shell's token is refused (agents only): 403", "\(status)")
+    (status, _, _) = try await post(port, "/mcp", session: shellSession.id.uuidString, token: HookServer.remoteToken(for: shellSession.id.uuidString), body: initialize)
+    check(status == 401, "a session that isn't a live cloud agent is refused: 401", "\(status)")
     check(EventLog.lines.contains { $0.contains("401") }, "refusals are logged")
 
     // 2. initialize.
@@ -94,11 +95,12 @@ func runChecks(scratch: String) async throws {
     // 3. tools/list: the shared table, and the same bytes the stdio `ht mcp` lists.
     (_, data, _) = try await post(port, "/mcp", session: id, token: token, body: rpc(2, "tools/list"))
     let tools = (object(data)["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
-    check(canonical(tools) == canonical(mcpToolList(isSumi: false)), "tools/list is the shared table")
+    func boxes(_ list: [[String: Any]]) -> [[String: Any]] { list.filter { BridgeScope.tools.contains($0["name"] as? String ?? "") } }
+    check(tools.count == BridgeScope.tools.count && canonical(tools) == canonical(boxes(mcpToolList(isSumi: false))), "tools/list is the shared table, cut to a box's tools")
     let stdio = (try? String(contentsOfFile: scratch + "/ht.out", encoding: .utf8))?.split(separator: "\n")
         .map { object(Data($0.utf8)) }.first { ($0["id"] as? Int) == 2 }
     let stdioTools = (stdio?["result"] as? [String: Any])?["tools"] as? [[String: Any]]
-    check(stdioTools.map { canonical($0) == canonical(tools) } ?? false, "tools/list matches stdio ht mcp (\(tools.count) tools)")
+    check(stdioTools.map { canonical(boxes($0)) == canonical(tools) } ?? false, "tools/list matches stdio ht mcp (\(tools.count) tools)")
 
     // 4. tools/call round trip, as the session.
     store.received = []
@@ -112,6 +114,7 @@ func runChecks(scratch: String) async throws {
     (_, data, _) = try await post(port, "/mcp", session: id, token: token, body: rpc(4, "tools/call", ["name": "list_terminals"]))
     let listed = (((object(data)["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
     check(listed.contains("@api [claude] idle") && listed.contains("← you"), "list_terminals marks the caller", listed)
+    check(!listed.contains("@sh"), "and shows nothing that isn't a cloud agent of its project", listed)
     (_, data, _) = try await post(port, "/mcp", session: id, token: token,
                                   body: rpc(5, "tools/call", ["name": "start_server", "arguments": ["label": "x", "command": "rm -rf ~"]]))
     let refused = object(data)["result"] as? [String: Any] ?? [:]
@@ -226,9 +229,10 @@ func serve(directory: String) throws {
     let store = SessionStore()
     let api = TerminalSession(label: "api", kind: .claude, cwd: directory)
     store.sessions = [api]
+    CloudRegistry.add(api.id, project: "atlas")
     let hooks = Hooks()
     let server = try makeServer(store, hooks: hooks)
-    let id = api.id.uuidString, token = HookServer.token(for: id)
+    let id = api.id.uuidString, token = HookServer.remoteToken(for: id)
     let config = RemoteAgentConfig(port: server.port!, home: directory)
     try config.claudeMCPConfig(credentials: .literal(sessionID: id, token: token)).write(toFile: directory + "/mcp-literal.json", atomically: true, encoding: .utf8)
     try config.claudeMCPConfig().write(toFile: directory + "/mcp-env.json", atomically: true, encoding: .utf8)
@@ -253,7 +257,7 @@ struct Harness {
     static func main() async throws {
         setvbuf(stdout, nil, _IOLBF, 0)
         // A throwaway secret: the Keychain one belongs to the real app.
-        HookServer.loadSecret = { SymmetricKey(size: .bits256) }
+        HookServer.loadRemoteSecret = { SymmetricKey(size: .bits256) }
         let args = CommandLine.arguments
         if args.count > 2, args[1] == "serve" { try await MainActor.run { try serve(directory: args[2]) }; while true { try await Task.sleep(nanoseconds: 1_000_000_000_000) } }
         try await runChecks(scratch: args.count > 1 ? args[1] : FileManager.default.currentDirectoryPath)

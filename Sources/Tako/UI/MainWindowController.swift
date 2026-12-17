@@ -559,9 +559,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func createSession(from draft: NewSessionDraft) {
-        var spec = LaunchSpec(label: draft.label, kind: draft.kind, cwd: draft.cwd, command: draft.command)
-        if draft.kind.isAgent, let account = draft.account { spec.account = account }
-        if draft.kind.isAgent, !draft.options.isEmpty { spec.options = draft.options }
+        let spec = draft.spec
         Task { @MainActor [weak self] in
             guard let self else { return }
             await store.launch(spec, worktree: draft.worktree)

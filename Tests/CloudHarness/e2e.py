@@ -3,15 +3,16 @@ import os, pty, sys, time, select, subprocess, signal, uuid, re, json
 S = os.environ['HARNESS_DIR']
 scenario = sys.argv[1]            # existing | create
 project = sys.argv[2]
-box = sys.argv[3] if len(sys.argv) > 3 else ''   # existing: the box to use
+box = os.environ.get('TAKO_TEST_BOX', '') if scenario == 'existing' else ''
+if scenario == 'existing' and not box: sys.exit('set TAKO_TEST_BOX')
 home = f'{S}/hthome-{scenario}'
 os.makedirs(home, exist_ok=True)
 sid = str(uuid.uuid4()).upper()
-env = dict(os.environ, HT_HOME=home, TAKO_CLOUD='1')
+env = dict(os.environ, HT_HOME=home, TAKO_TEST_BOX=box)
 for k in list(env):
     if k.startswith('HT_') and k != 'HT_HOME': del env[k]
 if scenario == 'create': env['TAKO_CLOUD_TRANSPORT'] = 'ssh'
-live_args = [f'{S}/.build/debug/Live', project, sid] + (['--box', box] if scenario == 'existing' else [])
+live_args = [f'{S}/.build/debug/Live', project, sid]
 live = subprocess.Popen(live_args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
 line = live.stdout.readline().strip()
 assert line.startswith('LINE '), line
@@ -108,11 +109,12 @@ if scenario == 'existing':
 
 mark = len(buf)
 send('quit\r')
-alive = pump(15)
-while alive: alive = pump(1)
+check(wait_for(r'Press Return to open it again', 30, mark), 'the agent ended: the pane offers to open it again')
+check(not os.path.exists(f'{home}/cloud/sessions/{sid}.attached'), 'and no longer counts as attached')
+check(open(f'{home}/cloud/sessions/{sid}.pid').read().strip() == str(pid), 'the attach loop took the shell\'s place: no shell to fall back to')
+os.close(fd)
 _, status = os.waitpid(pid, 0)
-check(os.waitstatus_to_exitcode(status) == 0, f'a clean agent exit ends the pane (exit {os.waitstatus_to_exitcode(status)})')
-check(not os.path.exists(f'{home}/cloud/sessions/{sid}.pid'), 'pid file removed, so Tako sees the agent end')
+check(not os.path.exists(f'{home}/cloud/sessions/{sid}.pid'), 'closing the pane removes the pid file')
 log('pane status lines: ' + ' | '.join(l.strip() for l in tako_lines()))
 if scenario == 'create':
     rec = json.load(open(f'{home}/cloud/boxes.json'))

@@ -86,13 +86,14 @@ enum BoxBootstrap {
 
         repo="$HOME/work/$TAKO_REPO_NAME"
         if [ ! -d "$repo/.git" ]; then
+          export GIT_TERMINAL_PROMPT=0
           if [ -n "${GH_TOKEN:-}" ]; then
             auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\\n')
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \\
               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git clone -q "$TAKO_REPO_URL" "$repo" 2>&1 >/dev/null \\
-              || fail "git clone $TAKO_REPO_URL failed"
+              || fail "git clone $TAKO_REPO_URL failed with this Mac's GitHub sign-in"
           else
-            git clone -q "$TAKO_REPO_URL" "$repo" >/dev/null 2>&1 || fail "git clone $TAKO_REPO_URL failed (no GitHub token: run gh auth login on the Mac)"
+            git clone -q "$TAKO_REPO_URL" "$repo" >/dev/null 2>&1 || fail "git clone $TAKO_REPO_URL failed. If it is private, turn on '\(CloudSettings.githubTitle)' in the Run menu (it uses gh's sign-in on this Mac)"
           fi
           echo cloned
         fi

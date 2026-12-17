@@ -83,6 +83,8 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
     case badResponse(String)
     case timedOut(String)
     case command(String)
+    /// The project has no running box, and nobody asked to start one.
+    case stopped
 
     var description: String {
         switch self {
@@ -98,6 +100,7 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
         case .badResponse(let message): return "Unexpected answer from boat: \(message)"
         case .timedOut(let what): return "Timed out waiting for \(what)"
         case .command(let message): return message
+        case .stopped: return "this project's box is stopped"
         }
     }
 

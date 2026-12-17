@@ -38,12 +38,22 @@ final class ProjectActionsMenu: NSObject, NSMenuDelegate {
         let help = NSMenuItem(title: "Add actions in .tako.json", action: nil, keyEquivalent: "")
         help.isEnabled = false
         menu.addItem(help)
-        addCloudToggle()
+        addCloudItems()
+        // The key was looked up when the menu last opened; look again, and show the items in the
+        // open menu if one has been added since.
+        Task { @MainActor [weak self] in
+            await CloudAvailability.shared.refresh()
+            self?.addCloudItems()
+        }
     }
 
-    /// Where the project's new agents run: this Mac, or the project's cloud box.
-    private func addCloudToggle() {
-        guard let root = store.selected?.git?.mainRoot else { return }
+    /// Where the project's new agents run (this Mac, or the project's cloud box), and what its box
+    /// may use. Only with a boat key, or to switch back a project that is set to Cloud; added once
+    /// per opening.
+    private func addCloudItems() {
+        guard !menu.items.contains(where: { $0.action == #selector(toggleCloud(_:)) }),
+              let root = store.selected?.git?.mainRoot,
+              CloudAvailability.shared.hasKey || CloudSettings.isCloud(projectRoot: root) else { return }
         menu.addItem(.separator())
         let item = NSMenuItem(title: "Run New Agents in the Cloud", action: #selector(toggleCloud(_:)), keyEquivalent: "")
         item.target = self
@@ -54,6 +64,15 @@ final class ProjectActionsMenu: NSObject, NSMenuDelegate {
             ? "TAKO_CLOUD=1 runs every project in the cloud"
             : "Agents started from now on run on this project's box; running agents stay where they are"
         menu.addItem(item)
+        let github = NSMenuItem(title: CloudSettings.githubTitle, action: #selector(toggleGitHub(_:)), keyEquivalent: "")
+        github.target = self
+        github.state = CloudSettings.sharesGitHub ? .on : .off
+        github.toolTip = "Sends this Mac's gh sign-in to every cloud box, to clone private repositories and push. Any code that runs on a box can use it"
+        menu.addItem(github)
+    }
+
+    @objc private func toggleGitHub(_ sender: NSMenuItem) {
+        CloudSettings.sharesGitHub.toggle()
     }
 
     @objc private func toggleCloud(_ sender: NSMenuItem) {

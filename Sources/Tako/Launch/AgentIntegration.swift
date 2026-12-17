@@ -46,10 +46,11 @@ enum AgentIntegration {
     static func surfaceLaunch(for spec: LaunchSpec) -> SurfaceLaunch {
         var environment = [
             "HT_SESSION_ID": spec.id.uuidString,
-            "HT_HOOK_TOKEN": HookServer.token(for: spec.id.uuidString),
             "HT_LABEL": spec.label,
             "HT_SOCKET": ControlPaths.socketPath,
         ]
+        // A cloud agent's token is made for its box (CloudSessions); nothing here needs one.
+        if !spec.isCloud { environment["HT_HOOK_TOKEN"] = HookServer.token(for: spec.id.uuidString) }
         if spec.kind == .claude && SessionStore.channelsEnabled { environment["HT_CHANNELS"] = "1" }
         // Sumi's own folder is Tako's; agy would otherwise stop Sumi at its trust prompt on every
         // new install. Its wrapper trusts it for that session only (AgyLaunch).
@@ -77,11 +78,12 @@ enum AgentIntegration {
     /// Everything Tako interpolates is shell-quoted; only the user's own server command and
     /// agent arguments (typed by the user, never by agents) are passed through as written.
     static func initialInput(for spec: LaunchSpec, resume: Bool, task: String? = nil) -> String? {
-        // Cloud seam: a project set to Cloud types the attach loop instead of the CLI; the agent
-        // runs on the project's box (Sources/Tako/Cloud). Launches are typed on the main thread.
-        if spec.kind.isAgent, CloudSettings.anyCloud, Thread.isMainThread,
-           let line = MainActor.assumeIsolated({ CloudSessions.shared.launchLine(for: spec, resume: resume, task: task) }) {
-            return line
+        // Cloud seam: a cloud agent types the attach loop instead of the CLI; the agent runs on
+        // the project's box (Sources/Tako/Cloud). Never past this point: a cloud agent that can't
+        // be launched shows why, and nothing starts on this Mac.
+        if spec.isCloud {
+            guard Thread.isMainThread else { return CloudTransport.failureLine("launched off the main thread") }
+            return MainActor.assumeIsolated { CloudSessions.shared.launchLine(for: spec, resume: resume, task: task) }
         }
         let extra = spec.command.map { " " + $0 } ?? ""
         // `--` ends option parsing (Claude and Codex both honour it), so a task that looks like a

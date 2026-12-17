@@ -13,7 +13,17 @@ import Foundation
 /// to sleep with an agent working it is raised to the ceiling (2 h) so the agent can finish.
 @MainActor
 final class CloudSessions {
-    static let shared = CloudSessions(provider: makeProvider())
+    /// Made when the first cloud agent is launched.
+    static let shared: CloudSessions = {
+        let sessions = CloudSessions(provider: makeProvider())
+        active = sessions
+        return sessions
+    }()
+    /// `shared` once a cloud agent has been launched, else nil: what the rest of the app asks, so
+    /// with cloud off none of this exists (no files, timers, Keychain or network).
+    private(set) static var active: CloudSessions?
+    /// Tako is bringing back the sessions of the last run: nobody asked for a box to start.
+    static var restoring = false
     /// Replaced before first use by drivers that run the coordinator outside the app.
     nonisolated(unsafe) static var makeProvider: () -> BoxProvider = { BoatProvider() }
 
@@ -42,6 +52,8 @@ final class CloudSessions {
     private var seenOnBox: Set<UUID> = []
     private var pollTimer: Timer?
     private var observingSleep = false
+    /// Links an earlier Tako left running (it crashed) are ended before the first new one.
+    private lazy var leftoversEnded = Task.detached { ControlLink.leftoverSockets().forEach(ControlLink.endMaster) }
     /// Projects with an agent working, as of the last process poll.
     private(set) var workingProjects: Set<String> = []
 
@@ -52,30 +64,40 @@ final class CloudSessions {
 
     // MARK: - Launch
 
-    /// The line typed into a cloud agent's pane, or nil when the session's project is Local.
-    func launchLine(for spec: LaunchSpec, resume: Bool, task: String?) -> String? {
-        guard spec.kind.isAgent, CloudSettings.anyCloud else { return nil }
+    /// The line typed into a cloud agent's pane. Always one that runs nothing on this Mac: when
+    /// the launch can't be planned, the line shows why and waits.
+    func launchLine(for spec: LaunchSpec, resume: Bool, task: String?) -> String {
+        forgetAttach(spec.id)
         let plan: CloudSessionPlan
         switch CloudTransport.plan(for: spec, resume: resume, task: task) {
-        case .success(let made):
-            guard CloudSettings.isCloud(projectRoot: made.projectRoot) else { return nil }
-            plan = made
-        case .failure(let error):
-            // Only a project set to Cloud gets here with a failure worth showing.
-            guard CloudSettings.forced else { return nil }
-            return "printf '%s\\n' \(shellQuote("[tako] Cloud: \(error)"))\n"
+        case .success(let made): plan = made
+        case .failure(let error): return refuse(spec, "\(error)")
         }
         do {
             try install()
             let data = try JSONEncoder().encode(plan)
             try data.write(to: sessionsDir.appendingPathComponent("\(plan.sessionID).json"), options: .atomic)
         } catch {
-            return "printf '%s\\n' \(shellQuote("[tako] Cloud: couldn't write the session plan: \(error.localizedDescription)"))\n"
+            return refuse(spec, "couldn't write the session plan: \(error.localizedDescription)")
         }
         cloudIDs.insert(spec.id)
+        CloudRegistry.add(spec.id, project: plan.project.key)
         plans[spec.id] = plan
         startWatching()
-        return CloudTransport.launchLine(scriptPath: scriptPath, sessionID: plan.sessionID)
+        return CloudTransport.launchLine(scriptPath: scriptPath, sessionID: plan.sessionID, mayStart: !Self.restoring)
+    }
+
+    private func refuse(_ spec: LaunchSpec, _ reason: String) -> String {
+        cloudIDs.remove(spec.id)
+        CloudRegistry.remove(spec.id)
+        return CloudTransport.failureLine(reason)
+    }
+
+    /// Files of this pane's last attach loop, which must not speak for the one about to start.
+    private func forgetAttach(_ id: UUID) {
+        for suffix in [".pid", ".attached"] {
+            try? FileManager.default.removeItem(at: sessionsDir.appendingPathComponent(id.uuidString + suffix))
+        }
     }
 
     private func install() throws {
@@ -114,13 +136,20 @@ final class CloudSessions {
             let url = requestsDir.appendingPathComponent(name)
             guard let line = try? String(contentsOf: url, encoding: .utf8) else { continue }
             try? FileManager.default.removeItem(at: url)
-            let nonce = line.split(separator: " ").first.map(String.init) ?? ""
+            let request = Self.attachRequest(line)
+            let nonce = request.nonce
             guard nonce.range(of: "^[0-9]+-[0-9]+$", options: .regularExpression) != nil else { continue }
-            handle(sessionID: name, nonce: nonce)
+            handle(sessionID: name, nonce: nonce, mayStart: request.mayStart)
         }
     }
 
-    private func handle(sessionID: String, nonce: String) {
+    /// "<nonce> <use ssh> <start|attach>": only an explicit "start" may start a stopped box.
+    nonisolated static func attachRequest(_ line: String) -> (nonce: String, mayStart: Bool) {
+        let fields = line.split(whereSeparator: \.isWhitespace)
+        return (fields.first.map(String.init) ?? "", fields.count == 3 && fields[2] == "start")
+    }
+
+    private func handle(sessionID: String, nonce: String, mayStart: Bool) {
         guard !handling.contains(sessionID + nonce) else { return }
         handling.insert(sessionID + nonce)
         let sessionsDir = sessionsDir
@@ -128,7 +157,7 @@ final class CloudSessions {
             guard let self else { return }
             let answer: (name: String, text: String)
             do {
-                let ready = try await self.prepare(sessionID: sessionID)
+                let ready = try await self.prepare(sessionID: sessionID, mayStart: mayStart)
                 answer = ("\(sessionID).ready.\(nonce)", ready)
             } catch {
                 answer = ("\(sessionID).error.\(nonce)", "Cloud: \(error)")
@@ -140,21 +169,24 @@ final class CloudSessions {
     }
 
     /// Box up, bootstrap and the agent's tmux session in one command, then the ready file.
-    private func prepare(sessionID: String) async throws -> String {
+    private func prepare(sessionID: String, mayStart: Bool) async throws -> String {
         let planURL = sessionsDir.appendingPathComponent("\(sessionID).json")
         guard let data = try? Data(contentsOf: planURL), var plan = try? JSONDecoder().decode(CloudSessionPlan.self, from: data) else {
             throw BoxError.command("no session plan for \(sessionID)")
         }
-        let endpoint = try await boxes.ensureRunning(plan.project)
+        let endpoint = try await boxes.ensureRunning(plan.project, mayStart: mayStart)
         // The link first, so it is up by the time the agent's first hooks fire.
         let configURL = sshDir.appendingPathComponent("\(endpoint.boxID).config")
         try CloudTransport.sshConfig(for: endpoint).write(to: configURL, atomically: true, encoding: .utf8)
         boxIDs[plan.project.key] = endpoint.boxID
+        // Off the main thread: the first token reads the Keychain, and `gh` is a process.
+        let sessionID = plan.sessionID
+        let (token, secrets) = await Task.detached { (HookServer.remoteToken(for: sessionID), Self.secrets()) }.value
+        await leftoversEnded.value
         startLink(endpoint, configPath: configURL.path, project: plan.project)
-        let secrets = await Task.detached { Self.secrets() }.value
         let home = "/home/\(endpoint.user)"
         let config = RemoteAgentConfig(port: ControlLink.boxPort, home: home)
-        let bridge = BoxBootstrap.bridgeEnvironment(for: plan, token: HookServer.token(for: plan.sessionID), port: ControlLink.boxPort)
+        let bridge = BoxBootstrap.bridgeEnvironment(for: plan, token: token, port: ControlLink.boxPort)
         let result = try await provider.run(endpoint.boxID, command: BoxBootstrap.script(files: config.files()),
                                             env: BoxBootstrap.environment(for: plan, secrets: secrets, bridge: bridge, home: home),
                                             stdin: BoxBootstrap.launcher(for: plan), timeoutSeconds: 600)
@@ -172,10 +204,10 @@ final class CloudSessions {
                                         forceSSH: CloudSettings.sshOnly)
     }
 
-    nonisolated private static func secrets() -> [String: String] {
+    nonisolated static func secrets(claude: () -> String? = Vault.claudeOAuthToken, github: () -> String? = Vault.githubToken) -> [String: String] {
         var secrets: [String: String] = [:]
-        if let token = Vault.claudeOAuthToken() { secrets["CLAUDE_CODE_OAUTH_TOKEN"] = token }
-        if let token = Vault.githubToken() { secrets["GH_TOKEN"] = token }
+        if let token = claude() { secrets["CLAUDE_CODE_OAUTH_TOKEN"] = token }
+        if CloudSettings.sharesGitHub, let token = github() { secrets["GH_TOKEN"] = token }
         return secrets
     }
 
@@ -192,7 +224,7 @@ final class CloudSessions {
         let boxID = endpoint.boxID
         let link = ControlLink(endpoint: endpoint, configPath: configPath, socketPath: socket, freePort: {
             _ = try? await provider.run(boxID, command: ControlLink.freePortCommand, env: [:], stdin: nil, timeoutSeconds: 20)
-        }) { [weak self] in
+        }, boxIsUp: { [boxes] in await boxes.isUp(project) }) { [weak self] in
             // Back in touch (a restart, a wake, a new network): the box's clock restarts.
             guard let self else { return }
             Task { await self.boxes.extend([project.key], ttlSeconds: nil) }
@@ -223,6 +255,8 @@ final class CloudSessions {
     /// bridge link; without a recent poll, whether the pane's attach loop runs. A session is
     /// only found gone after a poll has seen it, since it doesn't exist until the first attach.
     func remoteAlive(_ id: UUID) -> Bool {
+        // With no attach loop there is nothing here to reach it through, whatever the box says.
+        guard Self.attachAlive(id) else { return false }
         if let plan = plan(id), let box = boxIDs[plan.project.key], let poll = panes[box], Date().timeIntervalSince(poll.at) < 60 {
             if poll.sessions.contains(plan.tmuxSession) {
                 seenOnBox.insert(id)
@@ -230,15 +264,28 @@ final class CloudSessions {
             }
             if seenOnBox.contains(id) { return false }
         }
-        return Self.attachAlive(id)
+        return true
     }
 
     /// Whether a cloud pane's attach loop runs.
-    nonisolated static func attachAlive(_ id: UUID) -> Bool {
-        let pidFile = directory.appendingPathComponent("sessions/\(id.uuidString).pid")
-        guard let text = try? String(contentsOf: pidFile, encoding: .utf8),
-              let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 else { return false }
-        return kill(pid, 0) == 0
+    nonisolated static func attachAlive(_ id: UUID) -> Bool { attachPID(id) != nil }
+
+    /// Whether mosh or ssh holds the pane right now, so what Tako types reaches the box: the loop
+    /// runs, and says so in `<id>.attached` (CloudTransport.attachScript).
+    nonisolated static func attached(_ id: UUID) -> Bool {
+        guard let pid = attachPID(id) else { return false }
+        return filePID(id, "attached") == pid
+    }
+
+    nonisolated private static func attachPID(_ id: UUID) -> pid_t? {
+        filePID(id, "pid").flatMap { kill($0, 0) == 0 ? $0 : nil }
+    }
+
+    nonisolated private static func filePID(_ id: UUID, _ suffix: String) -> pid_t? {
+        let file = directory.appendingPathComponent("sessions/\(id.uuidString).\(suffix)")
+        guard let text = try? String(contentsOf: file, encoding: .utf8),
+              let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 else { return nil }
+        return pid
     }
 
     func isCloud(_ id: UUID) -> Bool { cloudIDs.contains(id) }
@@ -333,6 +380,7 @@ final class CloudSessions {
     /// Closing a cloud pane ends its agent on the box too, as closing a local one does.
     func sessionClosed(_ spec: LaunchSpec) {
         guard cloudIDs.remove(spec.id) != nil else { return }
+        CloudRegistry.remove(spec.id)
         let plan = self.plan(spec.id)
         plans[spec.id] = nil
         seenOnBox.remove(spec.id)

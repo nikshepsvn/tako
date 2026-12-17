@@ -147,6 +147,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         self.spec = spec
         self.surface = TerminalSessionFactory.makeSurface(spec: spec)
         self.surface.events = self
+        guardTyping()
         self.summary = spec.summary.flatMap { $0.hasPrefix("~") || $0.count < 3 ? nil : $0 }
         if !spec.kind.isAgent { state = .running }
         // A known id makes resume independent of hooks reporting it.
@@ -162,6 +163,17 @@ final class TerminalSession: ObservableObject, Identifiable {
         }
         bindBrowser()
     }
+
+    /// A cloud pane takes typing from Tako only while mosh or ssh holds it: at any other moment
+    /// the text would go to something on this Mac.
+    private func guardTyping() {
+        guard spec.isCloud, let terminal = surface as? TerminalSurfaceView else { return }
+        let id = self.id
+        terminal.acceptsTyping = { CloudSessions.attached(id) }
+    }
+
+    /// Whether what Tako types reaches the agent: always on this Mac, only while attached on Cloud.
+    var reachable: Bool { !spec.isCloud || CloudSessions.attached(id) }
 
     /// A browser's page is its status: the title becomes its summary, the address is persisted
     /// so it reopens there.
@@ -201,7 +213,14 @@ final class TerminalSession: ObservableObject, Identifiable {
         guard let input = pendingInput else { return }
         pendingInput = nil
         shellAtPrompt = false
-        surface.sendText(input.trimmingCharacters(in: .newlines))
+        let line = input.trimmingCharacters(in: .newlines)
+        // The launch line is for the shell, before there is anything to attach to.
+        if spec.isCloud, let terminal = surface as? TerminalSurfaceView {
+            terminal.typeText(line)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak terminal] in terminal?.typeReturn() }
+            return
+        }
+        surface.sendText(line)
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in
             self?.surface.sendReturn()
         }
@@ -226,6 +245,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         surface = TerminalSessionFactory.makeSurface(spec: spec)
         surface.events = self
         bindBrowser()
+        guardTyping()
         scheduleInitialInput(resume: true)
         ports = []
         agentProcessSeen = false
@@ -568,7 +588,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// agent CLI is running (they'd run as shell commands), not after it exited. Codex stays
     /// "starting" until its first turn, so a running CLI counts as ready.
     var atRest: Bool {
-        if isAsleep { return false }
+        if isAsleep || !reachable { return false }
         switch state {
         case .idle, .failed: return true
         // Claude reports SessionStart once up; before that, a running CLI may still be on a
@@ -587,6 +607,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// a stale "needs you" can never become stray keystrokes.
     func answerPromptByKeys(_ answer: PromptAnswer) -> Result<String, PromptError> {
         guard kind.isAgent, state.needsAttention else { return .failure(.notWaiting(label)) }
+        guard reachable else { return .failure(.noPromptOnScreen(label)) }
         let screen = surface.readViewport()
         guard let keys = PromptScreen.keys(for: answer, screen: screen, kind: kind) else {
             return .failure(.noPromptOnScreen(label))
@@ -726,6 +747,9 @@ final class TerminalSession: ObservableObject, Identifiable {
             // A confirming poller hasn't said it reached Claude yet; Tako types it if it doesn't.
             return (store?.channelConfirms(self) == true ? "sent to @" : "delivered to @") + "\(label) (channel)"
         }
+        if !reachable {
+            return queuedReply(enqueue(text, from: sender), "isn't connected to its cloud box; it gets the message once it is")
+        }
         if kind.isAgent && (state.needsAttention || dialogOnScreen || !inputIsEmpty) {
             return queuedReply(enqueue(text, from: sender), "is busy at a prompt; it gets the message as soon as that clears")
         }
@@ -772,7 +796,7 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// Sends a queued message right away instead of waiting for the turn to end.
     func sendQueuedNow(at index: Int) {
-        guard queue.indices.contains(index), atRest || state == .working, !submitInFlight, !dialogOnScreen, inputIsEmpty else { return }
+        guard queue.indices.contains(index), reachable, atRest || state == .working, !submitInFlight, !dialogOnScreen, inputIsEmpty else { return }
         land(queue.remove(at: index))
     }
 
@@ -840,6 +864,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     private var submitInFlight = false
 
     private func type(_ text: String, submit: Bool, countsAsWork: Bool = true) {
+        guard reachable else { return }
         if submit, countsAsWork { lastPrompt = summarize(text) ?? text }
         // A message ending in "@name" leaves Claude Code's mention picker open, and the picker
         // takes the Return; a trailing space closes it.
@@ -850,6 +875,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         // Let the paste land before Return so TUIs don't treat it as part of the paste.
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
             self?.submitInFlight = false
+            guard self?.reachable == true else { return }
             self?.surface.sendReturn()
             if countsAsWork, self?.kind.isAgent == true { self?.apply(.userSubmitted, source: "message") }
         }

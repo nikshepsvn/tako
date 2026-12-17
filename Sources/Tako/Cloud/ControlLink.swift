@@ -17,6 +17,11 @@ final class ControlLink {
     private let aliases: [String]
     private let localPort: () -> UInt16?
     private let onConnect: () -> Void
+    /// Whether the box runs (nil: can't tell now). Asked before every redial, so a box that
+    /// stopped is never dialed, let alone woken, by the link.
+    private let boxIsUp: () async -> Bool?
+    /// A dial is being prepared off the main thread.
+    private var dialing = false
     /// Frees the box's bridge port when a stale tunnel holds it (a Mac that vanished, before
     /// sshd's keepalive notices).
     private let freePort: () async -> Void
@@ -31,6 +36,7 @@ final class ControlLink {
 
     init(endpoint: BoxEndpoint, configPath: String, socketPath: String,
          localPort: @escaping () -> UInt16? = { Bridge.port }, freePort: @escaping () async -> Void = {},
+         boxIsUp: @escaping () async -> Bool? = { true },
          onConnect: @escaping () -> Void) {
         boxID = endpoint.boxID
         self.configPath = configPath
@@ -40,6 +46,7 @@ final class ControlLink {
         self.localPort = localPort
         self.onConnect = onConnect
         self.freePort = freePort
+        self.boxIsUp = boxIsUp
     }
 
     var alias: String { aliases.isEmpty ? "" : aliases[aliasIndex % aliases.count] }
@@ -48,8 +55,27 @@ final class ControlLink {
     /// 104 bytes and ssh adds 17 while binding. Tagged by Tako home, so copies never share one.
     nonisolated static func socketPath(boxID: String, home: String = ControlPaths.supportDirectory.path,
                                        temp: String = FileManager.default.temporaryDirectory.path) -> String {
-        let tag = SHA256.hash(data: Data(home.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
-        return (temp as NSString).appendingPathComponent("tako-\(tag)-\(boxID).sock")
+        (temp as NSString).appendingPathComponent(socketPrefix(home: home) + boxID + ".sock")
+    }
+
+    nonisolated private static func socketPrefix(home: String) -> String {
+        "tako-" + SHA256.hash(data: Data(home.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined() + "-"
+    }
+
+    /// The sockets this Tako home's links left in the temp folder.
+    nonisolated static func leftoverSockets(home: String = ControlPaths.supportDirectory.path,
+                                            temp: String = FileManager.default.temporaryDirectory.path) -> [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: temp)) ?? []
+        return names.filter { $0.hasPrefix(socketPrefix(home: home)) && $0.hasSuffix(".sock") }.sorted()
+            .map { (temp as NSString).appendingPathComponent($0) }
+    }
+
+    /// Ends the ssh master that owns `socket`, by asking it through that socket: never by name,
+    /// pid or port, so it can't be another program. Blocks up to 5 s; off the main thread.
+    nonisolated static func endMaster(at socket: String) {
+        guard FileManager.default.fileExists(atPath: socket) else { return }
+        runSSH(["-F", "/dev/null", "-o", "ControlPath=\(socket)", "-O", "exit", "tako"])
+        try? FileManager.default.removeItem(atPath: socket)
     }
 
     nonisolated static func arguments(configPath: String, socketPath: String, alias: String, boxPort: UInt16, localPort: UInt16) -> [String] {
@@ -75,7 +101,7 @@ final class ControlLink {
 
     func start() {
         wanted = true
-        if process == nil { launch() }
+        if process == nil { launch(checked: true) }
     }
 
     func stop() {
@@ -85,17 +111,33 @@ final class ControlLink {
         process = nil
     }
 
-    private func launch() {
-        guard wanted, !aliases.isEmpty else { return }
+    /// Dials once the way is clear. `checked`: the caller just saw the box up; otherwise the
+    /// provider is asked first, and a stopped box ends the link until a pane starts it again.
+    private func launch(checked: Bool = false) {
+        guard wanted, !aliases.isEmpty, !dialing else { return }
+        dialing = true
+        let socket = socketPath
+        Task { [weak self] in
+            let up: Bool?
+            if checked { up = true } else { up = await self?.boxIsUp() }
+            // A master left by an earlier Tako (quit hard, or crashed) still holds the box's port:
+            // end it through its socket, then start fresh.
+            if up == true { await Task.detached { Self.endMaster(at: socket) }.value }
+            guard let self else { return }
+            self.dialing = false
+            guard self.wanted, self.process == nil else { return }
+            switch up {
+            case true?: self.dial()
+            case false?: self.wanted = false
+            case nil: self.retryLater()
+            }
+        }
+    }
+
+    private func dial() {
         guard let port = localPort() else {
             NSLog("Tako cloud: no bridge listener, so agents on \(boxID) can't reach Tako")
             return
-        }
-        // A master left by an earlier Tako (quit hard, or crashed) still holds the box's port:
-        // end it through its socket, then start fresh.
-        if FileManager.default.fileExists(atPath: socketPath) {
-            Self.runSSH(["-F", configPath, "-o", "ControlPath=\(socketPath)", "-O", "exit", alias])
-            try? FileManager.default.removeItem(atPath: socketPath)
         }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
@@ -166,6 +208,10 @@ final class ControlLink {
                 aliasIndex += 1
             }
         }
+        retryLater()
+    }
+
+    private func retryLater() {
         attempt += 1
         let delay = min(30, 1 << min(attempt - 1, 5))
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay)) { [weak self] in
