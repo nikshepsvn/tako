@@ -405,8 +405,10 @@ final class SumiTests: XCTestCase {
     }
 
     func testSumiChoicesAreTheAgentKinds() {
-        XCTAssertEqual(SessionStore.sumiChoices, SessionKind.allCases.filter(\.isAgent))
+        // Sumi needs channels and the app-server, so agy can't run it yet.
+        XCTAssertEqual(SessionStore.sumiChoices, SessionKind.allCases.filter { $0.isAgent && $0 != .agy })
         XCTAssertTrue(SessionStore.sumiChoices.contains(.claude))
+        XCTAssertFalse(SessionStore.sumiChoices.contains(.agy))
         XCTAssertFalse(SessionStore.sumiChoices.contains(.shell))
     }
 
