@@ -6,8 +6,8 @@ import Foundation
 /// process, and the bridge for agents on other machines (Bridge.swift: MCP, permission requests,
 /// statusline). One request per connection. Each request names its session (`X-HT-Session`) and
 /// carries that session's token (`Authorization: Bearer`), both read from the agent's own
-/// environment; tokens are derived from a secret that exists only in this process, so a token
-/// can't be forged for another session. A missing or wrong token gets 401 before the body is
+/// environment; tokens are derived from a secret only Tako reads (kept in the Keychain, so agents
+/// on a cloud box keep theirs across a restart: HookSecret), so a token can't be forged for another session. A missing or wrong token gets 401 before the body is
 /// read. `POST /hook/<kind>` (Claude's `"type": "http"` hooks, and `curl` from a remote wrapper
 /// for every kind) is answered here, before the store sees the event: these events carry no
 /// decision. The one thing a reply may carry is the advisor's heads-up for an edit inside another
@@ -23,7 +23,9 @@ final class HookServer: @unchecked Sendable {
 
     static let path = "/hook/claude"
     private static let maxRequestBytes = 16_000_000
-    private static let secret = SymmetricKey(size: .bits256)
+    /// Cloud seam: the secret outlives a launch (HookSecret); harnesses swap in a throwaway one.
+    nonisolated(unsafe) static var loadSecret: () -> SymmetricKey = { HookSecret.load() }
+    private static let secret = loadSecret()
 
     /// The token a session's agent sends; set as HT_HOOK_TOKEN in its environment.
     static func token(for sessionID: String) -> String {

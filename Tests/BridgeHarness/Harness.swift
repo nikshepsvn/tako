@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // Drives the real HookServer + BridgeRouter + MCPServerCore + RemoteAgentConfig over loopback.
@@ -251,6 +252,8 @@ nonisolated(unsafe) var keep: [AnyObject] = []
 struct Harness {
     static func main() async throws {
         setvbuf(stdout, nil, _IOLBF, 0)
+        // A throwaway secret: the Keychain one belongs to the real app.
+        HookServer.loadSecret = { SymmetricKey(size: .bits256) }
         let args = CommandLine.arguments
         if args.count > 2, args[1] == "serve" { try await MainActor.run { try serve(directory: args[2]) }; while true { try await Task.sleep(nanoseconds: 1_000_000_000_000) } }
         try await runChecks(scratch: args.count > 1 ? args[1] : FileManager.default.currentDirectoryPath)

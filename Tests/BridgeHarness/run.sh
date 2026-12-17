@@ -15,8 +15,15 @@ src = open(sys.argv[1]).read()
 body = src[src.index("    /// Tako's hooks: event, Codex's key for it"):src.index("    func launchCommand(for spec")]
 open(sys.argv[2], "w").write("import CryptoKit\nimport Foundation\n\nstruct CodexAdapter {\n" + body + "}\n")
 PY
-swiftc -swift-version 5 -parse-as-library -Onone Tests/BridgeHarness/Stubs.swift Tests/BridgeHarness/Harness.swift "$OUT/CodexStub.swift" \
-  Sources/Shared/*.swift Sources/Tako/IPC/HookServer.swift Sources/Tako/IPC/Bridge.swift Sources/Tako/IPC/RemoteAgentConfig.swift \
+# AgyAdapter's plugin name and hooks file, the same way.
+python3 - "$ROOT/Sources/Tako/Launch/Agents/AgyAdapter.swift" "$OUT/AgyStub.swift" <<'PY'
+import sys
+src = open(sys.argv[1]).read()
+body = src[src.index("    static let pluginName"):src.index("    /// Takes Tako's bin folder off PATH")]
+open(sys.argv[2], "w").write("import Foundation\n\nstruct AgyAdapter {\n" + body + "}\n")
+PY
+swiftc -swift-version 5 -parse-as-library -Onone Tests/BridgeHarness/Stubs.swift Tests/BridgeHarness/Harness.swift "$OUT/CodexStub.swift" "$OUT/AgyStub.swift" \
+  Sources/Shared/*.swift Sources/Tako/IPC/HookServer.swift Sources/Tako/Cloud/HookSecret.swift Sources/Tako/IPC/Bridge.swift Sources/Tako/IPC/RemoteAgentConfig.swift \
   -o "$OUT/harness"
 if [ "$1" = serve ]; then exec "$OUT/harness" serve "$2"; fi
 # Stdio parity: the new ht mcp against the one on origin/main, both without Tako running.
