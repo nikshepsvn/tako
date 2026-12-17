@@ -49,10 +49,17 @@ final class InterfaceSnapshotTests: XCTestCase {
         +        layout.reconcile(visible: sessions.map(\\.id), in: bounds)
              }
         """)
-        try capture(DiffText(lines: patch, sideBySide: false, commented: [12], onComment: { _ in })
-                        .frame(width: 520, height: 240), size: NSSize(width: 520, height: 240), name: "diff-unified", output: output)
-        try capture(DiffText(lines: patch, sideBySide: true, commented: [], onComment: { _ in })
-                        .frame(width: 720, height: 260), size: NSSize(width: 720, height: 260), name: "diff-split", output: output)
+        let file = "Sources/Workspace/Workspace.swift"
+        try capture(VStack(spacing: 0) {
+                        DiffFileHeader(path: file, added: 4, removed: 3)
+                        DiffText(lines: patch, sideBySide: false, commented: [12], onComment: { _ in })
+                    }
+                    .frame(width: 520, height: 270), size: NSSize(width: 520, height: 270), name: "diff-unified", output: output)
+        try capture(VStack(spacing: 0) {
+                        DiffFileHeader(path: file, added: 4, removed: 3)
+                        DiffText(lines: patch, sideBySide: true, commented: [], onComment: { _ in })
+                    }
+                    .frame(width: 720, height: 290), size: NSSize(width: 720, height: 290), name: "diff-split", output: output)
 
         try capture(QuickAskView(store: store, dismiss: {}), size: NSSize(width: 640, height: 130),
                     name: "quick-ask", output: output)
@@ -401,7 +408,10 @@ final class InterfaceSnapshotTests: XCTestCase {
     private func capture<Content: View>(_ view: Content, size: NSSize, name: String, output: URL) throws {
         // The panes' fill comes from their AppKit backing in the app; stand in for it here so a
         // capture isn't transparent.
-        let host = NSHostingView(rootView: view.background(Tone.deep).environment(\.colorScheme, .dark))
+        // Glass is composited by the window server, which an offscreen capture never reaches: it
+        // came out as a blank white sheet. Captures draw floating surfaces solid.
+        let host = NSHostingView(rootView: view.background(Tone.deep).environment(\.colorScheme, .dark)
+            .environment(\.solidSurfaces, true))
         host.sizingOptions = []
         host.frame = NSRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
