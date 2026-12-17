@@ -102,8 +102,8 @@ final class NamingTests: XCTestCase {
         let result = await SessionLaunchPreparation.prepare(spec, worktree: true)
 
         XCTAssertEqual(result.spec, spec)
-        XCTAssertTrue(result.error?.contains("Worktree not created") == true)
-        XCTAssertTrue(result.error?.contains("Started in") == true)
+        XCTAssertEqual(result.error?.headline, "Worktree not created.")
+        XCTAssertTrue(result.error?.detail.contains("Started in") == true)
         XCTAssertNil(result.config)
     }
 

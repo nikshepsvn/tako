@@ -46,6 +46,9 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published var delegation: Delegation?
     /// True while a PermissionRequest hook is held open, so approvals go through the CLI's API.
     @Published var hasHookApproval = false
+    /// A held request nobody answered in time: Tako let go of it, and the agent's own prompt is
+    /// what is left. Shown until the agent stops waiting.
+    @Published var expiredRequest: ExpiredRequest?
     /// The tool call the held hook asks about, so a parallel tool finishing doesn't release it.
     var heldToolCall: HeldToolCall?
     @Published var git: GitInfo?
@@ -387,6 +390,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         let next = force ?? reduceState(state, kind: kind, event: event)
         guard next != state else { return }
         if !next.needsAttention { pendingRequest = nil; pendingQuestion = nil }
+        expiredRequest = ExpiredRequest.reduce(expiredRequest, .stateChanged(needsAttention: next.needsAttention))
         if next == .idle || next == .exited(0) { activity = nil }
         if next != .idle { finishedUnseen = false }
         // A CLI that exited or relaunched took its subagents with it.

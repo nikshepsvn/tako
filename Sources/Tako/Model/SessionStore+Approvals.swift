@@ -37,8 +37,12 @@ extension SessionStore {
             DispatchQueue.main.asyncAfter(deadline: .now() + 540) { [weak self] in
                 guard let self, var queue = self.queuedApprovals[session.id],
                       let index = queue.firstIndex(where: { $0.approval.id == id }) else { return }
-                queue.remove(at: index).approval.reply(ControlResponse.success())
+                let expired = queue.remove(at: index).approval
+                expired.reply(ControlResponse.success())
                 self.queuedApprovals[session.id] = queue.isEmpty ? nil : queue
+                // Never shown, so never answered: leave a trace of it rather than nothing.
+                self.logApproval(session, expired, outcome: "expired")
+                session.record(.approval, "Request expired while in line: \(expired.summary)")
             }
             return
         }
@@ -51,6 +55,7 @@ extension SessionStore {
         let input = json["tool_input"] as? [String: Any] ?? [:]
         approvals[session.id] = approval
         session.hasHookApproval = true
+        session.expiredRequest = ExpiredRequest.reduce(session.expiredRequest, .held)
         session.heldToolCall = HeldToolCall(json: json)
         // Plan mode ends by asking to exit it; the plan is the request.
         session.pendingPlan = tool == "ExitPlanMode" ? (json["tool_input"] as? [String: Any])?["plan"] as? String : nil
@@ -69,7 +74,7 @@ extension SessionStore {
         let left = max(5, 540 - Date().timeIntervalSince(approval.createdAt))
         DispatchQueue.main.asyncAfter(deadline: .now() + left) { [weak self, weak session] in
             guard let self, let session, self.approvals[session.id]?.id == id else { return }
-            self.dropApproval(for: session)
+            self.expire(approval, for: session)
         }
     }
 
@@ -81,6 +86,7 @@ extension SessionStore {
         session.hasHookApproval = false
         session.heldToolCall = nil
         session.pendingPlan = nil
+        session.expiredRequest = ExpiredRequest.reduce(session.expiredRequest, .answered)
         learnAnswer(session, approval: approval, answer: answer)
         approval.reply(ControlResponse.success(text: decisionJSON(approval, answer, reason: reason)))
         logApproval(session, approval, outcome: answer == .deny ? "denied" : answer == .always ? "always" : "approved")
@@ -102,15 +108,23 @@ extension SessionStore {
         }
     }
 
+    /// Time ran out on a held request: it is released like any other, and marked expired so the
+    /// card and the inspector say so instead of quietly losing it.
+    private func expire(_ approval: PendingApproval, for session: TerminalSession) {
+        dropApproval(for: session, outcome: "expired")
+        session.expiredRequest = ExpiredRequest.reduce(session.expiredRequest, .expired(summary: approval.summary, at: Date()))
+        session.record(.approval, "Request expired unanswered: \(approval.summary)")
+    }
+
     /// Releases a held hook with no decision, so the CLI's own prompt (or its outcome) stands.
     /// The next request in line, if any, is held once the CLI has moved on from this one.
-    func dropApproval(for session: TerminalSession) {
+    func dropApproval(for session: TerminalSession, outcome: String = "released") {
         guard let approval = approvals.removeValue(forKey: session.id) else { return }
         session.hasHookApproval = false
         session.heldToolCall = nil
         session.pendingPlan = nil
         approval.reply(ControlResponse.success())
-        logApproval(session, approval, outcome: "released")
+        logApproval(session, approval, outcome: outcome)
         notifier.clearApproval(session: session)
         holdNextApproval(for: session)
     }

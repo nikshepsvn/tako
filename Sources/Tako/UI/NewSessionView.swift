@@ -20,17 +20,35 @@ struct NewSessionView: View {
     let defaultName: String
     let onCreate: (NewSessionDraft) -> Void
     let onCancel: () -> Void
+    /// Opens a terminal that signs the account in.
+    var onSignIn: (AgentAccount) -> Void = { _ in }
+    /// Which agents are installed, for previews; nil asks the PATH.
+    var installedKinds: Set<SessionKind>? = nil
+    @ObservedObject private var installed = InstalledAgents.shared
     @FocusState private var focus: Field?
 
     private enum Field { case label, command }
 
     private var canCreate: Bool {
-        !(draft.kind == .server && draft.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        launchBlock == nil && !(draft.kind == .server && draft.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    /// The account the agent will start on: the one picked, else the one new agents use.
+    private var account: AgentAccount? {
+        AccountStore.shared.account(draft.account ?? AccountStore.shared.preferredID(for: draft.kind), kind: draft.kind)
+    }
+
+    private var launchBlock: LaunchBlock? {
+        let account = self.account
+        return LaunchBlock.check(kind: draft.kind,
+                                 installed: installedKinds.map { $0.contains(draft.kind) } ?? installed.isInstalled(draft.kind),
+                                 accountName: account?.name ?? "Default", isDefaultAccount: account?.isDefault ?? true,
+                                 signedIn: account.map { AccountStore.signedInEmail($0) != nil } ?? true)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.l) {
-            Text("New Session").font(Typeface.title)
+            Text("New Terminal").font(Typeface.title)
 
             HStack(spacing: Space.xs) {
                 ForEach(SessionKind.allCases) { kind in
@@ -49,7 +67,7 @@ struct NewSessionView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(Typeface.body)
                         .focused($focus, equals: .label)
-                        .accessibilityLabel("Session name")
+                        .accessibilityLabel("Name")
                 }
                 FieldRow(title: "Folder") {
                     // A pop-up like Permissions below it (same chevron, same width), with
@@ -78,10 +96,14 @@ struct NewSessionView: View {
                 }
             }
 
-            Text(hint)
-                .font(Typeface.callout)
-                .foregroundStyle(Tone.muted)
-                .fixedSize(horizontal: false, vertical: true)
+            if let launchBlock {
+                LaunchBlockRow(block: launchBlock) { launchBlock.perform(signIn: onSignIn, account: account) }
+            } else {
+                Text(hint)
+                    .font(Typeface.callout)
+                    .foregroundStyle(Tone.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack(spacing: Space.s) {
                 Spacer()
@@ -99,7 +121,10 @@ struct NewSessionView: View {
         .foregroundStyle(Tone.text)
         .background(Tone.deep)
         .tint(Palette.accent)
-        .onAppear { focus = draft.kind == .server || draft.kind == .browser ? .command : .label }
+        .onAppear {
+            focus = draft.kind == .server || draft.kind == .browser ? .command : .label
+            if installedKinds == nil { installed.refresh() }
+        }
     }
 
     @ViewBuilder private var agentFields: some View {
@@ -120,7 +145,7 @@ struct NewSessionView: View {
         }
         FieldRow(title: "Permissions") {
             Picker("Permissions", selection: $draft.options.mode) {
-                Text("As Configured").tag(PermissionMode?.none)
+                Text("Use the agent's own").tag(PermissionMode?.none)
                 Divider()
                 ForEach(PermissionMode.allCases) { Text($0.title).tag(PermissionMode?.some($0)) }
             }
