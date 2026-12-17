@@ -2,18 +2,24 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Loopback HTTP/1.1 listener for Claude Code's `"type": "http"` hooks, so a hook event is a POST
-/// instead of a new `ht` process. One request per connection. Each request names its session
-/// (`X-HT-Session`) and carries that session's token (`Authorization: Bearer`), both read from the
-/// agent's own environment; tokens are derived from a secret that exists only in this process,
-/// so a token can't be forged for another session. The reply is sent before the store sees the
-/// event: these events carry no decision. The one thing a reply may carry is the advisor's
-/// heads-up for an edit inside another agent's file claim (ClaimAdvisor).
+/// Loopback HTTP/1.1 listener for agent hooks, so a hook event is a POST instead of a new `ht`
+/// process, and the bridge for agents on other machines (Bridge.swift: MCP, permission requests,
+/// statusline). One request per connection. Each request names its session (`X-HT-Session`) and
+/// carries that session's token (`Authorization: Bearer`), both read from the agent's own
+/// environment; tokens are derived from a secret that exists only in this process, so a token
+/// can't be forged for another session. A missing or wrong token gets 401 before the body is
+/// read. `POST /hook/<kind>` (Claude's `"type": "http"` hooks, and `curl` from a remote wrapper
+/// for every kind) is answered here, before the store sees the event: these events carry no
+/// decision. The one thing a reply may carry is the advisor's heads-up for an edit inside another
+/// agent's file claim (ClaimAdvisor). Every other bridge path goes to `router`.
 final class HookServer: @unchecked Sendable {
     typealias Handler = @Sendable (_ source: String, _ sessionID: String, _ body: Data, _ sentAt: UInt64) -> Void
     /// A JSON body for the reply, or nil for an empty one. Runs on the connection's thread, so
     /// it must answer from memory.
     typealias Advisor = @Sendable (_ sessionID: String, _ body: Data) -> Data?
+    /// An authorized request for any other bridge path; it owns the connection and must answer
+    /// it (now or later: a permission request is held open until the user decides).
+    typealias Router = @Sendable (_ request: HookHTTPRequest, _ sessionID: String, _ connection: HTTPConnection) -> Void
 
     static let path = "/hook/claude"
     private static let maxRequestBytes = 16_000_000
@@ -25,9 +31,29 @@ final class HookServer: @unchecked Sendable {
             .map { String(format: "%02x", $0) }.joined()
     }
 
-    /// The session a request is for, when it is a hook POST with that session's token.
+    /// The kind in a `/hook/<kind>` or `/permission/<kind>` path: what `ht hook <kind>` takes
+    /// ("claude", "codex", "codex-notify", …). Nil for anything else.
+    static func kind(in path: String, under prefix: String) -> String? {
+        guard path.hasPrefix(prefix) else { return nil }
+        let kind = path.dropFirst(prefix.count)
+        let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789-")
+        return (1...40).contains(kind.count) && kind.allSatisfy(allowed.contains) ? String(kind) : nil
+    }
+
+    /// Whether `method path` is one of the bridge's routes; nothing else is authorized.
+    static func isBridgeRoute(method: String, path: String) -> Bool {
+        switch method {
+        case "POST":
+            return path == "/mcp" || path == "/statusline" || kind(in: path, under: "/hook/") != nil
+                || kind(in: path, under: "/permission/") != nil
+        case "GET", "DELETE": return path == "/mcp"
+        default: return false
+        }
+    }
+
+    /// The session a request is for, when it is a bridge request with that session's token.
     static func authorizedSession(_ request: HookHTTPRequest) -> String? {
-        guard request.method == "POST", request.path == path,
+        guard isBridgeRoute(method: request.method, path: request.route),
               let session = request.headers["x-ht-session"], UUID(uuidString: session) != nil,
               let auth = request.headers["authorization"], auth.hasPrefix("Bearer ") else { return nil }
         let given = Array(auth.dropFirst("Bearer ".count).utf8), expected = Array(token(for: session).utf8)
@@ -35,8 +61,16 @@ final class HookServer: @unchecked Sendable {
         return zip(given, expected).reduce(0) { $0 | ($1.0 ^ $1.1) } == 0 ? session : nil
     }
 
+    /// Browsers send Origin; agents' HTTP clients don't. A page in a browser on this Mac must
+    /// not reach the bridge (DNS rebinding), so any Origin but a loopback one is refused.
+    static func originAllowed(_ headers: [String: String]) -> Bool {
+        guard let origin = headers["origin"], let host = URL(string: origin)?.host else { return headers["origin"] == nil }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
     private let handler: Handler
     private let advisor: Advisor?
+    private let router: Router?
     /// How long one connection may take to deliver its whole request.
     private let connectionDeadline: UInt64
     private var listenFD: Int32 = -1
@@ -48,9 +82,10 @@ final class HookServer: @unchecked Sendable {
     /// Connections are read in parallel, so one idle or slow socket can't hold up the rest.
     private let readQueue = DispatchQueue(label: "dev.tako.hooks.read", qos: .userInitiated, attributes: .concurrent)
 
-    init(connectionDeadline: TimeInterval = 5, advisor: Advisor? = nil, handler: @escaping Handler) {
+    init(connectionDeadline: TimeInterval = 5, advisor: Advisor? = nil, router: Router? = nil, handler: @escaping Handler) {
         self.connectionDeadline = UInt64(connectionDeadline * 1_000_000_000)
         self.advisor = advisor
+        self.router = router
         self.handler = handler
     }
 
@@ -92,12 +127,12 @@ final class HookServer: @unchecked Sendable {
     /// How reading a request ended.
     enum ReadOutcome: Equatable {
         case request(HookHTTPRequest)
-        case forbidden, malformed, tooLarge, timedOut, closedEarly
+        case unauthorized, malformed, tooLarge, timedOut, closedEarly
 
         var status: String {
             switch self {
             case .request: return "200 OK"
-            case .forbidden: return "403 Forbidden"
+            case .unauthorized: return "401 Unauthorized"
             case .malformed, .closedEarly: return "400 Bad Request"
             case .tooLarge: return "413 Content Too Large"
             case .timedOut: return "408 Request Timeout"
@@ -106,21 +141,34 @@ final class HookServer: @unchecked Sendable {
     }
 
     private func serve(_ client: Int32) {
-        defer { close(client) }
+        var handedOff = false
+        defer { if !handedOff { close(client) } }
         let outcome = Self.readRequest(client, deadline: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + connectionDeadline)
         guard case .request(let request) = outcome else {
             // A dropped hook leaves a card's status stale; keep a trace of each one.
             EventLog.record("hook", "answered \(outcome.status)", fields: ["outcome": "\(outcome)"])
             return reply(client, status: outcome.status)
         }
-        guard let session = Self.authorizedSession(request) else { return reply(client, status: ReadOutcome.forbidden.status) }
+        guard let session = Self.authorizedSession(request) else {
+            EventLog.record("hook", "answered \(ReadOutcome.unauthorized.status)", fields: ["path": request.route])
+            return reply(client, status: ReadOutcome.unauthorized.status)
+        }
+        guard Self.originAllowed(request.headers) else {
+            EventLog.record("hook", "answered 403 Forbidden", fields: ["path": request.route, "origin": request.headers["origin"] ?? ""])
+            return reply(client, status: "403 Forbidden")
+        }
+        guard request.method == "POST", let source = Self.kind(in: request.route, under: "/hook/") else {
+            guard let router else { return reply(client, status: "404 Not Found") }
+            handedOff = true
+            return router(request, session, HTTPConnection(client))
+        }
         // Queued before the reply: Claude sends its next event only once this one is answered,
         // so the serial queue gets them in the order they were sent.
         let handler = self.handler
         let body = request.body
         // Stamped on the serial queue, so stamps rise in the order the store gets them: a slow
         // read finishing late isn't dropped as older than events queued before it.
-        ioQueue.async { handler("claude", session, body, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
+        ioQueue.async { handler(source, session, body, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
         reply(client, status: "200 OK", body: advisor?(session, body))
     }
 
@@ -151,17 +199,86 @@ final class HookServer: @unchecked Sendable {
             data.append(contentsOf: buffer[0..<n])
             // Auth comes from the headers, so an unauthorized sender is dropped before its body is read.
             if !headChecked, let head = HookHTTPRequest.parseHead(data) {
-                guard authorizedSession(head) != nil else { return .forbidden }
+                guard authorizedSession(head) != nil else { return .unauthorized }
                 headChecked = true
             }
         }
     }
 
     private func reply(_ client: Int32, status: String, body: Data? = nil) {
-        let type = body == nil ? "" : "Content-Type: application/json\r\n"
-        var message = Data("HTTP/1.1 \(status)\r\n\(type)Content-Length: \(body?.count ?? 0)\r\nConnection: close\r\n\r\n".utf8)
+        HTTPConnection.write(client, HTTPConnection.response(status: status, contentType: body == nil ? nil : "application/json", body: body))
+    }
+}
+
+/// One client connection whose answer comes later or as a stream: written from any thread,
+/// closed once. Writes report whether the client is still there.
+final class HTTPConnection: @unchecked Sendable {
+    private let fd: Int32
+    private let lock = NSLock()
+    private var closed = false
+
+    init(_ fd: Int32) { self.fd = fd }
+
+    deinit { close() }
+
+    /// A complete response, then the connection is closed.
+    func respond(status: String, contentType: String? = nil, headers: [String: String] = [:], body: Data? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        _ = Self.write(fd, Self.response(status: status, contentType: contentType, headers: headers, body: body))
+        closed = true
+        Darwin.close(fd)
+    }
+
+    /// Starts a response whose body runs until the connection closes (an SSE stream).
+    func openStream(contentType: String) -> Bool {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        return send(Data(head.utf8))
+    }
+
+    /// False once the client is gone (or the connection was closed here).
+    func send(_ data: Data) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return false }
+        return Self.write(fd, data)
+    }
+
+    func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        closed = true
+        Darwin.close(fd)
+    }
+
+    static func response(status: String, contentType: String?, headers: [String: String] = [:], body: Data?) -> Data {
+        var head = "HTTP/1.1 \(status)\r\n"
+        if let contentType { head += "Content-Type: \(contentType)\r\n" }
+        if status.hasPrefix("401") { head += "WWW-Authenticate: Bearer\r\n" }
+        for (name, value) in headers.sorted(by: { $0.key < $1.key }) { head += "\(name): \(value)\r\n" }
+        head += "Content-Length: \(body?.count ?? 0)\r\nConnection: close\r\n\r\n"
+        var message = Data(head.utf8)
         if let body { message.append(body) }
-        _ = message.withUnsafeBytes { write(client, $0.baseAddress, message.count) }
+        return message
+    }
+
+    /// Writes all of `data`, through partial writes; false when the peer is gone.
+    @discardableResult
+    static func write(_ fd: Int32, _ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard var base = raw.baseAddress else { return true }
+            var left = raw.count
+            while left > 0 {
+                let n = Darwin.write(fd, base, left)
+                if n < 0, errno == EINTR || errno == EAGAIN { continue }
+                guard n > 0 else { return false }
+                left -= n
+                base += n
+            }
+            return true
+        }
     }
 }
 
@@ -176,6 +293,9 @@ struct HookHTTPRequest: Equatable {
     /// Names lowercased.
     let headers: [String: String]
     let body: Data
+
+    /// The path without its query string, which routing ignores.
+    var route: String { String(path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? "") }
 
     /// The request line and headers as soon as they have all arrived, with an empty body.
     static func parseHead(_ data: Data) -> HookHTTPRequest? {

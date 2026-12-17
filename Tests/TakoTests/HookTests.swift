@@ -115,7 +115,7 @@ final class HookTests: XCTestCase {
             return (response as? HTTPURLResponse)?.statusCode ?? 0
         }
         let forged = try await send(token: "forged")
-        XCTAssertEqual(forged, 403)
+        XCTAssertEqual(forged, 401)
         let ok = try await send(token: HookServer.token(for: id))
         XCTAssertEqual(ok, 200)
         await fulfillment(of: [delivered], timeout: 5)
