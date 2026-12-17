@@ -120,6 +120,62 @@ final class BoxBootstrapTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: secrets.path))
     }
 
+    // MARK: - Bridge
+
+    func testBridgeFilesAndVariablesReachTheSession() throws {
+        let config = RemoteAgentConfig(port: 47_830, home: home.path)
+        var plan = self.plan
+        plan.label = "it's-api"
+        plan.channels = true
+        let bridge = BoxBootstrap.bridgeEnvironment(for: plan, token: "tok123", port: 47_830)
+        let env = BoxBootstrap.environment(for: plan, secrets: ["GH_TOKEN": "gho_abc123"], bridge: bridge, home: home.path)
+        let result = try run(env: env, stdin: BoxBootstrap.launcher(for: plan), files: config.files())
+        XCTAssertEqual(result.status, 0, result.output)
+        for file in config.files() {
+            XCTAssertEqual(try String(contentsOfFile: file.path, encoding: .utf8), file.contents, file.path)
+            let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+            XCTAssertEqual(mode, file.executable ? 0o755 : 0o644, file.path)
+        }
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: home.appendingPathComponent(".tako/bin/agy").path))
+
+        // The env file carries the bridge variables, quoted, and tmux's own environment doesn't.
+        let envFile = shm.appendingPathComponent("tako-tako-1a2b3c4d.env")
+        let sourced = try execute(["/bin/sh", "-c", #". "$1"; printf '%s|%s|%s|%s|%s|%s' "$HT_SESSION_ID" "$HT_HOOK_TOKEN" "$HT_LABEL" "$TAKO_BRIDGE_PORT" "$HT_CHANNELS" "$GH_TOKEN""#, "sh", envFile.path],
+                                  env: [:], stdin: "")
+        XCTAssertEqual(sourced.output, "S|tok123|it's-api|47830|1|gho_abc123")
+        let tmuxEnv = try String(contentsOf: root.appendingPathComponent("tmux-env"), encoding: .utf8)
+        XCTAssertFalse(tmuxEnv.contains("tok123"))
+
+        // A second attach rewrites the files (an update reaches running boxes) and nothing else.
+        try "stale".write(toFile: config.htPath, atomically: true, encoding: .utf8)
+        let again = try run(env: env, stdin: "", files: config.files())
+        XCTAssertEqual(again.output, "attached\n")
+        XCTAssertEqual(try String(contentsOfFile: config.htPath, encoding: .utf8), config.htShim())
+    }
+
+    func testAgyGetsTakosServerOnlyWhenItIsSetUp() throws {
+        let config = RemoteAgentConfig(port: 47_830, home: home.path)
+        let gemini = home.appendingPathComponent(".gemini/config/mcp_config.json")
+        let env = BoxBootstrap.environment(for: plan, secrets: [:], home: home.path)
+        _ = try run(env: env, stdin: "", files: config.files())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: gemini.path), "no ~/.gemini: agy isn't set up on this box")
+
+        try FileManager.default.createDirectory(at: gemini.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try #"{"mcpServers": {"mine": {"command": "x"}}}"#.write(to: gemini, atomically: true, encoding: .utf8)
+        _ = try run(env: env, stdin: "", files: config.files())
+        let merged = try JSONSerialization.jsonObject(with: Data(contentsOf: gemini)) as? [String: Any]
+        let servers = merged?["mcpServers"] as? [String: Any]
+        XCTAssertNotNil(servers?["mine"], "the user's servers stay")
+        XCTAssertEqual((servers?["tako"] as? [String: Any])?["command"] as? String, config.htPath)
+    }
+
+    func testAnUnexpectedHomeFails() throws {
+        let env = BoxBootstrap.environment(for: plan, secrets: [:], home: "/home/user")
+        let result = try run(env: env, stdin: "")
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertTrue(result.output.contains("not /home/user"), result.output)
+    }
+
     // MARK: - Helpers
 
     private func stub(_ name: String, _ body: String) {
@@ -128,9 +184,9 @@ final class BoxBootstrapTests: XCTestCase {
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     }
 
-    private func run(env: [String: String], stdin: String) throws -> (status: Int32, output: String) {
+    private func run(env: [String: String], stdin: String, files: [RemoteAgentConfig.File] = []) throws -> (status: Int32, output: String) {
         let script = root.appendingPathComponent("bootstrap.sh")
-        try BoxBootstrap.script.write(to: script, atomically: true, encoding: .utf8)
+        try BoxBootstrap.script(files: files).write(to: script, atomically: true, encoding: .utf8)
         var environment = env
         environment["HOME"] = home.path
         environment["TAKO_SHM_DIR"] = shm.path

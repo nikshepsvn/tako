@@ -71,19 +71,19 @@ final class CloudTransportTests: XCTestCase {
         XCTAssertEqual(line, """
         if ls "$HOME"/.claude/projects/*/0b7e7c1e-1111-4222-8333-444455556666.jsonl >/dev/null 2>&1; then
           [ -d .claude/worktrees/'api' ] && cd .claude/worktrees/'api'
-          exec claude --name 'api' --resume '0b7e7c1e-1111-4222-8333-444455556666'
+          exec "$HOME"/.tako/bin/claude --name 'api' --resume '0b7e7c1e-1111-4222-8333-444455556666'
         else
-          exec claude --name 'api' --session-id '0b7e7c1e-1111-4222-8333-444455556666' --worktree 'api' -- 'fix it'\\''s tests'
+          exec "$HOME"/.tako/bin/claude --name 'api' --session-id '0b7e7c1e-1111-4222-8333-444455556666' --worktree 'api' -- 'fix it'\\''s tests'
         fi
         """)
     }
 
     func testCodexStartsOrResumesItsThread() {
         var spec = LaunchSpec(label: "w", kind: .codex, cwd: "/r")
-        XCTAssertEqual(RemoteAgentCommand.line(for: spec, resume: false, task: nil), "exec codex")
-        XCTAssertEqual(RemoteAgentCommand.line(for: spec, resume: false, task: "go"), "exec codex -- 'go'")
+        XCTAssertEqual(RemoteAgentCommand.line(for: spec, resume: false, task: nil), #"exec "$HOME"/.tako/bin/codex"#)
+        XCTAssertEqual(RemoteAgentCommand.line(for: spec, resume: false, task: "go"), #"exec "$HOME"/.tako/bin/codex -- 'go'"#)
         spec.agentSessionId = "019a-thread"
-        XCTAssertEqual(RemoteAgentCommand.line(for: spec, resume: true, task: nil), "exec codex resume '019a-thread'")
+        XCTAssertEqual(RemoteAgentCommand.line(for: spec, resume: true, task: nil), #"exec "$HOME"/.tako/bin/codex resume '019a-thread'"#)
     }
 
     func testRemoteCommandsParseAsShell() throws {
@@ -108,8 +108,8 @@ final class CloudTransportTests: XCTestCase {
         XCTAssertEqual(plan.repoURL, "https://github.com/me/web.git")
         XCTAssertEqual(plan.remoteDir, "apps/site")
         XCTAssertEqual(plan.tmuxSession, "tako-" + spec.id.uuidString.lowercased().prefix(8))
-        XCTAssertEqual(plan.command, "exec codex")
-        XCTAssertEqual(plan.firstCommand, "exec codex -- 'build'", "the task rides on the first start only")
+        XCTAssertEqual(plan.command, #"exec "$HOME"/.tako/bin/codex"#)
+        XCTAssertEqual(plan.firstCommand, #"exec "$HOME"/.tako/bin/codex -- 'build'"#, "the task rides on the first start only")
         XCTAssertNil(plan.worktreePath)
     }
 

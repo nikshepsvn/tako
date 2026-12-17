@@ -20,6 +20,9 @@ struct CloudSessionPlan: Codable, Equatable {
     /// The same with the task as its first prompt, for the session's first start only; cleared
     /// once the session exists, so a later recreate resumes instead of repeating the task.
     var firstCommand: String?
+    /// HT_LABEL and HT_CHANNELS for the agent's environment on the box.
+    var label: String?
+    var channels: Bool?
 
     var project: CloudProject { CloudProject(root: projectRoot, name: projectName) }
 }
@@ -184,6 +187,8 @@ enum CloudTransport {
                                     projectRoot: root, projectName: name, repoURL: origin, remoteDir: "",
                                     command: RemoteAgentCommand.line(for: spec, resume: resume, task: nil))
         if let task, !task.isEmpty { plan.firstCommand = RemoteAgentCommand.line(for: spec, resume: resume, task: task) }
+        plan.label = spec.label
+        plan.channels = spec.kind == .claude && SessionStore.channelsEnabled
         let tako = ControlPaths.supportDirectory.appendingPathComponent("worktrees").path + "/"
         if spec.worktreeName == nil, let branch = spec.worktreeBranch, expandTilde(spec.cwd).hasPrefix(tako) {
             let folder = (expandTilde(spec.cwd) as NSString).lastPathComponent
@@ -242,7 +247,8 @@ enum CloudTransport {
 /// (phase 2) swaps `executable` for Tako's Linux wrapper (`~/.tako/bin/<cli>`), which adds the
 /// hooks and MCP pointed at the bridge port. That is the only line to change.
 enum RemoteAgentCommand {
-    static func executable(for adapter: AgentAdapter) -> String { adapter.command }
+    /// The box's wrapper for the CLI (RemoteAgentConfig), which adds Tako's hooks and MCP.
+    static func executable(for adapter: AgentAdapter) -> String { "\"$HOME\"/.tako/bin/" + adapter.command }
 
     /// Resume is decided on the box, where the conversation lives: Claude resumes its session
     /// id if the box has that conversation, else starts it under that id.
@@ -263,6 +269,14 @@ enum RemoteAgentCommand {
               exec \(cli)\(name) --session-id \(shellQuote(id))\(worktree)\(options)\(extra)\(prompt)
             fi
             """
+        }
+        if spec.kind == .agy {
+            // agy takes a starting prompt only with -i, and resumes by conversation id.
+            if resume, let id = spec.agentSessionId, isSafeIdentifier(id) {
+                return "exec \(cli) --conversation \(shellQuote(id))\(options)\(extra)"
+            }
+            let task = prompt.isEmpty ? "" : " -i " + String(prompt.dropFirst(" -- ".count))
+            return "exec \(cli)\(options)\(extra)\(task)"
         }
         if resume, let thread = spec.agentSessionId, isSafeIdentifier(thread) {
             return "exec \(cli) resume \(shellQuote(thread))\(options)\(extra)"
