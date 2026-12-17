@@ -135,6 +135,8 @@ enum Palette {
     /// the text color, as each company draws it.
     static let claude = Color(nsColor: NSColor(srgbRed: 0.851, green: 0.467, blue: 0.341, alpha: 1))
     static var codex: Color { Tone.text }
+    /// Antigravity's mark in Google's blue.
+    static let agy = Color(nsColor: NSColor(srgbRed: 0.259, green: 0.522, blue: 0.957, alpha: 1))
 
     static func status(_ state: AgentState) -> Color {
         switch state {
@@ -683,6 +685,7 @@ extension SessionKind {
         switch self {
         case .claude: return "c.square"
         case .codex: return "x.square"
+        case .agy: return "a.square"
         case .shell: return "terminal"
         // A rack reads as "a server"; the old bolt read as "power" or "fast".
         case .server: return "server.rack"
@@ -695,6 +698,7 @@ extension SessionKind {
         switch self {
         case .claude: return "C"
         case .codex: return "X"
+        case .agy: return "A"
         default: return nil
         }
     }
@@ -703,6 +707,7 @@ extension SessionKind {
         switch self {
         case .claude: return Palette.claude
         case .codex: return Palette.codex
+        case .agy: return Palette.agy
         case .shell, .server, .browser: return Tone.muted
         }
     }

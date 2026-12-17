@@ -157,12 +157,12 @@ private let toolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "start_agent",
-        "description": "Delegate a self-contained subtask to a new Claude Code or Codex agent in its own Tako terminal and git worktree, so it works in parallel without touching your files. The user is asked to approve it first. The new agent messages you (send_message) when it's done. Use for independent work: a separate module, a migration, an investigation. Check on it with list_terminals or read_terminal.",
+        "description": "Delegate a self-contained subtask to a new Claude Code, Codex or Antigravity (agy) agent in its own Tako terminal and git worktree, so it works in parallel without touching your files. The user is asked to approve it first. The new agent messages you (send_message) when it's done. Use for independent work: a separate module, a migration, an investigation. Check on it with list_terminals or read_terminal.",
         "inputSchema": [
             "type": "object",
             "properties": [
                 "task": ["type": "string", "description": "Everything the agent needs to know: goal, constraints, where to look, what done means"],
-                "kind": ["type": "string", "enum": ["claude", "codex"], "description": "Which agent (default: the same as you)"],
+                "kind": ["type": "string", "enum": ["claude", "codex", "agy"], "description": "Which agent (default: the same as you)"],
                 "label": ["type": "string", "description": "Short kebab-case label, e.g. \"auth-migration\""],
                 "worktree": ["type": "boolean", "description": "Give it its own worktree and branch (default true)"],
             ],
@@ -206,7 +206,7 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
             "properties": [
                 "task": ["type": "string", "description": "Everything the agent needs: goal, constraints, where to look, what done means"],
                 "folder": ["type": "string", "description": "Project folder, absolute or ~/…, e.g. \"~/Desktop/shop\""],
-                "kind": ["type": "string", "enum": ["claude", "codex"], "description": "Which agent (default: the same CLI you run on)"],
+                "kind": ["type": "string", "enum": ["claude", "codex", "agy"], "description": "Which agent (default: the same CLI you run on)"],
                 "label": ["type": "string", "description": "Short kebab-case label, e.g. \"checkout-bug\""],
                 "worktree": ["type": "boolean", "description": "Own worktree and branch when the folder is a repo (default true)"],
                 "count": ["type": "integer", "description": "How many agents take this same task, 1–\(sumiStartCap) (default 1)"],
@@ -772,4 +772,32 @@ private func startChannelLoop() {
             poller.received(response) { write($0) }
         }
     }
+}
+
+/// A server with no tools, for an agent outside Tako that still has Tako's servers configured:
+/// agy keeps MCP servers in one global file, so its sessions outside Tako start them too
+/// (`--only-in-tako`). Answers the handshake and lists nothing, so no tool shows up there.
+func runIdleMCPServer(name: String) -> Never {
+    while let line = readLine(strippingNewline: true) {
+        guard let data = line.data(using: .utf8),
+              let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = message["id"] else { continue }
+        let params = message["params"] as? [String: Any] ?? [:]
+        switch message["method"] as? String ?? "" {
+        case "initialize":
+            reply(id: id, result: [
+                "protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18",
+                "capabilities": ["tools": [:]],
+                "serverInfo": ["name": name, "version": "0.1.0"],
+                "instructions": "Tako's tools work only in agents started from Tako.",
+            ])
+        case "tools/list":
+            reply(id: id, result: ["tools": []])
+        case "ping":
+            reply(id: id, result: [:])
+        default:
+            reply(id: id, error: ["code": -32601, "message": "not running inside Tako"])
+        }
+    }
+    exit(0)
 }

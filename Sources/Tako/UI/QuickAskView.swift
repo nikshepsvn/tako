@@ -35,7 +35,7 @@ struct QuickAskView: View {
                     .acceptsAttachments($text)
             }
             HStack(spacing: Space.s) {
-                SegmentedTabs(options: [(SessionKind.claude.rawValue, "Claude Code"), (SessionKind.codex.rawValue, "Codex")],
+                SegmentedTabs(options: [(SessionKind.claude.rawValue, "Claude Code"), (SessionKind.codex.rawValue, "Codex"), (SessionKind.agy.rawValue, "Antigravity")],
                               selection: $kindName)
                     .fixedSize()
                 Menu {

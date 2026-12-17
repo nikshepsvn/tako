@@ -81,6 +81,10 @@ extension SessionStore {
             session.reportsTurnsByHook = true
             followCodexThread(session, json: json)
             handleAgentHook(session, json, source: "codex hook")
+        case "agy":
+            // `ht hook agy` already turned agy's events into these names and fields (AgyHooks).
+            session.reportsTurnsByHook = true
+            handleAgentHook(session, json, source: "agy hook")
         case "codex-notify":
             session.recordAgentSessionId(json["thread-id"] as? String)
             refreshUsage(session)
@@ -99,7 +103,7 @@ extension SessionStore {
         }
     }
 
-    /// Claude Code's hooks, and Codex's, which share their names and fields.
+    /// Claude Code's hooks, Codex's, which share their names and fields, and agy's in that shape.
     private func handleAgentHook(_ session: TerminalSession, _ json: [String: Any], source: String) {
         let event = json["hook_event_name"] as? String ?? ""
         let cwd = json["cwd"] as? String

@@ -105,7 +105,7 @@ let sumiBoardToolDefinitions: [[String: Any]] = [
                             "deps": ["type": "array", "items": ["type": "string"], "description": "Task ids that must be done first"],
                             "brief": ["type": "string", "description": "Sent to the owner, or a new agent's task, when it becomes ready"],
                             "folder": ["type": "string", "description": "Start a new agent here when it has no live owner"],
-                            "kind": ["type": "string", "enum": ["claude", "codex"]],
+                            "kind": ["type": "string", "enum": ["claude", "codex", "agy"]],
                         ],
                         "required": ["title"],
                     ],

@@ -67,6 +67,8 @@ protocol AgentAdapter: Sendable {
     /// Its approval prompts don't use the question wording `PromptScreen.hasDialog` looks for, so
     /// numbered options alone count as a prompt.
     var optionsAloneMakeDialog: Bool { get }
+    /// The glyphs its menus mark the selected option with.
+    var menuCursors: [String] { get }
     /// Whether a process is the CLI itself, by kernel name, executable path, and (for script
     /// interpreters like node) the script it runs.
     func isCLIProcess(name: String, path: String?, script: String?) -> Bool
@@ -78,6 +80,7 @@ extension SessionKind {
         switch self {
         case .claude: return ClaudeAdapter()
         case .codex: return CodexAdapter()
+        case .agy: return AgyAdapter()
         case .shell, .server, .browser: return nil
         }
     }
@@ -86,6 +89,9 @@ extension SessionKind {
 }
 
 extension AgentAdapter {
+    /// Claude's "❯" and Codex's "›".
+    var menuCursors: [String] { ["❯", "›"] }
+
     /// Its wrapper in ~/.tako/bin, shell-quoted.
     var wrapper: String { shellQuote(AgentIntegration.binDirectory.appendingPathComponent(command).path) }
 
