@@ -74,6 +74,12 @@ enum AgentIntegration {
     /// Everything Tako interpolates is shell-quoted; only the user's own server command and
     /// agent arguments (typed by the user, never by agents) are passed through as written.
     static func initialInput(for spec: LaunchSpec, resume: Bool, task: String? = nil) -> String? {
+        // Cloud seam: a project set to Cloud types the attach loop instead of the CLI; the agent
+        // runs on the project's box (Sources/Tako/Cloud). Launches are typed on the main thread.
+        if spec.kind.isAgent, CloudSettings.anyCloud, Thread.isMainThread,
+           let line = MainActor.assumeIsolated({ CloudSessions.shared.launchLine(for: spec, resume: resume, task: task) }) {
+            return line
+        }
         let extra = spec.command.map { " " + $0 } ?? ""
         // `--` ends option parsing (Claude and Codex both honour it), so a task that looks like a
         // flag ("--dangerously-skip-permissions") stays the prompt. Adapters put it last.

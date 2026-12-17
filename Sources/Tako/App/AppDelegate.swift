@@ -241,6 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastBrowserTidy = Date()
             store.tidyBrowsers()
         }
+        CloudSessions.shared.tick(store.sessions)
         for session in store.sessions {
             correctStaleWorking(session)
             // Before the queue, so a message is never typed into the trust prompt.
@@ -337,7 +338,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the shell stays. Hooks report this for Claude; this covers Codex and crashes.
     private func trackAgentProcess(_ session: TerminalSession, _ snapshot: ProcessSnapshot?) {
         guard let adapter = session.kind.adapter else { return }
-        let alive = snapshot?.agentCLIs.contains(adapter.command) ?? false
+        // Cloud seam: the CLI runs on the box; the pane's attach loop stands in for it locally.
+        let cloud = CloudSessions.shared.isCloud(session.id)
+        let alive = (snapshot?.agentCLIs.contains(adapter.command) ?? false) || (cloud && CloudSessions.attachAlive(session.id))
         if session.isAsleep {
             if alive, let since = session.fellAsleepAt, Date().timeIntervalSince(since) > 8 { session.abortSleep() }
             if !alive { session.cliExitSeen() }
@@ -359,7 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // or already at work on the task it was started with.
             // Its app-server runs before the TUI draws, so a live process alone isn't ready: wait
             // for the prompt, with no menu (trust, update, sign-in) over it.
-            if !adapter.reportsStart, session.state == .starting, session.showsAgentPrompt {
+            if !adapter.reportsStart || cloud, session.state == .starting, session.showsAgentPrompt {
                 let hasTask = session.timeline.contains { $0.kind == .prompt }
                 session.apply(.processStarted, source: "process", force: hasTask ? .working : .idle)
             }

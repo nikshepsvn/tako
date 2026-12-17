@@ -452,6 +452,7 @@ final class SessionStore: ObservableObject {
             if sumiHears { addToSumiDigest(SumiEvent(label: session.label, kind: .stoppedHandling("it was closed"))) }
         }
         session.terminate()
+        CloudSessions.shared.sessionClosed(session.spec)
         collectWorktree(afterClosing: session.spec)
         codexServers.removeValue(forKey: session.id)?.close()
         codexHeldRequests[session.id] = nil

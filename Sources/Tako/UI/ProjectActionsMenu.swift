@@ -38,6 +38,27 @@ final class ProjectActionsMenu: NSObject, NSMenuDelegate {
         let help = NSMenuItem(title: "Add actions in .tako.json", action: nil, keyEquivalent: "")
         help.isEnabled = false
         menu.addItem(help)
+        addCloudToggle()
+    }
+
+    /// Where the project's new agents run: this Mac, or the project's cloud box.
+    private func addCloudToggle() {
+        guard let root = store.selected?.git?.mainRoot else { return }
+        menu.addItem(.separator())
+        let item = NSMenuItem(title: "Run New Agents in the Cloud", action: #selector(toggleCloud(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = root
+        item.state = CloudSettings.isCloud(projectRoot: root) ? .on : .off
+        item.isEnabled = !CloudSettings.forced
+        item.toolTip = CloudSettings.forced
+            ? "TAKO_CLOUD=1 runs every project in the cloud"
+            : "Agents started from now on run on this project's box; running agents stay where they are"
+        menu.addItem(item)
+    }
+
+    @objc private func toggleCloud(_ sender: NSMenuItem) {
+        guard let root = sender.representedObject as? String else { return }
+        CloudSettings.setCloud(sender.state != .on, projectRoot: root)
     }
 
     @objc private func runAction(_ sender: NSMenuItem) {
