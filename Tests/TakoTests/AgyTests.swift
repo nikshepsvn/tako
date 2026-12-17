@@ -61,8 +61,18 @@ final class AgyTests: XCTestCase {
         XCTAssertEqual(AgentText.describeTool(name: mcp.name, input: mcp.input, cwd: nil), "tako: send_message")
         let read = AgyHooks.claudeTool(name: "read_file", args: ["Path": "/repo/src/app.ts"])
         XCTAssertEqual(AgentText.describeTool(name: read.name, input: read.input, cwd: "/repo"), "Read: src/app.ts")
-        let edit = AgyHooks.claudeTool(name: "replace_file_content", args: ["TargetFile": "/repo/a.swift"])
+        // Names and keys as agy 1.5.32 sent them (it has no list, grep or find tools of its own).
+        let edit = AgyHooks.claudeTool(name: "edit_file", args: ["Path": "/repo/a.swift", "Target": "apple", "Replacement": "pear"])
         XCTAssertEqual(edit.name, "Edit")
+        XCTAssertEqual(edit.input["file_path"] as? String, "/repo/a.swift")
+        XCTAssertEqual(edit.input["old_string"] as? String, "apple")
+        XCTAssertEqual(edit.input["new_string"] as? String, "pear")
+        let write = AgyHooks.claudeTool(name: "write_file", args: ["Path": "/repo/new.txt", "Content": "hi", "Append": true])
+        XCTAssertEqual(write.name, "Write")
+        XCTAssertEqual(AgentText.describeTool(name: write.name, input: write.input, cwd: "/repo"), "Write: new.txt")
+        let search = AgyHooks.claudeTool(name: "search_web", args: ["query": "antigravity cli release notes"])
+        XCTAssertEqual(search.name, "WebSearch")
+        XCTAssertEqual(search.input["query"] as? String, "antigravity cli release notes")
         // Unknown tools keep their own name and arguments.
         let other = AgyHooks.claudeTool(name: "browser_subagent", args: ["Task": "x"])
         XCTAssertEqual(other.name, "browser_subagent")
@@ -141,13 +151,102 @@ final class AgyTests: XCTestCase {
         XCTAssertEqual(AgyAdapter.pluginDirectory(root: root).path, "/Users/me/.tako/agy/.agents/plugins/tako")
     }
 
-    func testTheWrapperAttachesThePluginOnlyInsideTako() throws {
-        let script = AgyAdapter.wrapperScript()
+    func testTheWrapperAttachesThePluginOnlyInsideTako() {
+        let script = AgyAdapter.wrapperScript(ht: "/Users/me/.tako/bin/ht")
         XCTAssertTrue(script.hasPrefix("#!/bin/sh\n"))
         XCTAssertTrue(script.contains(#"[ -n "$HT_SESSION_ID" ] || exec agy "$@""#), script)
-        XCTAssertTrue(script.contains(#"exec agy --add-dir "$HT_DIR/agy" --settings '{"notifications":true}' "$@""#), script)
-        let settings = try JSONSerialization.jsonObject(with: Data(#"{"notifications":true}"#.utf8)) as? [String: Any]
-        XCTAssertEqual(settings?["notifications"] as? Bool, true)
+        XCTAssertTrue(script.contains(#"exec '/Users/me/.tako/bin/ht' agy-launch "$HT_DIR/agy" "$@""#), script)
+    }
+
+    // MARK: - Settings merged into the user's
+
+    private func settings(_ arguments: [String]) throws -> [String: Any] {
+        let index = try XCTUnwrap(arguments.firstIndex(of: "--settings"))
+        return try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(arguments[index + 1].utf8)) as? [String: Any])
+    }
+
+    func testTakosSettingsJoinTheUsersInsteadOfReplacingThem() throws {
+        // agy keeps only the last --settings, so the user's (inline, a file, or `=` form) are read and merged.
+        let files = ["/tmp/mine.json": Data(#"{"theme":"dark","notifications":false}"#.utf8)]
+        let args = try AgyLaunch.arguments(["--model", "m", "--settings", #"{"trustedWorkspaces":["/w"]}"#, "-settings=/tmp/mine.json", "-i", "go"],
+                                           addDirectory: "/Users/me/.tako/agy", trust: nil, savedTrusted: [], read: { files[$0] })
+        XCTAssertEqual(Array(args.prefix(2)), ["--add-dir", "/Users/me/.tako/agy"])
+        XCTAssertEqual(args.filter { $0 == "--settings" }.count, 1)
+        XCTAssertEqual(Array(args.suffix(4)), ["--model", "m", "-i", "go"], "the user's other arguments keep their order")
+        let merged = try settings(args)
+        XCTAssertEqual(merged["trustedWorkspaces"] as? [String], ["/w"])
+        XCTAssertEqual(merged["theme"] as? String, "dark")
+        XCTAssertEqual(merged["notifications"] as? Bool, true, "Tako needs agy's notifications to see its cards")
+        // Without any, Tako's own.
+        let plain = try AgyLaunch.arguments([], addDirectory: "/a", trust: nil, savedTrusted: ["/saved"])
+        XCTAssertEqual(try settings(plain).count, 1)
+        XCTAssertNil(try settings(plain)["trustedWorkspaces"], "the saved list is left alone when nothing is added to it")
+    }
+
+    func testSumisFolderIsTrustedAlongsideTheUsersOwn() throws {
+        let args = try AgyLaunch.arguments(["--settings", #"{"trustedWorkspaces":["/w"]}"#], addDirectory: "/a",
+                                           trust: "/Users/me/.tako/organizer", savedTrusted: ["/Users/me/Code", "/w"])
+        XCTAssertEqual(try settings(args)["trustedWorkspaces"] as? [String], ["/Users/me/Code", "/w", "/Users/me/.tako/organizer"])
+    }
+
+    func testBadSettingsFailLoudly() {
+        XCTAssertThrowsError(try AgyLaunch.arguments(["--settings"], addDirectory: "/a", trust: nil, savedTrusted: [])) {
+            XCTAssertEqual($0 as? AgyLaunch.Failure, .missingValue)
+        }
+        XCTAssertThrowsError(try AgyLaunch.arguments(["--settings", "/nope.json"], addDirectory: "/a", trust: nil, savedTrusted: [], read: { _ in nil })) {
+            XCTAssertEqual($0 as? AgyLaunch.Failure, .unreadable("/nope.json"))
+        }
+        // After `--` nothing is a flag.
+        XCTAssertEqual(try AgyLaunch.splitSettings(["--", "--settings", "x"]).rest, ["--", "--settings", "x"])
+    }
+
+    // MARK: - agy's own subcommands
+
+    func testTheSignedInEmailComesFromLoginStatus() {
+        XCTAssertEqual(AgyCLI.email(fromStatus: "Signed in as someone@example.com (Google OAuth).\n"), "someone@example.com")
+        XCTAssertNil(AgyCLI.email(fromStatus: "Error: not signed in; run 'agy login' to sign in"))
+    }
+
+    func testQuotaShowsTheGroupClosestToItsLimit() throws {
+        // `agy usage --json`, agy 1.5.32 (descriptions trimmed).
+        let json = """
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+          {"name":"Gemini Models","buckets":[
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.25,"reset_time":"2026-12-21T15:07:02Z"},
+            {"id":"gemini-5h","window":"5h","remaining_fraction":0.75,"reset_time":"2026-12-17T13:37:14Z"}]},
+          {"name":"Claude and GPT models","buckets":[
+            {"id":"3p-weekly","window":"weekly","remaining_fraction":1},
+            {"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}
+        """
+        let limits = try XCTUnwrap(AgyCLI.limits(fromUsage: Data(json.utf8)))
+        XCTAssertEqual(limits.sevenDayPercent, 75)
+        XCTAssertEqual(limits.fiveHourPercent, 25)
+        XCTAssertEqual(limits.sevenDayResets, ISO8601DateFormatter().date(from: "2026-12-21T15:07:02Z"))
+        XCTAssertNil(AgyCLI.limits(fromUsage: Data("Error: Please sign in to view account usage.".utf8)))
+    }
+
+    func testAgysLimitsAreItsOwn() {
+        let session = TerminalSession(spec: LaunchSpec(label: "g", kind: .agy, cwd: "/tmp"), resume: false)
+        addTeardownBlock { @MainActor in session.terminate() }
+        let store = SessionStore(previewSessions: [session], previewLayout: .focus)
+        store.codexRateLimits = RateLimits(fiveHourPercent: 10)
+        XCTAssertNil(store.limits(for: session))
+        store.agyRateLimits = RateLimits(fiveHourPercent: 40)
+        XCTAssertEqual(store.limits(for: session)?.fiveHourPercent, 40)
+    }
+
+    func testTheSignedOutLoginMenuIsASignInScreen() {
+        // A signed-out agy, captured in a pty.
+        let screen = """
+         Welcome to the Antigravity CLI. You are currently not signed in.
+         Select login method:
+         > 1. Continue with Google
+           2. Use enterprise SSO
+           ↑/↓ Navigate · enter Select
+        """
+        XCTAssertTrue(PromptScreen.hasSignIn(screen, kind: .agy))
+        // Its banner says "not signed in" even when it is; only the menu counts.
+        XCTAssertFalse(PromptScreen.hasSignIn("Welcome to the Antigravity CLI. You are currently not signed in.\n>", kind: .agy))
     }
 
     func testTakosServersJoinAgysGlobalConfigWithoutTouchingTheUsers() throws {
@@ -200,7 +299,7 @@ final class AgyTests: XCTestCase {
         let decoded = try JSONDecoder().decode([SessionKind].self, from: JSONEncoder().encode([SessionKind.agy]))
         XCTAssertEqual(decoded, [.agy])
         XCTAssertTrue(ControlHandler.isAgentKind("agy"))
-        XCTAssertFalse(SessionStore.sumiChoices.contains(.agy), "Sumi runs on Claude or Codex")
+        XCTAssertTrue(SessionStore.sumiChoices.contains(.agy))
         XCTAssertTrue(SessionKind.agentAdapters.contains { $0.command == "agy" })
     }
 

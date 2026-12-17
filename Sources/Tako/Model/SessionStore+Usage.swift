@@ -1,11 +1,12 @@
 import Foundation
 
-/// Usage limits only arrive with an agent's turns (Claude's statusLine, Codex's session log), so
+/// Usage limits only arrive with an agent's turns (Claude's statusLine, Codex's session log, `agy usage`), so
 /// the last reading is kept on disk and shown from launch instead of an empty footer.
 extension SessionStore {
     private struct SavedUsage: Codable {
         var claude: RateLimits?
         var codex: RateLimits?
+        var agy: RateLimits?
         var accounts: [String: RateLimits]
     }
 
@@ -23,14 +24,14 @@ extension SessionStore {
         switch session.kind {
         case .claude: return rateLimits
         case .codex: return codexRateLimits
-        // agy reports no limits Tako reads.
+        case .agy: return agyRateLimits
         default: return nil
         }
     }
 
     func saveUsage() {
         guard persists else { return }
-        let saved = SavedUsage(claude: rateLimits, codex: codexRateLimits, accounts: accountLimits)
+        let saved = SavedUsage(claude: rateLimits, codex: codexRateLimits, agy: agyRateLimits, accounts: accountLimits)
         let url = Self.usageFile
         Self.persistQueue.async {
             let encoder = JSONEncoder()
@@ -48,6 +49,7 @@ extension SessionStore {
         if let data = try? Data(contentsOf: Self.usageFile), let saved = try? decoder.decode(SavedUsage.self, from: data) {
             if rateLimits == nil { rateLimits = saved.claude?.current() }
             if codexRateLimits == nil { codexRateLimits = saved.codex?.current() }
+            if agyRateLimits == nil { agyRateLimits = saved.agy?.current() }
             for (key, limits) in saved.accounts where accountLimits[key] == nil { accountLimits[key] = limits.current() }
         }
         let accounts = AccountStore.shared.accounts(for: .codex)

@@ -115,7 +115,7 @@ func mcpInstructions(selfLabel: String?, me: SessionInfo?, heavyCommand: String?
     }
     let heavy = heavyCommand.map { "Run builds and test suites as `\($0) <command>` so they queue when memory is short. " } ?? ""
     return """
-    \(intro) \(naming) The user runs several labeled terminals side by side: Claude Code and Codex agents, shells, and \
+    \(intro) \(naming) The user runs several labeled terminals side by side: Claude Code, Codex and Antigravity (agy) agents, shells, and \
     dev servers. Refer to them by @label; the user may also write a label without the @, or just its first letter \
     for the default names (b means @bravo). Use list_terminals to see who is doing what, read_terminal to check another \
     terminal's output (for example a dev server's logs), set_status to post a one-line progress note on your card at \
@@ -131,12 +131,12 @@ func mcpInstructions(selfLabel: String?, me: SessionInfo?, heavyCommand: String?
 private let toolDefinitions: [[String: Any]] = [
     [
         "name": "list_terminals",
-        "description": "List every Tako terminal: label, kind (claude/codex/shell/server), state (working, needs-input, idle, running, exited), what it's doing, cwd, and listening ports.",
+        "description": "List every Tako terminal: label, kind (claude/codex/agy/shell/server), state (working, needs-input, idle, running, exited), what it's doing, cwd, and listening ports.",
         "inputSchema": ["type": "object", "properties": [:]],
     ],
     [
         "name": "send_message",
-        "description": "Send a message to another agent terminal (Claude Code or Codex) by label. It is typed into that agent's prompt and submitted. If the agent is waiting on a permission prompt the message is queued until it unblocks. Keep it short and self-contained.",
+        "description": "Send a message to another agent terminal (Claude Code, Codex or agy) by label. It is typed into that agent's prompt and submitted. If the agent is waiting on a permission prompt the message is queued until it unblocks. Keep it short and self-contained.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -148,7 +148,7 @@ private let toolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "read_terminal",
-        "description": "Read the most recent output of an agent or server terminal by label: dev server logs, test output, or another agent's screen. For a Claude or Codex agent, lines beyond its screen come from its conversation, above a `── screen ──` line. Shells are private to the user.",
+        "description": "Read the most recent output of an agent or server terminal by label: dev server logs, test output, or another agent's screen. For a Claude, Codex or agy agent, lines beyond its screen come from its conversation, above a `── screen ──` line. Shells are private to the user.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -230,7 +230,7 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
 } + [
     [
         "name": "start_agent",
-        "description": "Start Claude Code or Codex agents working on a task in a project folder. Each gets its own git worktree when the folder is a repo, and starts without asking the user (they asked you). count starts several on the same task (labels get -1, -2, …) and shows them in a grid; for different tasks, call once per task (calls run side by side). In a folder the CLI doesn't trust yet, Tako asks the user once for the folder (all calls into it share the answer) and then answers each agent's trust prompt; in Phone Mode, ask the user and pass user_approved. The reply comes once each agent is ready, waiting on a screen, or exited (with its last lines), or after wait seconds.",
+        "description": "Start Claude Code, Codex or Antigravity (agy) agents working on a task in a project folder. Each gets its own git worktree when the folder is a repo, and starts without asking the user (they asked you). count starts several on the same task (labels get -1, -2, …) and shows them in a grid; for different tasks, call once per task (calls run side by side). In a folder the CLI doesn't trust yet, Tako asks the user once for the folder (all calls into it share the answer) and then answers each agent's trust prompt; in Phone Mode, ask the user and pass user_approved. The reply comes once each agent is ready, waiting on a screen, or exited (with its last lines), or after wait seconds.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -323,15 +323,15 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
     ],
     [
         "name": "reopen_session",
-        "description": "Reopen closed sessions from session_history: each resumes its own conversation in its folder and shows on screen (several at once in a grid). For a Claude or Codex conversation Tako never ran (not in session_history), pass conversation (its session id, e.g. a ~/.claude/projects/<folder>/<id>.jsonl name) and folder instead. Use this, not start_agent or start_server, to continue past work.",
+        "description": "Reopen closed sessions from session_history: each resumes its own conversation in its folder and shows on screen (several at once in a grid). For a Claude, Codex or agy conversation Tako never ran (not in session_history), pass conversation (its session id, e.g. a ~/.claude/projects/<folder>/<id>.jsonl name, or an agy conversation id from ~/.gemini/antigravity-cli/conversations) and folder instead. Use this, not start_agent or start_server, to continue past work.",
         "inputSchema": [
             "type": "object",
             "properties": [
                 "terminal": ["type": "string", "description": "Label or id from session_history"],
                 "terminals": ["type": "array", "items": ["type": "string"], "description": "Several labels or ids, to reopen them together"],
-                "conversation": ["type": "string", "description": "A Claude session id or Codex thread id not in session_history"],
+                "conversation": ["type": "string", "description": "A Claude session id, Codex thread id or agy conversation id not in session_history"],
                 "folder": ["type": "string", "description": "With conversation: the folder it ran in, absolute or ~/…"],
-                "kind": ["type": "string", "enum": ["claude", "codex"], "description": "With conversation (default claude)"],
+                "kind": ["type": "string", "enum": ["claude", "codex", "agy"], "description": "With conversation (default claude)"],
                 "label": ["type": "string", "description": "With conversation: a short label"],
             ],
         ],
