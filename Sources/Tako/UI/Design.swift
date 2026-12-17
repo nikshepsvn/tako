@@ -36,6 +36,9 @@ enum Typeface {
     static let codeDisplay = Font.system(size: 28, weight: .semibold, design: .monospaced)
 
     static let codeNS = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    static let codeSmallNS = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    /// AppKit controls in window chrome (a detached tile's titlebar), as `callout` medium.
+    static let controlNS = NSFont.systemFont(ofSize: 12, weight: .medium)
 }
 
 // MARK: - Space and shape
@@ -57,6 +60,8 @@ enum Radius {
     static let row: CGFloat = 8
     /// Tiles, panels, popovers.
     static let pane: CGFloat = 12
+    /// The rounded ends of a thin rule (a divider's hover line).
+    static let line: CGFloat = 1
 }
 
 enum Size {
@@ -75,6 +80,8 @@ enum Size {
     static let titlebar: CGFloat = 28
     /// How far the traffic lights reach into that band from the window's leading edge.
     static let trafficLights: CGFloat = 72
+    /// Pop-up menus in a form (New Session's Folder and Permissions): one width, so they line up.
+    static let picker: CGFloat = 260
 }
 
 // MARK: - Color
@@ -104,6 +111,8 @@ enum Ink {
     static let focus = NSColor(srgbRed: 0.929, green: 0.910, blue: 0.867, alpha: 0.5)
     /// Ai (indigo), work in progress: `Palette.working` for AppKit layers (the spinner).
     static let working = NSColor(srgbRed: 0.494, green: 0.612, blue: 0.788, alpha: 1)
+    /// Drop shadows under lifted surfaces (a tile being dragged, a floating card).
+    static let shadow = NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
 }
 
 /// The same layers for SwiftUI.
@@ -117,6 +126,7 @@ enum Tone {
     static let muted = Color(nsColor: Ink.muted)
     static let faint = Color(nsColor: Ink.faint)
     static let focus = Color(nsColor: Ink.focus)
+    static let shadow = Color(nsColor: Ink.shadow)
 }
 
 /// Meaning. These are the only saturated colors in the app.
@@ -234,20 +244,46 @@ enum Motion {
 
 // MARK: - Materials
 
+extension EnvironmentValues {
+    /// Draw floating surfaces solid instead of as Liquid Glass. Set by snapshot captures: glass is
+    /// composited by the window server, so `cacheDisplay` renders it as a blank white sheet.
+    var solidSurfaces: Bool {
+        get { self[SolidSurfacesKey.self] }
+        set { self[SolidSurfacesKey.self] = newValue }
+    }
+}
+
+private struct SolidSurfacesKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension View {
     /// Floating surfaces (the command palette, find bar, recap) are Liquid Glass on macOS 26
-    /// when built with its SDK, and solid graphite otherwise.
-    @ViewBuilder func floatingSurface(cornerRadius: CGFloat = Radius.pane, fallback: Color = Tone.surface) -> some View {
+    /// when built with its SDK, and solid graphite otherwise, with Reduce Transparency, and in
+    /// snapshot captures.
+    func floatingSurface(cornerRadius: CGFloat = Radius.pane, fallback: Color = Tone.surface) -> some View {
+        modifier(FloatingSurface(cornerRadius: cornerRadius, fallback: fallback))
+    }
+}
+
+private struct FloatingSurface: ViewModifier {
+    let cornerRadius: CGFloat
+    let fallback: Color
+    @Environment(\.solidSurfaces) private var solid
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), !solid, !reduceTransparency {
             // Tinted toward graphite so light text stays legible over any window behind it.
-            self.glassEffect(.regular.tint(fallback.opacity(0.72)), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            content.glassEffect(.regular.tint(fallback.opacity(0.72)), in: shape)
                 .environment(\.colorScheme, .dark)
         } else {
-            self.background(fallback, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            content.background(fallback, in: shape)
         }
         #else
-        self.background(fallback, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        content.background(fallback, in: shape)
         #endif
     }
 }
@@ -302,7 +338,8 @@ struct SegmentedTabs<Value: Hashable>: View {
                 }
                 .overlay(alignment: .bottom) {
                     if selected, style == .underline {
-                        Capsule().fill(Palette.accent).frame(height: 2)
+                        // Bone, like every other selection: the accent is only the primary action.
+                        Capsule().fill(Tone.text).frame(height: 2)
                             .matchedGeometryEffect(id: "marker", in: marker)
                     }
                 }
@@ -368,7 +405,7 @@ struct KeyboardHint: View {
     var body: some View {
         Text(keys)
             .font(Typeface.micro.monospaced())
-            .foregroundStyle(Tone.faint)
+            .foregroundStyle(Tone.muted)
             .padding(.horizontal, Space.xs)
             .padding(.vertical, Space.xxs)
             .background(Tone.raised, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
@@ -398,45 +435,131 @@ struct SectionHeader<Trailing: View>: View {
     }
 }
 
-/// Buttons in panels: a quiet fill that deepens on press. `prominent` is the one primary action.
+/// Buttons. Three roles, one shape (26 pt, `Radius.row`, callout medium), used everywhere a
+/// SwiftUI view has a text button:
+/// - `.primaryAction`: vermilion fill. The one action the view exists for (Create, Send,
+///   Confirm, Allow, Approve Plan, Done). At most one per view, and it takes `.defaultAction`.
+///   Gold is never a button fill: gold means "needs you", and the card around the button
+///   already says it.
+/// - `.secondaryAction`: surface fill with a hairline, so it reads as a button on any panel or
+///   card (Cancel, Edit, Deny, Restart, Archive). Everything that isn't the primary.
+/// - `.destructiveAction`: the secondary shape with a crimson label, for what can't be taken
+///   back in one click (Stop, Archive anyway). Never filled, so it never outshouts the primary.
+/// Icon-only actions use `IconButton`; lists of actions use `ActionRow`.
 struct PanelButtonStyle: ButtonStyle {
-    var prominent = false
-    var tint: Color = Palette.accent
+    enum Role { case primary, secondary, destructive }
+    var role: Role = .secondary
 
     func makeBody(configuration: Configuration) -> some View {
-        PanelButtonBody(label: configuration.label, pressed: configuration.isPressed, prominent: prominent, tint: tint)
+        PanelButtonBody(label: configuration.label, pressed: configuration.isPressed, role: role)
     }
+}
+
+extension ButtonStyle where Self == PanelButtonStyle {
+    static var primaryAction: PanelButtonStyle { PanelButtonStyle(role: .primary) }
+    static var secondaryAction: PanelButtonStyle { PanelButtonStyle(role: .secondary) }
+    static var destructiveAction: PanelButtonStyle { PanelButtonStyle(role: .destructive) }
 }
 
 private struct PanelButtonBody<Label: View>: View {
     let label: Label
     let pressed: Bool
-    let prominent: Bool
-    let tint: Color
+    let role: PanelButtonStyle.Role
     @Environment(\.isEnabled) private var isEnabled
     @State private var hovering = false
+
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: Radius.row, style: .continuous) }
 
     var body: some View {
         label
             .font(Typeface.callout.weight(.medium))
             .lineLimit(1)
-            .foregroundStyle(prominent ? Tone.floor : Tone.text)
+            .foregroundStyle(foreground)
             .padding(.horizontal, Space.m)
             .frame(minHeight: 26)
-            .background(fill, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
+            .background(fill, in: shape)
+            .overlay(shape.strokeBorder(role == .primary ? .clear : Tone.hairline, lineWidth: Size.hairline))
+            .contentShape(shape)
             .opacity(isEnabled ? 1 : 0.4)
             .onHover { hovering = $0 }
     }
 
+    private var foreground: Color {
+        switch role {
+        case .primary: return Tone.floor
+        case .secondary: return Tone.text
+        case .destructive: return Palette.failed
+        }
+    }
+
     private var fill: Color {
-        if prominent { return tint.opacity(pressed ? 0.75 : hovering ? 0.9 : 1) }
+        if role == .primary { return Palette.accent.opacity(pressed ? 0.75 : hovering ? 0.9 : 1) }
         return pressed ? Tone.hairline : hovering ? Tone.raised : Tone.surface
     }
 }
 
-/// Kept for call sites that predate the panel style.
-typealias ChromeButtonStyle = PanelButtonStyle
+/// An on/off switch drawn in the app's ink, so its state reads the same in a key window, a
+/// background one and a capture (AppKit's switch goes gray when its window isn't key). On is
+/// matcha, the color of things that are live. Give the Toggle its real title and hide it with
+/// `.labelsHidden()` where the row already shows it: VoiceOver still reads the title.
+struct InkSwitchStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        InkSwitch(configuration: configuration)
+    }
+}
+
+private struct InkSwitch: View {
+    let configuration: ToggleStyleConfiguration
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let width: CGFloat = 32
+    private static let height: CGFloat = 18
+
+    var body: some View {
+        let on = configuration.isOn
+        Capsule()
+            .fill(on ? Palette.running : Tone.raised)
+            .overlay(Capsule().strokeBorder(on ? .clear : Tone.hairline, lineWidth: Size.hairline))
+            .overlay(alignment: on ? .trailing : .leading) {
+                Circle().fill(Tone.text)
+                    .padding(Space.xxs)
+                    .shadow(color: Tone.shadow.opacity(0.3), radius: 1, y: 0.5)
+            }
+            .frame(width: Self.width, height: Self.height)
+            .opacity(isEnabled ? 1 : 0.4)
+            .contentShape(Capsule())
+            .onTapGesture {
+                withAnimation(Motion.animation(reduceMotion, Motion.quick)) { configuration.isOn.toggle() }
+            }
+            .accessibilityRepresentation {
+                Toggle(isOn: configuration.$isOn) { configuration.label }
+            }
+    }
+}
+
+extension ToggleStyle where Self == InkSwitchStyle {
+    static var inkSwitch: InkSwitchStyle { InkSwitchStyle() }
+}
+
+// MARK: - Presentation
+
+/// Which presentation for which job:
+/// - Sheet (`window.beginSheet`, SwiftUI `.sheet`): a task with several fields or a list that
+///   belongs to one window (New Session, Commit, Clean Up Worktrees).
+/// - Popover (`.popover`): a glance or a quick choice anchored to the control that opened it
+///   (Machine, Phone Mode, Standup, Link, the plan board). Dismisses on a click outside.
+/// - Alert as a sheet (`presentAlert(_:in:)`): a yes/no question or a one-line notice about
+///   something in a window. App-modal `runModal` only when there is no window to attach to.
+/// - Inline bar (`CloseBar`, the approval strip): a question about one tile or row, shown on it.
+@MainActor
+func presentAlert(_ alert: NSAlert, in window: NSWindow?, completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void = { _ in }) {
+    if let window = window ?? NSApp.keyWindow ?? NSApp.mainWindow, window.isVisible {
+        alert.beginSheetModal(for: window, completionHandler: completion)
+    } else {
+        completion(alert.runModal())
+    }
+}
 
 /// An icon-only button that shows its fill only on hover, like a toolbar button.
 struct IconButton: View {
@@ -670,10 +793,13 @@ struct AgentAvatar: View {
 
 /// Icon tight against its title, as in Finder's status bars.
 struct CompactLabelStyle: LabelStyle {
+    /// Only the icon, where space is short (a narrow tile's header); the caller gives it a tooltip.
+    var iconOnly = false
+
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: Space.xs - 1) {
             configuration.icon.imageScale(.small)
-            configuration.title
+            if !iconOnly { configuration.title }
         }
     }
 }

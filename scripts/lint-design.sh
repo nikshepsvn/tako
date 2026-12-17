@@ -3,7 +3,8 @@
 # an interface drifts into 22 font sizes, so they fail the check.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-pattern='\.system\(size: *[0-9]|cornerRadius: *[0-9]|Color\(red:|srgbRed:|\.font\(\.(caption2?|callout|footnote|body|headline|subheadline|title[23]?)\b'
+# AppKit too: layer radii set by assignment and NSFont sizes.
+pattern='\.system\(size: *[0-9]|cornerRadius: *[0-9]|cornerRadius *= *[0-9]|Color\(red:|srgbRed:|ofSize: *([0-9]|NSFont\.)|\.font\(\.(caption2?|callout|footnote|body|headline|subheadline|title[23]?)\b'
 hits=$(grep -rnE "$pattern" Sources/Tako --include='*.swift' \
   | grep -v '^Sources/Tako/UI/Design.swift:' \
   | grep -v '^Sources/Tako/Ghostty/' \

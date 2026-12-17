@@ -19,8 +19,9 @@ struct LinkSettings: View {
                         .font(Typeface.caption).foregroundStyle(Tone.muted).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: Space.m)
-                Toggle("", isOn: Binding(get: { link.settings.enabled }, set: { link.setEnabled($0) }))
-                    .labelsHidden().toggleStyle(.switch)
+                Toggle("Tako Link: let Tako on this network find you",
+                       isOn: Binding(get: { link.settings.enabled }, set: { link.setEnabled($0) }))
+                    .labelsHidden().toggleStyle(.inkSwitch)
             }
             HStack(spacing: Space.s) {
                 Text("Shown as").font(Typeface.callout).foregroundStyle(Tone.muted)
@@ -84,7 +85,7 @@ private struct LinkPeerRow<Action: View>: View {
             Text(name).font(Typeface.body).foregroundStyle(Tone.text)
             Text(detail).font(Typeface.caption).foregroundStyle(Tone.faint)
             Spacer(minLength: Space.s)
-            action().buttonStyle(PanelButtonStyle())
+            action().buttonStyle(.secondaryAction)
         }
         .padding(.horizontal, Space.s)
         .frame(minHeight: 32)
@@ -110,10 +111,10 @@ struct LinkPairingCard: View {
             Text(detail).font(Typeface.caption).foregroundStyle(Tone.muted).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: Space.s) {
                 if pairing.phase == .comparing {
-                    Button("Confirm", action: confirm).buttonStyle(PanelButtonStyle(prominent: true))
+                    Button("Confirm", action: confirm).buttonStyle(.primaryAction)
                 }
                 if pairing.phase != .paired {
-                    Button(isFailed ? "Dismiss" : "Cancel", action: cancel).buttonStyle(PanelButtonStyle())
+                    Button(isFailed ? "Dismiss" : "Cancel", action: cancel).buttonStyle(.secondaryAction)
                 }
             }
         }
@@ -176,11 +177,11 @@ struct LinkApprovalCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: Space.s) {
-                Button("Send") { send(editing ? draft : nil) }.buttonStyle(PanelButtonStyle(prominent: true))
+                Button("Send") { send(editing ? draft : nil) }.buttonStyle(.primaryAction)
                 if !editing {
-                    Button("Edit") { draft = approval.message.text ?? ""; editing = true }.buttonStyle(PanelButtonStyle())
+                    Button("Edit") { draft = approval.message.text ?? ""; editing = true }.buttonStyle(.secondaryAction)
                 }
-                Button("Deny", action: deny).buttonStyle(PanelButtonStyle())
+                Button("Deny", action: deny).buttonStyle(.secondaryAction)
             }
         }
         .padding(Space.m)

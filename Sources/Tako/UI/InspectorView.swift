@@ -104,10 +104,10 @@ private struct PlanView: View {
                 Button("Keep Planning") {
                     _ = store.answer(session, .deny, reason: "Keep planning; the user wants to refine the plan before you start.")
                 }
-                .buttonStyle(PanelButtonStyle())
+                .buttonStyle(.secondaryAction)
                 Spacer()
                 Button("Approve Plan") { _ = store.answer(session, .approve) }
-                    .buttonStyle(PanelButtonStyle(prominent: true, tint: Palette.attention))
+                    .buttonStyle(.primaryAction)
                     .keyboardShortcut(.defaultAction)
             }
             .padding(Space.m)
@@ -341,6 +341,7 @@ private struct ChangesView: View {
         let file = files.first { $0.path == selected } ?? files.first
         let fileComments = comments.filter { $0.path == file?.path }
         return VStack(spacing: 0) {
+            if let file { DiffFileHeader(path: file.path, added: file.added, removed: file.removed) }
             DiffText(identity: (file?.path ?? "") + "\u{0}" + String(describing: scope),
                      lines: file.flatMap { parsed[$0.path] } ?? [], sideBySide: sideBySide,
                      commented: Set(fileComments.map(\.line))) { line in startComment(line) }
@@ -389,17 +390,17 @@ private struct ChangesView: View {
                     Label("Send \(comments.count) Comment\(comments.count == 1 ? "" : "s") to \(session.label)", systemImage: "paperplane.fill")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(PanelButtonStyle(prominent: true))
+                .buttonStyle(.primaryAction)
             }
             HStack(spacing: Space.s) {
                 if let turn = selectedTurn {
                     Button("Revert Files…") { confirmRevert = turn }
-                        .buttonStyle(PanelButtonStyle())
+                        .buttonStyle(.secondaryAction)
                         .disabled(agentBusy)
                         .help(agentBusy ? "Wait for \(session.label) to finish its turn" : "Put the files \(session.label) changed back to how they were before this turn")
                 } else {
                     Button("Commit…") { committing = true }
-                        .buttonStyle(PanelButtonStyle())
+                        .buttonStyle(.secondaryAction)
                         .disabled(files.isEmpty)
                 }
                 Menu("More") {
@@ -534,9 +535,12 @@ private struct ChangesView: View {
             alert.addButton(withTitle: "Open Pull Request")
             alert.addButton(withTitle: "Cancel")
             alert.window.initialFirstResponder = field
-            guard alert.runModal() == .alertFirstButtonReturn else { result = nil; return }
-            let finalTitle = field.stringValue, body = request?.body ?? "Opened from Tako."
-            run { Review.openPullRequest(at: directory, base: base, title: finalTitle, body: body).map { "Opened \($0)" } }
+            // A sheet on Tako's window, not an app-modal box (Design.swift › Presentation).
+            presentAlert(alert, in: nil) { response in
+                guard response == .alertFirstButtonReturn else { result = nil; return }
+                let finalTitle = field.stringValue, body = request?.body ?? "Opened from Tako."
+                run { Review.openPullRequest(at: directory, base: base, title: finalTitle, body: body).map { "Opened \($0)" } }
+            }
         }
     }
 
@@ -591,15 +595,15 @@ private struct CommitSheet: View {
                 } label: {
                     if writing { ProgressView().controlSize(.small) } else { Label("Write It for Me", systemImage: "sparkles") }
                 }
-                .buttonStyle(PanelButtonStyle())
+                .buttonStyle(.secondaryAction)
                 .disabled(writing)
                 .help("Draft the message from the diff with your Claude Code (or Codex) CLI")
                 Spacer()
                 Button("Cancel") { finish(nil) }
-                    .buttonStyle(PanelButtonStyle())
+                    .buttonStyle(.secondaryAction)
                     .keyboardShortcut(.cancelAction)
                 Button("Commit") { finish(message.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                    .buttonStyle(PanelButtonStyle(prominent: true))
+                    .buttonStyle(.primaryAction)
                     .keyboardShortcut(.defaultAction)
                     .disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
@@ -849,7 +853,7 @@ private struct TurnRow: View {
                     store.reviewTurn = turn.index
                     store.inspectorTab = .changes
                 }
-                .buttonStyle(PanelButtonStyle())
+                .buttonStyle(.secondaryAction)
                 .controlSize(.small)
             }
         }

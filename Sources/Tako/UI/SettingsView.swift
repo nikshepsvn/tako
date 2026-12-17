@@ -109,7 +109,7 @@ private struct GeneralSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.l) {
             setting("New agents start with", detail: mode?.detail ?? "Each agent uses its own permission settings.") {
-                Picker("", selection: $mode) {
+                Picker("New agents start with", selection: $mode) {
                     Text("Their Own Settings").tag(PermissionMode?.none)
                     Divider()
                     ForEach(PermissionMode.allCases) { Text($0.title).tag(PermissionMode?.some($0)) }
@@ -119,7 +119,7 @@ private struct GeneralSettings: View {
                 .onChange(of: mode) { AppSettings.defaultMode = mode }
             }
             setting("Open workspaces in", detail: "Used by Open in Editor (⌥⌘O), the toolbar, and file menus.") {
-                Picker("", selection: $editor) {
+                Picker("Open workspaces in", selection: $editor) {
                     if Editors.installed.isEmpty { Text("Finder").tag("") }
                     ForEach(Editors.installed) { Text($0.name).tag($0.id) }
                 }
@@ -128,7 +128,7 @@ private struct GeneralSettings: View {
                 .onChange(of: editor) { UserDefaults.standard.set(editor, forKey: "preferredEditor") }
             }
             setting("Run Sumi with", detail: "Switching restarts it in its own folder. Its notes file carries over, so it keeps what it learned.") {
-                Picker("", selection: sumiKind) {
+                Picker("Run Sumi with", selection: sumiKind) {
                     if sumiKind.wrappedValue == nil { Text("Not Chosen").tag(SessionKind?.none) }
                     ForEach(SessionStore.sumiChoices) { kind in
                         Text(installed.isInstalled(kind) ? kind.displayName : kind.displayName + " (not installed)")
@@ -142,19 +142,19 @@ private struct GeneralSettings: View {
             }
             Hairline()
             setting("Quick Ask with ⌃⌥Space", detail: "Start an agent from any app without switching to Tako.") {
-                Toggle("", isOn: $quickAsk).labelsHidden()
+                Toggle("Quick Ask with ⌃⌥Space", isOn: $quickAsk).labelsHidden()
                     .onChange(of: quickAsk) { AppSettings.quickAskEnabled = quickAsk }
             }
             setting("Checkpoint every turn", detail: "Hidden Git snapshots power per-turn diffs and reverting files. Your index, branches and stash are never touched.") {
-                Toggle("", isOn: $checkpoints).labelsHidden()
+                Toggle("Checkpoint every turn", isOn: $checkpoints).labelsHidden()
                     .onChange(of: checkpoints) { AppSettings.checkpointsEnabled = checkpoints }
             }
             setting("Put idle agents to sleep", detail: "After 10 quiet minutes an agent's CLI quits to free memory; the next message wakes it in the same conversation. Agents with background tasks stay awake.") {
-                Toggle("", isOn: $autoSleep).labelsHidden()
+                Toggle("Put idle agents to sleep", isOn: $autoSleep).labelsHidden()
                     .onChange(of: autoSleep) { AppSettings.autoSleepEnabled = autoSleep }
             }
         }
-        .toggleStyle(.switch)
+        .toggleStyle(.inkSwitch)
         .padding(Space.xl)
     }
 
@@ -180,9 +180,9 @@ private struct IntegrationSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.l) {
             row("Let agents use my Chrome", detail: "Off: agents browse only in Tako's browsers. On: Claude agents may also use your own Chrome through Claude in Chrome.") {
-                Toggle("", isOn: $outsideChrome)
+                Toggle("Let agents use my Chrome", isOn: $outsideChrome)
                     .labelsHidden()
-                    .toggleStyle(.switch)
+                    .toggleStyle(.inkSwitch)
                     .onChange(of: outsideChrome) {
                         AgentBrowser.agentsMayUseOutsideChrome = outsideChrome
                         AgentIntegration.install()
@@ -194,7 +194,7 @@ private struct IntegrationSettings: View {
             }
             Text("Claude channels are in the Tako menu.").font(Typeface.caption).foregroundStyle(Tone.faint)
         }
-        .buttonStyle(PanelButtonStyle())
+        .buttonStyle(.secondaryAction)
         .padding(Space.xl)
     }
 

@@ -520,7 +520,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = "Add this line to your ~/.zshrc:\n\nexport PATH=\"$HOME/.tako/bin:$PATH\"\n\nThen run `ht ls` to list terminals or `ht send @api \"…\"` to message one. The Claude and Codex wrappers in that folder add Tako's hooks automatically."
         alert.addButton(withTitle: "Copy Line")
         alert.addButton(withTitle: "Done")
-        if alert.runModal() == .alertFirstButtonReturn {
+        // On the window it was asked from (Settings › Integrations, or the main window).
+        presentAlert(alert, in: nil) { response in
+            guard response == .alertFirstButtonReturn else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString("export PATH=\"$HOME/.tako/bin:$PATH\"", forType: .string)
         }
