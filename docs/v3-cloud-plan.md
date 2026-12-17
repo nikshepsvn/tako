@@ -126,3 +126,40 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
 - mosh first for latency; local composer only if needed.
 - Local mode kept as a fallback, default Cloud.
 - Secrets live in the Mac Keychain and reach boxes as env at attach; only Codex/agy logins and project `.env` sit on box disk.
+
+## Phase 2 as built: bridge, status, lid closed
+
+- **Bridge on the box.** Every attach rewrites the bridge's files on the box (`RemoteAgentConfig`: the
+  `ht` shim, the claude/codex/agy wrappers, their settings, agy's hooks plugin) and starts agents
+  through `~/.tako/bin/<cli>`. Each session's RAM env file adds `HT_SESSION_ID`, `HT_HOOK_TOKEN`,
+  `HT_LABEL`, `TAKO_BRIDGE_PORT` and, for Claude with channels on, `HT_CHANNELS=1`.
+- **ControlLink** (`Cloud/ControlLink.swift`): one `ssh -N -R 127.0.0.1:47830:127.0.0.1:<Bridge.port>`
+  per box, reconnecting with backoff (1 s to 30 s, switching IPv6/IPv4 when a try dies early). It is
+  also the ControlMaster for a `tmux list-panes` poll every 15 s. Boxes get sshd keepalives
+  (`/etc/ssh/sshd_config.d/tako.conf`) so a tunnel left by a Mac that vanished frees port 47830 within
+  a minute.
+- **Tokens survive restarts.** HookServer's secret is created once and kept in the Keychain
+  (service `tako-hook-secret`, account = the Tako home folder), so agents already running on a box
+  keep a valid `HT_HOOK_TOKEN` after Tako restarts.
+- **Status.** A cloud agent's state comes from its hooks only. Whether it still runs comes from the
+  poll: once its tmux session has been seen, its absence means the agent exited. agy's approval card
+  shows only as OSC 9, which tmux swallows, so Tako reads the card off the pane (the box's screen) and
+  marks needs-input; agy's next tool hook clears it. agy's hooks arrive raw and are translated on the
+  Mac (`RemoteHooks`); its last reply isn't shown, since the transcript stays on the box.
+  agy's MCP is Tako's entry in `~/.gemini/config/mcp_config.json` on the box (added only where agy is
+  set up), served by the shim as a stdio-to-HTTP loop, one call at a time.
+- **Lid closed.** The box TTL stays at the idle minutes. While a hook says an agent is working, the
+  heartbeat extends it. On `NSWorkspace.willSleep` with an agent working, Tako raises that box's TTL
+  to the 2 h ceiling. On every link reconnect (wake, new network, restart) Tako extends it again.
+  The boat API key never leaves the Mac.
+
+**Limits (lid closed):**
+
+- An agent keeps working at most 2 h after the Mac sleeps (the trial's TTL ceiling). After that the
+  box stops. A quick resume keeps processes; a cold resume doesn't.
+- The willSleep extension is best effort. It is one HTTPS request in the moment before sleep. If
+  it doesn't land, or the Mac loses its network without sleeping, the box lives until its idle-minutes
+  TTL runs out from the last heartbeat.
+- While the Mac is away nothing reaches it. Hooks, approvals and tool calls fail within about a
+  minute and never fail the agent, so an agent that needs an approval waits for it on the box. Status catches up from the
+  next hook after reconnect.

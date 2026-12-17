@@ -1,16 +1,17 @@
 #!/bin/sh
 # Cloud harness for Macs without Xcode (Command Line Tools only). It builds the whole Tako
 # target with SwiftPM (libghostty unresolved at link: -undefined dynamic_lookup, never called),
-# runs the four Cloud XCTest classes through a tiny XCTest stand-in, and optionally drives a
+# runs the five Cloud XCTest classes through a tiny XCTest stand-in, and optionally drives a
 # real boat box end to end. CI with Xcode runs the same tests with real XCTest.
 #   Tests/CloudHarness/run.sh               unit tests
 #   Tests/CloudHarness/run.sh live existing <repo>   attach to bx_xhydnee3 over mosh (stops/resumes it)
 #   Tests/CloudHarness/run.sh live create <repo>     create one box, ssh fallback, then delete it
+#   Tests/CloudHarness/run.sh bridge <repo> <box>    the bridge end to end on a box: hooks, MCP, poll, sleep TTL
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 H="$ROOT/Tests/CloudHarness"
 W="${HARNESS_DIR:-${TMPDIR:-/tmp}/tako-cloud-harness}"
-mkdir -p "$W/Sources/Tako" "$W/Sources/GhosttyKit" "$W/Sources/XCTest" "$W/Sources/Runner" "$W/Sources/Live"
+mkdir -p "$W/Sources/Tako" "$W/Sources/GhosttyKit" "$W/Sources/XCTest" "$W/Sources/Runner" "$W/Sources/Live" "$W/Sources/BridgeLive"
 ln -sfn "$ROOT/Sources/Tako" "$W/Sources/Tako/Tako"
 ln -sfn "$ROOT/Sources/Shared" "$W/Sources/Tako/Shared"
 if [ ! -f "$W/Sources/GhosttyKit/ghostty.h" ]; then
@@ -19,7 +20,8 @@ fi
 printf 'module GhosttyKit {\n  header "ghostty.h"\n  export *\n}\n' > "$W/Sources/GhosttyKit/module.modulemap"
 cp "$H/XCTestShim.swift" "$W/Sources/XCTest/XCTest.swift"
 cp "$H/LiveDriver.swift" "$W/Sources/Live/main.swift"
-for t in BoatProviderTests BoxManagerTests CloudTransportTests BoxBootstrapTests; do
+cp "$H/BridgeLive.swift" "$W/Sources/BridgeLive/main.swift"
+for t in BoatProviderTests BoxManagerTests CloudTransportTests BoxBootstrapTests CloudBridgeTests; do
   ln -sfn "$ROOT/Tests/TakoTests/$t.swift" "$W/Sources/Runner/$t.swift"
 done
 cat > "$W/Package.swift" <<PKG
@@ -39,10 +41,16 @@ let package = Package(
     .target(name: "XCTest", swiftSettings: v5),
     .executableTarget(name: "Runner", dependencies: ["Tako", "XCTest"], swiftSettings: v5, linkerSettings: lookup),
     .executableTarget(name: "Live", dependencies: ["Tako"], swiftSettings: v5, linkerSettings: lookup),
+    .executableTarget(name: "BridgeLive", dependencies: ["Tako"], swiftSettings: v5, linkerSettings: lookup),
   ])
 PKG
 cd "$W"
 sh "$H/gen-runner.sh" Sources/Runner/*Tests.swift
+if [ "${1:-}" = bridge ]; then
+  swift build --product BridgeLive
+  mkdir -p "$W/bridge-home"
+  HT_HOME="$W/bridge-home" TAKO_CLOUD=1 TAKO_CLOUD_TRANSPORT=ssh exec .build/debug/BridgeLive "$2" --box "$3"
+fi
 if [ "${1:-}" = live ]; then
   swift build --product Live
   HARNESS_DIR="$W" exec python3 "$H/e2e.py" "$2" "$3"
