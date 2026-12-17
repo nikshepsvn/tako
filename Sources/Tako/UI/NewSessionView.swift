@@ -44,22 +44,25 @@ struct NewSessionView: View {
 
             VStack(alignment: .leading, spacing: Space.m) {
                 FieldRow(title: "Name") {
+                    // A name, not code: the proportional face, like the sidebar shows it.
                     TextField("", text: $draft.label, prompt: Text(labelPlaceholder))
                         .textFieldStyle(.roundedBorder)
-                        .font(Typeface.code)
+                        .font(Typeface.body)
                         .focused($focus, equals: .label)
                         .accessibilityLabel("Session name")
                 }
                 FieldRow(title: "Folder") {
-                    Menu {
-                        ForEach(recentDirectories, id: \.self) { dir in
-                            Button(abbreviateHome(dir)) { draft.cwd = dir }
+                    // A pop-up like Permissions below it (same chevron, same width), with
+                    // "Choose Folder…" as its last item.
+                    Picker("Folder", selection: folderChoice) {
+                        ForEach(folderOptions, id: \.self) { dir in
+                            Text(abbreviateHome(dir)).lineLimit(1).truncationMode(.head).tag(dir)
                         }
-                        if !recentDirectories.isEmpty { Divider() }
-                        Button("Choose Folder…") { chooseFolder() }
-                    } label: {
-                        Text(abbreviateHome(draft.cwd)).lineLimit(1).truncationMode(.head)
+                        Divider()
+                        Text("Choose Folder…").tag(Self.chooseFolderTag)
                     }
+                    .labelsHidden()
+                    .frame(width: Size.picker, alignment: .leading)
                     .help(draft.cwd)
                     .accessibilityLabel("Working folder")
                 }
@@ -84,10 +87,10 @@ struct NewSessionView: View {
                 Spacer()
                 Button("Cancel", role: .cancel, action: onCancel)
                     .keyboardShortcut(.cancelAction)
-                    .buttonStyle(PanelButtonStyle())
+                    .buttonStyle(.secondaryAction)
                 Button("Create") { onCreate(draft) }
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(PanelButtonStyle(prominent: true))
+                    .buttonStyle(.primaryAction)
                     .disabled(!canCreate)
             }
         }
@@ -102,7 +105,7 @@ struct NewSessionView: View {
     @ViewBuilder private var agentFields: some View {
         if AccountStore.shared.accounts(for: draft.kind).count > 1 {
             FieldRow(title: "Account") {
-                Picker("", selection: Binding(
+                Picker("Account", selection: Binding(
                     get: { draft.account ?? AccountStore.shared.preferredID(for: draft.kind) },
                     set: { draft.account = $0 })) {
                     ForEach(AccountStore.shared.accounts(for: draft.kind)) { account in
@@ -111,16 +114,18 @@ struct NewSessionView: View {
                     }
                 }
                 .labelsHidden()
+                .frame(width: Size.picker, alignment: .leading)
                 .accessibilityLabel("Account")
             }
         }
         FieldRow(title: "Permissions") {
-            Picker("", selection: $draft.options.mode) {
+            Picker("Permissions", selection: $draft.options.mode) {
                 Text("As Configured").tag(PermissionMode?.none)
                 Divider()
                 ForEach(PermissionMode.allCases) { Text($0.title).tag(PermissionMode?.some($0)) }
             }
             .labelsHidden()
+            .frame(width: Size.picker, alignment: .leading)
             .help(draft.options.mode?.detail ?? "Use the agent's own permission settings")
             .accessibilityLabel("Permissions")
         }
@@ -147,7 +152,7 @@ struct NewSessionView: View {
                     .fixedSize()
                 }
                 if draft.kind == .codex || draft.kind == .agy {
-                    Picker("", selection: $draft.options.effort) {
+                    Picker("Reasoning effort", selection: $draft.options.effort) {
                         Text("Default Effort").tag(ReasoningEffort?.none)
                         ForEach(ReasoningEffort.allCases) { Text("\($0.title) Effort").tag(ReasoningEffort?.some($0)) }
                     }
@@ -162,6 +167,19 @@ struct NewSessionView: View {
                 .toggleStyle(.checkbox)
                 .font(Typeface.callout)
         }
+    }
+
+    private static let chooseFolderTag = "\u{0}choose"
+
+    /// The recent folders, with the current one first if it isn't among them.
+    private var folderOptions: [String] {
+        recentDirectories.contains(draft.cwd) ? recentDirectories : [draft.cwd] + recentDirectories
+    }
+
+    private var folderChoice: Binding<String> {
+        Binding(get: { draft.cwd }, set: { choice in
+            if choice == Self.chooseFolderTag { chooseFolder() } else { draft.cwd = choice }
+        })
     }
 
     private var labelPlaceholder: String {
