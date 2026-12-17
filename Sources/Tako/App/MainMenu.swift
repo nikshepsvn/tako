@@ -60,6 +60,8 @@ enum MainMenu {
         menu.addItem(item("New Shell Here", #selector(AppDelegate.newShellHere(_:)), "t", target: target))
         menu.addItem(item("New Claude Code Here", #selector(AppDelegate.newClaudeHere(_:)), "c", [.command, .shift], target: target))
         menu.addItem(item("New Codex Here", #selector(AppDelegate.newCodexHere(_:)), "x", [.command, .shift], target: target))
+        // ⇧⌘A is free here: ⌘A alone is Select All.
+        menu.addItem(item("New Antigravity Here", #selector(AppDelegate.newAgyHere(_:)), "a", [.command, .shift], target: target))
         menu.addItem(item("New Browser", #selector(AppDelegate.newBrowser(_:)), "b", [.command, .shift], target: target))
         menu.addItem(.separator())
         menu.addItem(item("Rename…", #selector(AppDelegate.renameSession(_:)), "r", [.command, .shift], target: target))

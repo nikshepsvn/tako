@@ -475,6 +475,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func newShellHere(_ sender: Any?) { windowController?.quickCreate(.shell) }
     @objc func newClaudeHere(_ sender: Any?) { windowController?.quickCreate(.claude) }
     @objc func newCodexHere(_ sender: Any?) { windowController?.quickCreate(.codex) }
+    @objc func newAgyHere(_ sender: Any?) { windowController?.quickCreate(.agy) }
 
     @objc func closeSession(_ sender: Any?) {
         // ⌘W in Settings, a preview or any other window closes that window, not a terminal. A
