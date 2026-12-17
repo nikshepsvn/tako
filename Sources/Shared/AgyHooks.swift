@@ -85,7 +85,8 @@ enum AgyHooks {
 
     /// agy's tool names and arguments as Tako describes Claude's ("Bash: npm test",
     /// "Edit: src/app.ts"), so cards, timelines and test evidence read the same. Tools without a
-    /// Claude counterpart keep their own name and arguments.
+    /// Claude counterpart keep their own name and arguments. Names and keys as agy 1.5.32 sends
+    /// them: its CLI has no list/grep/find tools (it searches with run_command).
     static func claudeTool(name: String, args: [String: Any]) -> (name: String, input: [String: Any]) {
         func string(_ keys: String...) -> String? { keys.lazy.compactMap { args[$0] as? String }.first }
         switch name {
@@ -93,20 +94,15 @@ enum AgyHooks {
             var input: [String: Any] = ["command": string("CommandLine") ?? ""]
             if let cwd = string("Cwd") { input["cwd"] = cwd }
             return ("Bash", input)
-        case "read_file", "view_file":
-            return ("Read", ["file_path": string("AbsolutePath", "Path", "TargetFile", "FilePath") ?? ""])
-        case "write_to_file":
-            return ("Write", ["file_path": string("TargetFile", "AbsolutePath", "Path") ?? ""])
-        case "replace_file_content", "multi_replace_file_content", "edit_file":
-            return ("Edit", ["file_path": string("TargetFile", "AbsolutePath", "Path") ?? ""])
-        case "grep_search":
-            return ("Grep", ["pattern": string("Query", "Pattern") ?? ""])
-        case "find_by_name", "list_dir":
-            return ("Glob", ["pattern": string("Pattern", "DirectoryPath", "SearchPath") ?? ""])
-        case "read_url_content":
-            return ("WebFetch", ["url": string("Url", "URL") ?? ""])
+        case "read_file":
+            return ("Read", ["file_path": string("Path") ?? ""])
+        case "write_file":
+            return ("Write", ["file_path": string("Path") ?? "", "content": string("Content") ?? ""])
+        case "edit_file":
+            return ("Edit", ["file_path": string("Path") ?? "", "old_string": string("Target") ?? "",
+                             "new_string": string("Replacement") ?? ""])
         case "search_web":
-            return ("WebSearch", ["query": string("query", "Query") ?? ""])
+            return ("WebSearch", ["query": string("query") ?? ""])
         case "call_mcp_tool":
             let server = string("ServerName") ?? "mcp"
             let tool = string("ToolName") ?? "tool"
