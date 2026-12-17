@@ -66,6 +66,36 @@ struct DiffText: NSViewRepresentable {
     }
 }
 
+/// The bar above a file's diff: its name, the folder it's in, and how much changed.
+struct DiffFileHeader: View {
+    let path: String
+    var added: Int?
+    var removed: Int?
+
+    var body: some View {
+        HStack(spacing: Space.s) {
+            Image(systemName: "doc.text").font(Typeface.caption).foregroundStyle(Tone.faint)
+            Text((path as NSString).lastPathComponent)
+                .font(Typeface.code.weight(.semibold))
+                .foregroundStyle(Tone.text)
+            Text((path as NSString).deletingLastPathComponent)
+                .font(Typeface.caption)
+                .foregroundStyle(Tone.faint)
+                .truncationMode(.head)
+            Spacer(minLength: Space.xs)
+            if let added, let removed { DiffCount(added: added, removed: removed) }
+        }
+        .lineLimit(1)
+        .padding(.horizontal, Space.m)
+        .frame(height: Size.barHeight)
+        .frame(maxWidth: .infinity)
+        .background(Tone.surface)
+        .overlay(alignment: .bottom) { Hairline() }
+        .help(path)
+        .accessibilityElement(children: .combine)
+    }
+}
+
 /// Builds the attributed text for a diff.
 @MainActor
 enum DiffDocument {
@@ -75,12 +105,26 @@ enum DiffDocument {
     private static var font: NSFont { Typeface.codeNS }
     private static let gutter: CGFloat = 44
 
+    /// One monospaced column.
+    private static let column: CGFloat = ("0" as NSString).size(withAttributes: [.font: Typeface.codeNS]).width
+
+    /// How far a wrapped line's continuation starts past the text column: the code's own
+    /// indentation plus two columns, so a wrapped line hangs under its code, not the gutter.
+    static func hangingIndent(_ text: String) -> CGFloat {
+        let leading = text.prefix { $0 == " " || $0 == "\t" }.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
+        return CGFloat(leading + 2) * column
+    }
+
+    private static func paragraph(textAt start: CGFloat, for text: String) -> NSMutableParagraphStyle {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.tabStops = [NSTextTab(textAlignment: .left, location: start)]
+        paragraph.headIndent = start + hangingIndent(text)
+        paragraph.lineBreakMode = .byCharWrapping
+        return paragraph
+    }
+
     static func unified(_ lines: [PatchLine]) -> NSAttributedString {
         let result = NSMutableAttributedString()
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.tabStops = [NSTextTab(textAlignment: .left, location: gutter + Space.s)]
-        paragraph.headIndent = gutter + Space.s
-        paragraph.lineBreakMode = .byCharWrapping
         let number: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: Theme.terminalForeground.withAlphaComponent(0.3)]
         for line in lines {
             let start = result.length
@@ -88,7 +132,8 @@ enum DiffDocument {
             let padded = String(repeating: " ", count: max(0, 5 - (numberText?.count ?? 0))) + (numberText ?? "")
             result.append(NSAttributedString(string: line.kind == .header ? "" : padded, attributes: number))
             result.append(NSAttributedString(string: "\t" + line.text + "\n", attributes: codeAttributes(line)))
-            result.addAttributes([.paragraphStyle: paragraph, kindKey: kindName(line.kind), lineKey: line.id],
+            let style = paragraph(textAt: gutter + Space.s, for: line.kind == .header ? "" : line.text)
+            result.addAttributes([.paragraphStyle: style, kindKey: kindName(line.kind), lineKey: line.id],
                                  range: NSRange(location: start, length: result.length - start))
         }
         return result
@@ -120,11 +165,8 @@ enum DiffDocument {
         if let kind = line?.kind, kind == .added || kind == .removed {
             block.backgroundColor = tint(kind)?.withAlphaComponent(0.1)
         }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.textBlocks = [block]
-        paragraph.lineBreakMode = .byCharWrapping
-        paragraph.tabStops = [NSTextTab(textAlignment: .left, location: 36 + Space.xs)]
-        paragraph.headIndent = 36 + Space.xs
+        let style = paragraph(textAt: 36 + Space.xs, for: line?.kind == .header ? "" : text)
+        style.textBlocks = [block]
         let start = result.length
         let numberText = number.map { String(repeating: " ", count: max(0, 4 - String($0).count)) + String($0) } ?? ""
         result.append(NSAttributedString(string: numberText, attributes: [
@@ -132,7 +174,7 @@ enum DiffDocument {
         ]))
         let attributes = line.map(codeAttributes) ?? [.font: font]
         result.append(NSAttributedString(string: "\t" + text + "\n", attributes: attributes))
-        var extra: [NSAttributedString.Key: Any] = [.paragraphStyle: paragraph]
+        var extra: [NSAttributedString.Key: Any] = [.paragraphStyle: style]
         if let line { extra[lineKey] = line.id }
         result.addAttributes(extra, range: NSRange(location: start, length: result.length - start))
     }
