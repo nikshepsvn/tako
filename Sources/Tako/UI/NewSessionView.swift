@@ -10,6 +10,21 @@ struct NewSessionDraft {
     var account: String?
     /// Agents: permission mode, model and effort.
     var options = AgentOptions(mode: AppSettings.defaultMode)
+    /// Agents: run this one in the cloud (true) or on this Mac (false). nil: as the project is set.
+    var cloud: Bool?
+
+    /// What the choice shows: the user's own, else the project's setting.
+    func runsInCloud(project: Bool) -> Bool { cloud ?? project }
+
+    /// The session to launch. The project's own setting is never changed by this choice.
+    var spec: LaunchSpec {
+        var spec = LaunchSpec(label: label, kind: kind, cwd: cwd, command: command)
+        guard kind.isAgent else { return spec }
+        if let account { spec.account = account }
+        if !options.isEmpty { spec.options = options }
+        spec.cloud = cloud
+        return spec
+    }
 }
 
 /// A sheet for starting anything: an agent, a shell, a server, a browser.
@@ -25,6 +40,9 @@ struct NewSessionView: View {
     /// Which agents are installed, for previews; nil asks the PATH.
     var installedKinds: Set<SessionKind>? = nil
     @ObservedObject private var installed = InstalledAgents.shared
+    @ObservedObject private var cloud = CloudAvailability.shared
+    /// The folder's project is set to Cloud.
+    @State private var projectInCloud = false
     @FocusState private var focus: Field?
 
     private enum Field { case label, command }
@@ -125,6 +143,12 @@ struct NewSessionView: View {
             focus = draft.kind == .server || draft.kind == .browser ? .command : .label
             if installedKinds == nil { installed.refresh() }
         }
+        .task { await cloud.refresh() }
+        .task(id: draft.cwd) {
+            let folder = draft.cwd
+            let set = await Task.detached { CloudSettings.isCloud(folder: folder) }.value
+            if !Task.isCancelled { projectInCloud = set }
+        }
     }
 
     @ViewBuilder private var agentFields: some View {
@@ -141,6 +165,20 @@ struct NewSessionView: View {
                 .labelsHidden()
                 .frame(width: Size.picker, alignment: .leading)
                 .accessibilityLabel("Account")
+            }
+        }
+        if cloud.hasKey {
+            FieldRow(title: "Runs On") {
+                Picker("Runs On", selection: Binding(
+                    get: { draft.runsInCloud(project: projectInCloud) },
+                    set: { draft.cloud = $0 })) {
+                    Text("This Mac").tag(false)
+                    Text("Cloud").tag(true)
+                }
+                .labelsHidden()
+                .frame(width: Size.picker, alignment: .leading)
+                .help("Where this agent runs. The project's own setting is in the Run menu.")
+                .accessibilityLabel("Runs on")
             }
         }
         FieldRow(title: "Permissions") {

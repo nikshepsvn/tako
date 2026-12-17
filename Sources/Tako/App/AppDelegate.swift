@@ -188,15 +188,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startHookServer() {
         let store = self.store
+        // The same listener is the bridge agents on cloud boxes reach Tako through (Bridge.swift).
+        let bridge = BridgeRouter(store: store)
         let server = HookServer(advisor: { sessionID, body in
             store.adviseEditHook(sessionID: sessionID, payload: body)
-        }) { source, sessionID, body, sentAt in
+        }, router: { bridge.route($0, session: $1, connection: $2) }) { source, sessionID, body, sentAt in
             store.receiveHook(source: source, sessionID: sessionID, payload: body, sentAt: sentAt)
         }
         do {
             try server.start()
             hookServer = server
             AgentIntegration.hookPort = server.port
+            Bridge.port = server.port
         } catch {
             NSLog("tako: hook listener failed: %@", String(describing: error))
         }
@@ -242,6 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastBrowserTidy = Date()
             store.tidyBrowsers()
         }
+        CloudSessions.active?.tick(store.sessions)
         for session in store.sessions {
             correctStaleWorking(session)
             // Before the queue, so a message is never typed into the trust prompt.
@@ -338,7 +342,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the shell stays. Hooks report this for Claude; this covers Codex and crashes.
     private func trackAgentProcess(_ session: TerminalSession, _ snapshot: ProcessSnapshot?) {
         guard let adapter = session.kind.adapter else { return }
-        let alive = snapshot?.agentCLIs.contains(adapter.command) ?? false
+        // Cloud seam: the CLI runs on the box; its tmux session there (polled) stands in for it.
+        let cloud = CloudSessions.active?.isCloud(session.id) == true
+        let alive = (snapshot?.agentCLIs.contains(adapter.command) ?? false) || (cloud && CloudSessions.active?.remoteAlive(session.id) == true)
         if session.isAsleep {
             if alive, let since = session.fellAsleepAt, Date().timeIntervalSince(since) > 8 { session.abortSleep() }
             if !alive { session.cliExitSeen() }
@@ -360,7 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // or already at work on the task it was started with.
             // Its app-server runs before the TUI draws, so a live process alone isn't ready: wait
             // for the prompt, with no menu (trust, update, sign-in) over it.
-            if !adapter.reportsStart, session.state == .starting, session.showsAgentPrompt {
+            if !adapter.reportsStart || cloud, session.state == .starting, session.showsAgentPrompt {
                 let hasTask = session.timeline.contains { $0.kind == .prompt }
                 session.apply(.processStarted, source: "process", force: hasTask ? .working : .idle)
             }

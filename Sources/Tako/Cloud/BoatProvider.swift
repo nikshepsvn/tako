@@ -1,0 +1,179 @@
+import Foundation
+
+/// `BoxProvider` over boat's HTTP API (https://docs.boat.dev/api/v1.md). Tako talks HTTP, never
+/// the `boat` CLI, so nothing depends on the CLI being installed or signed in.
+struct BoatProvider: BoxProvider {
+    static let baseURL = URL(string: "https://boat.dev/api/v1")!
+
+    let baseURL: URL
+    let apiKey: @Sendable () -> String?
+    let session: URLSession
+
+    init(baseURL: URL = BoatProvider.baseURL, session: URLSession = .shared,
+         apiKey: @escaping @Sendable () -> String? = { Vault.boatAPIKey() }) {
+        self.baseURL = baseURL
+        self.session = session
+        self.apiKey = apiKey
+    }
+
+    // MARK: - Lifecycle
+
+    func create(_ request: BoxCreateRequest) async throws -> BoxInfo {
+        var body: [String: Any] = ["name": request.name, "ttlSeconds": request.ttlSeconds, "labels": request.labels]
+        if !request.env.isEmpty { body["env"] = request.env }
+        // A lost answer must not bill a second box: a retry with the same key returns the first.
+        let object = try await send("POST", "sandboxes", body: body, headers: ["Idempotency-Key": UUID().uuidString])
+        return try Self.sandbox(in: object)
+    }
+
+    func info(_ id: String) async throws -> BoxInfo {
+        try Self.sandbox(in: try await send("GET", try Self.path(id, "")))
+    }
+
+    func resume(_ id: String, ttlSeconds: Int) async throws {
+        _ = try await send("POST", try Self.path(id, "/resume"), body: ["ttlSeconds": ttlSeconds])
+    }
+
+    func stop(_ id: String) async throws {
+        _ = try await send("POST", try Self.path(id, "/stop"), body: [:])
+    }
+
+    func fork(_ id: String) async throws -> BoxInfo {
+        let object = try await send("POST", try Self.path(id, "/fork"), body: [:],
+                                    headers: ["Idempotency-Key": UUID().uuidString])
+        return try Self.sandbox(in: object)
+    }
+
+    func extend(_ id: String, ttlSeconds: Int) async throws {
+        _ = try await send("PATCH", try Self.path(id, ""), body: ["ttlSeconds": ttlSeconds, "extendOnly": true])
+    }
+
+    func delete(_ id: String) async throws {
+        let checked = try Self.checked(id)
+        _ = try await send("DELETE", "sandboxes/\(checked)", headers: ["X-Ascii-Confirm-Delete": checked])
+    }
+
+    func list(label: String, value: String) async throws -> [BoxInfo] {
+        let object = try await send("GET", "sandboxes", query: [URLQueryItem(name: "label", value: "\(label)=\(value)")])
+        guard let rows = object["sandboxes"] as? [[String: Any]] else { throw BoxError.badResponse("no sandboxes list") }
+        return try rows.map(Self.parseSandbox)
+    }
+
+    // MARK: - Access
+
+    func authorizeSSH(_ id: String, publicKey: String) async throws -> BoxAccess {
+        let object = try await send("POST", try Self.path(id, "/sshkey"), body: ["key": publicKey])
+        return BoxAccess(user: object["sshUser"] as? String ?? "user",
+                         ip: object["machineIp"] as? String,
+                         sshEndpoint: object["sshEndpoint"] as? String,
+                         hostKey: object["hostKey"] as? String)
+    }
+
+    func run(_ id: String, command: String, env: [String: String], stdin: String?, timeoutSeconds: Int) async throws -> BoxCommandResult {
+        var body: [String: Any] = ["command": command, "timeoutSeconds": max(1, min(600, timeoutSeconds))]
+        if !env.isEmpty { body["env"] = env }
+        if let stdin { body["stdin"] = stdin }
+        let object = try await send("POST", try Self.path(id, "/commands"), body: body,
+                                    timeout: TimeInterval(timeoutSeconds + 75))
+        return BoxCommandResult(exitCode: object["exitCode"] as? Int,
+                                stdout: object["stdout"] as? String ?? "",
+                                stderr: object["stderr"] as? String ?? "",
+                                timedOut: object["timedOut"] as? Bool ?? false)
+    }
+
+    // MARK: - Requests
+
+    /// Builds the request; separate so tests can check method, path, headers and body.
+    func request(_ method: String, _ path: String, body: [String: Any]? = nil, headers: [String: String] = [:],
+                 query: [URLQueryItem] = [], timeout: TimeInterval = 60) throws -> URLRequest {
+        guard let key = apiKey(), !key.isEmpty else { throw BoxError.noAPIKey }
+        var components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)
+        if !query.isEmpty { components?.queryItems = query }
+        guard let url = components?.url else { throw BoxError.badResponse("bad path \(path)") }
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.httpMethod = method
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        }
+        return request
+    }
+
+    private func send(_ method: String, _ path: String, body: [String: Any]? = nil, headers: [String: String] = [:],
+                      query: [URLQueryItem] = [], timeout: TimeInterval = 60) async throws -> [String: Any] {
+        let request = try request(method, path, body: body, headers: headers, query: query, timeout: timeout)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw BoxError.transport(error.localizedDescription)
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let retryAfter = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
+        return try Self.decode(status: status, data: data, retryAfter: retryAfter, path: path)
+    }
+
+    /// The envelope: `ok` and the HTTP status decide success; failures become a `BoxError`
+    /// carrying boat's own code and message.
+    static func decode(status: Int, data: Data, retryAfter: Int?, path: String) throws -> [String: Any] {
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        if (200..<300).contains(status), object["ok"] as? Bool != false { return object }
+        let nested = object["error"] as? [String: Any]
+        let code = object["code"] as? String ?? nested?["code"] as? String ?? "http_\(status)"
+        let message = object["message"] as? String ?? nested?["message"] as? String
+            ?? String(decoding: data.prefix(200), as: UTF8.self)
+        let details = nested?["details"] as? [String: Any]
+        let retry = retryAfter ?? details?["retryAfter"] as? Int ?? object["retryAfterSeconds"] as? Int
+        switch status {
+        case 401: throw BoxError.unauthorized(message)
+        case 404: throw BoxError.notFound(path)
+        case 429, 402: throw BoxError.limit(code: code, message: message, retryAfter: retry)
+        case 403 where code.hasPrefix("trial_") || code.contains("plan") || code == "org_suspended":
+            throw BoxError.limit(code: code, message: message, retryAfter: nil)
+        case 400 where code.hasPrefix("trial_"):
+            throw BoxError.limit(code: code, message: message, retryAfter: nil)
+        case 409: throw BoxError.conflict(code: code, message: message)
+        default: throw BoxError.http(status: status, code: code, message: message)
+        }
+    }
+
+    static func sandbox(in object: [String: Any]) throws -> BoxInfo {
+        guard let sandbox = object["sandbox"] as? [String: Any] else { throw BoxError.badResponse("no sandbox in answer") }
+        return try parseSandbox(sandbox)
+    }
+
+    static func parseSandbox(_ sandbox: [String: Any]) throws -> BoxInfo {
+        guard let id = sandbox["id"] as? String else { throw BoxError.badResponse("sandbox without id") }
+        let state = (sandbox["state"] as? String).flatMap(BoxState.init(rawValue:)) ?? .unknown
+        let archiveAfter = (sandbox["archiveAfter"] as? String).flatMap(parseDate)
+        return BoxInfo(id: id, name: sandbox["name"] as? String ?? id, state: state,
+                       ip: sandbox["ip"] as? String, sshEndpoint: sandbox["sshEndpoint"] as? String,
+                       ttlSeconds: sandbox["ttlSeconds"] as? Int, archiveAfter: archiveAfter)
+    }
+
+    private static func parseDate(_ text: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: text) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: text)
+    }
+
+    /// Ids go into URL paths and shell lines: only boat's own alphabet passes.
+    static func checked(_ id: String) throws -> String {
+        guard isBoxID(id) else { throw BoxError.badResponse("not a box id: \(id)") }
+        return id
+    }
+
+    static func path(_ id: String, _ suffix: String = "") throws -> String {
+        "sandboxes/" + (try checked(id)) + suffix
+    }
+
+    static func isBoxID(_ id: String) -> Bool {
+        id.range(of: "^bx_[23456789abcdefghjkmnpqrstuvwxyz]{8}$", options: .regularExpression) != nil
+    }
+}

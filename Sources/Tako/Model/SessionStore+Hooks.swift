@@ -262,6 +262,7 @@ extension SessionStore {
 
     /// After a turn: recompute the diff and mark the agent ready for review when it changed files.
     func refreshReview(_ session: TerminalSession) {
+        guard !session.spec.isCloud else { return }
         let path = session.spec.workPath
         let base = session.spec.baseBranch
         DispatchQueue.global(qos: .utility).async {
@@ -298,8 +299,11 @@ extension SessionStore {
             let five = window("five_hour"), seven = window("seven_day")
             let parsed = RateLimits(fiveHourPercent: five.0, fiveHourResets: five.1, sevenDayPercent: seven.0, sevenDayResets: seven.1)
             usage.limits = parsed
-            if rateLimits != parsed { rateLimits = parsed }
-            recordLimits(parsed, for: session)
+            // A box's word stays on its own card: the account's limits steer the other agents.
+            if !session.spec.isCloud {
+                if rateLimits != parsed { rateLimits = parsed }
+                recordLimits(parsed, for: session)
+            }
         }
         if session.usage != usage { session.usage = usage }
     }
@@ -316,7 +320,8 @@ extension SessionStore {
 
     /// Reads the turn's usage from the CLI (Codex's session log, `agy usage`), off the main thread.
     func refreshUsage(_ session: TerminalSession) {
-        guard let adapter = session.kind.adapter, let thread = session.spec.agentSessionId else { return }
+        // A cloud agent's thread id comes from its box: never looked up on this Mac's disk.
+        guard !session.spec.isCloud, let adapter = session.kind.adapter, let thread = session.spec.agentSessionId else { return }
         let root = (AccountStore.shared.account(session.spec.account, kind: session.kind)
             ?? AgentAccount(id: AgentAccount.defaultID, kind: session.kind, name: "Default")).homeDirectory
         Self.parseQueue.async {

@@ -159,14 +159,21 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     var memory: SessionMemory?
     /// Agents: asleep (CLI quit to free memory), so a restore leaves it asleep instead of relaunching.
     var asleep: Bool?
+    /// Agents: runs on the project's cloud box (true) or this Mac (false), decided when it is
+    /// created and kept from then on. Nil: not decided yet, or saved before the choice existed,
+    /// which is this Mac.
+    var cloud: Bool?
 
     /// `sumi` keeps its old saved name, so sessions.json from before the rename still loads.
     enum CodingKeys: String, CodingKey {
         case id, label, labelSource, previousLabels, kind, cwd, command, agentSessionId, summary
         case worktreeBranch, worktreeName, baseBranch, port, portSlot, url, owner, minimized
-        case account, accountKind, options, forkOf, race, memory, asleep, createdAt
+        case account, accountKind, options, forkOf, race, memory, asleep, cloud, createdAt
         case sumi = "organizer"
     }
+
+    /// Runs on a cloud box. Never Sumi, which drives the user's own sessions.
+    var isCloud: Bool { kind.isAgent && sumi != true && cloud == true }
 
     /// Where the agent's files actually live.
     var workPath: String {

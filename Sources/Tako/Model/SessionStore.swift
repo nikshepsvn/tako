@@ -455,6 +455,7 @@ final class SessionStore: ObservableObject {
             if sumiHears { addToSumiDigest(SumiEvent(label: session.label, kind: .stoppedHandling("it was closed"))) }
         }
         session.terminate()
+        CloudSessions.active?.sessionClosed(session.spec)
         collectWorktree(afterClosing: session.spec)
         codexServers.removeValue(forKey: session.id)?.close()
         codexHeldRequests[session.id] = nil
@@ -722,6 +723,8 @@ final class SessionStore: ObservableObject {
         decoder.dateDecodingStrategy = .iso8601
         guard let data = try? Data(contentsOf: stateFile),
               let specs = try? decoder.decode([LaunchSpec].self, from: data), !specs.isEmpty else { return false }
+        CloudSessions.restoring = true
+        defer { CloudSessions.restoring = false }
         // Drop summaries derived from the old title-only heuristic.
         Self.ownedDevServers(specs).map { spec -> LaunchSpec in
             var spec = spec
@@ -862,6 +865,11 @@ enum SessionLaunchPreparation {
                                                    detail: "\(error.description.capitalizedFirst). Started in \(abbreviateHome(spec.cwd)) instead.")
                 }
             }
+        }
+        // Cloud or this Mac is settled here, once, and saved: restoring and reattaching follow it
+        // even when the project's setting changes later.
+        if !resume, spec.cloud == nil, spec.sumi != true, CloudSettings.anyCloud {
+            spec.cloud = CloudSettings.isCloud(folder: original.cwd) || CloudSettings.isCloud(folder: spec.cwd)
         }
         let config = !resume || spec.port == nil ? ProjectConfig.load(for: expandTilde(spec.cwd)) : nil
         return PreparedSessionLaunch(spec: spec, config: config, error: errorMessage)
