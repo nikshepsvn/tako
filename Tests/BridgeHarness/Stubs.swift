@@ -1,0 +1,93 @@
+import Foundation
+
+// Minimal stand-ins for the Tako app types Bridge.swift and RemoteAgentConfig.swift touch,
+// so the real HookServer, Bridge and MCP core can run outside Xcode.
+
+enum EventLog {
+    nonisolated(unsafe) static var lines: [String] = []
+    static func record(_ kind: String, session: String? = nil, _ text: String, fields: [String: Any] = [:]) {
+        lines.append("\(kind): \(text) \(fields)")
+    }
+}
+
+enum ControlServer { typealias Reply = @Sendable (ControlResponse) -> Void }
+
+enum CallerIdentity: Sendable, Equatable { case session(String), detachedInside, external, unknown }
+
+enum SessionKind: String { case claude, codex, shell, server
+    var isAgent: Bool { self == .claude || self == .codex }
+}
+
+struct Spec { var workPath: String }
+
+final class TerminalSession {
+    let id: UUID; let label: String; let kind: SessionKind; var spec: Spec; var isSumi = false
+    init(id: UUID = UUID(), label: String, kind: SessionKind, cwd: String) {
+        self.id = id; self.label = label; self.kind = kind; spec = Spec(workPath: cwd)
+    }
+}
+
+@MainActor final class SessionStore {
+    var sessions: [TerminalSession] = []
+    nonisolated(unsafe) static var channelsEnabled = true
+    /// What each control request looked like, as the handler saw it.
+    var received: [(ControlRequest, CallerIdentity)] = []
+    var inbox: [UUID: [(String, String)]] = [:]
+    var waiters: [UUID: ControlServer.Reply] = [:]
+    var acked: [String] = []
+    var pendingPermission: ControlServer.Reply?
+    var nextID = 0
+
+    func session(forEnvironmentID id: String?) -> TerminalSession? {
+        guard let id, let uuid = UUID(uuidString: id) else { return nil }
+        return sessions.first { $0.id == uuid }
+    }
+    func subscribeChannel(_ session: TerminalSession, acks: [String]? = nil, reply: @escaping ControlServer.Reply) {
+        acked += acks ?? []
+        if let queued = inbox.removeValue(forKey: session.id), !queued.isEmpty {
+            var response = ControlResponse.success(); response.messages = queued.map(\.1); response.messageIDs = queued.map(\.0)
+            return reply(response)
+        }
+        waiters.removeValue(forKey: session.id)?(.success())
+        waiters[session.id] = reply
+    }
+    func push(_ text: String, to session: TerminalSession) {
+        nextID += 1
+        let message = ("c\(nextID)", text)
+        if let waiter = waiters.removeValue(forKey: session.id) {
+            var response = ControlResponse.success(); response.messages = [text]; response.messageIDs = [message.0]
+            waiter(response)
+        } else { inbox[session.id, default: []].append(message) }
+    }
+}
+
+@MainActor struct ControlHandler {
+    let store: SessionStore
+    let caller: CallerIdentity
+    func handle(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
+        store.received.append((request, caller))
+        switch request.cmd {
+        case .list:
+            var response = ControlResponse.success()
+            response.sessions = store.sessions.map {
+                SessionInfo(id: $0.id.uuidString, label: $0.label, kind: $0.kind.rawValue, state: "idle", cwd: $0.spec.workPath,
+                            ports: [], unread: false, labelSource: "auto")
+            }
+            reply(response)
+        case .status: reply(.success(text: "status set: \(request.text ?? "")"))
+        case .permission: store.pendingPermission = reply
+        default: reply(.success(text: "handled \(request.cmd.rawValue)"))
+        }
+    }
+}
+
+enum AgentIntegration {
+    static func json(_ object: Any) -> String {
+        let data = (try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])) ?? Data()
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
+func shellQuote(_ value: String) -> String {
+    "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
