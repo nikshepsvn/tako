@@ -187,15 +187,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startHookServer() {
         let store = self.store
+        // The same listener is the bridge agents on cloud boxes reach Tako through (Bridge.swift).
+        let bridge = BridgeRouter(store: store)
         let server = HookServer(advisor: { sessionID, body in
             store.adviseEditHook(sessionID: sessionID, payload: body)
-        }) { source, sessionID, body, sentAt in
+        }, router: { bridge.route($0, session: $1, connection: $2) }) { source, sessionID, body, sentAt in
             store.receiveHook(source: source, sessionID: sessionID, payload: body, sentAt: sentAt)
         }
         do {
             try server.start()
             hookServer = server
             AgentIntegration.hookPort = server.port
+            Bridge.port = server.port
         } catch {
             NSLog("tako: hook listener failed: %@", String(describing: error))
         }
