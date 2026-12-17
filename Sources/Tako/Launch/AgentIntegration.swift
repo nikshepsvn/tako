@@ -51,6 +51,9 @@ enum AgentIntegration {
             "HT_SOCKET": ControlPaths.socketPath,
         ]
         if spec.kind == .claude && SessionStore.channelsEnabled { environment["HT_CHANNELS"] = "1" }
+        // Sumi's own folder is Tako's; agy would otherwise stop Sumi at its trust prompt on every
+        // new install. Its wrapper trusts it for that session only (AgyLaunch).
+        if spec.kind == .agy, spec.sumi == true { environment[AgyLaunch.trustVariable] = expandTilde(spec.cwd) }
         // MCP servers the user wants started with the agent rather than on first use.
         if let eager = UserDefaults.standard.stringArray(forKey: "mcpEager"), !eager.isEmpty {
             environment["HT_MCP_EAGER"] = eager.joined(separator: ",")

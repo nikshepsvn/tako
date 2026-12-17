@@ -170,6 +170,21 @@ case "whoami":
     guard let label = env["HT_LABEL"] else { fail("not running inside Tako") }
     print("@" + label)
 
+case "agy-launch":
+    // The agy wrapper's second half, inside a Tako terminal: Tako's plugin folder comes first,
+    // then the user's arguments, whose --settings Tako's keys merge into (AgyLaunch).
+    guard let addDirectory = args.first else { fail("usage: ht agy-launch <plugin folder> [agy arguments]") }
+    let trust = env[AgyLaunch.trustVariable].flatMap { $0.isEmpty ? nil : $0 }
+    do {
+        let agyArguments = try AgyLaunch.arguments(Array(args.dropFirst()), addDirectory: addDirectory, trust: trust,
+                                                   savedTrusted: trust == nil ? [] : AgyLaunch.savedTrustedWorkspaces())
+        let argv = (["agy"] + agyArguments).map { strdup($0) } + [nil]
+        execvp("agy", argv)
+        fail("agy: couldn't run agy (\(String(cString: strerror(errno))))")
+    } catch {
+        fail("\(error)")
+    }
+
 case "hook" where args.first == "agy":
     // agy's events, translated into the names Tako reads (AgyHooks); it always gets `{}` back.
     if callerSession != nil {

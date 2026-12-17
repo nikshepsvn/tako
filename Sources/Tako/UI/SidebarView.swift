@@ -904,13 +904,16 @@ private struct SidebarFooter: View {
             Hairline()
             WindowControls(store: store, actions: actions)
                 .padding(.horizontal, Space.m)
-            // Both meters stack when Claude and Codex are both in use; each is labeled then. The
-            // machine button sits at the row's end, where there's room at any sidebar width.
+            // The meters stack when several CLIs are in use; each is labeled then. A lone Codex or
+            // Antigravity meter is labeled too: an unlabeled one reads as Claude's. The machine
+            // button sits at the row's end, where there's room at any sidebar width.
             HStack(alignment: .center, spacing: Space.s) {
                 VStack(alignment: .leading, spacing: Space.s) {
-                    let both = store.rateLimits != nil && store.codexRateLimits != nil
-                    if let limits = store.rateLimits { UsageMeter(limits: limits, label: both ? "Claude" : nil) }
-                    if let limits = store.codexRateLimits { UsageMeter(limits: limits, label: both || store.rateLimits == nil ? "Codex" : nil) }
+                    let meters = [("Claude", store.rateLimits), ("Codex", store.codexRateLimits), ("Antigravity", store.agyRateLimits)]
+                        .compactMap { name, limits in limits.map { (name: name, limits: $0) } }
+                    ForEach(meters, id: \.name) { meter in
+                        UsageMeter(limits: meter.limits, label: meters.count > 1 || meter.name != "Claude" ? meter.name : nil)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 // Here rather than in the controls above, which already fill a narrow sidebar.
