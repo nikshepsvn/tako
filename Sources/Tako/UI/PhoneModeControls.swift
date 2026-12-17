@@ -87,7 +87,7 @@ struct PhoneModePopover: View {
             HStack {
                 Spacer(minLength: 0)
                 Button("Turn Off", action: turnOff)
-                    .buttonStyle(PanelButtonStyle(prominent: true, tint: Palette.attention))
+                    .buttonStyle(.primaryAction)
                     .fixedSize()
             }
         }

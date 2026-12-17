@@ -22,7 +22,7 @@ final class ProjectActionsMenu: NSObject, NSMenuDelegate {
         menu.removeAllItems()
         let actions = store.projectActions(for: store.selected)
         if actions.isEmpty {
-            let empty = NSMenuItem(title: store.selected == nil ? "Select a session first" : "No actions for this project", action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: store.selected == nil ? "Select a terminal first" : "No actions for this project", action: nil, keyEquivalent: "")
             empty.isEnabled = false
             menu.addItem(empty)
         }

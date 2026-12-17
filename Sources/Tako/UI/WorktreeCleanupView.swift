@@ -86,8 +86,11 @@ struct WorktreeCleanupView: View {
                 ContentUnavailableView("No Agent Worktrees", systemImage: "checkmark.seal").frame(minHeight: 140)
             } else {
                 Table(entries) {
-                    TableColumn("Worktree") { Text(shortPath($0.path)).help($0.path) }
-                    TableColumn("Branch") { Text($0.branch).font(Typeface.code) }
+                    // The folder's own name is at the end: keep both ends, lose the middle.
+                    TableColumn("Worktree") { Text(shortPath($0.path)).lineLimit(1).truncationMode(.middle).help($0.path) }
+                        .width(min: 130, ideal: 170)
+                    TableColumn("Branch") { Text($0.branch).font(Typeface.code).lineLimit(1).truncationMode(.middle).help($0.branch) }
+                        .width(min: 90, ideal: 120)
                     TableColumn("Janitor") { entry in
                         let text = entry.decision?.text
                             ?? (entry.inUse ? "in use" : entry.merged ? "merged" : entry.dirty ? "uncommitted work" : "unmerged")
@@ -96,27 +99,31 @@ struct WorktreeCleanupView: View {
                             .lineLimit(2)
                             .help(text)
                     }
-                    .width(min: 220, ideal: 300)
-                    TableColumn("") { entry in
+                    .width(min: 180, ideal: 220)
+                    TableColumn("Action") { entry in
                         let atRisk = !entry.merged || entry.dirty
                         let sure = confirming.contains(entry.id)
                         Button(atRisk && sure ? "Archive anyway" : "Archive") {
                             if atRisk && !sure { confirming.insert(entry.id) } else { archive(entry) }
                         }
-                        .disabled(entry.inUse).controlSize(.small)
+                        .buttonStyle(atRisk && sure ? .destructiveAction : .secondaryAction)
+                        .disabled(entry.inUse)
                         .help(atRisk ? "Its work is kept on the branch \(entry.branch)." : "Nothing in it is left to lose.")
                     }
                     .width(110)
                 }
+                // Rows only where there are worktrees: no striped filler under the last one.
+                .alternatingRowBackgrounds(.disabled)
                 .frame(minHeight: 200)
             }
             if !recent.isEmpty { recentActions }
             if let message { Text(message).font(Typeface.caption).foregroundStyle(.secondary) }
             HStack {
                 Button("Archive All Clean") { entries.filter { $0.merged && !$0.dirty && !$0.inUse }.forEach(archive) }
+                    .buttonStyle(.secondaryAction)
                     .disabled(!entries.contains { $0.merged && !$0.dirty && !$0.inUse })
                 Spacer()
-                Button("Done", action: onDone).keyboardShortcut(.defaultAction)
+                Button("Done", action: onDone).buttonStyle(.primaryAction).keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)

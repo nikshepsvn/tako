@@ -160,7 +160,7 @@ struct PlanTask: Codable, Equatable {
     var brief: String?
     /// Where to start a new agent for it when it has no live owner.
     var folder: String?
-    /// claude or codex, for a new agent.
+    /// claude, codex or agy, for a new agent.
     var kind: String?
     /// The last thing that happened to it: "finished: …", "owner exited".
     var note: String?

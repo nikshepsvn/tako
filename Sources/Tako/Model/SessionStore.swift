@@ -75,8 +75,8 @@ final class SessionStore: ObservableObject {
         return parts.joined(separator: " · ")
     }
 
-    /// Shown once by the window, then cleared.
-    @Published var lastError: String?
+    /// Shown once by the window, then cleared once it has been shown.
+    @Published var lastError: UserFacingError?
     /// Agents closed recently, newest first, so a closed conversation is one click from coming back.
     @Published var recentlyClosed: [LaunchSpec] = SessionStore.loadRecentlyClosed()
     /// Serializes checkpoint captures within a repository, so turns stay ordered, while separate
@@ -391,6 +391,7 @@ final class SessionStore: ObservableObject {
         if let task, !task.isEmpty { session.record(.prompt, task) }
         session.store = self
         sessions.append(session)
+        if session.kind.isAgent, !session.isSumi { FirstRun.noteAgentStarted() }
         childCancellables[session.id] = session.objectWillChange.sink { [weak self] _ in
             self?.childWillChange()
         }
@@ -813,7 +814,7 @@ struct SessionLabelReservations {
 struct PreparedSessionLaunch {
     let spec: LaunchSpec
     let config: ProjectConfig?
-    let error: String?
+    let error: UserFacingError?
 }
 
 /// Git worktree operations must be serialized, and none of this preparation touches UI state.
@@ -846,7 +847,7 @@ enum SessionLaunchPreparation {
     private static func resolve(_ original: LaunchSpec, resume: Bool, worktree: Bool,
                                 isolateIfPossible: Bool) -> PreparedSessionLaunch {
         var spec = original
-        var errorMessage: String?
+        var errorMessage: UserFacingError?
         if !resume, worktree || isolateIfPossible {
             switch Workspaces.prepare(spec: spec) {
             case .success(let prepared):
@@ -858,7 +859,8 @@ enum SessionLaunchPreparation {
                 if case .notARepo = error { optionalNonRepository = isolateIfPossible && !worktree }
                 else { optionalNonRepository = false }
                 if !optionalNonRepository {
-                    errorMessage = "Worktree not created: \(error.description). Started in \(abbreviateHome(spec.cwd)) instead."
+                    errorMessage = UserFacingError(headline: "Worktree not created.",
+                                                   detail: "\(error.description.capitalizedFirst). Started in \(abbreviateHome(spec.cwd)) instead.")
                 }
             }
         }

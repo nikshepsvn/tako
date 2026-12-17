@@ -5,13 +5,14 @@ import Foundation
 /// real binary, so callers on the main thread get the last answer and a refresh in the background.
 enum AgyCLI {
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var executablePath: String??
+    nonisolated(unsafe) private static var executablePath: String?
     nonisolated(unsafe) private static var email: String?
     nonisolated(unsafe) private static var emailCheckedAt = Date.distantPast
     /// The sidebar and account rows draw often; agy is asked at most this often.
     static let emailRefreshInterval: TimeInterval = 60
 
-    /// The real agy on the login shell's PATH (not Tako's wrapper), found once.
+    /// The real agy on the login shell's PATH (not Tako's wrapper). Only a find is kept:
+    /// agy may be installed while Tako runs, from the first-run checklist for one.
     static func executable() -> String? {
         lock.lock()
         if let known = executablePath { lock.unlock(); return known }
@@ -24,7 +25,7 @@ enum AgyCLI {
             .map { ($0 as NSString).appendingPathComponent("agy") }
             .first(where: FileManager.default.isExecutableFile(atPath:))
         lock.lock()
-        executablePath = .some(found)
+        if let found { executablePath = found }
         lock.unlock()
         return found
     }

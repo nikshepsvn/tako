@@ -99,9 +99,9 @@ private struct AccountRow: View {
             }
             Spacer()
             if !isPreferred {
-                Button("Use for New Agents", action: makePreferred).controlSize(.small)
+                Button("Use for New Agents", action: makePreferred).buttonStyle(.secondaryAction)
             }
-            Button(email == nil ? "Sign In" : "Sign In Again", action: signIn).controlSize(.small)
+            Button(email == nil ? "Sign In" : "Sign In Again", action: signIn).buttonStyle(.secondaryAction)
             if let remove {
                 Button(role: .destructive, action: remove) { Image(systemName: "minus.circle") }
                     .buttonStyle(.borderless)
@@ -157,7 +157,7 @@ final class AccountsController: NSObject, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         guard let store = TerminalSessionFactory.store, let session = store.selected, session.kind.isAgent else {
-            menu.addItem(NSMenuItem(title: "Select an agent", action: nil, keyEquivalent: ""))
+            menu.addItem(NSMenuItem(title: "Select an agent to move it", action: nil, keyEquivalent: ""))
             return
         }
         let current = session.spec.account ?? AgentAccount.defaultID

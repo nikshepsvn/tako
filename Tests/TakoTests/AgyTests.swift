@@ -288,6 +288,32 @@ final class AgyTests: XCTestCase {
         XCTAssertEqual(Set(servers?.keys.map { $0 } ?? []), ["tako", "browser"])
     }
 
+    func testAConfigTakoCannotReadOrDoesNotOwnIsNeverReplaced() throws {
+        let odd = Data(#"{"mcpServers":["not","an","object"]}"#.utf8)
+        XCTAssertNil(AgyAdapter.mergedMCPConfig(existing: odd, ht: "/x/ht", browserPort: 9339))
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("agy-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let users = Data(#"{"mcpServers":{"sqlite":{"command":"sqlite-mcp"}}}"#.utf8)
+
+        // Unreadable is not the same as absent.
+        let locked = folder.appendingPathComponent("locked.json")
+        try users.write(to: locked)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+        AgyAdapter.registerMCP(ht: "/x/ht", browserPort: 9339, file: locked)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: locked.path)
+        XCTAssertEqual(try Data(contentsOf: locked), users)
+
+        // A symlink into a dotfiles folder stays one, and its target gets the servers.
+        let target = folder.appendingPathComponent("dotfiles.json"), link = folder.appendingPathComponent("link.json")
+        try users.write(to: target)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        AgyAdapter.registerMCP(ht: "/x/ht", browserPort: 9339, file: link)
+        XCTAssertNoThrow(try FileManager.default.destinationOfSymbolicLink(atPath: link.path))
+        XCTAssertTrue(String(decoding: try Data(contentsOf: target), as: UTF8.self).contains("only-in-tako"))
+    }
+
     // MARK: - Kind, launch and processes
 
     func testTheKindRoundTrips() throws {

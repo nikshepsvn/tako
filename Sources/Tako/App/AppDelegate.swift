@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Theme.load(from: GhosttyRuntime.shared.config)
         AppSettings.settleAutoSleepDefault(existingInstall: SessionStore.hasSavedState)
+        FirstRun.settle(existingInstall: SessionStore.hasSavedState)
         // Marks each run in events.jsonl, so `ht doctor` can count sweeps per launch.
         EventLog.record("launch", "Tako started", fields: ["pid": Int(getpid())])
         // Sessions restore once both the sweep and the rest of launch are done.
@@ -483,6 +484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func newShellHere(_ sender: Any?) { windowController?.quickCreate(.shell) }
     @objc func newClaudeHere(_ sender: Any?) { windowController?.quickCreate(.claude) }
     @objc func newCodexHere(_ sender: Any?) { windowController?.quickCreate(.codex) }
+    @objc func newAgyHere(_ sender: Any?) { windowController?.quickCreate(.agy) }
 
     @objc func closeSession(_ sender: Any?) {
         // ⌘W in Settings, a preview or any other window closes that window, not a terminal. A
@@ -525,10 +527,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func installCLI(_ sender: Any?) {
         let alert = NSAlert()
         alert.messageText = "Use ht from any terminal"
-        alert.informativeText = "Add this line to your ~/.zshrc:\n\nexport PATH=\"$HOME/.tako/bin:$PATH\"\n\nThen run `ht ls` to list terminals or `ht send @api \"…\"` to message one. The Claude and Codex wrappers in that folder add Tako's hooks automatically."
+        alert.informativeText = "Add this line to your ~/.zshrc:\n\nexport PATH=\"$HOME/.tako/bin:$PATH\"\n\nThen run `ht ls` to list terminals or `ht send @api \"…\"` to message one. The claude, codex and agy wrappers in that folder add Tako's hooks automatically."
         alert.addButton(withTitle: "Copy Line")
         alert.addButton(withTitle: "Done")
-        if alert.runModal() == .alertFirstButtonReturn {
+        // On the window it was asked from (Settings › Integrations, or the main window).
+        presentAlert(alert, in: nil) { response in
+            guard response == .alertFirstButtonReturn else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString("export PATH=\"$HOME/.tako/bin:$PATH\"", forType: .string)
         }

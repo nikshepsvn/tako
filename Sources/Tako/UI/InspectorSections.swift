@@ -117,7 +117,7 @@ struct TakoHealthSection: View {
                     Spacer(minLength: 0)
                 }
                 .help(steward.takoBytes >= TakoFootprint.warnBytes
-                      ? "Tako itself has grown large. Restart it when nothing is mid-task; sessions resume."
+                      ? "Tako itself has grown large. Restart it when nothing is mid-task; agents pick up where they left off."
                       : "Tako's own memory, browsers and agents not included")
             }
             StrayProcessesView(store: store)
@@ -158,7 +158,7 @@ struct StrayProcessesView: View {
                 Text("\(found.count) stray process\(found.count == 1 ? "" : "es")" + (total > 0 ? " · " + Self.size(total) : ""))
                     .foregroundStyle(Palette.attention)
                 Spacer(minLength: Space.xs)
-                Button("Stop All") { stop(found) }.buttonStyle(PanelButtonStyle())
+                Button("Stop All") { stop(found) }.buttonStyle(.destructiveAction)
             }
             ForEach(found, id: \.pid) { orphan in
                 HStack(alignment: .firstTextBaseline, spacing: Space.s) {
@@ -168,7 +168,7 @@ struct StrayProcessesView: View {
                     }
                     Spacer(minLength: Space.xs)
                     Button(stopping.contains(orphan.pid) ? "Stopping…" : "Stop") { stop([orphan]) }
-                        .buttonStyle(PanelButtonStyle())
+                        .buttonStyle(.destructiveAction)
                         .disabled(stopping.contains(orphan.pid))
                 }
             }

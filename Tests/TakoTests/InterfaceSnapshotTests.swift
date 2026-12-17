@@ -49,10 +49,17 @@ final class InterfaceSnapshotTests: XCTestCase {
         +        layout.reconcile(visible: sessions.map(\\.id), in: bounds)
              }
         """)
-        try capture(DiffText(lines: patch, sideBySide: false, commented: [12], onComment: { _ in })
-                        .frame(width: 520, height: 240), size: NSSize(width: 520, height: 240), name: "diff-unified", output: output)
-        try capture(DiffText(lines: patch, sideBySide: true, commented: [], onComment: { _ in })
-                        .frame(width: 720, height: 260), size: NSSize(width: 720, height: 260), name: "diff-split", output: output)
+        let file = "Sources/Workspace/Workspace.swift"
+        try capture(VStack(spacing: 0) {
+                        DiffFileHeader(path: file, added: 4, removed: 3)
+                        DiffText(lines: patch, sideBySide: false, commented: [12], onComment: { _ in })
+                    }
+                    .frame(width: 520, height: 270), size: NSSize(width: 520, height: 270), name: "diff-unified", output: output)
+        try capture(VStack(spacing: 0) {
+                        DiffFileHeader(path: file, added: 4, removed: 3)
+                        DiffText(lines: patch, sideBySide: true, commented: [], onComment: { _ in })
+                    }
+                    .frame(width: 720, height: 290), size: NSSize(width: 720, height: 290), name: "diff-split", output: output)
 
         try capture(QuickAskView(store: store, dismiss: {}), size: NSSize(width: 640, height: 130),
                     name: "quick-ask", output: output)
@@ -81,7 +88,9 @@ final class InterfaceSnapshotTests: XCTestCase {
                     name: "nothing-on-canvas", output: output)
         try capture(StandupView(store: store, dismiss: {}), size: NSSize(width: StandupView.width, height: 336),
                     name: "standup", output: output)
-        try capture(MachinePopover(store: store, preview: machinePreview()), size: NSSize(width: MachinePopover.width, height: 476),
+        // As tall as its content (up to the popover's own cap), so a new row never gets cut off.
+        let machine = MachinePopover(store: store, preview: machinePreview())
+        try capture(machine, size: NSSize(width: MachinePopover.width, height: fittingHeight(machine, width: MachinePopover.width, max: 620)),
                     name: "machine", output: output)
         try capture(WorktreeCleanupView(repoRoots: [], inUse: [], preview: worktreePreview(), onDone: {}),
                     size: NSSize(width: 760, height: 480), name: "worktree-cleanup", output: output)
@@ -401,7 +410,10 @@ final class InterfaceSnapshotTests: XCTestCase {
     private func capture<Content: View>(_ view: Content, size: NSSize, name: String, output: URL) throws {
         // The panes' fill comes from their AppKit backing in the app; stand in for it here so a
         // capture isn't transparent.
-        let host = NSHostingView(rootView: view.background(Tone.deep).environment(\.colorScheme, .dark))
+        // Glass is composited by the window server, which an offscreen capture never reaches: it
+        // came out as a blank white sheet. Captures draw floating surfaces solid.
+        let host = NSHostingView(rootView: view.background(Tone.deep).environment(\.colorScheme, .dark)
+            .environment(\.solidSurfaces, true))
         host.sizingOptions = []
         host.frame = NSRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -415,7 +427,16 @@ final class InterfaceSnapshotTests: XCTestCase {
         try write(host, name: name, output: output)
     }
 
-    private func settle(_ view: NSView?) {
+    /// The height a view asks for at `width`, capped at `max`.
+    private func fittingHeight<Content: View>(_ view: Content, width: CGFloat, max: CGFloat) -> CGFloat {
+        let probe = NSHostingView(rootView: view.frame(width: width).fixedSize(horizontal: false, vertical: true))
+        probe.frame = NSRect(x: 0, y: 0, width: width, height: max)
+        settle(probe)
+        let height = probe.fittingSize.height
+        return height > 0 ? min(height, max) : max
+    }
+
+        private func settle(_ view: NSView?) {
         for _ in 0..<12 {
             view?.needsLayout = true
             view?.layoutSubtreeIfNeeded()

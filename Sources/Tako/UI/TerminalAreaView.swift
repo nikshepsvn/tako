@@ -499,7 +499,7 @@ final class DividerHandle: NSView {
         super.init(frame: frame)
         wantsLayer = true
         line.backgroundColor = Ink.focus.cgColor
-        line.cornerRadius = 1
+        line.cornerRadius = Radius.line
         line.opacity = 0
         layer?.addSublayer(line)
         setAccessibilityElement(true)

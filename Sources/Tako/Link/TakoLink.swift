@@ -81,6 +81,10 @@ final class TakoLink: ObservableObject {
     private var connections: [ObjectIdentifier: LinkConnection] = [:]
     private var open: [String: LinkConnection] = [:]
     private var pairingConnection: LinkConnection?
+    /// The pending pairing timeout and the clearing of a finished card: replaced by the next
+    /// pairing, cancelled when pairing is cancelled or Link turns off.
+    private var pairingTimeout: DispatchWorkItem?
+    private var pairingClear: DispatchWorkItem?
 
     /// A paired peer's message passed every check.
     var onMessage: ((Peer, LinkMessage) -> Void)?
@@ -222,6 +226,8 @@ final class TakoLink: ObservableObject {
     }
 
     func stop() {
+        pairingTimeout?.cancel()
+        pairingClear?.cancel()
         listener?.cancel()
         listener = nil
         browser?.cancel()
@@ -372,9 +378,12 @@ final class TakoLink: ObservableObject {
 
     private func clearPairing(after seconds: TimeInterval) {
         let shown = pairing
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+        pairingClear?.cancel()
+        let clear = DispatchWorkItem { [weak self] in
             if self?.pairing == shown { self?.pairing = nil }
         }
+        pairingClear = clear
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: clear)
     }
 
     // MARK: - Messages
@@ -421,10 +430,7 @@ final class TakoLink: ObservableObject {
         let link = dial(endpoint)
         link.enqueue(message, finish)
         link.channel.startSession(with: peer.publicKey)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak link] in
-            guard let link, !link.channel.isOpen else { return }
-            link.channel.close("couldn't reach \(peer.name) in 10 s")
-        }
+        link.closeUnlessOpen(after: 10, reason: "couldn't reach \(peer.name) in 10 s")
     }
 
     /// Every message in and out is logged with its peer, kind and size, never its text.
@@ -451,10 +457,14 @@ final class TakoLink: ObservableObject {
         link.channel.startPairing()
         let shown = pairing
         // An unanswered request doesn't hold the slot forever.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self, weak link] in
+        pairingClear?.cancel()
+        pairingTimeout?.cancel()
+        let timeout = DispatchWorkItem { [weak self, weak link] in
             guard let self, self.pairing == shown || self.pairing?.phase == .comparing, self.pairingConnection === link else { return }
             link?.channel.close("pairing timed out")
         }
+        pairingTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: timeout)
     }
 
     /// One pairing at a time; a finished or failed one no longer counts.
@@ -472,6 +482,7 @@ final class TakoLink: ObservableObject {
     }
 
     func cancelPairing() {
+        pairingTimeout?.cancel()
         if let link = pairingConnection {
             link.channel.cancelPairing()
         }
@@ -491,6 +502,7 @@ final class LinkConnection {
     /// Sent, waiting for the peer's receipt, by message id.
     private var awaiting: [String: (String?) -> Void] = [:]
     static let receiptTimeout: TimeInterval = 10
+    private var dialTimeout: DispatchWorkItem?
 
     init(connection: NWConnection, channel: LinkChannel) {
         self.connection = connection
@@ -534,6 +546,18 @@ final class LinkConnection {
         }
     }
 
+    /// Gives up on a dial that hasn't finished its handshake in time. Cancelled once the
+    /// connection ends either way, so a closed link holds no timer.
+    func closeUnlessOpen(after seconds: TimeInterval, reason: String) {
+        dialTimeout?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, !self.channel.isOpen else { return }
+            self.channel.close(reason)
+        }
+        dialTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: timeout)
+    }
+
     func enqueue(_ message: LinkMessage, _ done: @escaping (String?) -> Void) {
         pending.append((message, done))
         if channel.isOpen { flush() }
@@ -561,6 +585,7 @@ final class LinkConnection {
     }
 
     func fail(_ reason: String) {
+        dialTimeout?.cancel()
         let waiting = pending.map(\.done) + Array(awaiting.values)
         pending = []
         awaiting = [:]
@@ -570,6 +595,7 @@ final class LinkConnection {
     /// After a moment, so a final plaintext `bye` reaches the peer first; at once after the
     /// handshake, where there is none.
     func cancel() {
+        dialTimeout?.cancel()
         guard channel.peerKey == nil || !channel.isOpen else { return connection.cancel() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [connection] in connection.cancel() }
     }

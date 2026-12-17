@@ -318,7 +318,7 @@ private struct SumiButton: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help((store.isPhoneModeOn ? "Phone Mode on: Sumi answers agents for you. " : "")
-              + (dock.isOpen ? "Hide Sumi (⌃⌘O)" : "Sumi\(kind.map { " (\($0.displayName))" } ?? ""): start agents, arrange the window, close sessions (⌃⌘O)"))
+              + (dock.isOpen ? "Hide Sumi (⌃⌘O)" : "Sumi\(kind.map { " (\($0.displayName))" } ?? ""): start agents, arrange the window, close terminals (⌃⌘O)"))
         .accessibilityLabel(dock.isOpen ? "Hide Sumi" : "Open Sumi")
     }
 }

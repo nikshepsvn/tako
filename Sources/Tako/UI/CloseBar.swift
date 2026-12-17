@@ -40,18 +40,18 @@ struct CloseBar: View {
             }
             HStack(spacing: Space.s) {
                 Button("Keep open") { model.onKeep() }
-                    .buttonStyle(PanelButtonStyle(prominent: true))
+                    .buttonStyle(.primaryAction)
                     .keyboardShortcut(.cancelAction)
                 if let merge = model.mergeTitle {
-                    Button(merge) { model.onMerge() }.buttonStyle(PanelButtonStyle())
+                    Button(merge) { model.onMerge() }.buttonStyle(.secondaryAction)
                 }
-                Button(model.leaveTitle) { model.onLeave() }.buttonStyle(PanelButtonStyle())
+                Button(model.leaveTitle) { model.onLeave() }.buttonStyle(.secondaryAction)
                 if model.busy { ProgressView().controlSize(.small) }
             }
             .disabled(model.busy)
         }
         .padding(Space.m)
         .floatingSurface()
-        .shadow(color: .black.opacity(0.3), radius: Space.m, y: -Space.xs)
+        .shadow(color: Tone.shadow.opacity(0.3), radius: Space.m, y: -Space.xs)
     }
 }

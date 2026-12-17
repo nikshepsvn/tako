@@ -164,11 +164,14 @@ final class DetachedTiles: NSObject, NSWindowDelegate {
         snap.setAccessibilityLabel("Snap window")
         snap.contentTintColor = Ink.text.withAlphaComponent(0.6)
 
-        let dock = NSButton(title: "Dock Back", image: NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)!,
-                            target: self, action: #selector(returnToGrid(_:)))
+        let dock = NSButton(title: "Dock Back", target: self, action: #selector(returnToGrid(_:)))
+        // A missing symbol leaves the word alone rather than crashing the window's creation.
+        if let image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil) {
+            dock.image = image
+            dock.imagePosition = .imageLeading
+        }
         dock.isBordered = false
-        dock.imagePosition = .imageLeading
-        dock.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        dock.font = Typeface.controlNS
         dock.contentTintColor = Ink.text.withAlphaComponent(0.75)
         dock.toolTip = "Put this terminal back in the main window's canvas"
         dock.setAccessibilityLabel("Dock back into the canvas")

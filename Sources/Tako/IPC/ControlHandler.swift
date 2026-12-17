@@ -341,7 +341,7 @@ struct ControlHandler {
     /// the window stays responsive; everything else starts at once as before.
     private func create(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         guard let kind = SessionKind(rawValue: request.kind ?? "shell") else {
-            return reply(.failure("kind must be one of: claude, codex, shell, server"))
+            return reply(.failure("kind must be one of: claude, codex, agy, shell, server, browser"))
         }
         if !isUser {
             guard callerAgent != nil else { return reply(.failure("not allowed from a detached process")) }
@@ -603,7 +603,8 @@ struct ControlHandler {
             for spec in specs {
                 let (opened, note) = store.reopenExplained(spec)
                 guard let session = opened else {
-                    lines.append(store.lastError ?? "@\(spec.label) couldn't be reopened")
+                    // The detail names the agent and why; the headline would only repeat it.
+                    lines.append(store.lastError?.detail ?? "@\(spec.label) couldn't be reopened")
                     continue
                 }
                 reopened.append(session)
