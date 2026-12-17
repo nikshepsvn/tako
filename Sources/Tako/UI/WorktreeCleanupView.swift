@@ -88,9 +88,9 @@ struct WorktreeCleanupView: View {
                 Table(entries) {
                     // The folder's own name is at the end: keep both ends, lose the middle.
                     TableColumn("Worktree") { Text(shortPath($0.path)).lineLimit(1).truncationMode(.middle).help($0.path) }
-                        .width(min: 140, ideal: 180)
+                        .width(min: 130, ideal: 170)
                     TableColumn("Branch") { Text($0.branch).font(Typeface.code).lineLimit(1).truncationMode(.middle).help($0.branch) }
-                        .width(min: 90, ideal: 130)
+                        .width(min: 90, ideal: 120)
                     TableColumn("Janitor") { entry in
                         let text = entry.decision?.text
                             ?? (entry.inUse ? "in use" : entry.merged ? "merged" : entry.dirty ? "uncommitted work" : "unmerged")
@@ -99,7 +99,7 @@ struct WorktreeCleanupView: View {
                             .lineLimit(2)
                             .help(text)
                     }
-                    .width(min: 200, ideal: 240)
+                    .width(min: 180, ideal: 220)
                     TableColumn("Action") { entry in
                         let atRisk = !entry.merged || entry.dirty
                         let sure = confirming.contains(entry.id)
@@ -110,7 +110,7 @@ struct WorktreeCleanupView: View {
                         .disabled(entry.inUse)
                         .help(atRisk ? "Its work is kept on the branch \(entry.branch)." : "Nothing in it is left to lose.")
                     }
-                    .width(120)
+                    .width(110)
                 }
                 // Rows only where there are worktrees: no striped filler under the last one.
                 .alternatingRowBackgrounds(.disabled)
