@@ -179,6 +179,12 @@ func runChecks(scratch: String) async throws {
             check((try? JSONSerialization.jsonObject(with: Data(file.contents.utf8))) != nil, "valid JSON \((file.path as NSString).lastPathComponent)")
         }
     }
+    // BridgeTests.testGeneratedClaudeConfigPointsAtTheBridge: the raw text escapes "/", so the
+    // command is read from the parsed JSON.
+    let settingsJSON = (try? JSONSerialization.jsonObject(with: Data(config.claudeSettings().utf8))) as? [String: Any]
+    let permissionHooks = ((settingsJSON?["hooks"] as? [String: Any])?["PermissionRequest"] as? [[String: Any]])?.first?["hooks"] as? [[String: Any]]
+    check(!config.claudeSettings().contains("'/"), "raw settings text escapes slashes (why the old assertion failed)")
+    check(permissionHooks?.first?["command"] as? String == "'\(home)/.tako/bin/ht' permission claude", "permission hook runs the box ht")
     let env = ["HT_SESSION_ID": id, "HT_HOOK_TOKEN": token, "PATH": "/usr/bin:/bin"]
     let hooked = shell(config.htPath, ["hook", "claude"], stdin: #"{"hook_event_name":"UserPromptSubmit"}"#, env: env)
     try await Task.sleep(nanoseconds: 200_000_000)

@@ -179,7 +179,9 @@ final class BridgeTests: XCTestCase {
         let local = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(ClaudeAdapter.settings(hookPort: 1).utf8)) as? [String: Any])
         XCTAssertEqual(Set(((settings["hooks"] as? [String: Any]) ?? [:]).keys), Set(((local["hooks"] as? [String: Any]) ?? [:]).keys),
                        "the box follows the same hook events as the Mac")
-        XCTAssertTrue(config.claudeSettings().contains("'/home/user/.tako/bin/ht' permission claude"))
+        // Read from the parsed JSON: JSONSerialization writes "/" as "\\/" in the raw text.
+        let permission = ((settings["hooks"] as? [String: Any])?["PermissionRequest"] as? [[String: Any]])?.first?["hooks"] as? [[String: Any]]
+        XCTAssertEqual(permission?.first?["command"] as? String, "'/home/user/.tako/bin/ht' permission claude")
     }
 
     func testGeneratedCodexWrapperUsesHTTPMCPAndTrustedHooks() {
