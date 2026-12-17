@@ -904,7 +904,8 @@ private struct SidebarFooter: View {
             Hairline()
             WindowControls(store: store, actions: actions)
                 .padding(.horizontal, Space.m)
-            // Both meters stack when Claude and Codex are both in use; each is labeled then.
+            // Both meters stack when Claude and Codex are both in use; each is labeled then. The
+            // machine button sits at the row's end, where there's room at any sidebar width.
             HStack(alignment: .center, spacing: Space.s) {
                 VStack(alignment: .leading, spacing: Space.s) {
                     let both = store.rateLimits != nil && store.codexRateLimits != nil
@@ -912,6 +913,8 @@ private struct SidebarFooter: View {
                     if let limits = store.codexRateLimits { UsageMeter(limits: limits, label: both || store.rateLimits == nil ? "Codex" : nil) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                // Here rather than in the controls above, which already fill a narrow sidebar.
+                MachineButton(steward: .shared, store: store)
             }
             // Sumi's mark floats in this corner (SumiDock), so the row starts past it
             // and is as tall as its button.
@@ -944,8 +947,6 @@ private struct WindowControls: View {
             }
             LayoutPicker(selection: store.layout, choose: store.setLayout)
             IconButton(symbol: "sidebar.right", help: "Show or hide the inspector (⌥⌘I)", action: actions.toggleInspector)
-            // With the other window actions, not alone under the meters.
-            MachineButton(steward: .shared, store: store)
             if store.phoneModeAvailable || store.isPhoneModeOn { PhoneModeButton(store: store) }
             Spacer(minLength: Space.xs)
             let waiting = store.attentionCount
