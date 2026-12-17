@@ -89,6 +89,8 @@ final class SessionStore: ObservableObject {
     @Published var rateLimits: RateLimits?
     /// The same for Codex, from the session log of the most recent Codex turn.
     @Published var codexRateLimits: RateLimits?
+    /// agy's quota (`agy usage`), read after each of its turns.
+    @Published var agyRateLimits: RateLimits?
     /// Usage windows per account ("claude/work", "codex/default"), so the Accounts window can
     /// show which account still has room.
     @Published var accountLimits: [String: RateLimits] = [:]

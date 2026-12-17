@@ -85,6 +85,8 @@ extension SessionStore {
             // `ht hook agy` already turned agy's events into these names and fields (AgyHooks).
             session.reportsTurnsByHook = true
             handleAgentHook(session, json, source: "agy hook")
+            // agy's quota moves with each turn; it says so only when asked (`agy usage`).
+            if json["hook_event_name"] as? String == "Stop" { refreshUsage(session) }
         case "codex-notify":
             session.recordAgentSessionId(json["thread-id"] as? String)
             refreshUsage(session)
@@ -312,7 +314,7 @@ extension SessionStore {
 
     // MARK: - Usage from the session log
 
-    /// Reads the turn's usage from the CLI's session log (Codex), off the main thread.
+    /// Reads the turn's usage from the CLI (Codex's session log, `agy usage`), off the main thread.
     func refreshUsage(_ session: TerminalSession) {
         guard let adapter = session.kind.adapter, let thread = session.spec.agentSessionId else { return }
         let root = (AccountStore.shared.account(session.spec.account, kind: session.kind)
@@ -322,18 +324,22 @@ extension SessionStore {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self, weak session] in
                     guard let self, let session, let reading else { return }
-                    self.applyCodexUsage(reading, to: session)
+                    self.applyCLIUsage(reading, to: session)
                 }
             }
         }
     }
 
-    private func applyCodexUsage(_ reading: CodexUsage.Reading, to session: TerminalSession) {
+    private func applyCLIUsage(_ reading: CodexUsage.Reading, to session: TerminalSession) {
         var usage = session.usage
         usage.contextPercent = reading.contextPercent ?? usage.contextPercent
         if let limits = reading.limits {
             usage.limits = limits
-            if codexRateLimits != limits { codexRateLimits = limits }
+            if session.kind == .agy {
+                if agyRateLimits != limits { agyRateLimits = limits }
+            } else if codexRateLimits != limits {
+                codexRateLimits = limits
+            }
             recordLimits(limits, for: session)
             if reading.limitReached {
                 let resets = [limits.fiveHourResets, limits.sevenDayResets].compactMap { $0 }.filter { $0 > Date() }.min()
