@@ -146,7 +146,7 @@ struct NewSessionView: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                 }
-                if draft.kind == .codex {
+                if draft.kind == .codex || draft.kind == .agy {
                     Picker("", selection: $draft.options.effort) {
                         Text("Default Effort").tag(ReasoningEffort?.none)
                         ForEach(ReasoningEffort.allCases) { Text("\($0.title) Effort").tag(ReasoningEffort?.some($0)) }
@@ -174,7 +174,7 @@ struct NewSessionView: View {
 
     private var commandTitle: String {
         switch draft.kind {
-        case .claude, .codex: return "Arguments"
+        case .claude, .codex, .agy: return "Arguments"
         case .server: return "Command"
         case .shell: return "Run"
         case .browser: return "Address"
@@ -183,7 +183,7 @@ struct NewSessionView: View {
 
     private var commandPlaceholder: String {
         switch draft.kind {
-        case .claude, .codex, .shell: return "Optional"
+        case .claude, .codex, .agy, .shell: return "Optional"
         case .server: return "pnpm dev"
         case .browser: return "localhost:3000"
         }
@@ -194,6 +194,7 @@ struct NewSessionView: View {
         switch draft.kind {
         case .claude: return "Runs Claude Code as \(label). Other agents can message it by that name."
         case .codex: return "Runs Codex as \(label). Agents reach it through Tako's tools."
+        case .agy: return "Runs Antigravity (agy) as \(label). Agents reach it through Tako's tools."
         case .server: return "Runs the command as \(label). Its ports show in the sidebar; agents can read its logs and restart it."
         case .shell: return "A login shell named \(label)."
         case .browser: return "A Chromium browser named \(label) that agents can drive. It shares logins with your other Tako browsers."

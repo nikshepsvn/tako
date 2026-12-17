@@ -27,8 +27,9 @@ extension SessionStore {
     /// Where the choice is kept. A variable so tests can use their own suite.
     static var sumiDefaults = UserDefaults.standard
 
-    /// The CLIs that can run Sumi: every agent kind.
-    static var sumiChoices: [SessionKind] { SessionKind.allCases.filter(\.isAgent) }
+    /// The CLIs that can run Sumi. Not agy: Sumi's tools and briefings are tuned on Claude and
+    /// Codex, and agy can't approve through a hook, which Sumi's answering relies on.
+    static var sumiChoices: [SessionKind] { [.claude, .codex] }
 
     /// The CLI the user picked to run Sumi; nil until they first do.
     static var chosenSumiKind: SessionKind? {

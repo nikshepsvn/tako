@@ -122,6 +122,35 @@ enum AgentTranscript {
         return out.filter { !(hasEvents && $0.fallback) }.map(\.line)
     }
 
+    // MARK: - agy
+
+    /// agy's transcript_full.jsonl: one step per line. Prompts come wrapped in <USER_REQUEST>;
+    /// replies are model steps with text; their tool calls ride on the same step.
+    static func renderAgy(_ text: Substring) -> [String] {
+        var out: [String] = []
+        for json in records(text) {
+            switch json["type"] as? String {
+            case "USER_INPUT":
+                out += prompt(agyRequest(json["content"] as? String ?? ""))
+            case "PLANNER_RESPONSE":
+                out += reply(json["content"] as? String ?? "")
+                for call in json["tool_calls"] as? [[String: Any]] ?? [] {
+                    let named = AgyHooks.claudeTool(name: call["name"] as? String ?? "?", args: call["args"] as? [String: Any] ?? [:])
+                    out.append(tool(named.name, named.input))
+                }
+            default: break
+            }
+        }
+        return out
+    }
+
+    /// The text inside <USER_REQUEST>…</USER_REQUEST>, without the metadata agy adds after it.
+    static func agyRequest(_ content: String) -> String {
+        guard let start = content.range(of: "<USER_REQUEST>"), let end = content.range(of: "</USER_REQUEST>"),
+              start.upperBound <= end.lowerBound else { return content }
+        return String(content[start.upperBound..<end.lowerBound])
+    }
+
     // MARK: - Rendering
 
     private static func records(_ text: Substring) -> [[String: Any]] {

@@ -166,13 +166,13 @@ struct ControlHandler {
         case .subscribe:
             guard let agent = callerAgent, agent.kind == .claude else { reply(.success()); return }
             store.subscribeChannel(agent, acks: request.acks, reply: reply)
-        case .new where callerSumi != nil && (request.kind == SessionKind.claude.rawValue || request.kind == SessionKind.codex.rawValue):
+        case .new where callerSumi != nil && Self.isAgentKind(request.kind):
             startAgentForSumi(request, reply: reply)
         case .close where callerSumi != nil:
             closeForSumi(request, reply: reply)
         case .new where callerAgent != nil && request.kind == SessionKind.server.rawValue:
             startServerForAgent(request, reply: reply)
-        case .new where callerAgent != nil && (request.kind == SessionKind.claude.rawValue || request.kind == SessionKind.codex.rawValue):
+        case .new where callerAgent != nil && Self.isAgentKind(request.kind):
             startAgentForAgent(request, reply: reply)
         case .new:
             create(request, reply: reply)
@@ -316,6 +316,11 @@ struct ControlHandler {
         }
     }
 
+    /// A kind name for an agent CLI ("claude", "codex", "agy").
+    static func isAgentKind(_ name: String?) -> Bool {
+        name.flatMap(SessionKind.init(rawValue:))?.isAgent ?? false
+    }
+
     func resolve(_ target: String?) -> TerminalSession? {
         guard let target, !target.isEmpty else { return nil }
         return store.find(target)
@@ -408,7 +413,7 @@ struct ControlHandler {
     /// choices (never more), gets its own worktree by default, and is asked to report back.
     private func startAgentForAgent(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         guard let parent = callerAgent, let kind = SessionKind(rawValue: request.kind ?? ""), kind.isAgent else {
-            reply(.failure("kind must be claude or codex"))
+            reply(.failure("kind must be claude, codex or agy"))
             return
         }
         if request.command?.isEmpty == false {
@@ -455,7 +460,7 @@ struct ControlHandler {
     /// whatever folder it names, isolated in a worktree where the folder is a repo.
     private func startAgentForSumi(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         guard let kind = SessionKind(rawValue: request.kind ?? ""), kind.isAgent else {
-            reply(.failure("kind must be claude or codex"))
+            reply(.failure("kind must be claude, codex or agy"))
             return
         }
         if request.command?.isEmpty == false {
@@ -1003,7 +1008,7 @@ struct ControlHandler {
             // Queued behind a dialog, the message waits on whoever answers it: say so, with the
             // choices, so Sumi answers the dialog instead of assuming the message went through.
             if sender.isSumi, result.lowercased().hasPrefix("queued"), target.dialogOnScreen {
-                let menu = PromptScreen.menu(target.surface.readViewport())
+                let menu = PromptScreen.menu(target.surface.readViewport(), kind: target.kind)
                 let choices = menu.isEmpty ? "" : " Its choices: " + menu.map { "\($0.number). \($0.text)" }.joined(separator: "; ") + "."
                 return .success(text: result + ". @\(target.label) is showing a dialog, so the message waits until it's answered."
                     + choices + " Answer it with choose_option or press_keys, or read_terminal to see it.")

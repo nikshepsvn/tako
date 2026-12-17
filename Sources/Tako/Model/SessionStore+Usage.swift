@@ -19,7 +19,13 @@ extension SessionStore {
     /// The limits of the account `session` runs on; the CLI's last reading from any account
     /// until that account has reported.
     func limits(for session: TerminalSession) -> RateLimits? {
-        accountLimits[limitsKey(for: session)] ?? (session.kind == .codex ? codexRateLimits : rateLimits)
+        if let limits = accountLimits[limitsKey(for: session)] { return limits }
+        switch session.kind {
+        case .claude: return rateLimits
+        case .codex: return codexRateLimits
+        // agy reports no limits Tako reads.
+        default: return nil
+        }
     }
 
     func saveUsage() {

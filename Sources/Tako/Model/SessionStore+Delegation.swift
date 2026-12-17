@@ -333,7 +333,7 @@ extension SessionStore {
             }
         }
         let screen = session.surface.readViewport()
-        let menu = PromptScreen.menu(screen)
+        let menu = PromptScreen.menu(screen, kind: session.kind)
         guard !menu.isEmpty else {
             return completion(.failure(DelegationError("@\(session.label) has no numbered menu on screen; read_terminal it, then press_keys or type_text")))
         }

@@ -1,7 +1,7 @@
 import Foundation
 
 enum SessionKind: String, Codable, CaseIterable, Identifiable {
-    case claude, codex, shell, server, browser
+    case claude, codex, agy, shell, server, browser
 
     var id: String { rawValue }
 
@@ -9,6 +9,7 @@ enum SessionKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .claude: return "Claude Code"
         case .codex: return "Codex"
+        case .agy: return "Antigravity"
         case .shell: return "Shell"
         case .server: return "Server"
         case .browser: return "Browser"
@@ -19,13 +20,14 @@ enum SessionKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .claude: return "claude"
         case .codex: return "codex"
+        case .agy: return "agy"
         case .shell: return "sh"
         case .server: return "srv"
         case .browser: return "web"
         }
     }
 
-    var isAgent: Bool { self == .claude || self == .codex }
+    var isAgent: Bool { self == .claude || self == .codex || self == .agy }
 }
 
 /// What a session is doing. Liveness, turn status, and pending user requests collapse into one

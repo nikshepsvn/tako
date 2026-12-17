@@ -81,6 +81,11 @@ private func reduceTerminalNotification(_ state: AgentState, kind: SessionKind, 
     if approvalWords.contains(where: text.contains) {
         return .needsInput(body.isEmpty ? title : body)
     }
+    // agy names itself, not the turn: "Antigravity CLI needs tool confirmation" while its approval
+    // card is up, "… is ready for input" when the turn ends.
+    if kind == .agy, AgyAdapter.waitsOnUser(text) {
+        return .needsInput(body.isEmpty ? title : body)
+    }
     // Claude's own notifications duplicate its hooks, which are more precise.
     if kind == .claude { return state }
     return .idle

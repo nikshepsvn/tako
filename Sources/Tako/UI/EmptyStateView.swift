@@ -50,6 +50,7 @@ private struct StartRow: View {
         switch kind {
         case .claude: return "⇧⌘C"
         case .codex: return "⇧⌘X"
+        case .agy: return nil
         case .shell: return "⌘T"
         case .browser: return "⇧⌘B"
         case .server: return nil

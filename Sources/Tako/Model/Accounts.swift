@@ -26,7 +26,7 @@ struct AgentAccount: Codable, Identifiable, Hashable, Sendable {
 
     /// Environment an agent on this account runs with.
     var environment: [String: String] {
-        guard let directory, let adapter = kind.adapter else { return [:] }
+        guard let directory, let adapter = kind.adapter, !adapter.homeVariable.isEmpty else { return [:] }
         return [adapter.homeVariable: directory.path]
     }
 }
