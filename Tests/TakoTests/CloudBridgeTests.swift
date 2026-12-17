@@ -138,10 +138,17 @@ final class CloudBridgeTests: XCTestCase {
     func testTheAgyWrapperAttachesTakosPluginOnlyInTako() throws {
         let config = RemoteAgentConfig(port: 47_830, home: root.path)
         stub("agy", #"printf '%s\n' "$*""#)
+        // The wrapper names the shim by absolute path: put it where the config says.
+        try FileManager.default.createDirectory(atPath: config.binDirectory, withIntermediateDirectories: true)
+        try config.htShim().write(toFile: config.htPath, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: config.htPath)
         let wrapper = config.agyWrapper()
         XCTAssertEqual(try sh(wrapper, ["-i", "hi"], env: [:], stdin: ""), "-i hi\n")
         XCTAssertEqual(try sh(wrapper, ["-i", "hi"], env: ["HT_SESSION_ID": "S"], stdin: ""),
                        "--add-dir \(config.agyAddDirectory) --settings {\"notifications\":true} -i hi\n")
+        // The user's own --settings are merged with Tako's, as `ht agy-launch` does on the Mac.
+        XCTAssertEqual(try sh(wrapper, ["--settings", #"{"theme":"dark"}"#, "-i", "hi"], env: ["HT_SESSION_ID": "S"], stdin: ""),
+                       "--add-dir \(config.agyAddDirectory) --settings {\"notifications\":true,\"theme\":\"dark\"} -i hi\n")
         let hooks = try XCTUnwrap(config.files().first { $0.path.hasSuffix(".agents/plugins/tako/hooks.json") })
         XCTAssertTrue(hooks.path.hasPrefix(config.agyAddDirectory + "/"), "agy finds the plugin under the --add-dir folder")
         XCTAssertEqual(hooks.contents, AgyAdapter.hooks(ht: config.htPath), "the Mac's hooks, naming the box's ht")
@@ -172,7 +179,7 @@ final class CloudBridgeTests: XCTestCase {
         XCTAssertEqual(ControlLink.liveSessions("tako-1 0\ntako-2 1\ntako-3 0\nbad\n"), ["tako-1", "tako-3"])
         let socket = ControlLink.socketPath(boxID: "bx_abcd2345", home: "/Users/someone/Library/Application Support/a very long Tako home folder",
                                             temp: "/var/folders/ab/abcdefghijklmnopqrstuvwxyz0123/T")
-        XCTAssertLessThanOrEqual(socket.utf8.count + 17, 104, "ssh binds <path>.<16 random chars> first")
+        XCTAssertTrue(socket.utf8.count + 17 <= 104, "ssh binds <path>.<16 random chars> first")
         XCTAssertNotEqual(socket, ControlLink.socketPath(boxID: "bx_abcd2345", home: "/other", temp: "/var/folders/ab/abcdefghijklmnopqrstuvwxyz0123/T"))
     }
 

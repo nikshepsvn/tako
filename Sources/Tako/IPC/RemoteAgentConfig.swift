@@ -71,6 +71,58 @@ struct RemoteAgentConfig: Equatable {
           printf '{}\n'
           exit 0
         fi
+        # `ht agy-launch <plugin folder> [agy arguments]`, as on the Mac (AgyLaunch): Tako's keys
+        # merged into the user's --settings (agy keeps only the last such flag).
+        if [ "$1" = agy-launch ]; then
+          shift
+          if command -v python3 >/dev/null 2>&1; then
+            exec python3 -c '
+        import json, os, sys
+        d, a = sys.argv[1], sys.argv[2:]
+        vals, rest, i = [], [], 0
+        while i < len(a):
+            x = a[i]
+            if x == "--":
+                rest += a[i:]
+                break
+            n = x.lstrip("-")
+            k = len(x) - len(n)
+            if 1 <= k <= 2 and n == "settings":
+                if i + 1 >= len(a):
+                    sys.exit("agy: --settings needs a value")
+                vals.append(a[i + 1])
+                i += 2
+                continue
+            if 1 <= k <= 2 and n.startswith("settings="):
+                vals.append(n[9:])
+            else:
+                rest.append(x)
+            i += 1
+        s = {}
+        for v in vals:
+            t = v.strip()
+            try:
+                s.update(json.loads(t) if t.startswith("{") else json.load(open(os.path.expanduser(v))))
+            except Exception:
+                sys.exit("agy: --settings %s is neither a JSON object nor a readable JSON file" % v)
+        s["notifications"] = True
+        trust = os.environ.get("HT_AGY_TRUST")
+        if trust:
+            try:
+                saved = json.load(open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"))).get("trustedWorkspaces", [])
+            except Exception:
+                saved = []
+            seen = []
+            for w in saved + s.get("trustedWorkspaces", []) + [trust]:
+                if w not in seen:
+                    seen.append(w)
+            s["trustedWorkspaces"] = seen
+        os.execvp("agy", ["agy", "--add-dir", d, "--settings", json.dumps(s, sort_keys=True, separators=(",", ":"))] + rest)
+        ' "$@"
+          fi
+          dir="$1"; shift
+          exec agy --add-dir "$dir" --settings '{"notifications":true}' "$@"
+        fi
         [ -n "$HT_SESSION_ID" ] && [ -n "$HT_HOOK_TOKEN" ] || exit 0
         post() {
           curl -fs -m "$2" -H "X-HT-Session: $HT_SESSION_ID" -H "Authorization: Bearer $HT_HOOK_TOKEN" \
@@ -190,8 +242,9 @@ struct RemoteAgentConfig: Equatable {
         AgentIntegration.json(["mcpServers": ["tako": ["command": htPath, "args": ["mcp"]]]])
     }
 
-    /// The Mac's agy wrapper (AgyAdapter.wrapperScript) with the box's paths: Tako's hooks plugin
-    /// attached and notifications on, only inside a Tako session.
+    /// The Mac's agy wrapper (AgyAdapter.wrapperScript) with the box's paths: inside a Tako
+    /// session, the shim's `agy-launch` runs agy with Tako's hooks plugin attached and its
+    /// notifications merged into the user's --settings.
     func agyWrapper() -> String {
         """
         #!/bin/sh
@@ -199,7 +252,7 @@ struct RemoteAgentConfig: Equatable {
         # its hooks reach Tako through the bridge.
         \(pathPrelude)
         [ -n "$HT_SESSION_ID" ] || exec agy "$@"
-        exec agy --add-dir \(shellQuote(agyAddDirectory)) --settings '{"notifications":true}' "$@"
+        exec \(shellQuote(htPath)) agy-launch \(shellQuote(agyAddDirectory)) "$@"
         """
     }
 
