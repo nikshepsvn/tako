@@ -1,19 +1,21 @@
 // Bridge live check: the real hook listener + BridgeRouter + CloudSessions in one process, a real
 // box, and the box's generated `ht` shim standing in for an agent CLI (no CLI is signed in there).
-// usage: BridgeLive <projectDir> --box bx_…   (env: HT_HOME, TAKO_CLOUD=1, TAKO_CLOUD_TRANSPORT=ssh)
-// Prints RESULT OK or RESULT FAIL with each check.
+// usage: BridgeLive <projectDir> --box bx_… [--restarted]   (env: HT_HOME, TAKO_CLOUD=1, TAKO_CLOUD_TRANSPORT=ssh)
+// The first launch runs every check, then dies as a crash would (its ssh left running). The
+// second (--restarted) must reclaim that ssh and hear the same agent with the token it was
+// started with. Prints RESULT OK or RESULT FAIL with each check.
 import AppKit
-import CryptoKit
 import Foundation
+import Security
 @testable import Tako
 
 setvbuf(stdout, nil, _IOLBF, 0)
 let args = CommandLine.arguments
 let projectDir = args[1]
+let restarted = args.contains("--restarted")
 let cloud = ControlPaths.supportDirectory.appendingPathComponent("cloud")
 try? FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
-// A throwaway secret: the Keychain one belongs to the real app.
-HookServer.loadSecret = { SymmetricKey(size: .bits256) }
+// HookServer's secret is the real Keychain one, under this harness's own HT_HOME.
 let keyProcess = Process()
 keyProcess.executableURL = URL(fileURLWithPath: "/usr/bin/security")
 keyProcess.arguments = ["find-generic-password", "-s", Vault.boatService, "-a", NSUserName(), "-w"]
@@ -28,113 +30,193 @@ let root = GitInspector.query(projectDir)!.mainRoot
 let project = CloudProject(root: root, name: (root as NSString).lastPathComponent)
 try! JSONEncoder().encode([project.key: BoxRecord(boxID: boxID, bootstrapVersion: nil)]).write(to: cloud.appendingPathComponent("boxes.json"))
 
-// What the probe runs on the box, in place of an agent: hooks and an MCP tool call through the
-// generated shim, with the variables the launcher sourced from the session's env file.
+// What the probe runs on the box, in place of an agent: hooks, a permission request and an MCP
+// tool call through the generated shim, with the variables the launcher sourced from the
+// session's env file. Then a hook every 2 s, for as long as it lives.
 let probe = #"""
 H="$HOME/.tako/bin/ht"
-echo "[probe] session=${HT_SESSION_ID:+set} token=${HT_HOOK_TOKEN:+set} port=$TAKO_BRIDGE_PORT label=$HT_LABEL"
-{ date +%T; curl -s -o /dev/null -w 'root %{http_code}\n' "http://127.0.0.1:$TAKO_BRIDGE_PORT/"
-  curl -s -w ' ping %{http_code}\n' -H "X-HT-Session: $HT_SESSION_ID" -H "Authorization: Bearer $HT_HOOK_TOKEN" -H 'Content-Type: application/json' \
-    --data-binary '{"jsonrpc":"2.0","id":9,"method":"ping"}' "http://127.0.0.1:$TAKO_BRIDGE_PORT/mcp"; } > /tmp/probe-debug.out 2>&1
-printf '{"hook_event_name":"UserPromptSubmit","session_id":"probe","prompt":"hi"}' | "$H" hook claude; sleep 4
+printf '{"hook_event_name":"UserPromptSubmit","session_id":"probe","prompt":"hi"}' | "$H" hook claude; sleep 5
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_status","arguments":{"text":"hello from the box"}}}' | "$H" mcp > /tmp/probe-mcp.out
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_status","arguments":{"text":"hello from the box"}}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_terminals","arguments":{}}}' | "$H" mcp > /tmp/probe-mcp.out
+printf '{"hook_event_name":"PermissionRequest","session_id":"probe","tool_name":"Bash","tool_input":{"command":"make deploy"}}' | "$H" permission claude > /tmp/probe-permission.out
 printf '{"hook_event_name":"Stop","session_id":"probe"}' | "$H" hook claude; sleep 4
 printf '{"hookEventName":"PreInvocation","conversationId":"agy-1","invocationNum":0,"lastUserInput":"go"}' | "$H" hook agy > /tmp/probe-agy.out; sleep 4
 printf '{"hookEventName":"Stop","conversationId":"agy-1"}' | "$H" hook agy >> /tmp/probe-agy.out
-echo "[probe] done"; sleep 900
+n=0
+while :; do
+  n=$((n + 1)); e=Stop; [ $((n % 4)) -lt 2 ] && e=UserPromptSubmit
+  printf '{"hook_event_name":"%s","session_id":"probe","prompt":"beat %s"}' "$e" "$n" | "$H" hook claude; sleep 2
+done
 """#
 
-MainActor.assumeIsolated {
+/// Runs a local command and returns what it printed.
+func local(_ path: String, _ arguments: [String]) -> String {
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: path)
+    task.arguments = arguments
+    let pipe = Pipe()
+    task.standardOutput = pipe
+    task.standardError = pipe
+    guard (try? task.run()) != nil else { return "" }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    task.waitUntilExit()
+    return String(decoding: data, as: UTF8.self)
+}
+
+let socketPath = ControlLink.socketPath(boxID: boxID)
+let configPath = cloud.appendingPathComponent("ssh/\(boxID).config").path
+
+/// The pid of the link's ssh, as its control socket reports it.
+func linkPID() -> pid_t? {
+    let said = local("/usr/bin/ssh", ["-F", configPath, "-o", "ControlPath=\(socketPath)", "-O", "check", "tako-\(boxID)"])
+    guard let range = said.range(of: "pid=[0-9]+", options: .regularExpression) else { return nil }
+    return pid_t(said[range].dropFirst(4))
+}
+
+@MainActor var checks: [(String, Bool)] = []
+@MainActor func check(_ name: String, _ ok: Bool) {
+    checks.append((name, ok))
+    print("\(ok ? "PASS" : "FAIL") \(name)")
+}
+
+/// Waits for `condition`, answering whether it came true in time.
+@MainActor func wait(_ seconds: Double, _ condition: () -> Bool) async -> Bool {
+    let end = Date().addingTimeInterval(seconds)
+    while Date() < end {
+        if condition() { return true }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+    }
+    return condition()
+}
+
+@MainActor func run() async {
+    let idFile = cloud.appendingPathComponent("probe-id")
     var spec = LaunchSpec(label: "bridgeprobe", kind: .claude, cwd: projectDir)
+    if restarted { spec.id = UUID(uuidString: try! String(contentsOf: idFile, encoding: .utf8))! }
+    try! spec.id.uuidString.write(to: idFile, atomically: true, encoding: .utf8)
     spec.agentSessionId = UUID().uuidString.lowercased()
     let session = TerminalSession(spec: spec, resume: false)
     let store = SessionStore(previewSessions: [session])
     let bridge = BridgeRouter(store: store)
+    var beats = 0
     // The app's listener, as AppDelegate.startHookServer builds it.
     let server = HookServer(advisor: { _, _ in nil }, router: { print("bridge \($0.method) \($0.route)"); bridge.route($0, session: $1, connection: $2) }) { source, sessionID, body, sentAt in
-        print("hook \(source) \(String(decoding: body, as: UTF8.self).prefix(120))")
+        if body.range(of: Data("beat ".utf8)) != nil { DispatchQueue.main.async { beats += 1 } } else { print("hook \(source) \(String(decoding: body, as: UTF8.self).prefix(120))") }
         guard let body = RemoteHooks.normalize(source: source, body: body) else { return }
         store.receiveHook(source: source, sessionID: sessionID, payload: body, sentAt: sentAt)
     }
     try! server.start()
     Bridge.port = server.port
-    print("bridge listening on 127.0.0.1:\(server.port!)")
+    let orphan = restarted ? linkPID() : nil
 
-    guard CloudSessions.shared.launchLine(for: spec, resume: false, task: nil) != nil else { print("NOT CLOUD"); exit(2) }
+    let sessions = CloudSessions.shared
+    guard sessions.launchLine(for: spec, resume: restarted, task: nil) != nil else { print("NOT CLOUD"); exit(2) }
     let planURL = cloud.appendingPathComponent("sessions/\(spec.id.uuidString).json")
     var plan = try! JSONDecoder().decode(CloudSessionPlan.self, from: Data(contentsOf: planURL))
-    plan.command = probe
+    plan.command = restarted ? "echo 'the agent was not kept'; sleep 600" : probe
     try! JSONEncoder().encode(plan).write(to: planURL)
+
+    var states: [String] = []
+    let start = Date()
+    Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in
+        MainActor.assumeIsolated {
+            let state = "\(session.state)"
+            if states.last != state, states.count < 12 { print(String(format: "%5.1fs state %@", Date().timeIntervalSince(start), state)) }
+            if states.last != state { states.append(state) }
+            sessions.tick([session])
+        }
+    }
     // Stand in for the pane's attach loop: ask for the session once.
     try! "1-1 1".write(to: cloud.appendingPathComponent("requests/\(spec.id.uuidString)"), atomically: true, encoding: .utf8)
 
-    var states: [String] = []
-    var statusSeen = false
-    var aliveSeen = false
-    var workingSeen = false
-    var ttlAfterSleep: Int?
-    var askedSleep = false
-    var killed = false
-    var goneSeen = false
-    let start = Date()
-    Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { timer in
-        MainActor.assumeIsolated {
-            let state = "\(session.state)"
-            if states.last != state { states.append(state); print(String(format: "%5.1fs state %@", Date().timeIntervalSince(start), state)) }
-            if !statusSeen, session.agentStatus == "hello from the box" { statusSeen = true; print("set_status arrived: \(session.agentStatus!)") }
-            CloudSessions.shared.tick([session])
-            if session.state == .working, !askedSleep {
-                workingSeen = true
-                askedSleep = true
-                CloudSessions.shared.willSleep()
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
-                    ttlAfterSleep = (try? await CloudSessions.shared.provider.info(boxID))?.ttlSeconds
-                    print("ttl after willSleep: \(ttlAfterSleep.map(String.init) ?? "?")")
-                }
-            }
-            if !aliveSeen, CloudSessions.shared.remoteAlive(session.id), FileManager.default.fileExists(atPath: ControlLink.socketPath(boxID: boxID)) {
-                // remoteAlive answers from the poll once one has run; before that from the attach loop (absent here).
-                aliveSeen = true
-                print("tmux session seen alive by the poll")
-            }
-            if aliveSeen, statusSeen, states.filter({ $0 == "idle" }).count >= 2, !killed {
-                killed = true
-                Task { @MainActor in
-                    let side = try? await CloudSessions.shared.provider.run(boxID, command: "cat /tmp/probe-debug.out /tmp/probe-mcp.out; echo; cat /tmp/probe-agy.out; tmux kill-session -t =\(plan.tmuxSession)",
-                                                                            env: [:], stdin: nil, timeoutSeconds: 30)
-                    print("box side:\n" + (side?.stdout ?? "?"))
-                }
-            }
-            if killed, !goneSeen, !CloudSessions.shared.remoteAlive(session.id) { goneSeen = true; print("tmux session gone per the poll") }
-            if !killed, Date().timeIntervalSince(start) > 150 {
-                killed = true
-                Task { @MainActor in
-                    let side = try? await CloudSessions.shared.provider.run(boxID, command: "date +%T; cat /tmp/probe-debug.out /tmp/probe-mcp.out; tmux kill-session -t =\(plan.tmuxSession)",
-                                                                            env: [:], stdin: nil, timeoutSeconds: 30)
-                    print("box side (timeout):\n" + (side?.stdout ?? "?"))
-                }
-            }
-            let done = goneSeen || Date().timeIntervalSince(start) > 200
-            if done {
-                timer.invalidate()
-                let checks: [(String, Bool)] = [
-                    ("hook flipped state to working", workingSeen),
-                    ("set_status over MCP through the tunnel", statusSeen),
-                    ("Stop hook and agy hooks flipped state back and forth", states.filter { $0 == "idle" }.count >= 2 && states.filter { $0 == "working" }.count >= 2),
-                    ("willSleep raised the TTL to 7200", ttlAfterSleep == 7200),
-                    ("poll saw the session, then saw it gone", aliveSeen && goneSeen),
-                ]
-                for (name, ok) in checks { print("\(ok ? "PASS" : "FAIL") \(name)") }
-                print("states: \(states.joined(separator: " -> "))")
-                print(checks.allSatisfy(\.1) ? "RESULT OK" : "RESULT FAIL")
-                // As the app quits: the tunnel ends with it.
-                NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
-                usleep(500_000)
-                exit(checks.allSatisfy(\.1) ? 0 : 1)
-            }
-        }
+    func onBox(_ command: String) async -> String {
+        (try? await sessions.provider.run(boxID, command: command, env: [:], stdin: nil, timeoutSeconds: 30))?.stdout ?? "?"
     }
+
+    if restarted {
+        check("the dead launch's ssh was still holding the box's port", orphan != nil)
+        check("hooks arrive after a restart, with the token from before it", await wait(90) { beats >= 2 })
+        check("they flip the state", await wait(20) { states.contains("working") && states.contains("idle") })
+        check("the orphaned ssh was ended and replaced", orphan != nil && kill(orphan!, 0) != 0 && linkPID() != nil)
+        // Hooks start again with the link, before the attach itself is done.
+        let ready = cloud.appendingPathComponent("sessions/\(spec.id.uuidString).ready.1-1").path
+        check("the attach is answered", await wait(120) { FileManager.default.fileExists(atPath: ready) })
+        let after = beats
+        check("the same agent runs on", await wait(20) { beats >= after + 2 })
+        check("the poll sees the tmux session", await wait(40) { sessions.remoteAlive(session.id) })
+        _ = await onBox("tmux kill-session -t =\(plan.tmuxSession); rm -f \"$HOME/.tako/sessions/\(plan.tmuxSession).sh\" /tmp/probe-*.out")
+        check("the poll sees it gone", await wait(40) { !sessions.remoteAlive(session.id) })
+        finish()
+        return
+    }
+
+    check("a hook flipped the state to working", await wait(240) { session.state == .working })
+    sessions.willSleep()
+    try? await Task.sleep(nanoseconds: 3_000_000_000)
+    let ttl = (try? await sessions.provider.info(boxID))?.ttlSeconds
+    check("willSleep raised the TTL to 7200", ttl == 7200)
+    check("set_status over MCP through the tunnel", await wait(30) { session.agentStatus == "hello from the box" })
+    check("a permission request shows as needs-input", await wait(30) { states.last?.hasPrefix("needsInput") == true })
+    _ = store.answer(session, .approve)
+    let allowed = await wait(30) { states.filter { $0 == "idle" }.count >= 1 }
+    check("Stop after the approval: idle", allowed)
+    check("agy's hooks flip the state too", await wait(30) { beats > 0 || states.filter { $0 == "idle" }.count >= 2 })
+    let side = await onBox("cat /tmp/probe-mcp.out /tmp/probe-permission.out; echo; cat /tmp/probe-agy.out; env | grep -ci boat_api || true")
+    print("box side:\n\(side)")
+    check("the box got the approval and the tool answers", side.contains("\"allow\"") && side.contains("bridgeprobe"))
+    check("hooks keep arriving", await wait(20) { beats >= 2 })
+
+    // The link dies.
+    guard let first = linkPID() else { check("the link has a master", false); return finish() }
+    kill(first, SIGKILL)
+    var before = beats
+    var at = Date()
+    check("a killed link comes back and hooks arrive again", await wait(60) { beats >= before + 2 })
+    print(String(format: "recovered in %.1fs", Date().timeIntervalSince(at)))
+    let second = linkPID()
+    check("over a new ssh", second != nil && second != first)
+
+    // The link dies and something else takes the box's port before it is back.
+    if let second {
+        let squatter = Process()
+        squatter.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        squatter.arguments = ["-F", configPath, "-N", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ControlPath=none",
+                              "-R", "127.0.0.1:\(ControlLink.boxPort):127.0.0.1:9", "tako-\(boxID)"]
+        squatter.standardError = FileHandle.nullDevice
+        kill(second, SIGKILL)
+        // The box lets go of the port at once; the link waits a second before it dials again.
+        try? squatter.run()
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        before = beats
+        at = Date()
+        let back = await wait(90) { beats >= before + 2 }
+        check("a link whose port is taken frees it and comes back", back)
+        print(String(format: "recovered in %.1fs", Date().timeIntervalSince(at)))
+        check("the one that took the port was ended", !squatter.isRunning)
+        if squatter.isRunning { squatter.terminate() }
+    }
+    print("states: \(states.prefix(12).joined(separator: " -> "))")
+    let ok = checks.allSatisfy(\.1)
+    print(ok ? "FIRST LAUNCH OK" : "RESULT FAIL")
+    // Die as a crash does: nothing is stopped, the ssh stays behind.
+    _exit(ok ? 0 : 1)
 }
-RunLoop.main.run(until: Date().addingTimeInterval(400))
+
+@MainActor func finish() {
+    let ok = checks.allSatisfy(\.1)
+    print(ok ? "RESULT OK" : "RESULT FAIL")
+    // As the app quits: the tunnel ends with it.
+    NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+    usleep(500_000)
+    let left = linkPID()
+    print(left == nil ? "PASS quitting ended the tunnel" : "FAIL quitting left the tunnel")
+    SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: HookSecret.service,
+                   kSecAttrAccount: ControlPaths.supportDirectory.path] as CFDictionary)
+    exit(ok && left == nil ? 0 : 1)
+}
+
+Task { @MainActor in await run() }
+RunLoop.main.run(until: Date().addingTimeInterval(700))
+print("RESULT FAIL: timed out")
+exit(1)

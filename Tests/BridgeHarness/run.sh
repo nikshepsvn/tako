@@ -5,7 +5,8 @@
 #   Tests/BridgeHarness/run.sh serve DIR  keep a bridge up for real clients (see sdk-client.mjs)
 set -e
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-OUT=${OUT:-${TMPDIR:-/tmp}/tako-bridge-harness}
+T=${TMPDIR:-/tmp}
+OUT=${OUT:-${T%/}/tako-bridge-harness}
 mkdir -p "$OUT/old"
 cd "$ROOT"
 # CodexAdapter's hook table and trust hash, taken from the source at build time.
@@ -26,10 +27,12 @@ swiftc -swift-version 5 -parse-as-library -Onone Tests/BridgeHarness/Stubs.swift
   Sources/Shared/*.swift Sources/Tako/IPC/HookServer.swift Sources/Tako/Cloud/HookSecret.swift Sources/Tako/IPC/Bridge.swift Sources/Tako/IPC/RemoteAgentConfig.swift \
   -o "$OUT/harness"
 if [ "$1" = serve ]; then exec "$OUT/harness" serve "$2"; fi
-# Stdio parity: the new ht mcp against the one on origin/main, both without Tako running.
+# Stdio parity: the new ht mcp against the one before the shared MCP core (feat/agy, whose tool
+# texts name agy too), both without Tako running.
+BASE=${PARITY_BASE:-e0dd68c}
 swiftc -swift-version 5 -Onone Sources/ht/*.swift Sources/Shared/*.swift -o "$OUT/ht"
 rm -rf "$OUT/old/Sources"
-git archive origin/main Sources/ht Sources/Shared | tar -x -C "$OUT/old"
+git archive "$BASE" Sources/ht Sources/Shared | tar -x -C "$OUT/old"
 swiftc -swift-version 5 -Onone "$OUT"/old/Sources/ht/*.swift "$OUT"/old/Sources/Shared/*.swift -o "$OUT/ht-old"
 for BIN in ht-old ht; do
   printf '%s\n' \

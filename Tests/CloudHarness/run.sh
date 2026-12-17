@@ -4,9 +4,10 @@
 # runs the five Cloud XCTest classes through a tiny XCTest stand-in, and optionally drives a
 # real boat box end to end. CI with Xcode runs the same tests with real XCTest.
 #   Tests/CloudHarness/run.sh               unit tests
-#   Tests/CloudHarness/run.sh live existing <repo>   attach to bx_xhydnee3 over mosh (stops/resumes it)
+#   Tests/CloudHarness/run.sh live existing <repo> <box>   attach to that box over mosh (stops/resumes it)
 #   Tests/CloudHarness/run.sh live create <repo>     create one box, ssh fallback, then delete it
-#   Tests/CloudHarness/run.sh bridge <repo> <box>    the bridge end to end on a box: hooks, MCP, poll, sleep TTL
+#   Tests/CloudHarness/run.sh bridge <repo> <box>    the bridge end to end on a box: hooks, MCP, approvals,
+#                                           poll, sleep TTL, a killed link, a taken port, a Tako restart
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 H="$ROOT/Tests/CloudHarness"
@@ -48,12 +49,15 @@ cd "$W"
 sh "$H/gen-runner.sh" Sources/Runner/*Tests.swift
 if [ "${1:-}" = bridge ]; then
   swift build --product BridgeLive
-  mkdir -p "$W/bridge-home"
-  HT_HOME="$W/bridge-home" TAKO_CLOUD=1 TAKO_CLOUD_TRANSPORT=ssh exec .build/debug/BridgeLive "$2" --box "$3"
+  rm -rf "$W/bridge-home"; mkdir -p "$W/bridge-home"
+  export HT_HOME="$W/bridge-home" XCTestConfigurationFilePath=harness TAKO_CLOUD=1 TAKO_CLOUD_TRANSPORT=ssh
+  # Two launches: the first dies without cleaning up, the second picks its agent up again.
+  .build/debug/BridgeLive "$2" --box "$3"
+  exec .build/debug/BridgeLive "$2" --box "$3" --restarted
 fi
 if [ "${1:-}" = live ]; then
   swift build --product Live
-  HARNESS_DIR="$W" exec python3 "$H/e2e.py" "$2" "$3"
+  HARNESS_DIR="$W" exec python3 "$H/e2e.py" "$2" "$3" "${4:-}"
 fi
 swift build --product Runner
 HT_HOME="$W/home" exec .build/debug/Runner

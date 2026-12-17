@@ -3,6 +3,7 @@ import os, pty, sys, time, select, subprocess, signal, uuid, re, json
 S = os.environ['HARNESS_DIR']
 scenario = sys.argv[1]            # existing | create
 project = sys.argv[2]
+box = sys.argv[3] if len(sys.argv) > 3 else ''   # existing: the box to use
 home = f'{S}/hthome-{scenario}'
 os.makedirs(home, exist_ok=True)
 sid = str(uuid.uuid4()).upper()
@@ -10,7 +11,7 @@ env = dict(os.environ, HT_HOME=home, TAKO_CLOUD='1')
 for k in list(env):
     if k.startswith('HT_') and k != 'HT_HOME': del env[k]
 if scenario == 'create': env['TAKO_CLOUD_TRANSPORT'] = 'ssh'
-live_args = [f'{S}/.build/debug/Live', project, sid] + (['--box', 'bx_xhydnee3'] if scenario == 'existing' else [])
+live_args = [f'{S}/.build/debug/Live', project, sid] + (['--box', box] if scenario == 'existing' else [])
 live = subprocess.Popen(live_args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
 line = live.stdout.readline().strip()
 assert line.startswith('LINE '), line
@@ -95,7 +96,7 @@ if scenario == 'existing':
     ctl('stop')
     check(wait_for(r'box stopped after 1 idle minutes', 120, mark), 'idle stop is shown in the pane')
     check(wait_for(r'Press Return to start it again', 10, mark), 'pane offers to start the box again')
-    st = subprocess.run(['sh', '-c', 'curl -sS https://boat.dev/api/v1/sandboxes/bx_xhydnee3 -H "Authorization: Bearer $(security find-generic-password -s tako-boat-api-key -a $USER -w)"'], capture_output=True, text=True).stdout
+    st = subprocess.run(['sh', '-c', f'curl -sS https://boat.dev/api/v1/sandboxes/{box} -H "Authorization: Bearer $(security find-generic-password -s tako-boat-api-key -a $USER -w)"'], capture_output=True, text=True).stdout
     log('box state after stop: ' + (re.search(r'"state":"(\w+)"', st).group(1) if '"state"' in st else st[:120]))
     mark = len(buf)
     t = time.time()

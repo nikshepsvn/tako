@@ -3,19 +3,19 @@ import XCTest
 @testable import Tako
 
 final class CloudTransportTests: XCTestCase {
-    private let endpoint = BoxEndpoint(boxID: "bx_xhydnee3", user: "user", ipv6: "2001:41d0:8:c9c9:100::2d",
-                                       host4: "5.135.136.201", port4: 19045, hostKeyAlias: "tako-bx_xhydnee3",
+    private let endpoint = BoxEndpoint(boxID: "bx_abcd2345", user: "user", ipv6: "2001:db8::2d",
+                                       host4: "203.0.113.9", port4: 22007, hostKeyAlias: "tako-bx_abcd2345",
                                        knownHostsPath: "/Users/me/.tako/cloud/known_hosts")
 
     func testMoshAttachesToTheSessionThroughThePinnedConfig() {
-        let line = CloudTransport.moshCommand(endpoint: endpoint, session: "tako-1a2b3c4d", configPath: "/Users/me/.tako/cloud/ssh/bx_xhydnee3.config")
+        let line = CloudTransport.moshCommand(endpoint: endpoint, session: "tako-1a2b3c4d", configPath: "/Users/me/.tako/cloud/ssh/bx_abcd2345.config")
         XCTAssertEqual(line, "TERM=xterm-256color mosh --predict=always -p 60000:60100 "
-            + "--ssh='ssh -F '\\''/Users/me/.tako/cloud/ssh/bx_xhydnee3.config'\\''' tako-bx_xhydnee3 -- tmux attach -t =tako-1a2b3c4d")
+            + "--ssh='ssh -F '\\''/Users/me/.tako/cloud/ssh/bx_abcd2345.config'\\''' tako-bx_abcd2345 -- tmux attach -t =tako-1a2b3c4d")
     }
 
     func testSSHFallbackGoesThroughTheIPv4Port() {
         let line = CloudTransport.sshCommand(endpoint: endpoint, session: "tako-1a2b3c4d", configPath: "/Users/me/My Data/it's.config")
-        XCTAssertEqual(line, "TERM=xterm-256color ssh -F '/Users/me/My Data/it'\\''s.config' -tt tako-bx_xhydnee3-4 'tmux attach -t =tako-1a2b3c4d'")
+        XCTAssertEqual(line, "TERM=xterm-256color ssh -F '/Users/me/My Data/it'\\''s.config' -tt tako-bx_abcd2345-4 'tmux attach -t =tako-1a2b3c4d'")
     }
 
     func testOnlyRoutesThatExistGetACommand() {
@@ -30,9 +30,9 @@ final class CloudTransportTests: XCTestCase {
 
     func testSSHConfigPinsTheHostKeyUnderTheBoxAlias() {
         let config = CloudTransport.sshConfig(for: endpoint, keyPath: "/Users/me/.ssh/ascii_box_ed25519")
-        XCTAssertTrue(config.contains("Host tako-bx_xhydnee3\n  HostName 2001:41d0:8:c9c9:100::2d\n"))
-        XCTAssertTrue(config.contains("Host tako-bx_xhydnee3-4\n  HostName 5.135.136.201\n  Port 19045\n"))
-        XCTAssertEqual(config.components(separatedBy: "HostKeyAlias tako-bx_xhydnee3\n").count, 3, "both routes check the same key")
+        XCTAssertTrue(config.contains("Host tako-bx_abcd2345\n  HostName 2001:db8::2d\n"))
+        XCTAssertTrue(config.contains("Host tako-bx_abcd2345-4\n  HostName 203.0.113.9\n  Port 22007\n"))
+        XCTAssertEqual(config.components(separatedBy: "HostKeyAlias tako-bx_abcd2345\n").count, 3, "both routes check the same key")
         XCTAssertEqual(config.components(separatedBy: "StrictHostKeyChecking yes").count, 3)
         XCTAssertTrue(config.contains("UserKnownHostsFile \"/Users/me/.tako/cloud/known_hosts\""))
         XCTAssertTrue(config.contains("IdentityFile \"/Users/me/.ssh/ascii_box_ed25519\""))
@@ -43,7 +43,7 @@ final class CloudTransportTests: XCTestCase {
         let config = "/tmp/it's here/bx.config"
         let text = CloudTransport.readyFile(endpoint: endpoint, session: "tako-1a2b3c4d", configPath: config, forceSSH: false)
         let output = try sh(". \"$1\"; printf '%s\\n%s\\n%s' \"$TAKO_BOX\" \"$TAKO_MOSH\" \"$TAKO_SSH\"", file: text)
-        XCTAssertEqual(output, ["bx_xhydnee3",
+        XCTAssertEqual(output, ["bx_abcd2345",
                                 CloudTransport.moshCommand(endpoint: endpoint, session: "tako-1a2b3c4d", configPath: config)!,
                                 CloudTransport.sshCommand(endpoint: endpoint, session: "tako-1a2b3c4d", configPath: config)!]
             .joined(separator: "\n"))

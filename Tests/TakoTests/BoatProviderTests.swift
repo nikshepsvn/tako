@@ -56,10 +56,10 @@ final class BoatProviderTests: XCTestCase {
         provider = BoatProvider(session: URLSession(configuration: config), apiKey: { "boat_test" })
     }
 
-    /// Trimmed from a real `GET /sandboxes/bx_xhydnee3` answer.
+    /// Trimmed from a real `GET /sandboxes/bx_abcd2345` answer.
     static let sandboxJSON = """
-    {"ok":true,"type":"sandbox.info","sandbox":{"id":"bx_xhydnee3","name":"tako-spike","state":"idle",
-    "ip":"2001:41d0:8:c9c9:100::2d","sshEndpoint":"5.135.136.201:19045","ttlSeconds":3600,
+    {"ok":true,"type":"sandbox.info","sandbox":{"id":"bx_abcd2345","name":"tako-spike","state":"idle",
+    "ip":"2001:db8::2d","sshEndpoint":"203.0.113.9:22007","ttlSeconds":3600,
     "archiveAfter":"2026-12-17T11:02:58.490Z","desktopAvailable":true,"snapshotAvailable":true}}
     """
 
@@ -80,31 +80,31 @@ final class BoatProviderTests: XCTestCase {
 
     func testInfoParsesTheSandbox() async throws {
         BoatStubProtocol.handler = { _ in (200, Self.sandboxJSON) }
-        let box = try await provider.info("bx_xhydnee3")
-        XCTAssertEqual(box.id, "bx_xhydnee3")
+        let box = try await provider.info("bx_abcd2345")
+        XCTAssertEqual(box.id, "bx_abcd2345")
         XCTAssertEqual(box.state, .idle)
         XCTAssertTrue(box.state.isUp)
-        XCTAssertEqual(box.ip, "2001:41d0:8:c9c9:100::2d")
-        XCTAssertEqual(box.sshEndpoint, "5.135.136.201:19045")
+        XCTAssertEqual(box.ip, "2001:db8::2d")
+        XCTAssertEqual(box.sshEndpoint, "203.0.113.9:22007")
         XCTAssertEqual(box.ttlSeconds, 3600)
         XCTAssertNotNil(box.archiveAfter)
         XCTAssertEqual(BoatStubProtocol.seen.first?.method, "GET")
-        XCTAssertEqual(BoatStubProtocol.seen.first?.url.path, "/api/v1/sandboxes/bx_xhydnee3")
+        XCTAssertEqual(BoatStubProtocol.seen.first?.url.path, "/api/v1/sandboxes/bx_abcd2345")
     }
 
     func testLifecycleCallsUseTheDocumentedRoutes() async throws {
-        try await provider.resume("bx_xhydnee3", ttlSeconds: 1200)
-        try await provider.stop("bx_xhydnee3")
-        try await provider.extend("bx_xhydnee3", ttlSeconds: 1200)
-        try await provider.delete("bx_xhydnee3")
+        try await provider.resume("bx_abcd2345", ttlSeconds: 1200)
+        try await provider.stop("bx_abcd2345")
+        try await provider.extend("bx_abcd2345", ttlSeconds: 1200)
+        try await provider.delete("bx_abcd2345")
         let seen = BoatStubProtocol.seen
         XCTAssertEqual(seen.map(\.method), ["POST", "POST", "PATCH", "DELETE"])
-        XCTAssertEqual(seen.map(\.url.path), ["/api/v1/sandboxes/bx_xhydnee3/resume", "/api/v1/sandboxes/bx_xhydnee3/stop",
-                                              "/api/v1/sandboxes/bx_xhydnee3", "/api/v1/sandboxes/bx_xhydnee3"])
+        XCTAssertEqual(seen.map(\.url.path), ["/api/v1/sandboxes/bx_abcd2345/resume", "/api/v1/sandboxes/bx_abcd2345/stop",
+                                              "/api/v1/sandboxes/bx_abcd2345", "/api/v1/sandboxes/bx_abcd2345"])
         XCTAssertEqual(seen[0].body?["ttlSeconds"] as? Int, 1200)
         XCTAssertEqual(seen[2].body?["ttlSeconds"] as? Int, 1200)
         XCTAssertEqual(seen[2].body?["extendOnly"] as? Bool, true, "extending never shortens the auto-stop")
-        XCTAssertEqual(seen[3].headers["X-Ascii-Confirm-Delete"], "bx_xhydnee3")
+        XCTAssertEqual(seen[3].headers["X-Ascii-Confirm-Delete"], "bx_abcd2345")
     }
 
     func testListFiltersByLabel() async throws {
@@ -167,8 +167,8 @@ final class BoatProviderTests: XCTestCase {
     func testRefusesIdsOutsideBoatsAlphabet() async {
         await assertThrows(.badResponse("not a box id: ../me")) { _ = try await self.provider.info("../me") }
         XCTAssertTrue(BoatStubProtocol.seen.isEmpty, "nothing is sent for a bad id")
-        XCTAssertFalse(BoatProvider.isBoxID("bx_xhydnee1"), "1 isn't in boat's alphabet")
-        XCTAssertTrue(BoatProvider.isBoxID("bx_xhydnee3"))
+        XCTAssertFalse(BoatProvider.isBoxID("bx_abcd2341"), "1 isn't in boat's alphabet")
+        XCTAssertTrue(BoatProvider.isBoxID("bx_abcd2345"))
     }
 
     func testNoKeyNoRequest() async {
