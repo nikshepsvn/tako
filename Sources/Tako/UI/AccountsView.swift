@@ -157,7 +157,7 @@ final class AccountsController: NSObject, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         guard let store = TerminalSessionFactory.store, let session = store.selected, session.kind.isAgent else {
-            menu.addItem(NSMenuItem(title: "Select an agent", action: nil, keyEquivalent: ""))
+            menu.addItem(NSMenuItem(title: "Select an agent to move it", action: nil, keyEquivalent: ""))
             return
         }
         let current = session.spec.account ?? AgentAccount.defaultID

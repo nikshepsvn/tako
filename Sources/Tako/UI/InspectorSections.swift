@@ -117,7 +117,7 @@ struct TakoHealthSection: View {
                     Spacer(minLength: 0)
                 }
                 .help(steward.takoBytes >= TakoFootprint.warnBytes
-                      ? "Tako itself has grown large. Restart it when nothing is mid-task; sessions resume."
+                      ? "Tako itself has grown large. Restart it when nothing is mid-task; agents pick up where they left off."
                       : "Tako's own memory, browsers and agents not included")
             }
             StrayProcessesView(store: store)

@@ -19,7 +19,7 @@ struct ResourceRow: View {
                 Text(readout.text).monospacedDigit()
                 Spacer(minLength: 0)
             }
-            .help((readout.lowered ? "Running at background priority while off screen" : "Memory footprint and CPU of the session's processes")
+            .help((readout.lowered ? "Running at background priority while off screen" : "Memory footprint and CPU of the terminal's processes")
                   + takoLine)
         }
     }

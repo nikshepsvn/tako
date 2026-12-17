@@ -110,7 +110,7 @@ private struct GeneralSettings: View {
         VStack(alignment: .leading, spacing: Space.l) {
             setting("New agents start with", detail: mode?.detail ?? "Each agent uses its own permission settings.") {
                 Picker("", selection: $mode) {
-                    Text("Their Own Settings").tag(PermissionMode?.none)
+                    Text("Use each agent's own").tag(PermissionMode?.none)
                     Divider()
                     ForEach(PermissionMode.allCases) { Text($0.title).tag(PermissionMode?.some($0)) }
                 }
@@ -129,7 +129,7 @@ private struct GeneralSettings: View {
             }
             setting("Run Sumi with", detail: "Switching restarts it in its own folder. Its notes file carries over, so it keeps what it learned.") {
                 Picker("", selection: sumiKind) {
-                    if sumiKind.wrappedValue == nil { Text("Not Chosen").tag(SessionKind?.none) }
+                    if sumiKind.wrappedValue == nil { Text("None").tag(SessionKind?.none) }
                     ForEach(SessionStore.sumiChoices) { kind in
                         Text(installed.isInstalled(kind) ? kind.displayName : kind.displayName + " (not installed)")
                             .tag(SessionKind?.some(kind))

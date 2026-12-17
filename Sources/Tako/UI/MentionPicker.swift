@@ -26,18 +26,18 @@ struct MentionPickerView: View {
     var body: some View {
         let results = results
         VStack(spacing: 0) {
-            TextField("Name a session", text: $query)
+            TextField("Name a terminal", text: $query)
                 .textFieldStyle(.plain)
                 .font(Typeface.body)
                 .focused($focused)
                 .onSubmit { choose(selection, in: results) }
                 .padding(.horizontal, Space.m)
                 .frame(height: 34)
-                .accessibilityLabel("Filter sessions")
+                .accessibilityLabel("Filter terminals")
             Hairline()
             VStack(spacing: 0) {
                 if results.isEmpty {
-                    Text(store.sessions.count > 1 ? "No matches" : "No other sessions yet")
+                    Text(store.sessions.count > 1 ? "No matches" : "No other terminals yet")
                         .font(Typeface.callout)
                         .foregroundStyle(Tone.faint)
                         .frame(maxWidth: .infinity, minHeight: 32)
