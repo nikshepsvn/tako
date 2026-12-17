@@ -37,7 +37,7 @@ struct EmptyStateView: View {
     private func shortcut(_ keys: String, _ title: String) -> some View {
         HStack(spacing: Space.xs + 2) {
             KeyboardHint(keys: keys)
-            Text(title).font(Typeface.caption).foregroundStyle(Tone.faint).fixedSize()
+            Text(title).font(Typeface.caption).foregroundStyle(Tone.muted).fixedSize()
         }
     }
 }
@@ -100,7 +100,7 @@ struct NothingOnCanvasView: View {
     private func hint(_ keys: String, _ title: String) -> some View {
         HStack(spacing: Space.xs + 2) {
             KeyboardHint(keys: keys)
-            Text(title).font(Typeface.caption).foregroundStyle(Tone.faint).fixedSize()
+            Text(title).font(Typeface.caption).foregroundStyle(Tone.muted).fixedSize()
         }
     }
 }
