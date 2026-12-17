@@ -88,7 +88,9 @@ final class InterfaceSnapshotTests: XCTestCase {
                     name: "nothing-on-canvas", output: output)
         try capture(StandupView(store: store, dismiss: {}), size: NSSize(width: StandupView.width, height: 336),
                     name: "standup", output: output)
-        try capture(MachinePopover(store: store, preview: machinePreview()), size: NSSize(width: MachinePopover.width, height: 476),
+        // As tall as its content (up to the popover's own cap), so a new row never gets cut off.
+        let machine = MachinePopover(store: store, preview: machinePreview())
+        try capture(machine, size: NSSize(width: MachinePopover.width, height: fittingHeight(machine, width: MachinePopover.width, max: 620)),
                     name: "machine", output: output)
         try capture(WorktreeCleanupView(repoRoots: [], inUse: [], preview: worktreePreview(), onDone: {}),
                     size: NSSize(width: 760, height: 480), name: "worktree-cleanup", output: output)
@@ -425,7 +427,16 @@ final class InterfaceSnapshotTests: XCTestCase {
         try write(host, name: name, output: output)
     }
 
-    private func settle(_ view: NSView?) {
+    /// The height a view asks for at `width`, capped at `max`.
+    private func fittingHeight<Content: View>(_ view: Content, width: CGFloat, max: CGFloat) -> CGFloat {
+        let probe = NSHostingView(rootView: view.frame(width: width).fixedSize(horizontal: false, vertical: true))
+        probe.frame = NSRect(x: 0, y: 0, width: width, height: max)
+        settle(probe)
+        let height = probe.fittingSize.height
+        return height > 0 ? min(height, max) : max
+    }
+
+        private func settle(_ view: NSView?) {
         for _ in 0..<12 {
             view?.needsLayout = true
             view?.layoutSubtreeIfNeeded()
