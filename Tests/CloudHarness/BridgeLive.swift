@@ -156,6 +156,8 @@ func linkPID() -> pid_t? {
     }
 
     check("a hook flipped the state to working", await wait(240) { session.state == .working })
+    // The app notes who is working on its poll; let one pass.
+    check("the poll notes the project as working", await wait(10) { !sessions.workingProjects.isEmpty })
     sessions.willSleep()
     try? await Task.sleep(nanoseconds: 3_000_000_000)
     let ttl = (try? await sessions.provider.info(boxID))?.ttlSeconds

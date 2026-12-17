@@ -192,6 +192,10 @@ final class CloudTransportTests: XCTestCase {
         XCTAssertTrue(process.isRunning, "the pane stays after the agent ends")
         XCTAssertEqual(try String(contentsOf: file("pid"), encoding: .utf8), "\(process.processIdentifier)\n", "the loop took the shell's place")
         try input.fileHandleForWriting.close()
+        let closing = Date().addingTimeInterval(10)
+        while process.isRunning, Date() < closing { Thread.sleep(forTimeInterval: 0.1) }
+        XCTAssertFalse(process.isRunning, "the loop ends with its terminal")
+        if process.isRunning { process.terminate() }
         process.waitUntilExit()
         let output = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         XCTAssertFalse(FileManager.default.fileExists(atPath: pwned.path), "typed text never runs on the Mac")
@@ -212,6 +216,8 @@ final class CloudTransportTests: XCTestCase {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", script, "sh", url.path]
+        // Nothing to read: a script that waits for Return gets end of file instead of hanging.
+        process.standardInput = FileHandle.nullDevice
         let out = Pipe()
         process.standardOutput = out
         process.standardError = out

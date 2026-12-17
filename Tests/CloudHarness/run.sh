@@ -54,6 +54,9 @@ if [ "${1:-}" = bridge ]; then
   swift build --product BridgeLive
   rm -rf "$W/bridge-home"; mkdir -p "$W/bridge-home"
   export HT_HOME="$W/bridge-home" XCTestConfigurationFilePath=harness TAKO_CLOUD_TRANSPORT=ssh
+  # A token secret left by a run that failed halfway belongs to an older build of the driver, and
+  # reading it would raise a Keychain dialog.
+  security delete-generic-password -s tako-hook-secret -a "$HT_HOME" >/dev/null 2>&1 || true
   # Two launches: the first dies without cleaning up, the second picks its agent up again.
   .build/debug/BridgeLive "$2"
   exec .build/debug/BridgeLive "$2" --restarted
