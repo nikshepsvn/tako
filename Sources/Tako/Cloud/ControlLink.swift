@@ -116,15 +116,32 @@ final class ControlLink {
         }
         process = task
         startedAt = Date()
-        // ssh -N says nothing when it's up; still running after a few seconds means it is.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+        waitUntilUp(task)
+    }
+
+    /// ssh -N says nothing when it's up, but it creates its master socket once it has signed in;
+    /// a refused forward ends it right after. So: the socket is there, and ssh still runs two
+    /// seconds later. (Time alone won't do: an unreachable box takes ssh 10 s to give up on.)
+    private func waitUntilUp(_ task: Process, signedIn: Bool = false) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (signedIn ? 2 : 0.5)) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.process === task, task.isRunning else { return }
+                guard signedIn else {
+                    return self.waitUntilUp(task, signedIn: FileManager.default.fileExists(atPath: self.socketPath))
+                }
                 self.connected = true
                 self.attempt = 0
                 self.onConnect()
             }
         }
+    }
+
+    /// Drops the connection and dials again: after a sleep the old one is usually dead, and ssh
+    /// would take its keepalives' minute to notice.
+    func reconnect() {
+        guard wanted else { return }
+        attempt = 0
+        if let process { process.terminate() } else { launch() }
     }
 
     private func ended(_ task: Process) {

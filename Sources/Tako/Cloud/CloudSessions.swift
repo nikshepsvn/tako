@@ -296,6 +296,9 @@ final class CloudSessions {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.willSleep() }
         }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.links.values.forEach { $0.reconnect() } }
+        }
     }
 
     /// The Mac is going to sleep: a box with an agent working gets the TTL ceiling, so the agent

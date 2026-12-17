@@ -134,7 +134,9 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
   through `~/.tako/bin/<cli>`. Each session's RAM env file adds `HT_SESSION_ID`, `HT_HOOK_TOKEN`,
   `HT_LABEL`, `TAKO_BRIDGE_PORT` and, for Claude with channels on, `HT_CHANNELS=1`.
 - **ControlLink** (`Cloud/ControlLink.swift`): one `ssh -N -R 127.0.0.1:47830:127.0.0.1:<Bridge.port>`
-  per box, reconnecting with backoff (1 s to 30 s, switching IPv6/IPv4 when a try dies early). It is
+  per box, reconnecting with backoff (1 s to 30 s, switching IPv6/IPv4 when a try dies early) and at
+  once when the Mac wakes. It ends an ssh left by a Tako that crashed (through its control socket), and
+  when something on the box holds the port it ends that and dials again. It is
   also the ControlMaster for a `tmux list-panes` poll every 15 s. Boxes get sshd keepalives
   (`/etc/ssh/sshd_config.d/tako.conf`) so a tunnel left by a Mac that vanished frees port 47830 within
   a minute.
@@ -152,6 +154,12 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
   heartbeat extends it. On `NSWorkspace.willSleep` with an agent working, Tako raises that box's TTL
   to the 2 h ceiling. On every link reconnect (wake, new network, restart) Tako extends it again.
   The boat API key never leaves the Mac.
+
+- **Live check.** `Tests/CloudHarness/run.sh bridge <repo> <box>` runs all of this against a real box
+  with the generated `ht` standing in for an agent: hooks (Claude's and agy's), an approval, MCP
+  calls, the sleep TTL, a killed link, a taken port, and a crash and relaunch of Tako. Not yet seen
+  with a signed-in Claude, Codex or agy on the box (phase 3 signs them in). boat's `default` box
+  checked here had no `agy` installed.
 
 **Limits (lid closed):**
 
