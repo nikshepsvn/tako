@@ -28,6 +28,9 @@ final class FailureSurfacesTests: XCTestCase {
                        .notInstalled(.codex))
         XCTAssertEqual(LaunchBlock.check(kind: .claude, installed: true, accountName: "Work", isDefaultAccount: false, signedIn: false),
                        .signedOut(.claude, account: "Work"))
+        // Not seeing a sign-in warns but never stops a launch (API keys, Bedrock, the Keychain).
+        XCTAssertFalse(LaunchBlock.signedOut(.claude, account: "Work").preventsLaunch)
+        XCTAssertTrue(LaunchBlock.notInstalled(.codex).preventsLaunch)
         // The default account may use a key Tako can't read; agy never says.
         XCTAssertNil(LaunchBlock.check(kind: .claude, installed: true, accountName: "Default", isDefaultAccount: true, signedIn: false))
         XCTAssertNil(LaunchBlock.check(kind: .agy, installed: true, accountName: "Work", isDefaultAccount: false, signedIn: false))

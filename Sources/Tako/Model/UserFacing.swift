@@ -49,7 +49,7 @@ enum LaunchBlock: Equatable {
     var reason: String {
         switch self {
         case .notInstalled(let kind): return "\(kind.displayName) isn't installed on this Mac."
-        case .signedOut(_, let account): return "The \(account) account isn't signed in."
+        case .signedOut(_, let account): return "The \(account) account doesn't look signed in."
         case .noFolderYet: return "Quick Ask starts agents in a folder you've worked in. Start your first agent in Tako."
         }
     }
@@ -62,8 +62,14 @@ enum LaunchBlock: Equatable {
         }
     }
 
-    /// Only what Tako can see is a block: the default account may sign in with a key Tako can't
-    /// read, and agy doesn't say whether it is signed in, so neither is ever held back.
+    /// Whether the agent can't start at all. A sign-in Tako doesn't see only warns: the account may
+    /// use an API key, a cloud provider or the Keychain, none of which is in the CLI's files.
+    var preventsLaunch: Bool {
+        if case .signedOut = self { return false }
+        return true
+    }
+
+    /// The default account and agy never warn about sign-in: Tako can't tell for either.
     static func check(kind: SessionKind, installed: Bool, accountName: String, isDefaultAccount: Bool,
                       signedIn: Bool) -> LaunchBlock? {
         guard kind.isAgent else { return nil }

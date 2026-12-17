@@ -30,7 +30,7 @@ struct NewSessionView: View {
     private enum Field { case label, command }
 
     private var canCreate: Bool {
-        launchBlock == nil && !(draft.kind == .server && draft.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        launchBlock?.preventsLaunch != true && !(draft.kind == .server && draft.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     /// The account the agent will start on: the one picked, else the one new agents use.

@@ -252,13 +252,6 @@ final class TileView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.3, execute: end)
     }
 
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        super.viewWillMove(toWindow: newWindow)
-        guard newWindow == nil else { return }
-        sweepEnd?.cancel()
-        recapFade?.cancel()
-    }
-
     override func setFrameSize(_ newSize: NSSize) {
         guard frame.size != newSize else { return }
         super.setFrameSize(newSize)
