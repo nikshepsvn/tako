@@ -226,6 +226,24 @@ actor BoxManager {
         return stopped
     }
 
+    /// Extends the TTL of these projects' running boxes: to `ttlSeconds`, or the idle minutes
+    /// when nil. boat only ever lengthens it (`extendOnly`), so a longer one already set stays.
+    @discardableResult
+    func extend(_ keys: Set<String>, ttlSeconds: Int?) async -> [String] {
+        var extended: [String] = []
+        for key in keys.sorted() where running.contains(key) {
+            guard let id = records[key]?.boxID else { continue }
+            do {
+                try await provider.extend(id, ttlSeconds: ttlSeconds ?? self.ttlSeconds)
+                lastExtended[key] = now()
+                extended.append(id)
+            } catch {
+                NSLog("Tako cloud: extending box \(id) failed: \(error)")
+            }
+        }
+        return extended
+    }
+
     /// Stops a project's box now (the user asked, or Tako is cleaning up).
     func stop(_ project: CloudProject) async throws {
         guard let id = records[project.key]?.boxID else { return }

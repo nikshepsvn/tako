@@ -192,6 +192,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let server = HookServer(advisor: { sessionID, body in
             store.adviseEditHook(sessionID: sessionID, payload: body)
         }, router: { bridge.route($0, session: $1, connection: $2) }) { source, sessionID, body, sentAt in
+            // Cloud seam: agy on a box posts its raw events (local agy's go through `ht hook agy`).
+            guard let body = RemoteHooks.normalize(source: source, body: body) else { return }
             store.receiveHook(source: source, sessionID: sessionID, payload: body, sentAt: sentAt)
         }
         do {
@@ -341,9 +343,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the shell stays. Hooks report this for Claude; this covers Codex and crashes.
     private func trackAgentProcess(_ session: TerminalSession, _ snapshot: ProcessSnapshot?) {
         guard let adapter = session.kind.adapter else { return }
-        // Cloud seam: the CLI runs on the box; the pane's attach loop stands in for it locally.
+        // Cloud seam: the CLI runs on the box; its tmux session there (polled) stands in for it.
         let cloud = CloudSessions.shared.isCloud(session.id)
-        let alive = (snapshot?.agentCLIs.contains(adapter.command) ?? false) || (cloud && CloudSessions.attachAlive(session.id))
+        let alive = (snapshot?.agentCLIs.contains(adapter.command) ?? false) || (cloud && CloudSessions.shared.remoteAlive(session.id))
         if session.isAsleep {
             if alive, let since = session.fellAsleepAt, Date().timeIntervalSince(since) > 8 { session.abortSleep() }
             if !alive { session.cliExitSeen() }

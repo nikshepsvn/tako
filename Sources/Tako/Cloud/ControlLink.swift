@@ -1,0 +1,199 @@
+import CryptoKit
+import Foundation
+
+/// The bridge's carrier to one box: a single `ssh -N -R 127.0.0.1:<boxPort>:127.0.0.1:<Bridge.port>`
+/// that agents on the box reach Tako through (hooks, permissions, MCP). It is also the
+/// ControlMaster the liveness poll (`tmux list-panes`) rides on, so the poll costs no new
+/// connection. It reconnects with backoff while wanted, alternating between the box's IPv6
+/// alias and its IPv4 NAT alias when a try dies early.
+@MainActor
+final class ControlLink {
+    /// The bridge's port on every box (any fixed number: one Mac per box).
+    nonisolated static let boxPort: UInt16 = 47_830
+
+    let boxID: String
+    let configPath: String
+    let socketPath: String
+    private let aliases: [String]
+    private let localPort: () -> UInt16?
+    private let onConnect: () -> Void
+    /// Frees the box's bridge port when a stale tunnel holds it (a Mac that vanished, before
+    /// sshd's keepalive notices).
+    private let freePort: () async -> Void
+    private var freeing = false
+    private var process: Process?
+    private var wanted = false
+    private var attempt = 0
+    private var aliasIndex = 0
+    private var startedAt = Date.distantPast
+    private var stderr: Pipe?
+    private(set) var connected = false
+
+    init(endpoint: BoxEndpoint, configPath: String, socketPath: String,
+         localPort: @escaping () -> UInt16? = { Bridge.port }, freePort: @escaping () async -> Void = {},
+         onConnect: @escaping () -> Void) {
+        boxID = endpoint.boxID
+        self.configPath = configPath
+        self.socketPath = socketPath
+        aliases = [endpoint.ipv6 != nil ? endpoint.hostKeyAlias : nil, endpoint.host4 != nil ? endpoint.hostKeyAlias + "-4" : nil]
+            .compactMap { $0 }
+        self.localPort = localPort
+        self.onConnect = onConnect
+        self.freePort = freePort
+    }
+
+    var alias: String { aliases.isEmpty ? "" : aliases[aliasIndex % aliases.count] }
+
+    /// The master's socket: in the per-user temp folder, since a Unix socket path is capped at
+    /// 104 bytes and ssh adds 17 while binding. Tagged by Tako home, so copies never share one.
+    nonisolated static func socketPath(boxID: String, home: String = ControlPaths.supportDirectory.path,
+                                       temp: String = FileManager.default.temporaryDirectory.path) -> String {
+        let tag = SHA256.hash(data: Data(home.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
+        return (temp as NSString).appendingPathComponent("tako-\(tag)-\(boxID).sock")
+    }
+
+    nonisolated static func arguments(configPath: String, socketPath: String, alias: String, boxPort: UInt16, localPort: UInt16) -> [String] {
+        ["-F", configPath, "-N", "-T",
+         "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
+         "-o", "ControlMaster=yes", "-o", "ControlPath=\(socketPath)", "-o", "ControlPersist=no",
+         "-R", "127.0.0.1:\(boxPort):127.0.0.1:\(localPort)", alias]
+    }
+
+    /// The poll's command: one line per pane, "<session> <dead>", through the master.
+    nonisolated static func pollArguments(configPath: String, socketPath: String, alias: String) -> [String] {
+        ["-F", configPath, "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=\(socketPath)", alias,
+         "tmux list-panes -a -F '#{session_name} #{pane_dead}' 2>/dev/null || true"]
+    }
+
+    /// Live tmux sessions from `tmux list-panes` output: a session with a pane not dead.
+    nonisolated static func liveSessions(_ output: String) -> Set<String> {
+        Set(output.split(separator: "\n").compactMap { line in
+            let parts = line.split(separator: " ")
+            return parts.count == 2 && parts[1] == "0" ? String(parts[0]) : nil
+        })
+    }
+
+    func start() {
+        wanted = true
+        if process == nil { launch() }
+    }
+
+    func stop() {
+        wanted = false
+        connected = false
+        process?.terminate()
+        process = nil
+    }
+
+    private func launch() {
+        guard wanted, !aliases.isEmpty else { return }
+        guard let port = localPort() else {
+            NSLog("Tako cloud: no bridge listener, so agents on \(boxID) can't reach Tako")
+            return
+        }
+        // A master left by an earlier Tako (quit hard, or crashed) still holds the box's port:
+        // end it through its socket, then start fresh.
+        if FileManager.default.fileExists(atPath: socketPath) {
+            Self.runSSH(["-F", configPath, "-o", "ControlPath=\(socketPath)", "-O", "exit", alias])
+            try? FileManager.default.removeItem(atPath: socketPath)
+        }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        task.arguments = Self.arguments(configPath: configPath, socketPath: socketPath, alias: alias, boxPort: Self.boxPort, localPort: port)
+        task.standardInput = FileHandle.nullDevice
+        task.standardOutput = FileHandle.nullDevice
+        let errors = Pipe()
+        task.standardError = errors
+        stderr = errors
+        task.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.ended(task) } }
+        }
+        do {
+            try task.run()
+        } catch {
+            NSLog("Tako cloud: ssh for the bridge to \(boxID) didn't start: \(error)")
+            return
+        }
+        process = task
+        startedAt = Date()
+        // ssh -N says nothing when it's up; still running after a few seconds means it is.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.process === task, task.isRunning else { return }
+                self.connected = true
+                self.attempt = 0
+                self.onConnect()
+            }
+        }
+    }
+
+    private func ended(_ task: Process) {
+        guard process === task else { return }
+        process = nil
+        connected = false
+        guard wanted else { return }
+        // Died before it was up: say why, and try the other address family next time.
+        if Date().timeIntervalSince(startedAt) < 20 {
+            let said = stderr.map { String(decoding: $0.fileHandleForReading.availableData, as: UTF8.self) } ?? ""
+            NSLog("Tako cloud: the bridge link to \(boxID) via \(alias) ended: \(said.trimmingCharacters(in: .whitespacesAndNewlines).suffix(300))")
+            if said.contains("remote port forwarding failed") {
+                // The box is reachable; a stale tunnel holds the port. Same address next time.
+                if !freeing {
+                    freeing = true
+                    Task { [weak self] in
+                        await self?.freePort()
+                        self?.freeing = false
+                    }
+                }
+            } else {
+                aliasIndex += 1
+            }
+        }
+        attempt += 1
+        let delay = min(30, 1 << min(attempt - 1, 5))
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay)) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.wanted, self.process == nil else { return }
+                self.launch()
+            }
+        }
+    }
+
+    /// Runs ssh for a quick local control command, at most 5 seconds.
+    nonisolated private static func runSSH(_ args: [String]) {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        task.arguments = args
+        task.standardInput = FileHandle.nullDevice
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        guard (try? task.run()) != nil else { return }
+        let deadline = Date().addingTimeInterval(5)
+        while task.isRunning, Date() < deadline { usleep(50_000) }
+        if task.isRunning { task.terminate() }
+    }
+
+    /// The box command that ends whatever holds the bridge port: only Tako's tunnels use it.
+    nonisolated static let freePortCommand = "pids=$(sudo -n ss -ltnpH 'sport = :\(boxPort)' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); "
+        + "[ -z \"$pids\" ] || sudo -n kill $pids"
+
+    /// The box's live tmux sessions, or nil when the link is down or the poll failed.
+    func poll() async -> Set<String>? {
+        guard connected else { return nil }
+        let args = Self.pollArguments(configPath: configPath, socketPath: socketPath, alias: alias)
+        return await Task.detached { () -> Set<String>? in
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            task.arguments = args
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            task.standardError = FileHandle.nullDevice
+            task.standardInput = FileHandle.nullDevice
+            guard (try? task.run()) != nil else { return nil }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            guard task.terminationStatus == 0 else { return nil }
+            return ControlLink.liveSessions(String(decoding: data, as: UTF8.self))
+        }.value
+    }
+}
