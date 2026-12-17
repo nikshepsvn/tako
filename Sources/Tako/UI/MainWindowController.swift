@@ -533,7 +533,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 self?.dismissSheet()
                 self?.createSession(from: draft)
             },
-            onCancel: { [weak self] in self?.dismissSheet() })
+            onCancel: { [weak self] in self?.dismissSheet() },
+            onSignIn: { [weak self] account in
+                self?.dismissSheet()
+                self?.store.signIn(account)
+            })
         let sheet = NSWindow(contentViewController: NSHostingController(rootView: view))
         sheetWindow = sheet
         window.beginSheet(sheet)
@@ -564,15 +568,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// Launch problems (a worktree that couldn't be made) are shown once, from any launch path.
-    private func reportLaunchError(_ error: String) {
-        store.lastError = nil
-        // The first sentence is the headline; the rest explains.
+    /// Problems from any launch path (a worktree that couldn't be made), or a save that failed,
+    /// are shown once. Cleared only after it has been shown: with no window to hang a sheet on,
+    /// it is a plain alert rather than nothing.
+    private func reportLaunchError(_ error: UserFacingError) {
         let alert = NSAlert()
-        let parts = error.components(separatedBy: ". ")
-        alert.messageText = parts[0].hasSuffix(".") ? parts[0] : parts[0] + "."
-        alert.informativeText = parts.dropFirst().joined(separator: ". ")
-        if let window = windowForSheet() { alert.beginSheetModal(for: window) }
+        alert.alertStyle = .warning
+        alert.messageText = error.headline
+        alert.informativeText = error.detail
+        present(alert) { [weak self] _ in self?.store.lastError = nil }
+    }
+
+    /// An alert as a sheet on the window, or on its own when there is no window to hang it on,
+    /// so a question or a failure is never dropped.
+    private func present(_ alert: NSAlert, then finish: @escaping (NSApplication.ModalResponse) -> Void = { _ in }) {
+        guard let window = windowForSheet() else { return finish(alert.runModal()) }
+        alert.beginSheetModal(for: window) { response in MainActor.assumeIsolated { finish(response) } }
     }
 
     /// One-keystroke creation in the current session's folder.
@@ -597,11 +608,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         alert.addButton(withTitle: "Rename")
         alert.addButton(withTitle: "Cancel")
         alert.window.initialFirstResponder = field
-        guard let window = windowForSheet() else { return }
-        alert.beginSheetModal(for: window) { [weak self] response in
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .alertFirstButtonReturn else { return }
             self?.store.rename(session, to: field.stringValue)
         }
+        present(alert, then: finish)
     }
 
     /// Closing something that holds work asks first, on the agent itself; anything else just closes.
@@ -668,13 +679,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     /// Fallback when the agent has no tile to carry the bar: the same question as a sheet.
     private func presentCloseAlert(for session: TerminalSession, model: CloseBarModel, archive: Bool) {
-        guard let window = windowForSheet() else { return }
         let alert = NSAlert()
         alert.messageText = "Close @\(session.label)?"
         alert.informativeText = model.message
         alert.addButton(withTitle: "Keep Open")
         alert.addButton(withTitle: model.leaveTitle)
-        alert.beginSheetModal(for: window) { [weak self] response in
+        present(alert) { [weak self] response in
             guard response == .alertSecondButtonReturn, let self else { return }
             if archive { self.closeAndRemoveFolder(session, saveWork: true, reportFailure: true) } else { self.store.close(session) }
         }
@@ -732,11 +742,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                         switch outcome {
                         case .success: Checkpoints.prune(at: root, session: id)
                         case .failure(let error):
-                            guard reportFailure, let window = self?.windowForSheet() else { return }
+                            guard reportFailure else { return }
                             let alert = NSAlert()
                             alert.messageText = "Couldn't archive @\(label)'s worktree"
                             alert.informativeText = error.description
-                            alert.beginSheetModal(for: window)
+                            self?.present(alert)
                         }
                     }
                 }
@@ -745,7 +755,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func confirmPickWinner(_ session: TerminalSession) {
-        guard let window = windowForSheet() else { return }
         let others = store.raceSiblings(of: session)
         let alert = NSAlert()
         alert.messageText = "Keep \(session.label)'s work?"
@@ -754,10 +763,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             + "Anything they hadn't committed is saved on their branches, which stay."
         alert.addButton(withTitle: "Merge and Close Others")
         alert.addButton(withTitle: "Cancel")
-        alert.beginSheetModal(for: window) { [weak self] response in
+        present(alert) { [weak self] response in
             guard response == .alertFirstButtonReturn, let self else { return }
             self.store.pickWinner(session) { [weak self] result in
-                guard let self, let window = self.windowForSheet() else { return }
+                guard let self else { return }
                 let done = NSAlert()
                 switch result {
                 case .success(let text): done.messageText = text
@@ -765,7 +774,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     done.messageText = "Couldn't merge \(session.label)"
                     done.informativeText = error.description
                 }
-                done.beginSheetModal(for: window)
+                self.present(done)
             }
         }
     }

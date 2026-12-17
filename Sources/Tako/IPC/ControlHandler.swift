@@ -603,7 +603,8 @@ struct ControlHandler {
             for spec in specs {
                 let (opened, note) = store.reopenExplained(spec)
                 guard let session = opened else {
-                    lines.append(store.lastError ?? "@\(spec.label) couldn't be reopened")
+                    // The detail names the agent and why; the headline would only repeat it.
+                    lines.append(store.lastError?.detail ?? "@\(spec.label) couldn't be reopened")
                     continue
                 }
                 reopened.append(session)

@@ -452,8 +452,13 @@ enum LayoutTreeStore {
         return try? JSONDecoder().decode(LayoutTree.self, from: data)
     }
 
-    static func save(_ tree: LayoutTree, _ key: String) {
-        guard let data = try? JSONEncoder().encode(tree) else { return }
-        UserDefaults.standard.set(data, forKey: "layoutTree." + key)
+    @MainActor static func save(_ tree: LayoutTree, _ key: String) {
+        do {
+            UserDefaults.standard.set(try JSONEncoder().encode(tree), forKey: "layoutTree." + key)
+        } catch {
+            TerminalSessionFactory.store?.report(UserFacingError(
+                headline: "Couldn't save the tile layout.",
+                detail: "Tiles stay where they are now, but may not come back this way next time: \(error.localizedDescription)"))
+        }
     }
 }

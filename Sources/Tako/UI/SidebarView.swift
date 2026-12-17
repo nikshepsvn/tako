@@ -170,6 +170,9 @@ struct AgentRow: View {
                     if let screen = startupScreen {
                         Text("Waiting on " + screen).font(Typeface.callout).foregroundStyle(Palette.attention).lineLimit(1)
                     }
+                    if let expired = session.expiredRequest {
+                        ExpiredRequestNote(expired: expired, compact: true) { store.select(session) }
+                    }
                     ApprovalStrip(session: session, store: store, actions: actions)
                 } else if let line = detailLine {
                     Text(line.text)
@@ -926,7 +929,7 @@ private struct WindowControls: View {
 
     var body: some View {
         HStack(spacing: Space.xs) {
-            IconButton(symbol: "magnifyingglass", help: "Search sessions and run commands (⌘P)") {
+            IconButton(symbol: "magnifyingglass", help: "Go to a terminal or run a command (⌘P)") {
                 NSApp.sendAction(#selector(AppDelegate.showSwitcher(_:)), to: nil, from: nil)
             }
             IconButton(symbol: "play", help: "Run a project action: tests, dev server, build", action: actions.showProjectActions)
@@ -1053,8 +1056,8 @@ private struct WaitingBadge: View {
         }
         .buttonStyle(.plain)
         .help((count == 1 ? "1 needs you" : "\(count) need you") + " · go to the one that has waited longest (⌘J); ⌥-click for standup (⌥⌘J)" + who)
-        .accessibilityLabel(count == 1 ? "1 session needs you" : "\(count) sessions need you")
-        .accessibilityHint("Goes to the session that has waited longest")
+        .accessibilityLabel(count == 1 ? "1 agent needs you" : "\(count) agents need you")
+        .accessibilityHint("Goes to the agent that has waited longest")
         .popover(isPresented: $showsStandup, arrowEdge: .top) {
             StandupView(store: store) { showsStandup = false }
         }
@@ -1085,8 +1088,8 @@ struct CanvasBandControls: View {
                     .background(Palette.attention.opacity(0.12), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .help("Go to the session that has waited longest (⌘J)")
-                .accessibilityLabel(waiting == 1 ? "1 session needs you" : "\(waiting) sessions need you")
+                .help("Go to the agent that has waited longest (⌘J)")
+                .accessibilityLabel(waiting == 1 ? "1 agent needs you" : "\(waiting) agents need you")
             }
         }
         .fixedSize()

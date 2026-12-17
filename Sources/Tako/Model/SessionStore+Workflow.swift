@@ -293,7 +293,8 @@ extension SessionStore {
             break
         case .recreate(let root, let path, let branch):
             guard runGit(["-C", root, "worktree", "add", path, branch]) != nil else {
-                lastError = "@\(spec.label)'s worktree is gone and couldn't be made again from branch \(branch)."
+                lastError = UserFacingError(headline: "Couldn't reopen @\(spec.label).",
+                                            detail: "@\(spec.label)'s worktree is gone and couldn't be made again from branch \(branch).")
                 return (nil, nil)
             }
             note = "Its worktree was deleted; made it again from branch \(branch)"
@@ -304,7 +305,7 @@ extension SessionStore {
             spec.agentSessionId = nil
             note = text
         case .unavailable(let reason):
-            lastError = reason
+            lastError = UserFacingError(headline: "Couldn't reopen @\(spec.label).", detail: reason)
             return (nil, nil)
         }
         recentlyClosed.removeAll { $0.id == spec.id }

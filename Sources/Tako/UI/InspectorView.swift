@@ -53,6 +53,12 @@ private struct InspectorContent: View {
                 .padding(.horizontal, Space.m)
             }
             Hairline()
+            if let expired = session.expiredRequest {
+                ExpiredRequestNote(expired: expired) { store.select(session) }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(Space.m)
+                Hairline()
+            }
             switch tab {
             case .plan: PlanView(session: session, store: store)
             case .changes: ChangesView(session: session, store: store)
@@ -166,6 +172,8 @@ private struct ChangesView: View {
     @State private var draftLine: Int?
     @State private var draftText = ""
     @State private var result: String?
+    /// The last action that failed, and how to try it again.
+    @State private var failure: (message: String, retry: () -> Void)?
     @State private var working = false
     @State private var loadRequest = UUID()
     @State private var committing = false
@@ -427,7 +435,9 @@ private struct ChangesView: View {
                 if working { ProgressView().controlSize(.small) }
             }
             .disabled(working)
-            if let result {
+            if let failure {
+                InlineErrorRow(message: failure.message, retry: failure.retry)
+            } else if let result {
                 Text(result)
                     .font(Typeface.caption)
                     .foregroundStyle(Tone.muted)
@@ -495,6 +505,7 @@ private struct ChangesView: View {
             return "\(place) — \(comment.text) (on: \(comment.code.trimmingCharacters(in: .whitespaces).prefix(80)))"
         }
         let message = "Review comments on your changes:\n" + body.map { "- " + $0 }.joined(separator: "\n") + "\nPlease address them."
+        failure = nil
         result = session.send(message, now: false) == "queued" ? "Queued for when \(session.label) finishes this turn" : "Sent to \(session.label)"
         session.record(.message, "Sent \(comments.count) review comments")
         comments = []
@@ -502,11 +513,14 @@ private struct ChangesView: View {
 
     private func revert(to commit: String, label: String, fromTurn: Int?) {
         working = true
+        failure = nil
         store.restoreCheckpoint(session, to: commit, label: label, fromTurn: fromTurn) { outcome in
             working = false
             switch outcome {
             case .success: result = "Files restored to \(label). Undo it from More."
-            case .failure(let error): result = "⚠︎ " + error.description
+            case .failure(let error):
+                result = nil
+                failure = ("Couldn't restore the files: " + error.description, { revert(to: commit, label: label, fromTurn: fromTurn) })
             }
             Task {
                 await load()
@@ -518,6 +532,7 @@ private struct ChangesView: View {
     private func openPullRequest() {
         let directory = path, base = session.spec.baseBranch, context = session.agentStatus ?? session.summary
         working = true
+        failure = nil
         result = "Writing the pull request…"
         Task {
             let request = await Task.detached { () -> CommitWriter.PullRequest? in
@@ -543,6 +558,7 @@ private struct ChangesView: View {
     private func run(_ operation: @escaping @Sendable () -> Result<String, ReviewError>) {
         working = true
         result = nil
+        failure = nil
         Task {
             let outcome = await Task.detached { operation() }.value
             working = false
@@ -551,7 +567,7 @@ private struct ChangesView: View {
                 result = text
                 session.record(.note, text)
             case .failure(let error):
-                result = "⚠︎ " + error.description
+                failure = (error.description, { run(operation) })
             }
             await load()
             store.refreshReview(session)
@@ -978,7 +994,7 @@ private struct InfoView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Space.xl) {
-                section(session.kind == .browser ? "Browser" : "Session") {
+                section(session.kind == .browser ? "Browser" : session.kind.isAgent ? "Agent" : "Terminal") {
                     row("Kind", session.kind.displayName)
                     row("Status", session.statusWord + (session.state.detail.map { " · " + $0 } ?? ""))
                     if session.kind == .browser {
