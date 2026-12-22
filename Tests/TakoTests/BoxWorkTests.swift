@@ -38,9 +38,9 @@ final class BoxWorkTests: XCTestCase {
     }
 
     /// One look at the box, by both shells it may have: dash on Linux, bash on some images.
-    private func look(file: StaticString = #filePath, line: UInt = #line) throws -> BoxWork {
+    private func look(_ script: String = BoxSnapshot.script(work: true), file: StaticString = #filePath, line: UInt = #line) throws -> BoxWork {
         let looks = ["/bin/sh", "/bin/dash"].map { shell in
-            BoxSnapshot(run(BoxSnapshot.script(work: true), shell: shell))?.work(at: Date(timeIntervalSince1970: 0))
+            BoxSnapshot(run(script, shell: shell))?.work(at: Date(timeIntervalSince1970: 0))
         }
         XCTAssertEqual(looks[0], looks[1], file: file, line: line)
         return try XCTUnwrap(looks[0], file: file, line: line)
@@ -175,6 +175,36 @@ final class BoxWorkTests: XCTestCase {
         // The same in a worktree outside the clone.
         run("cd \"$HOME/work/web\" && git worktree add -q -b out \"$HOME/elsewhere\" && mkdir \"$HOME/elsewhere/vendor\" && mv vendor/tool \"$HOME/elsewhere/vendor/tool\"")
         XCTAssertEqual(numbers(try look()), [2, 1, 1])
+    }
+
+    /// They hold a hundred times as many files as everything else, so only the look before a stop goes in.
+    func testFoldersOfInstalledPackagesAreLeftToTheSearch() throws {
+        run("""
+            cd "$HOME/work/web" && printf 'node_modules/\\ntarget/\\n' >> .git/info/exclude && mkdir -p app/node_modules target
+            git clone -q "$HOME/origin.git" app/node_modules/tool && cd app/node_modules/tool && git commit -q --allow-empty -m b
+            """)
+        let poll = try look()
+        XCTAssertEqual(numbers(poll), [0, 0, 0])
+        XCTAssertEqual(poll.isPartial, true)
+        XCTAssertTrue(loss(poll).isSerious && loss(poll).sentence(now: Date()).contains("node_modules"))
+        let all = try look(BoxSnapshot.search)
+        XCTAssertEqual(numbers(all), [1, 0, 0])
+        XCTAssertNil(all.isPartial)
+        // Broken in there is unread, and unread is never nothing.
+        run("echo junk > \"$HOME/work/web/app/node_modules/tool/.git/HEAD\"")
+        XCTAssertEqual(loss(try look(BoxSnapshot.search)), .unknown)
+    }
+
+    func testAProjectWithTheNameOfSuchAFolderIsLookedInto() throws {
+        run("cd \"$HOME/work\" && mv web target && cd target && echo 'vendor/' >> .git/info/exclude && git clone -q \"$HOME/origin.git\" vendor/tool && cd vendor/tool && git commit -q --allow-empty -m b")
+        let poll = try look()
+        XCTAssertEqual(numbers(poll), [1, 0, 0])
+        XCTAssertNil(poll.isPartial, "nothing was passed over")
+    }
+
+    func testTheSearchSubmodulesAndAllIsWhatThePollSees() throws {
+        run(addSubmodule + "cd lib && git commit -q --allow-empty -m one")
+        XCTAssertEqual(numbers(try look()), numbers(try look(BoxSnapshot.search)))
     }
 
     func testWhatIsBrokenOrHangsInsideIsUnread() throws {

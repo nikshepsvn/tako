@@ -6,6 +6,8 @@
 //        LIVE_COLD=1  only a box that comes back on a new machine, in another size: 1 box, 4 minutes
 //        LIVE_TEN=1   only ten agents at once, on the boxes Tako picks for them: 3 boxes, 8 minutes
 //        LIVE_LINK=1  only the link between agent and Tako (FeaturesLink.swift): 1 box over mosh, 9 minutes
+//        LIVE_SEARCH=1  also times Tako's two looks for unpushed work, the poll's and the one before a stop, beside a
+//                     real node_modules, alone or with LIVE_COLD: no box more, 4 minutes longer
 // It works in a clone of its own and never in the checkout given. At most 2 boxes, $0.25 and 8
 // minutes unless said otherwise. HT_HOME/live/boxes-made lists the boxes it made, for whoever has to clean up after a kill.
 // Prints PASS or FAIL for each check, then RESULT OK or RESULT FAIL.
@@ -33,6 +35,9 @@ enum Mode: Sendable {
         return asked.count > 1 ? nil : asked.first?.1 ?? .all
     }
 }
+
+/// An extra to a run that has the time for it.
+let timesSearch = ProcessInfo.processInfo.environment["LIVE_SEARCH"] == "1"
 
 func say(_ text: String) { print(String(format: "[%5.1fs] ", Date().timeIntervalSince(started)) + text) }
 func seconds(_ from: Date, _ to: Date?) -> String { to.map { String(format: "%.1fs", $0.timeIntervalSince(from)) } ?? "never" }
@@ -285,8 +290,8 @@ final class Scenario {
     }
 
     /// Lines of "name=value".
-    func facts(_ box: String, _ script: String) async throws -> [String: String] {
-        try await onBox(box, script).split(separator: "\n").reduce(into: [:]) { facts, line in
+    func facts(_ box: String, _ script: String, stdin: String? = nil) async throws -> [String: String] {
+        try await onBox(box, script, stdin: stdin).split(separator: "\n").reduce(into: [:]) { facts, line in
             if let sign = line.firstIndex(of: "=") { facts[String(line[..<sign])] = String(line[line.index(after: sign)...]) }
         }
     }
@@ -416,6 +421,8 @@ final class Scenario {
         for start in new {
             let steps = (start["steps"] as? [String: Int] ?? [:]).sorted { $0.value > $1.value }.map { "\($0.key) \($0.value) ms" }.joined(separator: ", ")
             say("     Tako's own times: \(start["kind"] as? String ?? "?"), \(start["total"] as? Int ?? 0) ms in all; \(steps)")
+            let parts = (start["setup"] as? [String: Int] ?? [:]).sorted { $0.value > $1.value }.map { "\($0.key) \($0.value) ms" }.joined(separator: ", ")
+            say("     in its setup: " + (parts.isEmpty ? "no times" : parts) + ((start["cloneTries"] as? Int).map { "; clone tries: \($0)" } ?? ""))
         }
     }
 
@@ -434,6 +441,7 @@ final class Scenario {
         case .all:
             try await firstAgent()
             let a = agents[0]
+            if timesSearch { try await part("the looks for unpushed work, timed") { try await self.timeSearch() } }
             try await part("three more at the same moment") { try await self.threeAtOnce() }
             try await part("a second box") { try await self.secondBox() }
             try await part("a web server on box 1") { try await self.webServer(a) }
@@ -444,6 +452,8 @@ final class Scenario {
             guard cameUp(a, try await arrival(a, 240)) else { throw Stop("without the agent there is nothing to stop") }
             try await printSteps(1)
             say("     box 1 is \(try await boxID(1))")
+            rootSteps(a)
+            if timesSearch { try await part("the looks for unpushed work, timed") { try await self.timeSearch() } }
             try await part("box 1 stopped, and started again when its memory is gone") { try await self.stopAndStart(a) }
         case .ten:
             try await part("ten agents at once") { try await self.tenAtOnce() }
@@ -471,6 +481,7 @@ final class Scenario {
         try await printSteps(1)
         let box = try await boxID(1)
         say("     box 1 is \(box)")
+        rootSteps(a)
 
         let there = try await worktreeFacts(a, box)
         check("the unpushed commit is in A's worktree", there["head"] == head && there["ahead"] == "1", "\(there["head"] ?? "none"), not \(head)")
@@ -488,6 +499,60 @@ final class Scenario {
         check("Claude signed in once on the box", there["logins"] == "1", "\(there["logins"] ?? "no") times")
         try await lookForSecrets(a, box)
         lookForSecretsHere()
+    }
+
+    /// Only measured, so a slow one is no FAIL. Timed on the box: ssh's or boat's part comes on top. "cold" is after
+    /// the kernel forgot the disk, as when a stopped box comes back.
+    private func timeSearch() async throws {
+        let box = try await boxID(1), file = "/tmp/tako-live-look", folder = "tako-live-modules"
+        let looks = [("poll", BoxSnapshot.script(work: true)), ("search", BoxSnapshot.search)]
+        for (name, script) in looks { _ = try await onBox(box, "cat >\(file)-\(name)", stdin: script) }
+        let time = """
+        ms() { read -r up idle </proc/uptime; echo "${up%.*}${up#*.}0"; }
+        timed() { from=$(ms); sh "\(file)-$1" </dev/null >\(file).out 2>/dev/null; echo "$1-$2=$(($(ms) - from))"; grep -qx unread \(file).out && echo "$1-$2-unread=yes"; true; }
+        forget() { sync; sudo -n sh -c 'echo 3 >/proc/sys/vm/drop_caches' 2>/dev/null; }
+        for look in poll search; do forget && timed $look cold; timed $look warm; done
+
+        """
+        func shown(_ facts: [String: String], _ look: String) -> String {
+            ["warm", "cold"].map { how in
+                let key = look + "-" + how
+                return (facts[key].map { "\($0) ms" } ?? "not measured") + (facts[key + "-unread"] == nil ? "" : " (it gave up)") + " " + how
+            }.joined(separator: ", ")
+        }
+        let without = try await facts(box, time)
+        say("     without node_modules: a poll with the work \(shown(without, "poll")); the full search \(shown(without, "search"))")
+        let tidy = "rm -rf \"$HOME/work/\(project.name)/\(folder)\" \(file)*"
+        do {
+            // Real packages, in a folder of its own that git ignores. The install runs by itself, as one command on the
+            // box may take a minute only.
+            _ = try await onBox(box, """
+            cd "$HOME/work/\(project.name)" && mkdir -p \(folder) || exit 1
+            grep -qx \(folder)/ .git/info/exclude || echo \(folder)/ >> .git/info/exclude
+            cd \(folder) && command -v npm >/dev/null || { echo "the box has no npm" >&2; exit 1; }
+            [ -f package.json ] || echo '{"private":true}' > package.json
+            [ -f started ] || { touch started; nohup sh -c 'npm install --ignore-scripts --no-audit --no-fund next react react-dom typescript webpack eslint jest @babel/preset-env >install.log 2>&1; echo $? >installed' </dev/null >/dev/null 2>&1 & }
+            """)
+            var ended = ""
+            _ = try await wait(150) {
+                try? await Task.sleep(for: .seconds(3))
+                ended = (try? await onBox(box, "cat \"$HOME/work/\(project.name)/\(folder)/installed\" 2>/dev/null"))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return !ended.isEmpty
+            }
+            guard ended == "0" else { throw Stop("npm install " + (ended.isEmpty ? "took too long" : "failed with \(ended)")) }
+            let with = try await facts(box, time + "echo \"files=$(find \"$HOME/work/\(project.name)/\(folder)/node_modules\" | wc -l)\"")
+            say("     beside a node_modules of \(with["files"] ?? "?") files: a poll \(shown(with, "poll")); the full search \(shown(with, "search"))")
+        } catch {
+            _ = try? await onBox(box, tidy)
+            throw error
+        }
+        _ = try await onBox(box, tidy)
+    }
+
+    /// The setup's own part of a start, and whether sshd and the firewall took their settings in time.
+    private func rootSteps(_ agent: Agent) {
+        let missing = ["didn't load Tako's settings", "firewall didn't open for mosh"].filter { note in agent.session.timeline.contains { $0.text.contains(note) } }
+        check("the box's ssh and firewall took Tako's settings", missing.isEmpty, missing.joined(separator: "; "))
     }
 
     private func threeAtOnce() async throws {
@@ -689,7 +754,9 @@ final class Scenario {
         let standIns = programs.filter { $0.contains(": stand-in,") }.compactMap { $0.components(separatedBy: " -> ").first }
         let old = try await life(a, box), mark = a.pane.mark
         guard old["agent"]?.range(of: #"^\d+ since \d+$"#, options: .regularExpression) != nil else { throw Stop("A's process isn't found: \(old["agent"] ?? "none")") }
+        let asked = Date()
         try await sessions.stopBox(project.key)
+        say("     the stop took \(seconds(asked, Date())), with the full search before it")
         let offers = try await wait(30) { a.pane.shows("Press Return to start it again", since: mark) }
         check("A's pane says that the box stopped and offers to start it", offers, "\n" + paneLines(a))
 
@@ -849,10 +916,11 @@ let arguments = CommandLine.arguments
 let environment = ProcessInfo.processInfo.environment
 let chosen = Mode.chosen(environment)
 let home = ControlPaths.supportDirectory.path
-guard arguments.count == 2, let mode = chosen, environment["XCTestConfigurationFilePath"] != nil, environment["HT_HOME"]?.isEmpty == false,
+let longest = (chosen?.longest ?? 0) + (timesSearch ? 240 : 0)
+guard arguments.count == 2, let mode = chosen, !timesSearch || mode == .all || mode == .cold, environment["XCTestConfigurationFilePath"] != nil, environment["HT_HOME"]?.isEmpty == false,
       home != FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tako").path,
       again != nil || !["/cloud", "/live"].contains(where: { FileManager.default.fileExists(atPath: home + $0) }) else {
-    print("usage: FeaturesLive <repo>, at most one of LIVE_COLD=1, LIVE_TEN=1 and LIVE_LINK=1, with HT_HOME a new folder and XCTestConfigurationFilePath set (Tests/CloudHarness/run.sh features does that)")
+    print("usage: FeaturesLive <repo>, at most one of LIVE_COLD=1, LIVE_TEN=1 and LIVE_LINK=1, LIVE_SEARCH=1 only alone or with LIVE_COLD=1, with HT_HOME a new folder and XCTestConfigurationFilePath set (Tests/CloudHarness/run.sh features does that)")
     exit(2)
 }
 // Only what is in the clone counts, not how this Mac's user has set git up.
@@ -903,7 +971,7 @@ var waiting = sigset_t(), blocked = stopSignalSet()
 sigpending(&waiting)
 if stopSignals.contains(where: { sigismember(&waiting, $0) == 1 }) { MainActor.assumeIsolated { cutShort("stopped by a signal during the crash") } }
 sigprocmask(SIG_UNBLOCK, &blocked, nil)
-DispatchQueue.main.asyncAfter(deadline: .now() + mode.longest - Date().timeIntervalSince(started)) { MainActor.assumeIsolated { cutShort("it took longer than \(Int(mode.longest)) seconds") } }
-withExtendedLifetime(signals) { RunLoop.main.run(until: Date().addingTimeInterval(mode.longest + 180)) }
+DispatchQueue.main.asyncAfter(deadline: .now() + longest - Date().timeIntervalSince(started)) { MainActor.assumeIsolated { cutShort("it took longer than \(Int(longest)) seconds") } }
+withExtendedLifetime(signals) { RunLoop.main.run(until: Date().addingTimeInterval(longest + 180)) }
 print("RESULT FAIL: the end took too long; look at \(home)/live/boxes-made")
 _exit(1)
