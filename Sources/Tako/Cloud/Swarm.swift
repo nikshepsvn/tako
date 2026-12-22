@@ -85,7 +85,7 @@ struct Swarm: Codable, Equatable, Sendable {
     /// The agent the user said yes to.
     let root: UUID
     let project: String
-    let terms: SwarmTerms
+    var terms: SwarmTerms
     let since: Date
     var started = 0
     /// The helpers, which may start their own under the same yes.
@@ -154,6 +154,13 @@ final class SwarmBook {
     func giveBack(_ id: UUID?) {
         guard let index = swarms.firstIndex(where: { $0.id == id }), swarms[index].started > swarms[index].members.count else { return }
         swarms[index].started -= 1
+        changed()
+    }
+
+    /// The user allowed one of its helpers another box. Helpers and dollars stay as they were.
+    func allow(boxes: Int, _ id: UUID) {
+        guard let index = swarms.firstIndex(where: { $0.id == id }), swarms[index].terms.boxes < boxes else { return }
+        swarms[index].terms.boxes = boxes
         changed()
     }
 

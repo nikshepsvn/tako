@@ -181,7 +181,9 @@ struct ProjectBoxPlacing: BoxPlacing {
     func place(_ project: CloudProject, wanting: Int, atMost boxes: Int) async -> BoxPlacement {
         switch await BoxPlaces.shared.place(project, atMost: boxes) {
         case .box(let slot): return .box(slot)
-        case .full(let count): return .refused(Self.refusal(full: count, atMost: boxes))
+        case .full(let count):
+            let why = Self.refusal(full: count, atMost: boxes)
+            return count < mostBoxes ? .full(count, why) : .refused(why)
         case .unavailable(let why): return .refused("no box has room for another agent, and " + why)
         }
     }
