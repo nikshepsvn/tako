@@ -588,7 +588,8 @@ Mac's side), `MoveScripts` (the box's) and `SessionStore+CloudMove` (card, quest
 
 The way back is the same in reverse, always into a new worktree on a new branch. A box's clone is shared
 by its agents, so stashes and other local branches with commits GitHub lacks come too, each as a branch
-here under a name that is free; never as stashes, where the user's own next `git stash pop` would take
+here under a name that is free (`MoveNames`: nothing git finds something else by, such as `origin/main`, a tag or
+`HEAD`; the card names those that changed); never as stashes, where the user's own next `git stash pop` would take
 one. Those of a branch that another folder on the box has checked out stay there and are named. The folder an agent
 left here is locked in git with the reason, so nothing cleans it up. An earlier copy of the conversation
 is renamed, not deleted: with two under one id, Claude resumes neither.

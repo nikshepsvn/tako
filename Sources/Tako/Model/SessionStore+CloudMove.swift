@@ -96,7 +96,8 @@ extension SessionStore {
             do {
                 let new = try await move.run(interrupting: interrupting)
                 session.record(.note, toBox ? "Moved to the cloud with its conversation and its work. Its folder on this Mac stays as it is"
-                    : "Moved to this Mac with its conversation and its work, into \(abbreviateHome(new.workPath)). Its mode here is \(new.options?.mode?.title ?? "the CLI's own")")
+                    : "Moved to this Mac with its conversation and its work, into \(abbreviateHome(new.workPath)) on branch \(new.worktreeBranch ?? ""). "
+                        + (move.renamed.map { "Names of branches that were in use here changed: \($0). " } ?? "") + "Its mode here is \(new.options?.mode?.title ?? "the CLI's own")")
                 if toBox {
                     // Counted by itself from here on, no longer by the place kept for it.
                     if let box = new.cloudBox { BoxPlaces.shared.arrived(on: box) }

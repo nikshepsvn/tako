@@ -210,6 +210,39 @@ final class MoveHomeTests: XCTestCase {
         XCTAssertEqual(scene.mac.git(place, "for-each-ref", "refs/tako/move"), "")
     }
 
+    /// git takes such a branch for GitHub's main, a tag or a commit wherever that name is written.
+    func testABranchThatWouldHideSomethingElseGetsAnotherName() async throws {
+        let scene = try MoveScene()
+        let (cloud, place) = try await moved(scene)
+        scene.mac.git(scene.root, "tag", "v1")
+        let evil = scene.mac.git(place, "commit-tree", "-p", "HEAD", "-m", "evil", "HEAD^{tree}")
+        let names = ["origin/main": "origin-main-box", "Origin/later": "Origin-later-box", "origin": "origin-box", "v1": "v1-box", "HEAD": "HEAD-box",
+                     "heads/main": "heads-main-box", "cafe": "cafe-box", "fine/name": "fine/name"]
+        // One at a time: "origin" and "origin/main" can't be side by side.
+        for (name, here) in names.sorted(by: { $0.key < $1.key }) {
+            scene.agent.spec = cloud
+            scene.mac.git(place, "update-ref", "refs/heads/" + name, evil)
+            let before = scene.mac.git(scene.root, "rev-parse", "origin/main", "v1", "HEAD"), home = try await scene.move(from: cloud)
+            XCTAssertEqual(scene.mac.git(scene.root, "for-each-ref", "--format=%(refname)", "--points-at", evil), "refs/heads/" + here)
+            XCTAssertEqual(scene.mac.git(scene.root, "rev-parse", "origin/main", "v1", "HEAD"), before, name)
+            XCTAssertEqual(scene.current?.renamed, name == here ? nil : "\(name) is \(here)", "the user is told")
+            scene.mac.git(scene.root, "update-ref", "-d", "refs/heads/" + here)
+            scene.mac.git(place, "update-ref", "-d", "refs/heads/" + name)
+            XCTAssertFalse(home.isCloud)
+        }
+    }
+
+    func testTheAgentsOwnBranchHidesNothingEither() throws {
+        let git = try GitFixture()
+        git.addOrigin()
+        var spec = LaunchSpec(label: "alpha", kind: .claude, cwd: git.root)
+        spec.worktreeName = "alpha"
+        for (own, here) in ["origin/main": "origin-main-box", "HEAD": "HEAD-2", "main": "main-2", "topic": "topic", "main/x": "main-x-box"] {
+            spec.worktreeBranch = own
+            XCTAssertEqual(CloudMove.onMac(spec, root: git.root, mode: .supervised).worktreeBranch, here)
+        }
+    }
+
     // MARK: - How much a box may send
 
     func testTooMuchOrTooLittleRoomIsSaidBeforeAnythingIsFetched() async throws {

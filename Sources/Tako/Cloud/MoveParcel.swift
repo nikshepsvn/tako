@@ -205,14 +205,8 @@ struct MoveExtra: Equatable, Sendable {
     /// Gives each a branch that is free here: its own name if it can have it. Blocking: asks git.
     static func placed(_ extras: [MoveExtra], root: String, agent: LaunchSpec) -> [MoveExtra] {
         guard !extras.isEmpty else { return [] }
-        let refs = Git.run(["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"], at: root)?.split(separator: "\n").map(String.init) ?? []
-        var taken = Set((refs + [agent.worktreeBranch].compactMap { $0 }).map { $0.lowercased() })
-        // "a/b" can't be beside "a", and this Mac's disk ignores case.
-        func isFree(_ name: String) -> Bool {
-            let name = name.lowercased()
-            return !taken.contains { $0 == name || $0.hasPrefix(name + "/") || name.hasPrefix($0 + "/") }
-        }
-        var stashes = 0
+        var names = MoveNames(root: root), stashes = 0
+        if let branch = agent.worktreeBranch { names.take(branch) }
         return extras.map { extra in
             var extra = extra
             if extra.isStash { stashes += 1 }
@@ -221,13 +215,49 @@ struct MoveExtra: Equatable, Sendable {
                 return extra
             }
             let folder = agent.worktreeName ?? "agent"
-            let name = extra.isStash ? "\(folder)-stash-\(stashes)" : CloudTransport.isSafeRef(extra.title) ? extra.title : "\(folder)-branch-\(extra.number)"
+            let name = extra.isStash ? "\(folder)-stash-\(stashes)" : MoveNames.isBranch(extra.title) ? extra.title : "\(folder)-branch-\(extra.number)"
             let flat = name.replacingOccurrences(of: "/", with: "-") + "-box"
-            extra.branch = isFree(name) ? name : ([flat] + (2...999).map { "\(flat)-\($0)" }).first(where: isFree) ?? flat
-            taken.insert(extra.branch.lowercased())
+            extra.branch = names.isFree(name) ? name : names.fresh(flat) ?? flat
+            names.take(extra.branch)
             return extra
         }
     }
+}
+
+/// Which names are left for a new branch on this Mac. A box chooses names too, and git takes a branch
+/// `origin/main` for GitHub's, wherever the user or Tako writes that.
+struct MoveNames {
+    private let root: String
+    /// Branches, and first parts of names that belong to something else, in small letters.
+    private var taken: Set<String>
+
+    /// Blocking: asks git.
+    init(root: String) {
+        self.root = root
+        func lines(_ arguments: [String]) -> [String] { Git.run(arguments, at: root)?.split(separator: "\n").map(String.init) ?? [] }
+        // Also for names that GitHub gets later. One that was taken off the list still has its branches.
+        let remotes = lines(["remote"]) + lines(["for-each-ref", "--format=%(refname:lstrip=2)", "refs/remotes"]).compactMap { $0.split(separator: "/").first.map(String.init) }
+        taken = Set((lines(["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"]) + remotes + ["refs", "heads", "tags", "remotes", "stash"]).map { $0.lowercased() })
+    }
+
+    mutating func take(_ name: String) { taken.insert(name.lowercased()) }
+
+    static func isBranch(_ name: String) -> Bool {
+        CloudTransport.isSafeRef(name) && !name.hasPrefix("-") && Git.run(["check-ref-format", "refs/heads/" + name], at: "/") != nil
+    }
+
+    func isFree(_ wanted: String) -> Bool {
+        let name = wanted.lowercased()
+        // "a/b" can't be beside "a", and this Mac's disk ignores case.
+        guard !taken.contains(where: { $0 == name || $0.hasPrefix(name + "/") || name.hasPrefix($0 + "/") }) else { return false }
+        // HEAD, FETCH_HEAD; and what may be the start of a commit's id.
+        guard name.contains("/") || !name.hasSuffix("head"), name.range(of: "^[0-9a-f]{4,64}$", options: .regularExpression) == nil else { return false }
+        // Whatever else git finds by it, such as a tag.
+        return Self.isBranch(wanted) && Git.run(["rev-parse", "-q", "--verify", "--end-of-options", wanted], at: root) == nil
+    }
+
+    /// The first of "name", "name-2", "name-3" that is free. Nil for "origin/main", which no number helps.
+    func fresh(_ name: String) -> String? { isFree(name) ? name : (2...999).lazy.map { "\(name)-\($0)" }.first(where: isFree) }
 }
 
 /// Puts what a box packed into a new worktree on a new branch here, and proves it is the same. The

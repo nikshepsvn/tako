@@ -89,6 +89,8 @@ final class CloudMove {
     private var heard = false
     private var signIn: BoxSignIn?
     private(set) var wasInterrupted = false
+    /// Branches from the box that have another name here, for the user.
+    private(set) var renamed: String?
 
     struct Crash: Error {}
 
@@ -327,6 +329,8 @@ final class CloudMove {
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("tako-move-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: scratch) }
         record.new = new
+        let others = extras.filter { !$0.isStash && $0.title != $0.branch }.map { "\($0.title) is \($0.branch)" }
+        renamed = others.isEmpty ? nil : BoxText.printable(others.prefix(10).joined(separator: ", ")) + (others.count > 10 ? " and \(others.count - 10) more" : "")
         record.notice = Self.notice(toMac: packed, extras: extras, from: "~/work/\(project.name)/" + (plan.worktreePath ?? ""), to: new, continues: wasInterrupted)
         try await Task.detached { try MoveArchive.unpack(data, into: scratch, limit: sizes[1]); try landing.land(scratch) }.value
         var isOut = false
@@ -411,10 +415,10 @@ final class CloudMove {
         new.forkOf = nil
         let folders = (try? FileManager.default.contentsOfDirectory(atPath: root + "/.claude/worktrees")) ?? []
         let branches = Git.run(["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"], at: root)?.split(separator: "\n").map(String.init) ?? []
-        let taken = Set(folders + branches)
-        let name = MoveGit.fresh(folderName(old), taken: taken)
+        let name = MoveGit.fresh(folderName(old), taken: Set(folders + branches))
         new.worktreeName = name
-        new.worktreeBranch = MoveGit.fresh(old.worktreeBranch ?? "worktree-" + name, taken: taken)
+        let names = MoveNames(root: root), own = old.worktreeBranch ?? "worktree-" + name
+        new.worktreeBranch = names.fresh(own) ?? names.fresh(own.replacingOccurrences(of: "/", with: "-") + "-box") ?? "worktree-" + name
         return new
     }
 
