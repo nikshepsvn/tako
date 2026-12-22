@@ -43,8 +43,11 @@ final class ProjectActionsMenu: NSObject, NSMenuDelegate {
         // What is set up was looked up when the menu last opened; look again, and correct the open
         // menu if that changed.
         Task { @MainActor [weak self] in
-            await CloudAvailability.shared.refresh()
-            self?.addCloudItems()
+            let cloud = CloudAvailability.shared
+            let before = (cloud.isKnown, cloud.isReady)
+            await cloud.refresh()
+            // Unchanged items stay: one may be under the pointer.
+            if before != (cloud.isKnown, cloud.isReady) { self?.addCloudItems() }
         }
     }
 
