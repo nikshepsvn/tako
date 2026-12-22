@@ -253,8 +253,12 @@ yes nothing is sent, and the pane says so.
   allows a user "signing in to the unmodified Claude Code binary with their own Claude subscription",
   also on a machine a platform hosts. Keeping a `setup-token` token for the user is close to that line.
 - **Where it is kept.** Per-command env to the box, then memory only. The file goes when the account's last
-  agent on the box ends. A box that boat suspends rather than stops may keep its memory. A stopped one
-  gets everything again with the next start. `BoxSignIn.scrubScript` clears a box that is to be
+  agent on the box ends. Stopping a box doesn't erase it: boat keeps the machine for about 10 minutes, and
+  a box started again in that time has its memory and its agents (seen on a real box). So Tako takes the
+  tokens off before it stops a box (idle, limit, the user's click, a stray), waiting 4 seconds at most; the
+  stop goes on either way. An agent that outlives it gets the newest token before its pane attaches, or
+  with a renewal: Codex 0.178.0 works on while the file is gone and picks up the new one (tried with the
+  stub). Quitting Tako stops no box. One that boat stops at its time limit keeps the token for that time. `BoxSignIn.scrubScript` clears a box that is to be
   copied, and fails if a sign-in is on its disk.
 - **Moving an agent** ends it on the box and starts it on the other account; the conversation is shared on
   the box. An account that isn't signed in there asks first.
@@ -264,8 +268,9 @@ yes nothing is sent, and the pane says so.
   sign-in page with its code copied, sign in on this Mac, send again, or add a token. Only pages of
   OpenAI and Google are opened. A Mac that can't renew is said while the old token still works.
 - **Stopping.** Tako takes the token off boxes that run and sends no more. A box that doesn't answer is named
-  in Settings and told when it does, also after Tako was restarted; a stopped one has lost it already. A
-  copy already made works until it ends or is revoked, and Tako says so.
+  in Settings and told when it does, also after Tako was restarted, and so is a stopped one, which may
+  still have it: Tako keeps a list of the boxes each token went to, until it is taken off or ends. A copy
+  already made works until it ends or is revoked, and Tako says so.
   The grant is looked at again right before a start sends anything (`CloudSignIns.lastCheck`), and once the
   agent runs: a no said while a box starts takes the token off that box again.
 - **No answer.** A start waits 120 seconds for the sign-in question, then goes on and the CLI signs in on
