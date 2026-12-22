@@ -49,18 +49,30 @@ struct BoxRecord: Codable, Equatable {
     var golden: GoldenBox.State?
 }
 
-/// Commits and files on a box that no remote has.
+/// Commits, files and stashes on a box that no remote has.
 struct BoxWork: Codable, Equatable, Sendable {
     var unpushed: Int
     var changed: Int
+    /// Nil in records from before Tako counted them.
+    var stashes: Int?
+    /// git couldn't read all of it, so there may be more than the numbers say.
+    var isUnread: Bool?
     var checkedAt: Date
 
-    var isEmpty: Bool { unpushed == 0 && changed == 0 }
-    /// "3 unpushed commits and 2 changed files".
-    var summary: String {
+    var isEmpty: Bool { counts.isEmpty && isUnread != true }
+    /// "3 unpushed commits, 2 changed files and work Tako can't read".
+    var summary: String { Self.list(counts + (isUnread == true ? ["work Tako can't read"] : [])) }
+    /// "3 unpushed commits and 2 changed files"; empty when nothing was seen.
+    var seen: String { Self.list(counts) }
+
+    private static func list(_ parts: [String]) -> String {
+        parts.count < 2 ? parts.joined() : parts.dropLast().joined(separator: ", ") + " and " + parts[parts.count - 1]
+    }
+
+    private var counts: [String] {
         func count(_ number: Int, _ one: String, _ many: String) -> String? { number > 0 ? "\(number) \(number == 1 ? one : many)" : nil }
-        return [count(unpushed, "unpushed commit", "unpushed commits"), count(changed, "changed file", "changed files")]
-            .compactMap { $0 }.joined(separator: " and ")
+        return [count(unpushed, "unpushed commit", "unpushed commits"), count(changed, "changed file", "changed files"),
+                count(stashes ?? 0, "stash", "stashes")].compactMap { $0 }
     }
 }
 
@@ -444,7 +456,9 @@ actor BoxManager {
 
     private static func lossMessage(_ record: BoxRecord, reason: String) -> String {
         let work: String
-        if let seen = record.work, !seen.isEmpty {
+        if let seen = record.work, seen.isUnread == true {
+            work = "Tako couldn't look at everything on it\(seen.seen.isEmpty ? "" : ", and saw \(seen.seen) that existed nowhere else"). Anything that was not pushed is gone with it."
+        } else if let seen = record.work, !seen.isEmpty {
             work = "When Tako last looked, \(seen.summary) on it existed nowhere else."
         } else if record.work != nil {
             work = "When Tako last looked, everything on it was pushed."

@@ -311,7 +311,8 @@ checked before they become lines of an ssh config.
   last seen on it. Only Return replaces it.
 
 **What stays on the Mac.** An agent the user started gets this Mac's unpushed work (next section). For
-any other, the pane and timeline say which commits and files the box doesn't have. A cloud agent makes no worktree on the Mac, and Tako runs no
+any other, which Sumi or another agent started, the pane and timeline say which commits and files the box
+doesn't have, and so does start_agent's reply to an agent, so that it can push first. A cloud agent makes no worktree on the Mac, and Tako runs no
 `git status` or diff for it here.
 
 **`ht doctor`** reports, without asking boat or opening the Keychain's items: what is missing for a box
@@ -456,6 +457,8 @@ until the setup script checks the parcel's hash and puts it in place, under its 
 starts. Every failure is a line in the pane, and the agent starts without that parcel.
 Agents that start together share one question, one reading of the Mac and one upload per box; the box
 keeps shared commits in RAM for an hour. What the user agreed to counts for the project, on all its boxes.
+None of these agents depends on another: a failed upload, or one whose parts are gone, is made again by the
+next, and env files or setup the box didn't find whole follow the agent a moment after it starts.
 A box prepared for reuse by other projects must not contain `~/.tako/carry` or the files put from it.
 
 **Env files** (`EnvFiles`). Files such as `.env`, `.env.local` or `apps/web/.env.development` that git

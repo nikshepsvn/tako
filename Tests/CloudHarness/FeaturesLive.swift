@@ -635,7 +635,11 @@ for (name, value) in ["GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "
                       "GIT_AUTHOR_NAME": "Live Check", "GIT_AUTHOR_EMAIL": "live@example.invalid",
                       "GIT_COMMITTER_NAME": "Live Check", "GIT_COMMITTER_EMAIL": "live@example.invalid"] { setenv(name, value, 1) }
 
-let scenario = MainActor.assumeIsolated { Scenario() }
+// `NSApp` is nil until someone asks for the application, and the store reads it.
+let scenario = MainActor.assumeIsolated { () -> Scenario in
+    _ = NSApplication.shared
+    return Scenario()
+}
 /// Why the run was cut short.
 var cut: String?
 let work = Task { @MainActor in try await scenario.run(arguments[1]) }

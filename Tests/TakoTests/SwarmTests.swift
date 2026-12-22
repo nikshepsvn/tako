@@ -98,6 +98,24 @@ final class SwarmTests: XCTestCase {
         SwarmBook.shared.spent(project)
     }
 
+    func testTheReplySaysThatUnpushedWorkStaysHere() async throws {
+        let lead = agent("lead"), store = store([lead])
+        store.confirmHandler = { _, _, done in done(true) }
+        func reply(_ place: HelperPlace) async -> String? {
+            await withCheckedContinuation { done in
+                let start = HelperStart(parent: lead, title: "@lead wants to start a Claude Code agent", place: "~/atlas", task: "part", folder: home.path,
+                                        key: "agent|\(place.rawValue)", call: nil, whereTo: place, helpers: nil)
+                store.askToStartHelper(start, reply: { done.resume(returning: $0.text ?? $0.error) }, start: { _, respond in respond(.success(text: "started @x")) })
+            }
+        }
+        // The folder is no git repository, which is said too.
+        let cloud = await reply(.cloud)
+        XCTAssertEqual(cloud, "started @x\nIt starts from what is on GitHub: Tako couldn't read what this Mac has besides.")
+        let mac = await reply(.mac)
+        XCTAssertEqual(mac, "started @x")
+        SwarmBook.shared.spent(project)
+    }
+
     /// Calls made side by side share the question; those the yes has no room for ask once more.
     func testStartsMadeAtOnceShareTheQuestion() async throws {
         let lead = agent("lead"), store = store([lead])

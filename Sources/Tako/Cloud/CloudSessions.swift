@@ -417,7 +417,9 @@ final class CloudSessions {
     /// doesn't have. For one they did, that work goes along (CloudCarry).
     private func noteLocalState(_ plan: CloudSessionPlan, _ feed: PaneFeed) -> Task<Void, Never> {
         Task { [weak self] in
-            let state = await Task.detached { LocalState.read(plan.projectRoot) }.value
+            let state = await Task.detached {
+                LocalState.read(LocalWork.source(root: plan.localRoot ?? plan.projectRoot, base: plan.worktreePath == nil ? nil : plan.worktreeBase))
+            }.value
             let text = state.map { $0.note(base: plan.worktreeBase) }
                 ?? "Tako couldn't read this Mac's git state. The box has only what is on GitHub."
             if let text { self?.note(text, feed) }
@@ -519,8 +521,8 @@ final class CloudSessions {
             pulses[id, default: AgentPulse()].note(pane, boxNow: snapshot.now, at: now)
         }
         openPorts(snapshot, box: box)
-        guard let unpushed = snapshot.unpushed, let changed = snapshot.changed, let key = boxIDs.first(where: { $0.value == box })?.key else { return }
-        Task { await boxes.note(BoxWork(unpushed: unpushed, changed: changed, checkedAt: now), project: key) }
+        guard let work = snapshot.work(at: now), let key = boxIDs.first(where: { $0.value == box })?.key else { return }
+        Task { await boxes.note(work, project: key) }
     }
 
     /// A box too small for its agents: on their cards with the numbers while it lasts, and once in

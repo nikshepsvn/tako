@@ -5,7 +5,7 @@ enum BoxLoss: Equatable, Sendable {
     /// Everything was pushed when Tako looked, at this time.
     case nothingSeen(Date)
     case work(BoxWork)
-    /// Tako never got to look.
+    /// Tako never got to look, or git couldn't read what is there.
     case unknown
     /// boat has deleted the disk already.
     case gone
@@ -14,7 +14,8 @@ enum BoxLoss: Equatable, Sendable {
 
     init(_ record: BoxRecord) {
         if record.expired == true { self = .gone }
-        else if record.golden != nil { self = .base }
+        else if let golden = record.golden, golden.unfit == nil { self = .base }
+        else if let work = record.work, work.isUnread == true, work.seen.isEmpty { self = .unknown }
         else if let work = record.work { self = work.isEmpty ? .nothingSeen(work.checkedAt) : .work(work) }
         else { self = .unknown }
     }
@@ -26,7 +27,8 @@ enum BoxLoss: Equatable, Sendable {
         case .gone: return "boat has deleted its disk already, so nothing more is lost."
         case .nothingSeen(let date): return "Everything on it was pushed when Tako last looked, \(elapsed(since: date, now: now)) ago. Anything newer is lost."
         case .work(let work):
-            return "It has \(work.summary) that exist nowhere else, as of \(elapsed(since: work.checkedAt, now: now)) ago. They are lost. To keep them, start an agent of the project and have it push."
+            let more = work.isUnread == true ? "Tako couldn't look at the rest, and anything there that wasn't pushed is lost too. " : ""
+            return "It has \(work.seen) that exist nowhere else, as of \(elapsed(since: work.checkedAt, now: now)) ago. They are lost. \(more)To keep them, start an agent of the project and have it push."
         case .unknown: return "Tako couldn't look at what is on it. Anything that wasn't pushed is lost."
         }
     }
