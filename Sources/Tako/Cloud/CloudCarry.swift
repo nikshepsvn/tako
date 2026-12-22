@@ -31,6 +31,7 @@ final class CloudCarry {
 
     /// What a start put in the box's RAM, until the setup script says it is in place.
     struct Sent {
+        var box = ""
         var parcels: [String] = []
         var digests: [CarryParcel.Kind: String] = [:]
         var notes: [CarryParcel.Kind: String] = [:]
@@ -45,19 +46,31 @@ final class CloudCarry {
     var ask: @MainActor (EnvQuestion) async -> Set<String>? = EnvFileSheet.ask
     var boxIsUp: @Sendable (CloudProject) async -> Bool = { _ in true }
 
+    /// A start that went on while the question was open, on one of the project's boxes.
+    private struct Ahead { var plan: CloudSessionPlan; var box: String; var note: Note }
+    /// One upload for the agents that start together, until the last of them has set up.
+    private struct Shared { var task: Task<String, Error>; var users: Set<String> }
+
     /// Open questions, by project: agents started together wait for the same answer.
     private var asking: [String: Task<Void, Never>] = [:]
-    /// Starts that went on while the question was open: by project, one for each of its boxes.
-    private var wentAhead: [String: [String: CloudSessionPlan]] = [:]
-    /// These go by box (`CloudProject.key`); what the user agreed to goes by project.
+    /// By project, then by box: the files follow to each.
+    private var wentAhead: [String: [String: Ahead]] = [:]
+    /// By box, from here on.
     private var starting: [String: Int] = [:]
-    private var late: [String: Note] = [:]
-    private var boxIDs: [String: String] = [:]
+    private var late: [String: Ahead] = [:]
+    private var uploads: [String: Shared] = [:]
+    /// What is being read on this Mac, for agents that start together.
+    private var findingEnv: [String: Task<(files: [EnvFile], leftOut: [LeftOut])?, Never>] = [:]
+    private var collecting: Task<AgentSetup, Never>?
+    private var packing: [String: Task<LocalWork.Outcome, Never>] = [:]
 
     init(provider: BoxProvider, directory: URL) {
         self.provider = provider
         self.directory = directory
     }
+
+    /// The answer is about the project, whichever of its boxes an agent goes to.
+    private func answerKey(_ plan: CloudSessionPlan) -> String { CloudProject(root: plan.projectRoot, name: plan.projectName).key }
 
     // MARK: - Reading and asking, while the box starts
 
@@ -65,13 +78,9 @@ final class CloudCarry {
     func gather(_ plan: CloudSessionPlan, attended: Bool, note: @escaping Note) async -> Load {
         starting[plan.project.key, default: 0] += 1
         var load = Load(starts: plan.firstStart != false)
-        let (root, home, base) = (plan.projectRoot, home, plan.worktreePath == nil ? nil : plan.worktreeBase)
-        let env = Task.detached { EnvFiles.find(in: root, home: home) }
-        let setup = CloudSettings.sendsSetup ? Task.detached { AgentSetup.collect(home: home) } : nil
-        let packs = load.starts && attended
-        let work = packs ? Task.detached {
-            LocalWork.pack(LocalWork.source(root: plan.localRoot ?? root, base: base), base: base)
-        } : nil
+        let env = envFiles(plan.projectRoot)
+        let setup = CloudSettings.sendsSetup ? agentSetup() : nil
+        let work = load.starts && attended ? localWork(plan) : nil
 
         if let found = await env.value {
             load.env = found.files
@@ -98,9 +107,44 @@ final class CloudCarry {
         return load
     }
 
+    private func envFiles(_ root: String) -> Task<(files: [EnvFile], leftOut: [LeftOut])?, Never> {
+        if let running = findingEnv[root] { return running }
+        let task = Task { [home] in
+            let found = await Task.detached { EnvFiles.find(in: root, home: home) }.value
+            self.findingEnv[root] = nil
+            return found
+        }
+        findingEnv[root] = task
+        return task
+    }
+
+    private func agentSetup() -> Task<AgentSetup, Never> {
+        if let collecting { return collecting }
+        let task = Task { [home] in
+            let setup = await Task.detached { AgentSetup.collect(home: home) }.value
+            self.collecting = nil
+            return setup
+        }
+        collecting = task
+        return task
+    }
+
+    private func localWork(_ plan: CloudSessionPlan) -> Task<LocalWork.Outcome, Never> {
+        let root = plan.localRoot ?? plan.projectRoot, base = plan.worktreePath == nil ? nil : plan.worktreeBase
+        let key = root + "\n" + (base ?? "")
+        if let running = packing[key] { return running }
+        let task = Task {
+            let outcome = await Task.detached { LocalWork.pack(LocalWork.source(root: root, base: base), base: base) }.value
+            self.packing[key] = nil
+            return outcome
+        }
+        packing[key] = task
+        return task
+    }
+
     /// Returns once it is known what may go: at once when everything was asked about before.
     private func settle(_ found: [EnvFile], plan: CloudSessionPlan, attended: Bool, note: @escaping Note) async {
-        let key = plan.project.projectKey
+        let key = answerKey(plan)
         guard let record = record(note) else { return }
         let choice = record.env[key]
         let new = EnvChoice.sort(found, by: choice).new
@@ -129,17 +173,17 @@ final class CloudCarry {
     }
 
     private func put(_ question: EnvQuestion, plan: CloudSessionPlan, note: @escaping Note) async {
-        let key = plan.project.projectKey
+        let key = answerKey(plan)
         let picked = await ask(question)
         asking[key] = nil
-        let behind = wentAhead.removeValue(forKey: key) ?? [:]
+        let ahead = wentAhead.removeValue(forKey: key) ?? [:]
         guard let picked, var record = record(note) else { return }
         record.env[key] = (record.env[key] ?? EnvChoice()).answered(asked: question.files.map(\.path), picked: picked)
         // An answer that can't be kept isn't acted on: it would be asked for and sent again unseen.
         guard save(record, note) else { return }
         guard !picked.isEmpty else { return }
-        for box in behind.keys { late[box] = note }
-        for plan in behind.values { await deliverLate(plan) }
+        late.merge(ahead) { $1 }
+        for box in ahead.keys { await deliverLate(box) }
     }
 
     /// False when `patience` ran out first. The question stays open.
@@ -159,11 +203,10 @@ final class CloudCarry {
     // MARK: - Sending, once the box is up
 
     func send(_ load: Load, plan: CloudSessionPlan, to box: String, note: @escaping Note) async -> Sent {
-        let key = plan.project.projectKey
-        boxIDs[plan.project.key] = box
+        let key = answerKey(plan)
         // From here on an answer comes too late for this start.
-        if asking[key] != nil { wentAhead[key, default: [:]][plan.project.key] = plan }
-        var sent = Sent()
+        if asking[key] != nil { wentAhead[key, default: [:]][plan.project.key] = Ahead(plan: plan, box: box, note: note) }
+        var sent = Sent(box: box)
         guard let record = record(nil) else { return sent }
         var parcels: [CarryParcel] = []
         if let work = load.work {
@@ -173,22 +216,45 @@ final class CloudCarry {
         if let setup = setupParcel(load.setup, box: box, record: record) { parcels.append(setup) }
         if let env = envParcel(load.env, key: key, box: box, record: record) { parcels.append(env.parcel); sent.notes[.env] = env.note }
         guard !parcels.isEmpty else { return sent }
-        if !load.starts, await runs(plan, on: box) { return Sent() }
+        if !load.starts, await runs(plan, on: box) { return Sent(box: box) }
 
-        if parcels.contains(where: { $0.kind == .setup }), let setup = load.setup {
-            if record.saidSetup != true, !setup.files.isEmpty { note(setup.firstNote) }
-            if let text = setup.leftOutNote { note(text) }
-        }
-        let upload = CarryUpload(provider: provider, boxID: box, retry: BoxRetry(pause: pause))
         for parcel in parcels {
+            let (upload, isFirst) = shared(parcel, box: box, session: plan.sessionID)
+            // Said by one of the agents that start together.
+            if isFirst, parcel.kind == .setup, let setup = load.setup {
+                if record.saidSetup != true, !setup.files.isEmpty { note(setup.firstNote) }
+                if let text = setup.leftOutNote { note(text) }
+            }
             do {
-                sent.parcels.append(try await upload.send(parcel, session: plan.tmuxSession))
+                sent.parcels.append(try await upload.value)
                 sent.digests[parcel.kind] = parcel.digest
             } catch {
                 note("Tako couldn't send \(Self.words(parcel.kind)) to the box, so the agent starts without: \(error).")
             }
         }
         return sent
+    }
+
+    private func shared(_ parcel: CarryParcel, box: String, session: String) -> (task: Task<String, Error>, isFirst: Bool) {
+        let key = "\(box) \(parcel.kind.rawValue) \(parcel.digest)"
+        if let running = uploads[key] {
+            uploads[key]?.users.insert(session)
+            return (running.task, false)
+        }
+        let upload = CarryUpload(provider: provider, boxID: box, retry: BoxRetry(pause: pause))
+        let task = Task {
+            // One that failed isn't kept for the next agent.
+            do { return try await upload.share(parcel) } catch { self.uploads[key] = nil; throw error }
+        }
+        uploads[key] = Shared(task: task, users: [session])
+        return (task, true)
+    }
+
+    private func release(_ session: String) {
+        for key in uploads.keys {
+            uploads[key]?.users.remove(session)
+            if uploads[key]?.users.isEmpty == true { uploads[key] = nil }
+        }
     }
 
     /// Nil when the box has just this. Turned off, a box that has the setup is given an empty one,
@@ -223,31 +289,31 @@ final class CloudCarry {
     func finish(_ plan: CloudSessionPlan, sent: Sent?, output: String?, note: @escaping Note) {
         let key = plan.project.key
         starting[key] = starting[key].flatMap { $0 > 1 ? $0 - 1 : nil }
-        if let sent, let output, let box = boxIDs[key] { arrived(sent, output: output, box: box, note: note) }
+        release(plan.sessionID)
+        if let sent, let output { arrived(sent, output: output, note: note) }
         // Not waited for: the pane attaches meanwhile.
-        if late[key] != nil { Task { await deliverLate(plan) } }
+        if late[key] != nil { Task { await deliverLate(key) } }
     }
 
-    private func arrived(_ sent: Sent, output: String, box: String, note: Note) {
+    private func arrived(_ sent: Sent, output: String, note: Note) {
         let kinds = sent.digests.keys.filter { BoxBootstrap.said("carried-" + $0.rawValue, in: output) }
         guard !kinds.isEmpty, var record = record(nil) else { return }
         for kind in kinds {
             if let text = sent.notes[kind] { note(text) }
             // Work goes once, with the start it belongs to.
-            if kind != .work { record.sent[CarryRecord.key(box, kind)] = sent.digests[kind] }
+            if kind != .work { record.sent[CarryRecord.key(sent.box, kind)] = sent.digests[kind] }
             if kind == .setup { record.saidSetup = true }
         }
         _ = save(record, note)
     }
 
     /// Env files the user agreed to after the agent had started.
-    private func deliverLate(_ plan: CloudSessionPlan) async {
-        let key = plan.project.key
-        guard starting[key] == nil, let note = late.removeValue(forKey: key), let box = boxIDs[key] else { return }
+    private func deliverLate(_ key: String) async {
+        guard starting[key] == nil, let ahead = late.removeValue(forKey: key) else { return }
+        let (plan, box, note) = (ahead.plan, ahead.box, ahead.note)
         guard await boxIsUp(plan.project) else { return note("The box has stopped. The env files go along with the next start.") }
-        let (root, home) = (plan.projectRoot, home)
-        guard let found = await Task.detached(operation: { EnvFiles.find(in: root, home: home) }).value, let record = record(note),
-              let env = envParcel(found.files, key: plan.project.projectKey, box: box, record: record) else { return }
+        guard let found = await envFiles(plan.projectRoot).value, let record = record(note),
+              let env = envParcel(found.files, key: answerKey(plan), box: box, record: record) else { return }
         do {
             let session = "late-" + plan.tmuxSession
             let parcel = try await CarryUpload(provider: provider, boxID: box, retry: BoxRetry(pause: pause)).send(env.parcel, session: session)
@@ -255,8 +321,8 @@ final class CloudCarry {
             let result = try await provider.run(box, command: BoxCarry.late, env: variables, stdin: nil, timeoutSeconds: 600)
             guard result.succeeded else { throw BoxError.command(String(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).suffix(200))) }
             BoxBootstrap.notes(in: result.stdout).forEach(note)
-            arrived(Sent(parcels: [parcel], digests: [.env: env.parcel.digest], notes: env.note.map { [.env: $0] } ?? [:]),
-                    output: result.stdout, box: box, note: note)
+            arrived(Sent(box: box, parcels: [parcel], digests: [.env: env.parcel.digest], notes: env.note.map { [.env: $0] } ?? [:]),
+                    output: result.stdout, note: note)
         } catch {
             note("Tako couldn't send the env files to the box: \(error). They go along with the next start.")
         }

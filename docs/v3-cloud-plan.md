@@ -384,6 +384,9 @@ entries Tako names itself), sent as base64 in standard input in parts of 2.25 MB
 a command and keeps neither standard input nor variables in its history. Parts wait in the box's RAM
 until the setup script checks the parcel's hash and puts it in place, under its lock, before the agent
 starts. Every failure is a line in the pane, and the agent starts without that parcel.
+Agents that start together share one question, one reading of the Mac and one upload per box; the box
+keeps shared commits in RAM for an hour. What the user agreed to counts for the project, on all its boxes.
+A box prepared for reuse by other projects must not contain `~/.tako/carry` or the files put from it.
 
 **Env files** (`EnvFiles`). Files such as `.env`, `.env.local` or `apps/web/.env.development` that git
 doesn't track; not samples, not in `node_modules` or build output, not over 256 KB.

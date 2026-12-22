@@ -12,7 +12,8 @@ import Foundation
 ///
 /// Says "carried-<kind>" for each parcel that is in place.
 enum BoxCarry {
-    /// What to unpack: "<kind>:<sha256>:<parts>", separated by spaces. The hashes are of what the
+    /// What to unpack: "<kind>:<sha256>:<parts>", with ":shared" after it when agents that start
+    /// together use one copy; separated by spaces. The hashes are of what the
     /// parcels hold, so they too travel as a variable and not in the command, which boat keeps.
     static let variable = "TAKO_CARRY"
 
@@ -26,14 +27,23 @@ enum BoxCarry {
     static let step = "(\n" + functions + #"""
 
     for item in ${TAKO_CARRY:-}; do
-      kind=${item%%:*}; rest=${item#*:}
-      unpack "$kind" "${rest%%:*}" "${rest#*:}" || { echo "note: what this Mac sent ($kind) arrived incomplete, so it wasn't used. It is sent again with the next start."; continue; }
+      kind=${item%%:*}; rest=${item#*:}; sum=${rest%%:*}; rest=${rest#*:}
+      shared=""
+      case "$rest" in *:shared) shared="$shm/tako-carry/shared-$sum"; rest=${rest%:shared} ;; esac
+      # An agent that started a moment earlier brought the same.
+      case "$kind" in
+        setup) has setup "$sum" && { refill_setup; echo carried-setup; continue; } ;;
+        env) has "env-$name" "$sum" && { place_env; echo carried-env; continue; } ;;
+      esac
+      unpack "$kind" "$sum" "$rest" || { echo "note: what this Mac sent ($kind) arrived incomplete, so it wasn't used. It is sent again with the next start."; continue; }
       case "$kind" in
         work) work ;;
-        setup) place_setup ;;
-        env) place_env new ;;
+        setup) place_setup "$sum" ;;
+        env) place_env "$sum" ;;
       esac
     done
+    # Work stays for the agents still to come; env files and setup are in the store by now.
+    find "$shm/tako-carry" -mindepth 1 -maxdepth 1 -name 'shared-*' -mmin +60 -exec rm -rf {} + 2>/dev/null
     case " ${TAKO_CARRY:-}" in *" env:"*) ;; *) [ -d "$HOME/.tako/carry/env-$name" ] && place_env ;; esac
     case " ${TAKO_CARRY:-}" in *" setup:"*) ;; *) [ -d "$HOME/.tako/carry/setup" ] && refill_setup ;; esac
     rm -rf "$carry" "$carry.lists"
@@ -57,13 +67,21 @@ enum BoxCarry {
     name=$(basename "$repo")
     hash_of() { sha256sum < "$1" 2>/dev/null | cut -c1-64; }
 
+    # Whether store $1 holds parcel $2, with every file of it in place.
+    has() { [ "$(cat "$HOME/.tako/carry/$1/parcel" 2>/dev/null)" = "$2" ]; }
+
     # The parts of one parcel, checked as a whole before any of it is looked at.
     unpack() (
       umask 077
-      cd "$carry/$1" 2>/dev/null || exit 1
+      from="${shared:-$carry}/$1"
+      mkdir -p "$carry/$1" && cd "$carry/$1" 2>/dev/null || exit 1
       i=1
       : > all
-      while [ "$i" -le "$3" ]; do cat "part.$i" >> all || exit 1; rm -f "part.$i"; i=$((i + 1)); done
+      while [ "$i" -le "$3" ]; do
+        cat "$from/part.$i" >> all 2>/dev/null || exit 1
+        [ -n "$shared" ] || rm -f "$from/part.$i"
+        i=$((i + 1))
+      done
       [ "$(hash_of all)" = "$2" ] && tar -xf all && rm -f all
     )
 
@@ -72,12 +90,20 @@ enum BoxCarry {
       store="$HOME/.tako/carry/$1"
       ( umask 077; mkdir -p "$store" && touch "$store/sent" "$store/index" ) || return 1
       chmod 700 "$HOME/.tako/carry" "$store"
+      rm -f "$store/parcel"
       cut -d' ' -f3- "$2/index" > "$store/paths"
       cut -d' ' -f3- "$store/index" | grep -vxF -f "$store/paths" > "$store/gone"
       [ -s "$store/paths" ] || cut -d' ' -f3- "$store/index" > "$store/gone"
       cut -d' ' -f1,3- "$2/index" >> "$store/sent" && sort -u -o "$store/sent" "$store/sent" || return 1
       rm -rf "$store/f"
       mkdir -p "$2/f" && cp -R "$2/f" "$store/f" && cp "$2/index" "$store/index" && chmod -R go= "$store"
+    }
+
+    # Parcel $1 is in place, unless a file of it couldn't be stored: then it is sent again.
+    placed() {
+      [ -s "$carry.lists/failed" ] && return 0
+      echo "$1" > "$store/parcel"
+      [ -z "$shared" ] || rm -rf "$shared"
     }
 
     # Whether the file at $1, sent as path $2, is one Tako put there.
@@ -122,7 +148,8 @@ enum BoxCarry {
       done < "$store/index"
       say_list kept "Of your agent setup, the box keeps its own version of" ". Delete one there to get this Mac's with the next start."
       say_list failed "The box couldn't store these of your agent setup" "."
-      echo carried-setup
+      placed "$1"
+      [ -f "$store/parcel" ] && echo carried-setup
     }
 
     # With nothing new from the Mac: only what is missing here.
@@ -143,11 +170,11 @@ enum BoxCarry {
       printf '%s\n' "$2" | git -C "$1" check-ignore -q --stdin
     }
 
-    # The clone and every worktree of it, whoever made them.
+    # The clone and every worktree of it, whoever made them. $1: the parcel, if one was unpacked.
     place_env() {
       rm -rf "$carry.lists"
       store="$HOME/.tako/carry/env-$name"
-      if [ "${1:-}" = new ]; then
+      if [ -n "${1:-}" ]; then
         keep_parcel "env-$name" "$carry/env" || { echo "note: the box couldn't store the env files."; return; }
       else
         : > "$store/gone"
@@ -162,11 +189,13 @@ enum BoxCarry {
         done < "$store/index"
       done < "$store/places"
       # A file changed here is news only when this Mac has a newer one.
-      [ "${1:-}" = new ] && say_list kept "Changed on the box, so this Mac's version didn't replace it" ". Delete it there to get this Mac's with the next start."
+      [ -n "${1:-}" ] && say_list kept "Changed on the box, so this Mac's version didn't replace it" ". Delete it there to get this Mac's with the next start."
       say_list open "Not put on the box, because git there would commit it" "."
       say_list failed "The box couldn't store" "."
       say_list removed "No longer sent, so removed from the box" "."
-      [ "${1:-}" = new ] && echo carried-env
+      [ -n "${1:-}" ] || return 0
+      placed "$1"
+      [ -f "$store/parcel" ] && echo carried-env
       return 0
     }
 
