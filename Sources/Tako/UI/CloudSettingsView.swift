@@ -53,7 +53,7 @@ struct CloudSettingsView: View {
                 row(.claude) {
                     if setup.facts?.hasClaudeToken == true { removeButton(.claude) }
                     else if setup.connectingClaude { Button("Cancel") { claudeToken = ""; setup.cancelClaude() } }
-                    else { Button("Connect Claude") { setup.connectClaude(openPane: connectClaude) } }
+                    else if setup.facts?.usesClaudeToken == true { Button("Connect Claude") { setup.connectClaude(openPane: connectClaude) } }
                 } field: {
                     if setup.connectingClaude, setup.facts?.hasClaudeToken != true {
                         Text("A pane in Tako's window now runs claude setup-token. Sign in there, copy the token it prints, and paste it here.")
