@@ -101,6 +101,7 @@ enum BoxStop: Equatable, Sendable {
     /// What the user allowed for a task's cloud helpers is spent (`SwarmTerms`).
     case swarmLimit(dollars: Double)
     case noPanes
+    case byUser
     /// boat stopped it: its auto-stop ran out while Tako couldn't extend it, or someone did.
     case itself
 
@@ -114,6 +115,7 @@ enum BoxStop: Equatable, Sendable {
         case .swarmLimit(let dollars):
             return "This project's box stopped: the \(CloudSettings.dollars(dollars)) you allowed for its cloud helpers today is spent. Its files are kept."
         case .noPanes: return "This project's box stopped: none of its agents was open."
+        case .byUser: return "You stopped this project's box. Its files are kept."
         case .itself: return "This project's box stopped on its own: its auto-stop ran out, or it was stopped outside Tako."
         }
     }
@@ -126,7 +128,7 @@ enum BoxStop: Equatable, Sendable {
         case .silent(let minutes): return soon + ": nothing on it will have moved for \(minutes) minutes. Send the agent a message to keep it running."
         case .dailyLimit(let dollars): return soon + ": today's limit (\(CloudSettings.dollars(dollars))) is nearly used. " + CloudSettings.raiseLimitHint
         case .swarmLimit(let dollars): return soon + ": the \(CloudSettings.dollars(dollars)) you allowed for its cloud helpers is nearly spent. Its files are kept."
-        case .noPanes, .itself: return soon + "."
+        case .noPanes, .byUser, .itself: return soon + "."
         }
     }
 }

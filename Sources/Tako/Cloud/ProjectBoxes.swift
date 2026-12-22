@@ -59,6 +59,8 @@ final class BoxPlaces {
     private var claims: [Claim] = []
     /// What the user agreed to for their own agents, by project: for the day, and until Tako quits.
     private var allowed: [String: (boxes: Int, on: Date)] = [:]
+    /// The same for agents about to be launched under a yes to several at once.
+    private var agreed: [UUID: Int] = [:]
     private var last: Task<Answer, Never>?
 
     /// `agents`: how many a project has on each of its boxes. `isShort`: a box, by boat's id, was
@@ -158,6 +160,10 @@ final class BoxPlaces {
         guard let yes = allowed[project.projectKey], Calendar.current.isDate(yes.on, inSameDayAs: now()) else { return 1 }
         return yes.boxes
     }
+
+    func agree(_ boxes: Int, for agent: UUID) { agreed[agent] = boxes }
+    /// For this launch only.
+    func takeAgreed(for agent: UUID) -> Int? { agreed.removeValue(forKey: agent) }
 
     func allow(_ boxes: Int, _ project: CloudProject) { allowed[project.projectKey] = (max(boxes, allowance(project)), now()) }
 }

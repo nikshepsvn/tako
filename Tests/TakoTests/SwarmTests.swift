@@ -17,6 +17,8 @@ final class SwarmTests: XCTestCase {
         try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         oldHome = ProcessInfo.processInfo.environment["HT_HOME"]
         setenv("HT_HOME", home.path, 1)
+        // Which box is ProjectBoxesTests' part.
+        SessionStore.boxPlacing = OneBoxPlacing()
         savedRoots = UserDefaults.standard.object(forKey: CloudSettings.projectsKey)
         UserDefaults.standard.set([home.path], forKey: CloudSettings.projectsKey)
     }
@@ -24,6 +26,7 @@ final class SwarmTests: XCTestCase {
     override func tearDown() {
         registered.forEach(CloudRegistry.remove)
         registered = []
+        SessionStore.boxPlacing = ProjectBoxPlacing()
         if let oldHome { setenv("HT_HOME", oldHome, 1) } else { unsetenv("HT_HOME") }
         try? FileManager.default.removeItem(at: home)
         UserDefaults.standard.set(savedRoots, forKey: CloudSettings.projectsKey)

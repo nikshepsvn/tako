@@ -106,6 +106,7 @@ final class CloudSessions {
         }
         cloudIDs.insert(spec.id)
         CloudRegistry.add(spec.id, project: plan.project.projectKey)
+        BoxNames.note(plan.project)
         plans[spec.id] = plan
         pulses[spec.id] = nil
         startWatching()
@@ -447,6 +448,7 @@ final class CloudSessions {
             self.tickInFlight = false
             for (key, warning) in report.warnings { self.warn(byProject[key] ?? [], warning) }
             for (key, reason) in report.stopped { self.boxStopped(key, reason, panes: byProject[key] ?? []) }
+            await self.settleCaps(report.stopped)
         }
     }
 
@@ -483,11 +485,21 @@ final class CloudSessions {
             detachStopped(session.id, reason)
             endTurn(session, reason.note)
         }
-        if case .swarmLimit = reason { SwarmBook.shared.spent(key) }
         switch reason {
         case .dailyLimit, .swarmLimit, .silent: notify(sessions.first, reason.note)
-        case .idle, .noPanes, .itself: break
+        case .idle, .noPanes, .byUser, .itself: break
         }
+    }
+
+    /// A yes whose dollars are spent ends with the project's last box: until then its limit has to
+    /// hold for those that still run.
+    private func settleCaps(_ stopped: [String: BoxStop]) async {
+        let spent = stopped.compactMap { key, reason -> String? in
+            if case .swarmLimit = reason { return CloudProject.projectKey(of: key) } else { return nil }
+        }
+        guard !spent.isEmpty else { return }
+        let running = Set(await boxes.running.map(CloudProject.projectKey(of:)))
+        Set(spent).subtracting(running).forEach { SwarmBook.shared.spent($0) }
     }
 
     /// The agent can't go on without the user: whoever waits for it or gave it its task is told
@@ -495,6 +507,19 @@ final class CloudSessions {
     private func endTurn(_ session: TerminalSession, _ reason: String) {
         guard session.state == .working || session.state == .starting else { return }
         session.apply(.processStarted, source: "cloud box", force: .failed(reason))
+    }
+
+    /// The user stopped the box from the Boxes list. Its panes say so and offer to start it again.
+    func stopBox(_ key: String) async throws {
+        try await boxes.stop(key: key)
+        boxStopped(key, .byUser, panes: agents(in: key))
+    }
+
+    /// The open agents on the box with that key.
+    func agents(in key: String) -> [TerminalSession] {
+        cloudIDs.filter { plan($0)?.project.key == key }
+            .compactMap { known[$0]?.session ?? TerminalSessionFactory.store?.session(forEnvironmentID: $0.uuidString) }
+            .sorted { $0.label < $1.label }
     }
 
     private func notify(_ session: TerminalSession?, _ text: String) {

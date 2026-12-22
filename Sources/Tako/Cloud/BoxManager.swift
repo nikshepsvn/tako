@@ -612,7 +612,7 @@ actor BoxManager {
         switch reason {
         case .idle: ahead = 300
         case .silent, .dailyLimit, .swarmLimit: ahead = 600
-        case .noPanes, .itself: return nil
+        case .noPanes, .byUser, .itself: return nil
         }
         guard left <= ahead else { warned[key] = nil; return nil }
         guard warned[key] != reason else { return nil }
@@ -673,9 +673,40 @@ actor BoxManager {
     }
 
     /// Stops a project's box now (the user asked, or Tako is cleaning up).
-    func stop(_ project: CloudProject) async throws {
-        guard let id = records[project.key]?.boxID else { return }
-        guard await stop(project.key, box: id) else { throw BoxError.command("Box \(id) couldn't be stopped. Tako keeps trying") }
+    func stop(_ project: CloudProject) async throws { try await stop(key: project.key) }
+
+    func stop(key: String) async throws {
+        guard let id = records[key]?.boxID else { return }
+        guard !isStarting(key) else { throw BoxError.command("Box \(id) is starting. Stop it once it is up") }
+        guard await stop(key, box: id) else { throw BoxError.command("Box \(id) couldn't be stopped. Tako keeps trying") }
+    }
+
+    /// Deletes a stopped box and its disk, for good. `accepting`: what the user was told would be
+    /// lost; when that is no longer what Tako knows, nothing is deleted.
+    func delete(key: String, accepting: BoxLoss) async throws {
+        guard let record = records[key] else { return }
+        guard !running.contains(key), !isStarting(key), stopping[key] == nil else { throw BoxError.command("Box \(record.boxID) runs. Stop it first") }
+        guard BoxLoss(record) == accepting else { throw BoxError.command("What is on box \(record.boxID) has changed since you were asked. Look again") }
+        // A start meanwhile waits for this and then finds no box, rather than one being deleted.
+        let task = Task { () -> Error? in
+            defer { self.stopping[key] = nil }
+            do { try await self.deleteStopped(record.boxID) } catch { return error }
+            if self.records[key]?.boxID == record.boxID {
+                self.records[key] = nil
+                self.saveRecords()
+            }
+            return nil
+        }
+        stopping[key] = Task { await task.value == nil }
+        if let failure = await task.value { throw failure }
+    }
+
+    /// boat is asked first: a box that runs after all, or another Mac's, is left alone.
+    private func deleteStopped(_ id: String) async throws {
+        guard let info = try await lookUp(id) else { return }
+        if let mac = info.labels[Self.macKey], mac != macID { throw BoxError.command("Box \(id) belongs to another Mac") }
+        guard info.hasStopped || info.state.isStopped else { throw BoxError.command("boat says box \(id) is \(info.state.rawValue), not stopped. Nothing was deleted") }
+        try await retry { [provider] in try await provider.delete(id) }
     }
 
     /// Whether boat took the stop. Until it does, the box stays watched and is tried again.

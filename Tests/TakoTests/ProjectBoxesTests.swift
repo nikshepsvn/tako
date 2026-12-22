@@ -193,6 +193,22 @@ final class ProjectBoxesTests: XCTestCase {
         XCTAssertEqual(provider.created, 2)
     }
 
+    func testWhatAYesAllowsIsSpentByAllBoxesTogether() async throws {
+        let clock = clock!, cap = SpendCap(dollars: 0.018, since: clock.now), key = project.projectKey
+        let manager = BoxManager(provider: provider, directory: directory, now: { clock.now }, pause: { _ in },
+                                 limits: { BoxLimits(dailyDollars: 1, caps: [key: cap]) }, publicKey: { "ssh-ed25519 AAAApub me@mac" }, macID: "mac1")
+        for number in 1...2 { _ = try await manager.ensureRunning(box(number), .start) }
+        var stopped: [String: BoxStop] = [:]
+        for _ in 0..<40 {
+            clock.advance(minutes: 1)
+            let busy = BoxActivity(working: true, lastSign: clock.now)
+            stopped.merge(await manager.heartbeat([box(1).key: busy, box(2).key: busy]).stopped) { first, _ in first }
+        }
+        XCTAssertEqual(stopped, [box(1).key: .swarmLimit(dollars: 0.018), box(2).key: .swarmLimit(dollars: 0.018)])
+        let spent = await manager.ledger.spent(project: key, since: cap.since, now: clock.now)
+        XCTAssertTrue(spent <= 0.018 && spent > 0.015, "\(spent)")
+    }
+
     func testEachBoxStopsByItsOwnClock() async throws {
         let manager = manager()
         for number in 1...2 { _ = try await manager.ensureRunning(box(number), .start) }
@@ -230,5 +246,59 @@ final class ProjectBoxesTests: XCTestCase {
         XCTAssertEqual(others, ["bx_newa2345", "bx_newc2345"])
         _ = try await manager.ensureRunning(box(2), .replace)
         XCTAssertEqual(provider.requests.last?.name, "tako-web-2", "a new one takes its place")
+    }
+}
+
+/// The same in the app's own parts: sessions, plans and what an agent on a box may see.
+@MainActor
+final class ProjectBoxSessionTests: XCTestCase {
+    nonisolated private let web = CloudProject(root: "/workspace/web", name: "web")
+    nonisolated(unsafe) private var registered: [UUID] = []
+
+    override func tearDown() {
+        registered.forEach(CloudRegistry.remove)
+        registered = []
+        super.tearDown()
+    }
+
+    private func agent(_ label: String, box: Int?, of project: CloudProject? = nil) -> TerminalSession {
+        let project = project ?? web
+        var spec = LaunchSpec(label: label, kind: .claude, cwd: project.root)
+        spec.cloud = true
+        spec.cloudBox = box.map { CloudProject.key(project.projectKey, box: $0) }
+        let session = TerminalSession(spec: spec, resume: false)
+        CloudRegistry.add(session.id, project: CloudProject.projectKey(of: spec.cloudBox ?? project.key))
+        registered.append(session.id)
+        session.apply(.processStarted, source: "test", force: .idle)
+        return session
+    }
+
+    func testAgentsOnDifferentBoxesSeeEachOtherAndNoOtherProject() {
+        let old = agent("old", box: nil), two = agent("two", box: 2), three = agent("three", box: 3)
+        let api = agent("api", box: 2, of: CloudProject(root: "/workspace/api", name: "api"))
+        let store = SessionStore(previewSessions: [old, two, three, api], previewLayout: .grid)
+        XCTAssertEqual(BridgeScope(store: store, caller: two).visible.map(\.label), ["old", "two", "three"])
+        XCTAssertEqual(BridgeScope(store: store, caller: api).visible.map(\.label), ["api"])
+        var request = ControlRequest(cmd: .send)
+        request.text = "hi"
+        request.target = "three"
+        guard case .success(let sent) = BridgeScope(store: store, caller: old).scoped(request) else { return XCTFail("can't write across boxes") }
+        XCTAssertEqual(sent.target, three.id.uuidString)
+        XCTAssertEqual(store.agentsByBox(of: web.projectKey), [web.key: 1, web.key + "-2": 1, web.key + "-3": 1])
+    }
+
+    func testAnAgentComesBackToItsBoxAndOldPlansToTheFirst() throws {
+        var spec = LaunchSpec(label: "two", kind: .codex, cwd: web.root)
+        spec.cloudBox = web.projectKey + "-2"
+        let saved = try JSONDecoder().decode(LaunchSpec.self, from: JSONEncoder().encode(spec))
+        XCTAssertEqual(saved.cloudBox, spec.cloudBox)
+        var plan = CloudSessionPlan(sessionID: spec.id.uuidString, tmuxSession: "tako-1", projectRoot: web.root, projectName: web.name,
+                                    repoURL: "https://github.com/o/web.git", remoteDir: "", command: "codex")
+        XCTAssertEqual(plan.project.key, web.projectKey)
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(plan), as: UTF8.self).contains("box"), "as plans were before")
+        plan.box = 2
+        let again = try JSONDecoder().decode(CloudSessionPlan.self, from: JSONEncoder().encode(plan))
+        XCTAssertEqual(again.project.key, spec.cloudBox)
+        XCTAssertEqual(again.project.projectKey, web.projectKey)
     }
 }

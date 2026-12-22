@@ -29,15 +29,15 @@ extension SessionStore {
         let folder = expandTilde(spec.cwd)
         guard let root = await Task.detached(operation: { GitInspector.query(folder)?.mainRoot }).value else { return nil }
         let project = CloudProject(root: root, name: (root as NSString).lastPathComponent), places = BoxPlaces.shared
-        // Nobody agreed to a box for this one, or nobody is there to be asked.
-        let joins = CloudSessions.isJoining(spec.id)
+        // Settled before: nobody agreed to a box for this one, or the user did for several at once.
+        let agreed = CloudSessions.isJoining(spec.id) ? 0 : places.takeAgreed(for: spec.id)
         while true {
-            switch await places.place(project, atMost: joins ? 0 : places.allowance(project)) {
+            switch await places.place(project, atMost: agreed ?? places.allowance(project)) {
             case .box(let slot): return (slot, nil)
             case .unavailable(let why):
                 return (await places.crowd(project), "It shares a box that is already full: " + why + ".")
             case .full(let count):
-                guard !joins, !isPhoneModeOn, count < CloudProject.mostBoxes, await userWantsBox(project, beside: count) else {
+                guard agreed == nil, !isPhoneModeOn, count < CloudProject.mostBoxes, await userWantsBox(project, beside: count) else {
                     return (await places.crowd(project), count > 0 ? "It shares a box that is already full, so it may be slow." : nil)
                 }
                 places.allow(count + 1, project)

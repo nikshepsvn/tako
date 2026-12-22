@@ -319,7 +319,17 @@ takes `where`: `mac`, `cloud`, or nothing for the project's setting.
   every helper goes to the project's one box; `LaunchSpec.cloudBox` holds another choice.
 - **This Mac short of memory.** Cloud helpers under a yes don't wait for room here and don't count towards
   the agent cap. When a local start has to wait and there is a boat key, the reply says the cloud wouldn't.
-  Nothing goes there by itself.
+  In New Terminal the user gets a "Run in the Cloud Instead" button, which only changes where the agent will
+  run. Nothing goes there by itself.
+
+## The Boxes list
+
+"Cloud Boxes…" in the Run menu, or "Boxes…" in Settings › Cloud (`UI/BoxListView.swift`, `Cloud/BoxList.swift`):
+each box with its project, state, agents, dollars today and what isn't pushed. It is made from Tako's own
+records, so opening it asks boat nothing. **Stop** asks first only when an agent is at work. **Delete** is
+for a stopped box whose agents are closed; it always asks, says what Tako last saw there that exists
+nowhere else, and does nothing if that has changed since, if boat says the box runs, or if it belongs to
+another Mac. Project names are kept in `cloud/projects.json`, since a box's record holds only a key.
 
 ## Moving an agent (design, not built)
 
@@ -370,7 +380,7 @@ the box's number in `CloudProject`. Tests: `ProjectBoxesTests`.
   when the boxes are full, and that yes holds for the project until midnight or until Tako quits; "Don't
   Allow" puts the agent on the running box with the fewest. A task's helpers use the number of boxes in
   their own yes. When nobody was asked, only running boxes are used.
-- **Money is counted for all boxes together**: today's limit has one ledger, and a new box gets only
+- **Money is counted for all boxes together**: today's limit and a yes's dollars have one ledger, and a new box gets only
   the time that the others' auto-stops leave.
 - **boat's own limit** (`GET /limits`) is asked before a second or later box and said in words; boxes
   about to start count too.
