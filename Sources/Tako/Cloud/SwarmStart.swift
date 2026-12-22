@@ -271,7 +271,8 @@ extension SessionStore {
 extension CloudStart {
     /// Said when the project isn't set to Cloud, so this may be the first the user hears of it.
     static var sent: String {
-        "The box clones the project from GitHub and gets your Claude token" + (CloudSettings.sharesGitHub ? " and your GitHub sign-in." : ".")
+        "The box clones the project from GitHub. Each agent there gets its account's sign-in, if you let boxes have that one"
+            + (CloudSettings.sharesGitHub ? ", and your GitHub sign-in." : ".")
     }
 
     /// Whether Tako has a boat key, asked without reading it. Tests answer for themselves.
