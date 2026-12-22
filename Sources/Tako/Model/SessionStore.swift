@@ -106,9 +106,9 @@ final class SessionStore: ObservableObject {
     var queuedApprovals: [UUID: [(approval: PendingApproval, json: [String: Any])]] = [:]
     /// Codex sessions' own app-servers, which Tako follows as a second client.
     var codexServers: [UUID: CodexAppServer] = [:]
-    /// The app-server request behind each session's held approval, so the terminal answering
-    /// it clears Tako's.
-    var codexHeldRequests: [UUID: (request: CodexAppServer.RequestID, approval: UUID)] = [:]
+    /// The app-server request behind each approval a session holds or has in line, so the
+    /// terminal answering it clears Tako's.
+    var codexHeldRequests: [UUID: [(request: CodexAppServer.RequestID, approval: UUID)]] = [:]
     /// Channel delivery (opt-in): each Claude session's MCP server long-polls for messages
     /// (SessionStore+Channel). Touched on the main actor only.
     var channelWaiters: [UUID: ControlServer.Reply] = [:]
@@ -350,6 +350,20 @@ final class SessionStore: ObservableObject {
         return finishLaunch(prepared, resume: resume, select: select, task: task)
     }
 
+    /// `launch` for one of several agents on the same task: nothing starts without a folder of its own.
+    func launchRacer(_ spec: LaunchSpec, select: Bool, task: String) async -> Result<TerminalSession, RaceRefusal> {
+        var spec = labeled(spec)
+        spec.label = launchLabels.reserve(spec.label, for: spec.id, occupied: Set(sessions.map(\.label)))
+        launchingCount += 1
+        defer {
+            launchLabels.release(spec.id)
+            launchingCount -= 1
+        }
+        let prepared = await SessionLaunchPreparation.prepare(spec, worktree: true)
+        guard prepared.spec.isWorktree else { return .failure(RaceRefusal(why: prepared.isolationFailure ?? "no worktree was made")) }
+        return .success(finishLaunch(prepared, resume: false, select: select, task: task))
+    }
+
     private func labeled(_ original: LaunchSpec) -> LaunchSpec {
         var spec = original
         // Unnamed agents, shells and browsers get a short name (alpha, bravo…) that stays put, so
@@ -563,10 +577,8 @@ final class SessionStore: ObservableObject {
     // MARK: - Navigation
 
     func selectNextNeedingAttention() {
-        let waiting = sessions
-            .filter { $0.state.needsAttention || $0.unread }
-            .sorted { $0.stateChangedAt < $1.stateChangedAt }
-        if let next = waiting.first(where: { $0.id != selectedID }) ?? waiting.first { select(next) }
+        let next = AttentionOrder.next(sessions.map(AttentionOrder.Item.init), after: selectedID)
+        if let next, let session = sessions.first(where: { $0.id == next }) { select(session) }
     }
 
     /// Sidebar order: agents by project, then servers and shells.
@@ -605,6 +617,8 @@ final class SessionStore: ObservableObject {
             // Handed to Sumi: it hears instead, and the user only if it doesn't answer.
             if sumiTakesWait(session, reason: reason) { break }
             if !isVisible { session.unread = true }
+            // A held request posts its own banner, with the request and its buttons.
+            if session.hasHookApproval { break }
             notifier.post(session: session, title: "@\(session.label) needs you", body: reason, foreground: !isVisible, kind: .needsYou)
         case .idle where previous == .working && session.kind.isAgent && raceFinished(session):
             // Every agent on this task is done: one notification for the race, not one each.
@@ -817,6 +831,8 @@ struct PreparedSessionLaunch {
     let spec: LaunchSpec
     let config: ProjectConfig?
     let error: UserFacingError?
+    /// Why the agent has no worktree though one was asked for.
+    var isolationFailure: String? = nil
 }
 
 /// Git worktree operations must be serialized, and none of this preparation touches UI state.
@@ -850,6 +866,7 @@ enum SessionLaunchPreparation {
                                 isolateIfPossible: Bool) -> PreparedSessionLaunch {
         var spec = original
         var errorMessage: UserFacingError?
+        var isolationFailure: String?
         if !resume, worktree || isolateIfPossible {
             switch Workspaces.prepare(spec: spec) {
             case .success(let prepared):
@@ -860,6 +877,7 @@ enum SessionLaunchPreparation {
                 let optionalNonRepository: Bool
                 if case .notARepo = error { optionalNonRepository = isolateIfPossible && !worktree }
                 else { optionalNonRepository = false }
+                isolationFailure = error.description
                 if !optionalNonRepository {
                     errorMessage = UserFacingError(headline: "Worktree not created.",
                                                    detail: "\(error.description.capitalizedFirst). Started in \(abbreviateHome(spec.cwd)) instead.")
@@ -872,7 +890,7 @@ enum SessionLaunchPreparation {
             spec.cloud = CloudSettings.isCloud(folder: original.cwd) || CloudSettings.isCloud(folder: spec.cwd)
         }
         let config = !resume || spec.port == nil ? ProjectConfig.load(for: expandTilde(spec.cwd)) : nil
-        return PreparedSessionLaunch(spec: spec, config: config, error: errorMessage)
+        return PreparedSessionLaunch(spec: spec, config: config, error: errorMessage, isolationFailure: isolationFailure)
     }
 }
 

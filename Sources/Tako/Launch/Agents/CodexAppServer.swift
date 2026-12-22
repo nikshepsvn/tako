@@ -60,7 +60,10 @@ final class CodexAppServer {
                 payload["tool_input"] = input
             case .fileChange:
                 payload["tool_name"] = "Edit"
-                payload["tool_input"] = paths.first.map { ["file_path": $0] } ?? [:]
+                var input: [String: Any] = paths.first.map { ["file_path": $0] } ?? [:]
+                // One yes covers every file in the change, so every one of them is asked about.
+                if paths.count > 1 { input["also_changes"] = Array(paths.dropFirst()) }
+                payload["tool_input"] = input
             }
             if let always = alwaysDecision { payload["permission_suggestions"] = [["type": "codexDecision", "decision": always]] }
             return payload

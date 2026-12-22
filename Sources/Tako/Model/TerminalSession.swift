@@ -39,7 +39,16 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// The agent's own one-line status, posted with the set_status tool.
     @Published var agentStatus: String?
     /// The request an agent is blocked on ("Bash: pnpm prisma migrate dev"), when known.
-    @Published var pendingRequest: String?
+    @Published var pendingRequest: String? {
+        // The call belongs to the line describing it; set it after this one.
+        didSet { if pendingCall?.summary != pendingRequest { pendingCall = nil } }
+    }
+    /// The tool call that request is about.
+    var pendingCall: PendingToolCall?
+    /// All of that request, for whoever is about to allow it.
+    var pendingDetail: RequestDetail? { pendingCall?.detail }
+    /// Which request of several this is, while more wait in line behind it.
+    @Published var approvalPlace: ApprovalPlace?
     /// What the agent asked with AskUserQuestion, while it waits for the answer.
     @Published var pendingQuestion: PendingQuestion?
     /// The user handed this session's waits to Sumi (in memory only).
@@ -51,6 +60,9 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published var expiredRequest: ExpiredRequest?
     /// The tool call the held hook asks about, so a parallel tool finishing doesn't release it.
     var heldToolCall: HeldToolCall?
+    /// Calls allowed from Tako and not yet reported done: one finishing says nothing about the
+    /// next request, which may be held by then.
+    var allowedToolCalls: [HeldToolCall] = []
     @Published var git: GitInfo?
     @Published var timeline: [TimelineEvent] = []
     @Published var usage = UsageSnapshot()
@@ -69,6 +81,10 @@ final class TerminalSession: ObservableObject, Identifiable {
     }
     /// Finished a turn with changes that the user hasn't opened in review yet.
     @Published var readyForReview = false
+    /// This agent changed files since the user last opened its review, whatever turns came after.
+    var hasUnreviewedWork = false
+    /// An edit tool ran in the current turn.
+    var editedThisTurn = false
     /// Servers normally sit in the canvas's strip; pinned ones get a grid tile.
     @Published var pinnedToGrid = false
     /// Popped out of the canvas into its own window (in memory only; it rejoins the grid on relaunch).

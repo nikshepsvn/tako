@@ -3,7 +3,8 @@ import XCTest
 
 final class AgentTextTests: XCTestCase {
     func testDescribesToolCalls() {
-        XCTAssertEqual(AgentText.describeTool(name: "Bash", input: ["command": "pnpm test\n--watch"], cwd: nil), "Bash: pnpm test")
+        XCTAssertEqual(AgentText.describeTool(name: "Bash", input: ["command": "pnpm test\n--watch"], cwd: nil), "Bash: pnpm test (+1 more line)",
+                       "what the line leaves out is said")
         XCTAssertEqual(AgentText.describeTool(name: "Edit", input: ["file_path": "/repo/src/a.ts"], cwd: "/repo"), "Edit: src/a.ts")
         XCTAssertEqual(AgentText.describeTool(name: "mcp__tako__send_message", input: [:], cwd: nil), "tako: send_message")
         XCTAssertEqual(AgentText.describeTool(name: "TodoWrite", input: [:], cwd: nil), "TodoWrite")
