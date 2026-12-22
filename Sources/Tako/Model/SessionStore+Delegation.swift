@@ -221,8 +221,7 @@ extension SessionStore {
         let request = approval?.request ?? pending ?? waiting
         let summary = approval?.summary ?? waiting
         let detail = session.pendingDetail, whole = detail?.forSumi
-        let unnamed = approval?.unnamed ?? detail?.unnamed
-        if answer != .deny, let why = unnamed ?? RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) {
+        if answer != .deny, let why = whyLeftToUser(session, waiting: waiting) {
             if phoneModeSince != nil {
                 let ask = requestAsk(session, why: why, then: answerAgain(session))
                 if let refusal = consentRefusal(ask, userApproved: userApproved, session: session) { return .failure(refusal) }
@@ -486,10 +485,7 @@ extension SessionStore {
     /// The risky-request guard for keys: approving a risky permission request needs the user's yes.
     private func riskyOnScreen(_ session: TerminalSession, approving: Bool, userApproved: Bool) -> DelegationError? {
         guard approving, case .needsInput(let waiting) = session.state else { return nil }
-        let approval = approvals[session.id]
-        let request = approval?.request ?? session.pendingRequest ?? waiting
-        guard let why = approval?.unnamed ?? session.pendingDetail?.unnamed
-            ?? RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) else { return nil }
+        guard let why = whyLeftToUser(session, waiting: waiting) else { return nil }
         return consentRefusal(requestAsk(session, why: why, then: "the same tool again with user_approved true"),
                               userApproved: userApproved, session: session)
     }

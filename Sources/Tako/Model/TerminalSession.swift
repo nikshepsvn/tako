@@ -1259,6 +1259,17 @@ enum PromptScreen {
         return Array(repeating: step, count: abs(number - current)) + ["enter"]
     }
 
+    /// Whether `screen` names what `request` is about: the start of its first line, or its file.
+    /// Letters and digits only, since a CLI wraps, indents and frames what it draws.
+    static func shows(_ request: RequestDetail, on screen: String) -> Bool {
+        func bare(_ text: String) -> String { text.filter { $0.isLetter || $0.isNumber } }
+        guard let first = request.lines.first, let colon = first.range(of: ": ") else { return true }
+        let subject = String(first[colon.upperBound...])
+        let named = subject.contains(" ") ? subject : (subject as NSString).lastPathComponent
+        let wanted = bare(named).prefix(24)
+        return wanted.isEmpty || bare(screen).contains(wanted)
+    }
+
     /// Claude's folder-trust prompt lists its choices unnumbered ("❯ No, exit" over "Yes, I trust
     /// this folder"), so the cursor is moved to the right line and Enter confirms. Never "always".
     static func trustKeys(for answer: PromptAnswer, screen: String) -> [String]? {
