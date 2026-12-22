@@ -59,7 +59,17 @@ final class CloudSessions {
     /// Panes being set up, by project: a long clone is not an idle box.
     private var preparing: [String: Int] = [:]
     private static var lookedForLeftovers = false
-    private var notesWritten = 0
+    private let gate = SetupGate()
+    /// Starts under way, by session id: what their panes are told.
+    private var feeds: [String: PaneFeed] = [:]
+    /// Starts that began at the click and that no pane has asked for yet.
+    private var early: [UUID: EarlyStart] = [:]
+    /// Starts that are over but for the agent's first word, to be timed.
+    private var finishing: [UUID: (clock: StartClock, kind: StartKind, ready: Date)] = [:]
+    /// Boxes last seen short of memory.
+    private var short: Set<String> = []
+    /// Tests that only look at the launch line start nothing.
+    private let startsEarly = !TestHost.isActive
     /// The sessions behind the panes, as of the last tick.
     private var known: [UUID: Weak] = [:]
     private struct Weak { weak var session: TerminalSession? }
@@ -74,7 +84,9 @@ final class CloudSessions {
 
     init(provider: BoxProvider) {
         self.provider = provider
-        self.boxes = BoxManager(provider: provider, directory: Self.directory)
+        self.boxes = BoxManager(provider: provider, directory: Self.directory, tell: { key, progress in
+            Task { @MainActor in CloudSessions.active?.tellAll(key, progress) }
+        })
     }
 
     // MARK: - Launch
@@ -102,7 +114,19 @@ final class CloudSessions {
         plans[spec.id] = plan
         pulses[spec.id] = nil
         startWatching()
+        startEarly(plan, spec.id, mayStart ? .start : .attach)
         return CloudTransport.launchLine(scriptPath: scriptPath, sessionID: plan.sessionID, mayStart: mayStart)
+    }
+
+    /// Begins what the line about to be typed will ask for: the shell it is typed into takes
+    /// seconds to come up, and the user has asked already.
+    private func startEarly(_ plan: CloudSessionPlan, _ id: UUID, _ ask: BoxManager.Ask) {
+        early.removeValue(forKey: id)?.task.cancel()
+        guard startsEarly else { return }
+        let feed = PaneFeed(sessionID: plan.sessionID, project: plan.project.key, directory: sessionsDir)
+        feeds[plan.sessionID] = feed
+        let task = Task { try await prepare(sessionID: plan.sessionID, ask, fresh: false, feed: feed) }
+        early[id] = EarlyStart(ask: ask, begun: Date(), feed: feed, task: task)
     }
 
     private func refuse(_ spec: LaunchSpec, _ reason: String) -> String {
@@ -178,7 +202,7 @@ final class CloudSessions {
             guard let self else { return }
             let answer: (name: String, text: String)
             do {
-                let ready = try await self.prepare(sessionID: sessionID, nonce: nonce, ask)
+                let ready = try await self.ready(sessionID: sessionID, nonce: nonce, ask)
                 answer = ("\(sessionID).ready.\(nonce)", ready)
             } catch BoxError.lost(let message) {
                 answer = ("\(sessionID).lost.\(nonce)", BoxText.printable(message))
@@ -191,70 +215,107 @@ final class CloudSessions {
         }
     }
 
-    /// Box up, bootstrap and the agent's tmux session in one command, then the ready file. What
-    /// doesn't need the box (tokens, this Mac's git state) is read while it starts.
-    private func prepare(sessionID: String, nonce: String, _ ask: BoxManager.Ask) async throws -> String {
+    /// The answer to a pane's request: the start that began at the click, if this is what it was
+    /// for, or one of its own.
+    private func ready(sessionID: String, nonce: String, _ ask: BoxManager.Ask) async throws -> String {
+        if let begun = UUID(uuidString: sessionID).flatMap({ early.removeValue(forKey: $0) }), begun.answers(ask, nonce: nonce) {
+            begun.feed.open(nonce)
+            return try await begun.task.value
+        }
+        guard let project = UUID(uuidString: sessionID).flatMap(plan)?.project.key else { throw BoxError.command("no session plan for \(sessionID)") }
+        let feed = PaneFeed(sessionID: sessionID, project: project, directory: sessionsDir, nonce: nonce)
+        feeds[sessionID] = feed
+        // A second request of the same pane means the first one's answer was no good.
+        return try await prepare(sessionID: sessionID, ask, fresh: !nonce.hasSuffix("-1"), feed: feed)
+    }
+
+    /// One agent's start (`BoxStart`), then the ready file.
+    private func prepare(sessionID: String, _ ask: BoxManager.Ask, fresh: Bool, feed: PaneFeed) async throws -> String {
         let planURL = sessionsDir.appendingPathComponent("\(sessionID).json")
-        guard let data = try? Data(contentsOf: planURL), var plan = try? JSONDecoder().decode(CloudSessionPlan.self, from: data) else {
+        guard let data = try? Data(contentsOf: planURL), var plan = try? JSONDecoder().decode(CloudSessionPlan.self, from: data),
+              let id = UUID(uuidString: sessionID) else {
             throw BoxError.command("no session plan for \(sessionID)")
         }
-        plan = plan.again(for: UUID(uuidString: sessionID).flatMap { known[$0]?.session?.spec })
+        plan = plan.again(for: known[id]?.session?.spec)
         let project = plan.project
         preparing[project.key, default: 0] += 1
-        defer { preparing[project.key] = preparing[project.key].flatMap { $0 > 1 ? $0 - 1 : nil } }
-
-        // Off the main thread: the first token reads the Keychain, and `gh` is a process.
-        let credentials = Task.detached { [id = plan.sessionID] in (token: HookServer.remoteToken(for: id), secrets: Self.secrets()) }
+        defer {
+            preparing[project.key] = preparing[project.key].flatMap { $0 > 1 ? $0 - 1 : nil }
+            if feeds[sessionID] === feed { feeds[sessionID] = nil }
+        }
         let starts = plan.firstStart != false
-        let localState = starts ? noteLocalState(plan, nonce: nonce) : nil
-        let endpoint = try await boxes.ensureRunning(project, ask)
-        // The link first, so it is up by the time the agent's first hooks fire.
-        let configURL = sshDir.appendingPathComponent("\(endpoint.boxID).config")
-        try CloudTransport.sshConfig(for: endpoint).write(to: configURL, atomically: true, encoding: .utf8)
-        boxIDs[project.key] = endpoint.boxID
-        let (token, secrets) = await credentials.value
-        await leftoversEnded.value
-        startLink(endpoint, configPath: configURL.path, project: project)
-
-        let record = await boxes.record(for: project)
-        let home = "/home/\(endpoint.user)"
-        let config = RemoteAgentConfig(port: ControlLink.boxPort, home: home)
-        let bridge = BoxBootstrap.bridgeEnvironment(for: plan, token: token, port: ControlLink.boxPort)
-        let setup = BoxSetup(provider: provider, boxID: endpoint.boxID)
-        let result = try await setup.run(BoxBootstrap.script(files: config.files()),
-                                         env: BoxBootstrap.environment(for: plan, secrets: secrets, bridge: bridge, home: home, ended: record?.ended ?? []),
-                                         stdin: BoxBootstrap.launcher(for: plan), isSetUp: record?.bootstrapVersion == BoxBootstrap.version)
-        await boxes.markBootstrapped(project, version: BoxBootstrap.version)
-        if let ended = record?.ended { await boxes.ended(ended, project: project) }
-        for text in BoxBootstrap.notes(in: result.stdout) { note(text, sessionID: sessionID, nonce: nonce) }
+        let localState = starts ? noteLocalState(plan, feed) : nil
+        let clock = StartClock()
+        let started = try await BoxStart(boxes: boxes, provider: provider, gate: gate).run(request(plan, ask, fresh: fresh, feed: feed, clock: clock))
         // The task was for the first start only, and the agent now runs with it, whether this
         // command started it or one whose answer was lost; a later recreate resumes instead.
         if starts || plan.firstCommand != nil {
             plan.firstCommand = nil
             plan.firstStart = false
-            if let data = try? JSONEncoder().encode(plan) { try? data.write(to: planURL, options: .atomic) }
+            if cloudIDs.contains(id), let data = try? JSONEncoder().encode(plan) { try? data.write(to: planURL, options: .atomic) }
         }
         await localState?.value
-        return CloudTransport.readyFile(endpoint: endpoint, session: plan.tmuxSession, configPath: configURL.path,
-                                        forceSSH: CloudSettings.sshOnly || BoxBootstrap.said("no-mosh", in: result.stdout))
+        // Closed meanwhile: the agent that has just started is nobody's.
+        if !cloudIDs.contains(id) { endOnBox(plan) }
+        // Reattaching to an agent that runs is no start.
+        if BoxBootstrap.said("created", in: started.output) { finishing[id] = (clock, started.kind, Date()) }
+        return CloudTransport.readyFile(endpoint: started.endpoint, session: plan.tmuxSession, configPath: configURL(started.endpoint).path,
+                                        forceSSH: CloudSettings.sshOnly || BoxBootstrap.said("no-mosh", in: started.output))
+    }
+
+    private func request(_ plan: CloudSessionPlan, _ ask: BoxManager.Ask, fresh: Bool, feed: PaneFeed, clock: StartClock) -> BoxStart.Request {
+        let id = plan.sessionID, project = plan.project
+        return BoxStart.Request(
+            plan: plan, ask: ask, fresh: fresh,
+            // Off the main thread: the first token reads the Keychain, and `gh` is a process.
+            signIns: { await Task.detached { BoxStart.SignIns(token: HookServer.remoteToken(for: id), secrets: Self.secrets()) }.value },
+            link: { [weak self] endpoint in try await self?.connect(endpoint, project: project) },
+            tell: { [weak self] progress in Task { @MainActor in self?.tell(feed, progress) } },
+            tellAll: { [weak self] progress in Task { @MainActor in self?.tellAll(project.key, progress) } },
+            clock: clock)
+    }
+
+    private func configURL(_ endpoint: BoxEndpoint) -> URL { sshDir.appendingPathComponent("\(endpoint.boxID).config") }
+
+    private func connect(_ endpoint: BoxEndpoint, project: CloudProject) async throws {
+        let config = configURL(endpoint)
+        try CloudTransport.sshConfig(for: endpoint).write(to: config, atomically: true, encoding: .utf8)
+        boxIDs[project.key] = endpoint.boxID
+        await leftoversEnded.value
+        startLink(endpoint, configPath: config.path, project: project)
+    }
+
+    // MARK: - Telling the pane
+
+    private func tell(_ feed: PaneFeed, _ progress: BoxProgress) {
+        switch progress {
+        case .step(let text): feed.show(BoxText.printable(text))
+        case .note(let text): note(text, feed)
+        }
+    }
+
+    /// What concerns a box is said in the pane of every agent waiting for it.
+    private func tellAll(_ project: String, _ progress: BoxProgress) {
+        for feed in feeds.values where feed.project == project { tell(feed, progress) }
     }
 
     /// Tells a new agent's pane what of this Mac's checkout the box doesn't have.
-    private func noteLocalState(_ plan: CloudSessionPlan, nonce: String) -> Task<Void, Never> {
+    private func noteLocalState(_ plan: CloudSessionPlan, _ feed: PaneFeed) -> Task<Void, Never> {
         Task { [weak self] in
             let state = await Task.detached { LocalState.read(plan.projectRoot) }.value
             let text = state.map { $0.note(base: plan.worktreeBase) }
                 ?? "Tako couldn't read this Mac's git state. The box has only what is on GitHub."
-            if let text { self?.note(text, sessionID: plan.sessionID, nonce: nonce) }
+            if let text { self?.note(text, feed) }
         }
     }
 
     /// Shown in the pane while the box starts, and kept on the agent's timeline.
-    private func note(_ text: String, sessionID: String, nonce: String) {
+    private func note(_ text: String, _ feed: PaneFeed) {
         let text = BoxText.printable(text)
-        notesWritten += 1
-        try? text.write(to: sessionsDir.appendingPathComponent("\(sessionID).note.\(nonce).\(notesWritten)"), atomically: true, encoding: .utf8)
-        UUID(uuidString: sessionID).flatMap { known[$0]?.session }?.record(.note, text)
+        feed.note(text)
+        guard let id = UUID(uuidString: feed.sessionID) else { return }
+        // A start this young has not been through a tick yet.
+        (known[id]?.session ?? TerminalSessionFactory.store?.sessions.first { $0.id == id })?.record(.note, text)
     }
 
     nonisolated static func secrets(claude: () -> String? = Vault.claudeOAuthToken, github: () -> String? = Vault.githubToken) -> [String: String] {
@@ -292,14 +353,18 @@ final class CloudSessions {
         links.removeValue(forKey: id)?.stop()
         panes[id] = nil
         polls[id] = nil
+        short.remove(id)
     }
 
     private func pollPanes() {
         for (id, link) in links where link.connected {
             let count = polls[id, default: 0]
             polls[id] = count + 1
+            let work = count % 20 == 0
             Task { [weak self] in
-                guard let snapshot = await link.poll(work: count % 20 == 0) else { return }
+                guard let snapshot = await link.poll(work: work) else { return }
+                // Joined a look that didn't count the work: ask again next time.
+                if work, snapshot.unpushed == nil { self?.polls[id] = 0 }
                 self?.note(snapshot, box: id)
             }
         }
@@ -308,12 +373,30 @@ final class CloudSessions {
     private func note(_ snapshot: BoxSnapshot, box: String) {
         let now = Date()
         panes[box] = (Set(snapshot.panes.filter(\.value.alive).keys), now)
+        Task { await boxes.noteUp(box) }
+        if let memory = snapshot.memory { noteRoom(memory, box: box, agents: snapshot.panes.values.filter(\.alive).count) }
         for id in cloudIDs {
             guard let plan = plan(id), boxIDs[plan.project.key] == box, let pane = snapshot.panes[plan.tmuxSession] else { continue }
             pulses[id, default: AgentPulse()].note(pane, boxNow: snapshot.now, at: now)
         }
         guard let unpushed = snapshot.unpushed, let changed = snapshot.changed, let key = boxIDs.first(where: { $0.value == box })?.key else { return }
         Task { await boxes.note(BoxWork(unpushed: unpushed, changed: changed, checkedAt: now), project: key) }
+    }
+
+    /// A box too small for its agents: on their cards with the numbers while it lasts, and once in
+    /// words with what the user can do about it.
+    private func noteRoom(_ memory: BoxMemory, box: String, agents: Int) {
+        let was = short.contains(box), isShort = memory.isShort(was: was)
+        guard was || isShort else { return }
+        if isShort { short.insert(box) } else { short.remove(box) }
+        guard let key = boxIDs.first(where: { $0.value == box })?.key else { return }
+        let sessions = cloudIDs.filter { plan($0)?.project.key == key }.compactMap { known[$0]?.session }
+        let card = isShort ? BoxRoom.card(memory, agents: agents) : nil
+        for session in sessions where session.boxNote != card { session.boxNote = card }
+        guard isShort, !was else { return }
+        let advice = BoxRoom.advice(memory, agents: agents, size: CloudSettings.boxSizes[key])
+        sessions.forEach { $0.record(.note, advice) }
+        notify(sessions.first, advice)
     }
 
     // MARK: - Process tracking
@@ -342,6 +425,12 @@ final class CloudSessions {
     nonisolated static func attached(_ id: UUID) -> Bool {
         guard let pid = attachPID(id) else { return false }
         return filePID(id, "attached") == pid
+    }
+
+    /// When mosh or ssh took the pane, while it holds it.
+    nonisolated private static func attachedAt(_ id: UUID) -> Date? {
+        let file = directory.appendingPathComponent("sessions/\(id.uuidString).attached").path
+        return (try? FileManager.default.attributesOfItem(atPath: file))?[.modificationDate] as? Date
     }
 
     nonisolated private static func attachPID(_ id: UUID) -> pid_t? {
@@ -396,6 +485,7 @@ final class CloudSessions {
         }
         for key in preparing.keys { activity[key] = BoxActivity(hasPanes: true, working: true, lastSign: now) }
         workingProjects = Set(activity.filter(\.value.working).keys)
+        finishStarts(now: now)
         guard !tickInFlight, now.timeIntervalSince(lastTick) >= 60 else { return }
         lastTick = now
         tickInFlight = true
@@ -404,9 +494,31 @@ final class CloudSessions {
             let report = await self.boxes.heartbeat(activity, settled: settled)
             self.tickInFlight = false
             for (key, warning) in report.warnings { self.warn(byProject[key] ?? [], warning) }
+            if let ahead = report.limit { sessions.first?.store?.notifier.postCloudLimit(ahead) }
             for (key, reason) in report.stopped { self.boxStopped(key, reason, panes: byProject[key] ?? []) }
         }
     }
+
+    /// Writes down how long each start took, once its agent has spoken: the first hook dates the
+    /// prompt. One that says nothing in a minute (Codex before its first turn) counts to the attach.
+    private func finishStarts(now: Date) {
+        for (id, start) in finishing {
+            let attached = Self.attachedAt(id).flatMap { $0 >= start.ready.addingTimeInterval(-1) ? $0 : nil }
+            let hook = known[id]?.session?.lastHookAt ?? .distantPast
+            let isOver = now.timeIntervalSince(start.ready) > 60
+            guard let attached, hook > start.clock.begun || isOver else {
+                if isOver { finishing[id] = nil }
+                continue
+            }
+            finishing[id] = nil
+            let entry = start.clock.finished(start.kind, ready: start.ready, attached: attached, prompt: hook > start.clock.begun ? hook : nil)
+            let directory = Self.directory
+            Task.detached { StartTimes.add(entry, in: directory) }
+        }
+    }
+
+    /// The user raised today's limit: count with the new one now, not at the next minute.
+    func limitChanged() { lastTick = .distantPast }
 
     /// Corrects a state its hooks can't: an approval card, and a turn that ended without a word.
     private func settle(_ session: TerminalSession, now: Date) {
@@ -430,6 +542,8 @@ final class CloudSessions {
         sessions.forEach { $0.record(.note, text) }
         let waiting = sessions.first { $0.state.needsAttention }
         if case .idle = warning.reason, waiting == nil { return }
+        // Said once for all boxes, with a button (`postCloudLimit`).
+        if case .dailyLimit = warning.reason { return }
         notify(waiting ?? sessions.first, text)
     }
 
@@ -437,6 +551,7 @@ final class CloudSessions {
         stopLink(project: key)
         for session in sessions {
             pulses[session.id] = nil
+            session.boxNote = nil
             session.record(.note, reason.note)
             detachStopped(session.id, reason)
         }
@@ -505,11 +620,16 @@ final class CloudSessions {
         seenOnBox.remove(spec.id)
         pulses[spec.id] = nil
         known[spec.id] = nil
+        finishing[spec.id] = nil
+        early.removeValue(forKey: spec.id)?.task.cancel()
         if let key = plan?.project.key, !cloudIDs.contains(where: { self.plan($0)?.project.key == key }) { stopLink(project: key) }
         for suffix in [".json", ".stopped"] {
             try? FileManager.default.removeItem(at: sessionsDir.appendingPathComponent(spec.id.uuidString + suffix))
         }
-        guard let plan else { return }
+        if let plan { endOnBox(plan) }
+    }
+
+    private func endOnBox(_ plan: CloudSessionPlan) {
         Task { [provider, boxes] in
             guard let id = await boxes.record(for: plan.project)?.boxID else { return }
             // Written down first: a box that is stopped or out of reach ends it on its next setup.

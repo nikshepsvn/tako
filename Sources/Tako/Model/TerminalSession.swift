@@ -42,6 +42,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published var activity: String?
     /// The agent's own one-line status, posted with the set_status tool.
     @Published var agentStatus: String?
+    /// What is wrong with the cloud box it runs on, while it lasts (`BoxRoom`).
+    @Published var boxNote: String?
     /// The request an agent is blocked on ("Bash: pnpm prisma migrate dev"), when known.
     @Published var pendingRequest: String? {
         // The call belongs to the line describing it; set it after this one.

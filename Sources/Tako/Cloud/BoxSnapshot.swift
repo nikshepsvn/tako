@@ -17,6 +17,7 @@ struct BoxSnapshot: Equatable, Sendable {
     /// Commits and files no remote has; only from a poll that asked for it.
     var unpushed: Int?
     var changed: Int?
+    var memory: BoxMemory?
 
     /// Runs on the box. A process's CPU time counts for the agent whose pane started it; when a
     /// child ends, Linux adds its time to the parent's, so the sum only grows while work is done.
@@ -33,7 +34,7 @@ struct BoxSnapshot: Equatable, Sendable {
             for (pid in used) { p = pid; for (i = 0; i < 64 && p > 1; i++) { if (p in root) { sum[root[p]] += used[pid]; break }; p = up[p] } }
             for (i = 1; i <= n; i++) print "pane", name[i], dead[i], seen[i], sum[i] + 0
           }'
-        """# + (work ? "\n" + workScript : "")
+        """# + "\n" + BoxMemory.script + (work ? "\n" + workScript : "")
     }
 
     /// Counted over every branch and worktree of the project's clone, leaving out Tako's and
@@ -61,6 +62,7 @@ struct BoxSnapshot: Equatable, Sendable {
                 let pane = Pane(alive: fields[2] == "0", activity: activity, ticks: ticks)
                 // A session with several panes runs while any does.
                 if panes[fields[1]]?.alive != true { panes[fields[1]] = pane }
+            case "mem": memory = BoxMemory(fields)
             case "work" where fields.count == 3:
                 guard let ahead = Int(fields[1]), let files = Int(fields[2]) else { continue }
                 unpushed = (unpushed ?? 0) + ahead

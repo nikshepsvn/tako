@@ -13,7 +13,7 @@ struct CloudStart: Equatable, Sendable {
     var left: Double?
 
     /// Nil when the folder's agents run on this Mac. Blocking: asks Git.
-    static func read(folder: String, directory: URL = CloudSessions.directory, limit: Double = CloudSettings.dailyDollars,
+    static func read(folder: String, directory: URL = CloudSessions.directory, limit: Double = CloudSettings.todaysDollars,
                      now: Date = Date()) -> CloudStart? {
         guard CloudSettings.isCloud(folder: folder) else { return nil }
         let path = expandTilde(folder)
@@ -23,8 +23,10 @@ struct CloudStart: Equatable, Sendable {
             return CloudStart(project: key, boxRuns: false, dollarsPerHour: BoxLedger.dollarsPerHour, limit: limit, left: nil)
         }
         let runs = ledger.runs.filter { $0.project == key }
-        return CloudStart(project: key, boxRuns: runs.contains { $0.isOpen(at: now) },
-                          dollarsPerHour: BoxLedger.dollarsPerHour * (runs.last?.multiplier ?? 1), limit: limit,
+        let boxRuns = runs.contains { $0.isOpen(at: now) }
+        // A size chosen while the box runs counts from its next start.
+        let multiplier = boxRuns ? runs.last?.multiplier : CloudSettings.boxSizes[key]?.multiplier ?? runs.last?.multiplier
+        return CloudStart(project: key, boxRuns: boxRuns, dollarsPerHour: BoxLedger.dollarsPerHour * (multiplier ?? 1), limit: limit,
                           left: max(0, limit - ledger.spentToday(now: now)))
     }
 

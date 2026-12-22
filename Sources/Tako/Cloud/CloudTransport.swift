@@ -125,8 +125,9 @@ enum CloudTransport {
     /// Return. Only the first request of a launch and Return ask for a stopped box to be started;
     /// every other attempt says "attach". When the box is gone for good Tako answers
     /// `<id>.lost.<nonce>`: Return then asks for a new, empty one ("replace"), and nothing else
-    /// does. Meanwhile Tako may drop lines to show as `<id>.note.<nonce>.<n>`. `<id>.attached`
-    /// exists only while mosh or ssh runs: Tako types into the pane only then.
+    /// does. Meanwhile Tako may drop lines to show as `<id>.note.<nonce>.<n>`, and keeps what it is
+    /// doing right now in `<id>.step.<nonce>`, shown with the seconds on a line of its own.
+    /// `<id>.attached` exists only while mosh or ssh runs: Tako types into the pane only then.
     static let attachScript = #"""
     #!/bin/sh
     # Tako cloud pane, written by Tako on every launch: do not edit.
@@ -137,9 +138,25 @@ enum CloudTransport {
     mkdir -p "$st" "$req"
     echo $$ > "$st/$id.pid"
     rm -f "$st/$id.attached"
-    trap 'if [ "$(cat "$st/$id.pid" 2>/dev/null)" = "$$" ]; then rm -f "$st/$id.pid" "$st/$id.attached" "$req/$id"; fi' EXIT
+    trap 'if [ "$(cat "$st/$id.pid" 2>/dev/null)" = "$$" ]; then rm -f "$st/$id.pid" "$st/$id.attached" "$req/$id" "$st/$id".step.*; fi' EXIT
     trap 'exit 130' INT TERM HUP
-    say() { printf '\033[2m[tako] %s\033[0m\r\n' "$*"; }
+    shown=""
+    clear_step() {
+      [ -n "$shown" ] && printf '\r\033[K'
+      shown=""
+    }
+    say() { clear_step; printf '\033[2m[tako] %s\033[0m\r\n' "$*"; }
+    # What Tako is doing now. Reads with the shell itself: this runs ten times a second.
+    began=0
+    step() {
+      now=""
+      [ -f "$st/$id.step.$nonce" ] && read -r now < "$st/$id.step.$nonce"
+      [ -n "$now" ] || return 0
+      now="$now... $((${SECONDS:-0} - began)) s"
+      [ "$now" = "$shown" ] && return 0
+      printf '\r\033[K\033[2m[tako] %s\033[0m' "$now"
+      shown="$now"
+    }
     # Lines typed for an agent that is gone are dropped, so only a fresh Return counts. Return is
     # the user asking, so it may start a stopped box.
     pause() {
@@ -172,22 +189,30 @@ enum CloudTransport {
     while :; do
       n=$((n + 1))
       nonce="$$-$n"
-      rm -f "$st/$id".ready.* "$st/$id".error.* "$st/$id".lost.* "$st/$id".note.* "$st/$id.stopped"
+      rm -f "$st/$id".ready.* "$st/$id".error.* "$st/$id".lost.* "$st/$id".note.* "$st/$id".step.* "$st/$id.stopped"
       noted=0
+      began=${SECONDS:-0}
       printf '%s %s %s\n' "$nonce" "$use_ssh" "$may" > "$req/$id.tmp" && mv "$req/$id.tmp" "$req/$id"
       if [ "$may" = replace ]; then say "Starting a new cloud box for this project..."; elif [ "$n" -gt 1 ]; then say "Reattaching..."; elif [ "$may" = start ]; then say "Starting this project's cloud box..."; else say "Connecting to this project's cloud box..."; fi
       may=attach
       # Tako takes the request away when it starts on it, and gives up by itself after an hour.
+      # `i` counts tenths of a second: a running box answers within a few.
       i=0
       while [ ! -f "$st/$id.ready.$nonce" ] && [ ! -f "$st/$id.error.$nonce" ] && [ ! -f "$st/$id.lost.$nonce" ]; do
-        [ "$i" -ge 120 ] && [ -f "$req/$id" ] && break
-        [ "$i" -ge 7800 ] && break
-        [ "$i" -eq 120 ] && [ ! -f "$req/$id" ] && say "Still setting the box up..."
+        [ "$i" -ge 600 ] && [ -f "$req/$id" ] && break
+        [ "$i" -ge 39000 ] && break
         notes
-        sleep 0.5
-        i=$((i + 1))
+        step
+        if [ "$i" -lt 150 ]; then
+          sleep 0.1
+          i=$((i + 1))
+        else
+          sleep 0.5
+          i=$((i + 5))
+        fi
       done
       notes
+      clear_step
       if [ -f "$st/$id.lost.$nonce" ]; then
         say "$(cat "$st/$id.lost.$nonce")"
         pause "Press Return to start a new, empty box, or close this terminal to leave it." replace
@@ -207,7 +232,7 @@ enum CloudTransport {
       TAKO_SSH=""
       . "$st/$id.ready.$nonce"
       # The agent's screen is about to cover the notes.
-      [ "$noted" -gt 0 ] && [ $(($(date +%s) - noted)) -lt 4 ] && sleep 3
+      [ "$noted" -gt 0 ] && [ $(($(date +%s) - noted)) -lt 2 ] && sleep 1
       started=$(date +%s)
       if [ "$use_ssh" -eq 0 ] && [ -n "$TAKO_MOSH" ]; then
         attach "$TAKO_MOSH"
@@ -254,7 +279,7 @@ enum CloudTransport {
         let root = info.mainRoot
         let name = (root as NSString).lastPathComponent
         guard isSafePathPart(name) else { return .failure(.command("Cloud can't name a folder after \(name) yet")) }
-        guard let origin = runGit(["-C", root, "remote", "get-url", "origin"]).flatMap(httpsCloneURL) else {
+        guard let origin = origin(of: root).flatMap(httpsCloneURL) else {
             return .failure(.command("Cloud clones the project from its origin remote, and \(abbreviateHome(root)) has none on GitHub over https"))
         }
         var plan = CloudSessionPlan(sessionID: spec.id.uuidString, tmuxSession: tmuxSession(for: spec.id),
