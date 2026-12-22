@@ -163,6 +163,42 @@ final class UserRequestedTests: XCTestCase {
         XCTAssertTrue(store.sessions.contains { $0.id == sessions[0].id })
     }
 
+    /// "It has unsaved work, close it anyway?" "Yes", and then nobody did: that yes is no yes to
+    /// losing what the agent did since.
+    func testAYesToACloseCoversOnlyTheWorkItWasToldOf() throws {
+        let (store, sessions, sumi) = fixture(["api"], cwd: try plainFolder())
+        let api = sessions[0]
+        _ = close(store, sumi, "api")
+        hook(store, sumi, "close it anyway")
+        api.apply(.processStarted, source: "test", force: .idle)
+        api.apply(.processStarted, source: "test", force: .working)
+        XCTAssertNotNil(close(store, sumi, "api", force: true).error, "another turn is other work")
+        XCTAssertTrue(store.sessions.contains { $0.id == api.id })
+        store.sumiConsent.userTyped()
+        XCTAssertEqual(close(store, sumi, "api", force: true).text, "closed @api")
+        XCTAssertNil(store.sumiConsent.userAnswered("\(api.id)|close|\(api.turnLog.number)|working|"), "gone with the session")
+    }
+
+    func testWhatIsAtRiskIsNamedApartFromHowItReads() {
+        let (_, sessions, _) = fixture(["api"])
+        let api = sessions[0]
+        api.runningSubagents = ["a": Subagent(type: "Explore", startedAt: Date()), "b": Subagent(type: "Explore", startedAt: Date())]
+        func things(_ work: CloseRisk.Work, later: TimeInterval = 0) -> Set<String> {
+            Set(CloseRisk.of(api, work: work, now: Date().addingTimeInterval(later)).things)
+        }
+        let told = things(.atRisk("2 files aren't committed", state: "x y"))
+        XCTAssertEqual(things(.atRisk("3 files aren't committed", state: "x y z"), later: 600), told, "it goes on working while the user answers")
+        api.runningSubagents["b"] = nil
+        XCTAssertTrue(things(.atRisk("3 files aren't committed", state: "x")).isStrictSubset(of: told), "less at risk needs no new yes")
+        api.runningSubagents = ["c": Subagent(type: "Explore", startedAt: Date())]
+        XCTAssertFalse(things(.safe).isSubset(of: told))
+
+        api.runningSubagents = [:]
+        api.apply(.processStarted, source: "test", force: .idle)
+        XCTAssertNotEqual(things(.atRisk("1 file isn't committed", state: "x")), things(.atRisk("1 file isn't committed", state: "y")),
+                          "as many files, but others")
+    }
+
     func testWorkNobodyCanCheckIsNotSafe() throws {
         var cloud = LaunchSpec(label: "api", kind: .claude, cwd: try plainFolder())
         XCTAssertEqual(CloseRisk.Work.check(cloud), .safe, "no repository, nothing to commit")
@@ -173,7 +209,7 @@ final class UserRequestedTests: XCTestCase {
         let repo = try plainFolder()
         XCTAssertNotNil(runGit(["-C", repo, "init"]))
         try Data("x".utf8).write(to: URL(fileURLWithPath: repo + "/new.txt"))
-        guard case .atRisk(let why) = CloseRisk.Work.check(LaunchSpec(label: "api", kind: .claude, cwd: repo)) else {
+        guard case .atRisk(let why, _) = CloseRisk.Work.check(LaunchSpec(label: "api", kind: .claude, cwd: repo)) else {
             return XCTFail("uncommitted files outside a worktree weren't noticed")
         }
         XCTAssertTrue(why.contains("1 file isn't committed"), why)

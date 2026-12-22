@@ -99,6 +99,14 @@ final class InterfaceSnapshotTests: XCTestCase {
                     name: "machine", output: output)
         try capture(WorktreeCleanupView(repoRoots: [], inUse: [], preview: worktreePreview(), onDone: {}),
                     size: NSSize(width: 760, height: 480), name: "worktree-cleanup", output: output)
+        let now = Date()
+        let boxes = [
+            BoxRow(id: "a", project: "web", boxID: "bx_a", state: .running, agents: ["alpha", "bravo"], dollarsToday: 0.21, loss: .work(BoxWork(unpushed: 3, changed: 2, checkedAt: now))),
+            BoxRow(id: "b", project: "api", boxID: "bx_b", state: .stopped(now), agents: [], dollarsToday: 0, loss: .nothingSeen(now)),
+        ]
+        try capture(BoxListView(preview: boxes, onDone: {}).background(Tone.floor), size: NSSize(width: 760, height: 420), name: "cloud-boxes", output: output)
+        let offer = SwarmOffer(SwarmTerms(helpers: 12, boxes: 2, dollars: 0.5), mostBoxes: 3, mostDollars: 1)
+        try capture(SwarmTermsView(offer: offer).background(Tone.floor), size: NSSize(width: 320, height: 110), name: "swarm-terms", output: output)
         try captureStartup(output)
         try captureApprovals(output)
         try captureWorkspace(store: store, output: output)

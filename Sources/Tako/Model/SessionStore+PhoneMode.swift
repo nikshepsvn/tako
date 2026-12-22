@@ -55,7 +55,7 @@ extension SessionStore {
     /// their own scope keep it. True when it adopted this one.
     @discardableResult
     func adoptIntoPhoneMode(_ session: TerminalSession) -> Bool {
-        guard isPhoneModeOn, session.kind.isAgent, !session.isSumi, session.delegation == nil else { return false }
+        guard isPhoneModeOn, session.kind.isAgent, !session.isSumi, !session.isChromeHelper, session.delegation == nil else { return false }
         session.delegation = Delegation(scope: .phoneMode, note: nil)
         session.record(.note, "Sumi handling: while Phone Mode is on")
         return true

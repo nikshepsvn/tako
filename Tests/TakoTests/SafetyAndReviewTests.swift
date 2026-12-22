@@ -255,6 +255,9 @@ final class SafetyAndReviewTests: XCTestCase {
         XCTAssertTrue(TestCommand.matches("pnpm vitest run auth"))
         XCTAssertFalse(TestCommand.matches("git status"))
         XCTAssertEqual(TestCommand.summary(from: "stuff\n Tests  48 passed (48)\n", passed: true), "Tests  48 passed (48)")
+        let long = String(repeating: "error ", count: 40)
+        XCTAssertEqual(TestCommand.summary(from: "1 failed\n2 FAILED \n\(long)\nbye", passed: false), "2 FAILED",
+                       "the last line that says it, skipping one too long to show")
     }
 
     func testDiffStatText() {

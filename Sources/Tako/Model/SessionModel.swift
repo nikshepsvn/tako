@@ -167,8 +167,12 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     /// created and kept from then on. Nil: not decided yet, or saved before the choice existed,
     /// which is this Mac.
     var cloud: Bool?
+    /// Cloud agents: the box it was given (`BoxPlacing`), by its key in `boxes.json`. Nil: the project's first.
+    var cloudBox: String?
     /// Agents another agent started: whom the result goes back to (SessionStore+DelegatedResult).
     var delegatedBy: Delegator?
+    /// A local Claude that works in the user's Chrome for this cloud agent (ChromeHelpers). Never saved.
+    var chromeHelperFor: UUID?
 
     /// Agents: when to tell it to carry on after a usage limit, as the user asked.
     var resumeAt: Date?
@@ -177,7 +181,7 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, label, labelSource, previousLabels, kind, cwd, command, agentSessionId, summary
         case worktreeBranch, worktreeName, baseBranch, port, portSlot, url, owner, startedBy, minimized
-        case account, accountKind, options, forkOf, race, memory, asleep, cloud, delegatedBy, resumeAt, createdAt
+        case account, accountKind, options, forkOf, race, memory, asleep, cloud, cloudBox, delegatedBy, chromeHelperFor, resumeAt, createdAt
         case sumi = "organizer"
     }
 

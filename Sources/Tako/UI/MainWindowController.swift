@@ -297,7 +297,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         store.confirmHandler = { [weak self] title, message, completion in
             guard let self else { completion(false); return }
             // Taken back when the agent that asked gives up (SessionStore+HeldQuestion).
-            self.store.agentTools.dismissQuestion = self.agentConfirmations.ask(title, message, completion: completion)
+            self.store.agentTools.dismissQuestion = self.agentConfirmations.ask(title, message, offer: self.store.agentTools.swarmBeingAsked,
+                                                                                          completion: completion)
         }
         store.notifier.onConfirmationActivate = { [weak self] in
             guard let self else { return }
@@ -403,6 +404,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                                       bases: knowledge.bases)
         let view = WorktreeCleanupView(repoRoots: roots, closed: store.recentlyClosed, inUse: inUse, sessionIDs: closedIDs, context: context) { [weak self] in self?.dismissSheet() }
         let sheet = NSWindow(contentViewController: NSHostingController(rootView: view))
+        sheetWindow = sheet
+        window.beginSheet(sheet)
+    }
+
+    func presentCloudBoxes() {
+        guard sheetWindow == nil, let window = windowForSheet() else { return }
+        window.makeKeyAndOrderFront(nil)
+        let sheet = NSWindow(contentViewController: NSHostingController(rootView: BoxListView { [weak self] in self?.dismissSheet() }))
         sheetWindow = sheet
         window.beginSheet(sheet)
     }

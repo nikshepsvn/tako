@@ -12,6 +12,7 @@ struct ClaudeAdapter: AgentAdapter {
         AgentIntegration.write(Self.settings(hookPort: hookPort), to: root.appendingPathComponent("claude-settings.json"))
         AgentIntegration.write(Self.mcpConfig(), to: root.appendingPathComponent("mcp.json"))
         AgentIntegration.writeExecutable(Self.wrapperScript(), to: AgentIntegration.binDirectory.appendingPathComponent(command))
+        ChromeHelperLaunch.install(hookPort: hookPort)
     }
 
     /// Hooks POST to Tako's listener (HookServer); SessionStart only runs command hooks.
@@ -142,6 +143,7 @@ struct ClaudeAdapter: AgentAdapter {
             if let id = spec.agentSessionId, UUID(uuidString: id) != nil { args += " --session-id \(shellQuote(id))" }
             if let worktree = spec.worktreeName { args += " --worktree \(shellQuote(worktree))" }
         }
+        let wrapper = spec.chromeHelperFor == nil ? self.wrapper : ChromeHelperLaunch.wrapper
         return "\(enter)\(wrapper) \(args)\(options)\(extra)\(prompt)\n"
     }
 

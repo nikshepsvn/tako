@@ -26,7 +26,8 @@ extension SessionStore {
     /// What is on its way right now, by terminal.
     func messagesInFlight() -> SavedMessages {
         var items = messagesHeld
-        for session in sessions {
+        // A task for a Chrome helper is dropped with it, never asked again.
+        for session in sessions where !session.isChromeHelper {
             func add(_ messages: [AgentMessage], handedOver: Bool) {
                 items += messages.map { .init(target: session.id, targetLabel: session.label, message: $0, handedOver: handedOver) }
             }

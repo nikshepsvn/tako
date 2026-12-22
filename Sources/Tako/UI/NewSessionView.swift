@@ -47,6 +47,8 @@ struct NewSessionView: View {
     @State private var projectInCloud = false
     /// The accounts set for the folder's project.
     @State private var projectAccounts: [SessionKind: String] = [:]
+    /// Why this Mac has no room for one more agent right now; nil when it has.
+    @State private var shortOfRoom: String?
     @StateObject private var models = ModelPicker()
     @FocusState private var focus: Field?
 
@@ -60,6 +62,11 @@ struct NewSessionView: View {
     /// Mac instead.
     private var needsCloudSetup: Bool {
         draft.kind.isAgent && draft.runsInCloud(project: projectInCloud) && cloud.isKnown && !cloud.isReady
+    }
+
+    /// The cloud is only offered, and only where it could start a box.
+    private var offersCloud: Bool {
+        draft.kind.isAgent && !draft.runsInCloud(project: projectInCloud) && cloud.isReady
     }
 
     /// The account the agent will start on: the one picked, else the one new agents use.
@@ -130,9 +137,13 @@ struct NewSessionView: View {
             }
 
             if needsCloudSetup {
-                CloudSetupNeededRow { onSetUpCloud(draft) }
+                CloudRow(text: "This agent would run in the cloud, which isn't set up yet.", button: "Set Up Cloud…") { onSetUpCloud(draft) }
             } else if let launchBlock {
                 LaunchBlockRow(block: launchBlock) { launchBlock.perform(signIn: onSignIn, account: account) }
+            } else if let shortOfRoom, offersCloud {
+                // Only where it runs changes: Create still starts it.
+                CloudRow(text: "This Mac has little room for another agent: \(shortOfRoom). A cloud box has its own memory, and costs money while it runs.",
+                         button: "Run in the Cloud Instead") { draft.cloud = true }
             } else {
                 Text(hint)
                     .font(Typeface.callout)
@@ -161,6 +172,13 @@ struct NewSessionView: View {
             if installedKinds == nil { installed.refresh() }
         }
         .task { await cloud.refresh() }
+        .task {
+            // Snapshots say what is installed, and must not depend on this Mac's memory.
+            while installedKinds == nil, !Task.isCancelled {
+                shortOfRoom = Steward.shared.launchBlocker()
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
         .task(id: modelPlace) { await models.load(modelPlace) }
         .task(id: draft.cwd) {
             let folder = draft.cwd
@@ -312,9 +330,11 @@ struct NewSessionView: View {
     }
 }
 
-/// Why an agent meant for a box can't start yet, with the way to change that.
-private struct CloudSetupNeededRow: View {
-    let setUp: () -> Void
+/// What stands between this agent and the place it would run, with the button that changes that.
+private struct CloudRow: View {
+    let text: String
+    let button: String
+    let action: () -> Void
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: Space.s) {
@@ -322,12 +342,12 @@ private struct CloudSetupNeededRow: View {
                 .font(Typeface.caption)
                 .foregroundStyle(Palette.attention)
                 .accessibilityHidden(true)
-            Text("This agent would run in the cloud, which isn't set up yet.")
+            Text(text)
                 .font(Typeface.callout)
                 .foregroundStyle(Tone.text)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: Space.xs)
-            Button("Set Up Cloud…", action: setUp).buttonStyle(.secondaryAction)
+            Button(button, action: action).buttonStyle(.secondaryAction)
         }
         .padding(Space.s)
         .background(Palette.attention.opacity(0.1), in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))

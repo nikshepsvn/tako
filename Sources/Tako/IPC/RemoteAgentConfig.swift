@@ -209,9 +209,11 @@ struct RemoteAgentConfig: Equatable {
 
     // MARK: - Claude Code
 
-    /// `--mcp-config` for Tako's tools over HTTP.
+    /// `--mcp-config` for Tako's tools over HTTP. The timeout is Codex's (below): Claude gives up on a
+    /// silent HTTP call after five minutes, and wait_for and ask_chrome can take longer.
     func claudeMCPConfig(credentials: Credentials = .environment) -> String {
-        AgentIntegration.json(["mcpServers": ["tako": ["type": "http", "url": mcpURL, "headers": headers(credentials)]]])
+        AgentIntegration.json(["mcpServers": ["tako": ["type": "http", "url": mcpURL, "headers": headers(credentials),
+                                                     "timeout": 1_600_000]]])
     }
 
     /// `--settings`: the same hooks as on the Mac (ClaudeAdapter.settings), sent to the bridge.

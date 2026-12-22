@@ -144,7 +144,56 @@ final class SumiMenuConsentTests: XCTestCase {
         XCTAssertEqual(calls.refused, [])
     }
 
+    // MARK: - After a held hook is let go
+
+    /// The hook expires after nine minutes and the request stays on screen: the whole call is
+    /// judged as before, not the one line that names it.
+    func testARequestKeepsItsRiskOnceItsHookIsLetGo() {
+        let risky: [(String, [String: Any], String)] = [
+            ("Bash", ["command": "cd app\nrm -rf build"], "cd app"),
+            ("Bash", ["command": "echo " + String(repeating: "a", count: 130) + " && git push"], "echo " + String(repeating: "a", count: 130)),
+            ("mcp__github__merge_pull_request", ["number": 5], "github - merge_pull_request(number: 5) (MCP)"),
+            ("Write", ["file_path": "/etc/hosts", "content": "x"], "/etc/hosts"),
+        ]
+        for (tool, input, shown) in risky {
+            let (store, api, surface) = fixture()
+            letGo(store, api, surface, tool, input, shown: shown)
+            guard case .failure(let error) = store.answerForSumi(api, .approve, reason: nil) else { XCTFail("approved \(tool)"); continue }
+            XCTAssertTrue(error.description.contains("Ask the user"), error.description)
+            let calls = Calls()
+            store.chooseForSumi(api, options: [1], completion: calls.collect)
+            store.pressKeysForSumi(api, keys: ["enter"], userApproved: false, completion: calls.collect)
+            XCTAssertEqual(calls.refused.count, 2, tool)
+
+            store.sumiConsent.userTyped()
+            guard case .success = store.answerForSumi(api, .approve, reason: nil, userApproved: true) else { XCTFail("the yes counts: \(tool)"); continue }
+        }
+    }
+
+    func testAnOrdinaryRequestLetGoNeedsAYesOnlyWhenTheScreenShowsAnother() {
+        let (store, api, surface) = fixture()
+        letGo(store, api, surface, "Bash", ["command": "pnpm lint --filter api"], shown: "pnpm lint\n   --filter api")
+        guard case .success = store.answerForSumi(api, .approve, reason: nil) else { return XCTFail("asked about an ordinary request") }
+
+        let (other, web, screen) = fixture()
+        letGo(other, web, screen, "Bash", ["command": "pnpm lint"], shown: "make release")
+        guard case .failure(let error) = other.answerForSumi(web, .approve, reason: nil) else { return XCTFail("approved another request") }
+        XCTAssertTrue(error.description.contains("may not be what its screen shows"), error.description)
+    }
+
     // MARK: - Helpers
+
+    /// `tool` was asked about, its hook expired, and the agent's own dialog showing `shown` is what is left.
+    private func letGo(_ store: SessionStore, _ api: TerminalSession, _ surface: FakeSurface, _ tool: String, _ input: [String: Any], shown: String) {
+        // Asked before Phone Mode, or an ordinary one would have been allowed at once.
+        let since = store.phoneModeSince
+        store.phoneModeSince = nil
+        let payload: [String: Any] = ["tool_name": tool, "tool_input": input, "cwd": "/workspace/atlas"]
+        store.registerApproval(for: api, source: "claude", payload: String(decoding: (try? JSONSerialization.data(withJSONObject: payload)) ?? Data(), as: UTF8.self)) { _ in }
+        store.phoneModeSince = since
+        store.dropApproval(for: api)
+        surface.screen = " \(shown)\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+    }
 
     private final class Calls {
         var refused: [String] = []

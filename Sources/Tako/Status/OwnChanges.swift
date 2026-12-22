@@ -28,17 +28,18 @@ enum OwnChanges {
 extension TerminalSession {
     /// A new reading of what the agent's folder holds. `changed`: this turn's work is part of it.
     func takeDiff(_ stat: DiffStat?, changed: Bool, turnEnded: Bool) {
-        diffStat = stat
+        // Set only when it differs: each of these redraws the agent's row.
+        if diffStat != stat { diffStat = stat }
         if changed { hasUnreviewedWork = true }
         // Nil is a folder that couldn't be read, which says nothing about what is left to review.
         guard let stat else { return }
         if stat.isEmpty {
             // Committed elsewhere or undone: a later change by someone else isn't this agent's.
             hasUnreviewedWork = false
-            readyForReview = false
+            if readyForReview { readyForReview = false }
         } else if turnEnded, hasUnreviewedWork, state == .idle {
             // What an earlier turn changed still wants a review after one that changed nothing.
-            readyForReview = true
+            if !readyForReview { readyForReview = true }
         }
     }
 }

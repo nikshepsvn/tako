@@ -12,6 +12,12 @@ struct Helper: Identifiable {
 @MainActor
 final class TerminalSession: ObservableObject, Identifiable {
     let id: UUID
+    /// Fixed for the session's life, and kept beside the spec: these are read many times for every
+    /// hook, and reading them from `spec` copied all of it each time.
+    let kind: SessionKind
+    let isSumi: Bool
+    /// Works in the user's own Chrome for a cloud agent: only the user answers it (ChromeHelpers).
+    let isChromeHelper: Bool
     @Published var spec: LaunchSpec
     @Published private(set) var state: AgentState = .starting
     @Published private(set) var stateSource = "launch"
@@ -63,7 +69,13 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// What the agent asked with AskUserQuestion, while it waits for the answer.
     @Published var pendingQuestion: PendingQuestion?
     /// The user handed this session's waits to Sumi (saved with Sumi's desk).
-    @Published var delegation: Delegation? { didSet { if delegation != oldValue { store?.deskChanged() } } }
+    @Published var delegation: Delegation? {
+        didSet {
+            // A Chrome helper's waits are the user's alone, whoever tries to hand them over.
+            if isChromeHelper, delegation != nil { delegation = nil }
+            if delegation != oldValue { store?.deskChanged() }
+        }
+    }
     /// True while a PermissionRequest hook is held open, so approvals go through the CLI's API.
     @Published var hasHookApproval = false
     /// A held request nobody answered in time: Tako let go of it, and the agent's own prompt is
@@ -196,12 +208,13 @@ final class TerminalSession: ObservableObject, Identifiable {
     weak var store: SessionStore?
 
     var label: String { spec.label }
-    var kind: SessionKind { spec.kind }
     var isMinimized: Bool { spec.minimized == true }
-    var isSumi: Bool { spec.sumi == true }
 
     init(spec: LaunchSpec, resume: Bool, task: String? = nil) {
         self.id = spec.id
+        self.kind = spec.kind
+        self.isSumi = spec.sumi == true
+        self.isChromeHelper = spec.chromeHelperFor != nil
         self.spec = spec
         self.surface = TerminalSessionFactory.makeSurface(spec: spec)
         self.surface.events = self
@@ -515,6 +528,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         // A CLI that exited or relaunched took its subagents with it.
         if next == .starting { runningSubagents = [:] }
         if case .exited = next { runningSubagents = [:] }
+        if source == "cloud box" { runningSubagents = [:] }
         let previous = state
         state = next
         stateSource = source
@@ -645,6 +659,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// after SessionStart, so this runs for the first two minutes whatever the hooks said. True
     /// while one is on screen.
     private func answerStartupScreen() -> Bool {
+        // Its screen shows words from web pages, and those must never press a key.
+        guard !isChromeHelper else { return false }
         let screen = surface.readViewport()
         let keys: [String]
         let note: String
@@ -839,7 +855,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Claude's Remote Control continues this session on the phone or web; typed only at an idle,
     /// empty prompt.
     func openRemoteControl() {
-        guard kind == .claude else { return }
+        guard kind == .claude, !isChromeHelper else { return }
         if state == .idle && !isAsleep && !submitInFlight && inputIsEmpty && !dialogOnScreen {
             type("/remote-control", submit: true, countsAsWork: false)
         } else {
@@ -1242,9 +1258,11 @@ func abbreviateURL(_ address: String) -> String {
 
 /// Ids typed into shells: letters, digits, dash, underscore, dot. No spaces or metacharacters.
 func isSafeIdentifier(_ value: String) -> Bool {
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
-    return (4...128).contains(value.count) && value.unicodeScalars.allSatisfy { allowed.contains($0) }
+    (4...128).contains(value.count) && value.unicodeScalars.allSatisfy { safeIdentifierCharacters.contains($0) }
 }
+
+/// Built once: every hook has an id to check.
+private let safeIdentifierCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
 
 /// Reading agent TUIs from their screen text.
 enum PromptScreen {
@@ -1257,6 +1275,17 @@ enum PromptScreen {
         let current = highlighted(screen) ?? 1
         let step = number > current ? "down" : "up"
         return Array(repeating: step, count: abs(number - current)) + ["enter"]
+    }
+
+    /// Whether `screen` names what `request` is about: the start of its first line, or its file.
+    /// Letters and digits only, since a CLI wraps, indents and frames what it draws.
+    static func shows(_ request: RequestDetail, on screen: String) -> Bool {
+        func bare(_ text: String) -> String { text.filter { $0.isLetter || $0.isNumber } }
+        guard let first = request.lines.first, let colon = first.range(of: ": ") else { return true }
+        let subject = String(first[colon.upperBound...])
+        let named = subject.contains(" ") ? subject : (subject as NSString).lastPathComponent
+        let wanted = bare(named).prefix(24)
+        return wanted.isEmpty || bare(screen).contains(wanted)
     }
 
     /// Claude's folder-trust prompt lists its choices unnumbered ("❯ No, exit" over "Yes, I trust
@@ -1471,10 +1500,7 @@ enum PromptScreen {
     static func keys(for answer: PromptAnswer, screen: String, kind: SessionKind) -> [String]? {
         // Its options are exit, sign in or continue in a copy: neither "allow" nor "deny" names one.
         if kind == .claude, hasAccountDialog(screen) { return nil }
-        // Only the block under the cursor: a "1. …" line in the agent's reply above the dialog must
-        // never be what "deny" presses. Codex menus drawn without a cursor fall back to every line.
-        let underCursor = menu(screen, kind: kind)
-        let options = underCursor.isEmpty && kind.adapter?.optionsAloneMakeDialog == true ? options(screen) : underCursor
+        let options = answerable(screen, kind: kind)
         if options.isEmpty, hasTrustDialog(screen) { return trustKeys(for: answer, screen: screen) }
         guard hasDialog(screen, kind: kind) || kind.adapter?.optionsAloneMakeDialog == true, !options.isEmpty else { return nil }
         func pick(_ predicate: (String) -> Bool) -> [String]? {
@@ -1485,9 +1511,23 @@ enum PromptScreen {
             // "Yes, proceed" for a command; "Trust and continue" for Codex's folder prompt.
             return pick { ($0.hasPrefix("yes") || $0.hasPrefix("trust")) && !$0.contains("don't ask") && !$0.contains("always") && !$0.contains("auto") }
         case .always:
-            return pick { $0.contains("don't ask again") || $0.contains("always") }
+            return pick(isAlways)
         case .deny:
             return pick { $0.hasPrefix("no") } ?? ["esc"]
         }
+    }
+
+    /// Only the block under the cursor: a "1. …" line in the agent's reply above the dialog must
+    /// never be what "deny" presses. Codex menus drawn without a cursor fall back to every line.
+    private static func answerable(_ screen: String, kind: SessionKind) -> [(number: Int, text: String)] {
+        let underCursor = menu(screen, kind: kind)
+        return underCursor.isEmpty && kind.adapter?.optionsAloneMakeDialog == true ? options(screen) : underCursor
+    }
+
+    private static func isAlways(_ option: String) -> Bool { option.contains("don't ask again") || option.contains("always") }
+
+    /// The option "always" picks, as the CLI words it.
+    static func alwaysOption(_ screen: String, kind: SessionKind) -> String? {
+        answerable(screen, kind: kind).first { isAlways($0.text.lowercased()) }?.text
     }
 }

@@ -167,7 +167,7 @@ extension SessionStore {
     func dropAllApprovals(for session: TerminalSession) {
         queuedApprovals.removeValue(forKey: session.id)?.forEach { $0.approval.reply(ControlResponse.success()) }
         dropApproval(for: session)
-        session.approvalPlace = nil
+        if session.approvalPlace != nil { session.approvalPlace = nil }
     }
 
     /// How each held request ended and how long it waited, in events.jsonl: the record of
@@ -183,7 +183,7 @@ extension SessionStore {
     /// After a beat, so keys meant for the dialog just released land there first.
     private func holdNextApproval(for session: TerminalSession) {
         guard queuedApprovals[session.id]?.isEmpty == false else {
-            session.approvalPlace = nil
+            if session.approvalPlace != nil { session.approvalPlace = nil }
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self, weak session] in
@@ -224,6 +224,20 @@ extension SessionStore {
         return nil
     }
 
+    /// What "always" sends back with the yes. Claude persists the rules it suggested, and Codex's
+    /// app-server takes the decision it offered for "always"; Codex's hook rejects permission updates.
+    private func lastingUpdates(_ approval: PendingApproval) -> [[String: Any]] {
+        guard approval.source == "claude" || approval.source == CodexAppServer.source else { return [] }
+        return approval.suggestions as? [[String: Any]] ?? []
+    }
+
+    /// Everything answering `session` with "always" goes on allowing: what the reply to its hook
+    /// carries or, once that is let go, the option its own dialog would get.
+    func alwaysAllows(_ session: TerminalSession) -> [String] {
+        if let approval = approvals[session.id] { return LastingGrant.describe(lastingUpdates(approval)) }
+        return PromptScreen.alwaysOption(session.surface.readViewport(), kind: session.kind).map { [$0] } ?? []
+    }
+
     private func decisionJSON(_ approval: PendingApproval, _ answer: PromptAnswer, reason: String?) -> String {
         var decision: [String: Any]
         switch answer {
@@ -231,11 +245,8 @@ extension SessionStore {
             decision = ["behavior": "allow"]
         case .always:
             decision = ["behavior": "allow"]
-            // Claude persists the rule it suggested, and Codex's app-server takes the decision it
-            // offered for "always"; Codex's hook rejects permission updates.
-            if approval.source == "claude" || approval.source == CodexAppServer.source, let suggestions = approval.suggestions as? [[String: Any]], !suggestions.isEmpty {
-                decision["updatedPermissions"] = suggestions
-            }
+            let updates = lastingUpdates(approval)
+            if !updates.isEmpty { decision["updatedPermissions"] = updates }
         case .deny:
             decision = ["behavior": "deny", "message": reason.map(sanitizeMessage) ?? "The user denied this in Tako."]
         }
