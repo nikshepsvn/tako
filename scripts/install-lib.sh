@@ -27,7 +27,8 @@ for s in sessions:
 # old names. Matches the app's own executable only, not ht or an editor with the path in its
 # arguments. A development copy with a data folder of its own (HT_HOME, scripts/run.sh) is left out.
 running_takos() {
-  for PID in $(pgrep -f "^/([^ ]*/)?(Tako|Kuronami|Hyperterm)\.app/Contents/MacOS/(Tako|Kuronami|Hyperterm)( |\$)" || true); do
+  # -a: pgrep leaves its own ancestors out otherwise, and this may run below a Tako.
+  for PID in $(pgrep -af "^/([^ ]*/)?(Tako|Kuronami|Hyperterm)\.app/Contents/MacOS/(Tako|Kuronami|Hyperterm)( |\$)" || true); do
     ps eww -o command= -p "$PID" 2>/dev/null | grep -q " HT_HOME=" || echo "$PID"
   done
 }
