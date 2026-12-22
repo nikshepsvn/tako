@@ -6,6 +6,8 @@
 //        LIVE_COLD=1  only a box that comes back on a new machine, in another size: 1 box, 4 minutes
 //        LIVE_TEN=1   only ten agents at once, on the boxes Tako picks for them: 3 boxes, 8 minutes
 //        LIVE_LINK=1  only the link between agent and Tako (FeaturesLink.swift): 1 box over mosh, 9 minutes
+//        LIVE_SEARCH=1  also times Tako's look for unpushed work beside 200,000 files in node_modules, alone or
+//                     with LIVE_COLD: no box more, a minute longer
 // It works in a clone of its own and never in the checkout given. At most 2 boxes, $0.25 and 8
 // minutes unless said otherwise. HT_HOME/live/boxes-made lists the boxes it made, for whoever has to clean up after a kill.
 // Prints PASS or FAIL for each check, then RESULT OK or RESULT FAIL.
@@ -33,6 +35,9 @@ enum Mode: Sendable {
         return asked.count > 1 ? nil : asked.first?.1 ?? .all
     }
 }
+
+/// An extra to a run that has the time for it.
+let timesSearch = ProcessInfo.processInfo.environment["LIVE_SEARCH"] == "1"
 
 func say(_ text: String) { print(String(format: "[%5.1fs] ", Date().timeIntervalSince(started)) + text) }
 func seconds(_ from: Date, _ to: Date?) -> String { to.map { String(format: "%.1fs", $0.timeIntervalSince(from)) } ?? "never" }
@@ -285,8 +290,8 @@ final class Scenario {
     }
 
     /// Lines of "name=value".
-    func facts(_ box: String, _ script: String) async throws -> [String: String] {
-        try await onBox(box, script).split(separator: "\n").reduce(into: [:]) { facts, line in
+    func facts(_ box: String, _ script: String, stdin: String? = nil) async throws -> [String: String] {
+        try await onBox(box, script, stdin: stdin).split(separator: "\n").reduce(into: [:]) { facts, line in
             if let sign = line.firstIndex(of: "=") { facts[String(line[..<sign])] = String(line[line.index(after: sign)...]) }
         }
     }
@@ -434,6 +439,7 @@ final class Scenario {
         case .all:
             try await firstAgent()
             let a = agents[0]
+            if timesSearch { try await part("the look for unpushed work beside 200,000 files") { try await self.timeSearch() } }
             try await part("three more at the same moment") { try await self.threeAtOnce() }
             try await part("a second box") { try await self.secondBox() }
             try await part("a web server on box 1") { try await self.webServer(a) }
@@ -444,6 +450,7 @@ final class Scenario {
             guard cameUp(a, try await arrival(a, 240)) else { throw Stop("without the agent there is nothing to stop") }
             try await printSteps(1)
             say("     box 1 is \(try await boxID(1))")
+            if timesSearch { try await part("the look for unpushed work beside 200,000 files") { try await self.timeSearch() } }
             try await part("box 1 stopped, and started again when its memory is gone") { try await self.stopAndStart(a) }
         case .ten:
             try await part("ten agents at once") { try await self.tenAtOnce() }
@@ -488,6 +495,45 @@ final class Scenario {
         check("Claude signed in once on the box", there["logins"] == "1", "\(there["logins"] ?? "no") times")
         try await lookForSecrets(a, box)
         lookForSecretsHere()
+    }
+
+    /// Only measured, so a slow one is no FAIL. Timed on the box: ssh's part is the same with and without
+    /// the files. "cold" is after the kernel forgot the disk, as when a stopped box comes back.
+    private func timeSearch() async throws {
+        let box = try await boxID(1), modules = "\"$HOME/work/\(project.name)/node_modules\"", poll = "/tmp/tako-live-poll"
+        let time = """
+        ms() { read -r up idle </proc/uptime; echo "${up%.*}${up#*.}0"; }
+        timed() { from=$(ms); sh \(poll) </dev/null >\(poll).out 2>/dev/null; echo "$1=$(($(ms) - from))"; grep -qx unread \(poll).out && echo "$1-unread=yes"; true; }
+        cat >\(poll)
+        """
+        let script = BoxSnapshot.script(work: true)
+        let without = try await facts(box, time + "\ntimed warm", stdin: script)
+        let tidy = "[ ! -f \(modules)/.tako-live ] || rm -rf \(modules); rm -f \(poll) \(poll).out"
+        do {
+            _ = try await onBox(box, """
+            cd "$HOME/work/\(project.name)" || exit 1
+            [ ! -e node_modules ] || [ -f node_modules/.tako-live ] || { echo "the project has a node_modules" >&2; exit 1; }
+            mkdir -p node_modules && touch node_modules/.tako-live
+            grep -qx node_modules/ .git/info/exclude || echo node_modules/ >> .git/info/exclude
+            cd node_modules || exit 1
+            seq 0 19999 | awk '{ print "p" int($1 / 10) "/d" $1 % 10 }' | xargs mkdir -p
+            seq 0 199999 | awk '{ print "p" int($1 / 100) "/d" int($1 / 10) % 10 "/f" $1 % 10 }' | xargs touch
+            """)
+            let with = try await facts(box, time + """
+
+            echo "files=$(find \(modules) -type f -name 'f*' | wc -l)"
+            sync; sudo -n sh -c 'echo 3 >/proc/sys/vm/drop_caches' 2>/dev/null && timed cold
+            timed warm
+            """, stdin: script)
+            func shown(_ facts: [String: String], _ name: String) -> String {
+                (facts[name].map { "\($0) ms" } ?? "not measured") + (facts[name + "-unread"] == nil ? "" : " and it gave up")
+            }
+            say("     one look with the work: \(shown(without, "warm")) without the files; beside \(with["files"] ?? "no") files \(shown(with, "warm")), \(shown(with, "cold")) cold")
+        } catch {
+            _ = try? await onBox(box, tidy)
+            throw error
+        }
+        _ = try await onBox(box, tidy)
     }
 
     private func threeAtOnce() async throws {
@@ -849,10 +895,11 @@ let arguments = CommandLine.arguments
 let environment = ProcessInfo.processInfo.environment
 let chosen = Mode.chosen(environment)
 let home = ControlPaths.supportDirectory.path
-guard arguments.count == 2, let mode = chosen, environment["XCTestConfigurationFilePath"] != nil, environment["HT_HOME"]?.isEmpty == false,
+let longest = (chosen?.longest ?? 0) + (timesSearch ? 60 : 0)
+guard arguments.count == 2, let mode = chosen, !timesSearch || mode == .all || mode == .cold, environment["XCTestConfigurationFilePath"] != nil, environment["HT_HOME"]?.isEmpty == false,
       home != FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tako").path,
       again != nil || !["/cloud", "/live"].contains(where: { FileManager.default.fileExists(atPath: home + $0) }) else {
-    print("usage: FeaturesLive <repo>, at most one of LIVE_COLD=1, LIVE_TEN=1 and LIVE_LINK=1, with HT_HOME a new folder and XCTestConfigurationFilePath set (Tests/CloudHarness/run.sh features does that)")
+    print("usage: FeaturesLive <repo>, at most one of LIVE_COLD=1, LIVE_TEN=1 and LIVE_LINK=1, LIVE_SEARCH=1 only alone or with LIVE_COLD=1, with HT_HOME a new folder and XCTestConfigurationFilePath set (Tests/CloudHarness/run.sh features does that)")
     exit(2)
 }
 // Only what is in the clone counts, not how this Mac's user has set git up.
@@ -903,7 +950,7 @@ var waiting = sigset_t(), blocked = stopSignalSet()
 sigpending(&waiting)
 if stopSignals.contains(where: { sigismember(&waiting, $0) == 1 }) { MainActor.assumeIsolated { cutShort("stopped by a signal during the crash") } }
 sigprocmask(SIG_UNBLOCK, &blocked, nil)
-DispatchQueue.main.asyncAfter(deadline: .now() + mode.longest - Date().timeIntervalSince(started)) { MainActor.assumeIsolated { cutShort("it took longer than \(Int(mode.longest)) seconds") } }
-withExtendedLifetime(signals) { RunLoop.main.run(until: Date().addingTimeInterval(mode.longest + 180)) }
+DispatchQueue.main.asyncAfter(deadline: .now() + longest - Date().timeIntervalSince(started)) { MainActor.assumeIsolated { cutShort("it took longer than \(Int(longest)) seconds") } }
+withExtendedLifetime(signals) { RunLoop.main.run(until: Date().addingTimeInterval(longest + 180)) }
 print("RESULT FAIL: the end took too long; look at \(home)/live/boxes-made")
 _exit(1)

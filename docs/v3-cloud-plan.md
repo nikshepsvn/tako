@@ -631,7 +631,9 @@ the box's number in `CloudProject`. Tests: `ProjectBoxesTests`.
   both cases. `LIVE_COLD=1` runs only that part, with one agent and another box size after the stop, so that
   the agent has to resume. `LIVE_TEN=1` starts ten agents at once instead, and checks the boxes they went to,
   one env upload for each box, a folder for each agent and the questions asked, and prints the time until all
-  were ready and each box's free memory (with small programs in Claude's place). `LIVE_LINK=1` checks one agent's link instead. It refuses any box it isn't about, deletes
+  were ready and each box's free memory (with small programs in Claude's place). `LIVE_LINK=1` checks one agent's link instead.
+  `LIVE_SEARCH=1`, alone or with `LIVE_COLD=1`, also prints how long one look for unpushed work takes on the box,
+  without and with 200,000 files in `node_modules`. It refuses any box it isn't about, deletes
   the ones it made, also after a failure or Ctrl-C, and asks boat about each. Not covered: Claude,
   Codex and agy themselves, their sign-ins, and Tako's real terminal. CI builds the driver (`cloud-harness` in app.yml); nothing runs it by itself.
 

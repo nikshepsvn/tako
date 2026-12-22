@@ -11,6 +11,7 @@
 #     LIVE_TEN=1   instead: ten agents at once, on the three boxes Tako picks for them
 #     LIVE_LINK=1  instead: approvals, MCP calls, the Mac's sleep, mosh, a killed link, a taken port, a Tako
 #                  that crashes and starts again; one box
+#     LIVE_SEARCH=1  also, alone or with LIVE_COLD: times a look for unpushed work beside 200,000 files; a minute longer
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 H="$ROOT/Tests/CloudHarness"
