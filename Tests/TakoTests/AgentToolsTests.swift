@@ -404,6 +404,18 @@ final class AgentToolsTests: XCTestCase {
         XCTAssertEqual(replies.errors, ["@web is a server, not an agent with a workspace"])
     }
 
+    /// The Mac's checkout isn't what a cloud agent changed, so it isn't shown as if it were.
+    func testChangesOfACloudAgentAreRefusedWithTheReason() {
+        var spec = LaunchSpec(label: "remote", kind: .claude, cwd: "/workspace/atlas")
+        spec.cloud = true
+        let (store, me, _) = fixture(extra: [TerminalSession(spec: spec, resume: false)])
+        var request = ControlRequest(cmd: .changes)
+        request.target = "remote"
+        let replies = Replies()
+        handler(store, me).handle(request, reply: replies.add)
+        XCTAssertEqual(replies.errors, ["@remote works on a cloud box, so its files aren't on this Mac. Ask it with send_message what it changed"])
+    }
+
     // MARK: - Helpers
 
     private func fixture(apiState: AgentState = .idle, extra: [TerminalSession] = []) -> (SessionStore, TerminalSession, TerminalSession) {

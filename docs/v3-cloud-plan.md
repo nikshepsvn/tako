@@ -1,14 +1,15 @@
 # Tako v3: cloud backend
 
-Status, 2026-12-17: **phases 1 and 2 are built; phases 3, 4 and 5 are not.** Cloud is **off by default**: every agent runs on this Mac unless its project, or that one agent, is set to Cloud. Sections 1 to 8 are the whole plan, including the parts not built; what exists is under "Phase 2 as built" and "What a box may do" at the end.
+Status, 2026-12-22: **phases 1 and 2 are built, with limits on cost and loss (see "Limits and recovery as built"); phases 3 and 5 are not, and of phase 4 only the `ht doctor` checks are.** What was added on 2026-12-22 has been tested offline only (a stand-in for boat's API, stand-in `ssh`, temporary repositories), not yet on a real box. Cloud is **off by default**: every agent runs on this Mac unless its project, or that one agent, is set to Cloud. Sections 1 to 8 are the whole plan, including the parts not built; what exists is under "Phase 2 as built", "Limits and recovery as built" and "What a box may do" at the end.
 
 | Phase | | State |
 |---|---|---|
 | 1 | Boxes, panes, reconnect, idle stop | Built |
 | 2 | Bridge: hooks, status, approvals, messages, Tako's tools | Built |
 | 3 | Signing agents in, golden box, syncing skills and `.env` | Not built |
-| 4 | Dev ports in the browser, machine popover, `ht doctor` | Not built (agy's hooks and wrapper came with phase 2) |
+| 4 | Dev ports in the browser, machine popover, `ht doctor` | `ht doctor` built, the rest not (agy's hooks and wrapper came with phase 2) |
 | 5 | Local composer, cost in the sidebar | Not built |
+| 6 | Move an agent to the cloud and back | Not built; design under "Moving an agent" |
 
 ## Goal
 
@@ -111,7 +112,7 @@ Unchanged: UI layout, design system, libghostty, sidebar, status reducer, approv
 1. (Built) Boxes and panes: open a project, its box resumes, panes attach through mosh/tmux, reconnect after sleep, idle stop. Agents run but Tako tools are not wired yet.
 2. (Built) Bridge: hooks, status, approvals, `send_message`, Tako MCP tools for Claude and Codex on the box.
 3. (Not built) Signed in and synced: vault, golden box, skills/CLAUDE.md sync, `GH_TOKEN`, project `.env`.
-4. (Not built) agy on cloud (merge `feat/agy`), dev ports into the browser, machine popover, `ht doctor` checks.
+4. (`ht doctor` built, the rest not) agy on cloud (merge `feat/agy`), dev ports into the browser, machine popover, `ht doctor` checks.
 5. (Not built) Polish: local composer if still needed, cost in the sidebar, tests for token auth and remote launch, README.
 
 Each phase is built by Opus subagents from a brief, reviewed and checked by the lead session.
@@ -130,7 +131,7 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
 
 ## Decisions taken (change any)
 - Provider: boat first, behind a provider protocol.
-- One box per project, worktree per agent on the box.
+- One box per project, worktree per agent on the box. (As built, the Mac makes no worktree for a cloud agent.)
 - mosh first for latency; local composer only if needed.
 - Local is the default everywhere; Cloud is chosen per project or per agent.
 - Secrets live in the Mac Keychain and reach boxes as env at attach; only Codex/agy logins and project `.env` sit on box disk.
@@ -145,20 +146,30 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
   per box, reconnecting with backoff (1 s to 30 s, switching IPv6/IPv4 when a try dies early) and at
   once when the Mac wakes. It ends an ssh left by a Tako that crashed (through its control socket), and
   when something on the box holds the port it ends that and dials again. It is
-  also the ControlMaster for a `tmux list-panes` poll every 15 s. Boxes get sshd keepalives
+  also the ControlMaster for a poll every 15 s: which tmux sessions live, when each last printed, the
+  CPU time of each agent's process tree, and every five minutes how many commits and files on the box
+  are nowhere else. Two polls without an answer end the link and dial again. Boxes get sshd keepalives
   (`/etc/ssh/sshd_config.d/tako.conf`) so a tunnel left by a Mac that vanished frees port 47830 within
   a minute.
 - **Tokens survive restarts.** The secret for cloud sessions' tokens is created at the first cloud launch and kept in the Keychain
   (service `tako-hook-secret`, account = the Tako home folder), so agents already running on a box
   keep a valid `HT_HOOK_TOKEN` after Tako restarts. Local agents' tokens use another secret, new each launch and only in memory.
 - **Status.** A cloud agent's state comes from its hooks only. Whether it still runs comes from the
-  poll: once its tmux session has been seen, its absence means the agent exited. agy's approval card
+  poll: once its tmux session has been seen, its absence means the agent exited. An agent marked as
+  working whose screen and processes have been still for two minutes is set to idle: Esc sends no
+  hook. agy's approval card
   shows only as OSC 9, which tmux swallows, so Tako reads the card off the pane (the box's screen) and
   marks needs-input; agy's next tool hook clears it. agy's hooks arrive raw and are translated on the
   Mac (`RemoteHooks`); its last reply isn't shown, since the transcript stays on the box.
   agy's MCP is Tako's entry in `~/.gemini/config/mcp_config.json` on the box (added only where agy is
   set up), served by the shim as a stdio-to-HTTP loop, one call at a time.
-- **Lid closed.** The box TTL stays at the idle minutes. While a hook says an agent is working, the
+- **Hooks wait for the tunnel.** Every hook on the box, Claude's included, goes through the `ht` shim,
+  which writes it to a queue in RAM and sends the queue in order; what finds no tunnel goes out when it
+  is back (the poll asks for that too). A permission request is asked live or not at all, and a
+  waiting "needs permission" notice that has been overtaken is dropped. At most 200 events per
+  session are kept. The session's token is read by curl from a file only the box's user can read, never
+  from an argument.
+- **Lid closed.** The box TTL stays at the idle minutes. While an agent is working, the
   heartbeat extends it. On `NSWorkspace.willSleep` with an agent working, Tako raises that box's TTL
   to the 2 h ceiling. On every link reconnect (wake, new network, restart) Tako extends it again.
   The boat API key never leaves the Mac.
@@ -176,9 +187,86 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
 - The willSleep extension is best effort. It is one HTTPS request in the moment before sleep. If
   it doesn't land, or the Mac loses its network without sleeping, the box lives until its idle-minutes
   TTL runs out from the last heartbeat.
-- While the Mac is away nothing reaches it. Hooks, approvals and tool calls fail within about a
-  minute and never fail the agent, so an agent that needs an approval waits for it on the box. Status catches up from the
-  next hook after reconnect.
+- While the Mac is away nothing reaches it. Approvals and tool calls fail within about a
+  minute and never fail the agent, so an agent that needs an approval waits for it on the box. Hooks
+  are kept on the box and arrive in order after reconnect.
+
+## Limits and recovery as built
+
+**What a box may cost** (`BoxManager`, `BoxLedger`). Every decision to stop comes from Tako's own clock
+and `cloud/usage.json`, which is written before boat is asked for time, so it holds while boat's API
+is down. If that file or `boxes.json` can't be read, or can't be written, no box starts.
+
+| Limit | Default | Setting (`defaults write`) |
+|---|---|---|
+| All boxes of this Mac together, per day | $1, about 27 hours of one box | `cloudDailyDollars` |
+| No agent working | 20 min | `cloudIdleMinutes` |
+| An agent marked as working, but nothing on the box moves (no output, hook or CPU time) | 60 min | `cloudSilentMinutes` |
+| No pane of the project open | 2 min | none |
+
+- boat is never asked for more time than today's limit has left after what other boxes were already
+  promised, so its auto-stop enforces the limit too, also with the Mac asleep. Prices are boat's
+  $0.036 an hour times the machine's multiplier; Tako doesn't read boat's bill.
+- An agent whose processes work or print is never stopped below the daily limit. A stop is announced
+  5 to 10 minutes ahead on the agent's timeline, and as a notification unless the box is idle with
+  nobody waiting. A stop boat refuses is tried again every minute.
+- Boxes carry this Mac's id as a label (a hash). At launch and every ten minutes Tako lists that label
+  only, watches again a box it knows and stops one it doesn't. Another Mac's box is never touched.
+
+**What a box is given.** Create, resume and fork send `noEnv: true`, so none of the boat account's
+variables, secret files or sign-ins reach a box. It gets the Claude token if one is in the Keychain,
+and the GitHub sign-in only when the Run menu says so. Users, addresses and host keys from boat are
+checked before they become lines of an ssh config.
+
+**When something fails.**
+
+- boat's "ask again shortly" answers are retried for up to 90 seconds of waiting; limits and refusals
+  are not. A create is written down with its idempotency key and repeated as it was after a lost
+  answer, so it makes one box.
+- Setup runs under one lock on the box; agents started together wait for the first. A clone is made
+  beside its final place and counts only once it is complete; a broken one is kept under another name.
+  A failed fetch or a missing branch is said in the pane.
+- A box that boat deleted, expired (14 days stopped) or cancelled is named in the pane with the work
+  last seen on it. Only Return replaces it.
+
+**What stays on the Mac.** A new agent's pane and timeline say which commits and files the box doesn't
+have, since it clones from GitHub. A cloud agent makes no worktree on the Mac, and Tako runs no
+`git status` or diff for it here.
+
+**`ht doctor`** reports, without asking boat or opening the Keychain's items: what is missing for a box
+to start, which sign-ins boxes get, today's cost against the limit, and stopped boxes with work on
+them that boat may delete within five days.
+
+## Moving an agent (design, not built)
+
+Left out because losing work is the one failure it must not have, and that needs a run against a real
+box first.
+
+1. **Ask.** A sheet lists what goes: branch, unpushed commits, changed and untracked files, the
+   conversation (which can hold secrets the agent has read). Ignored files stay. Untracked files that
+   look like secrets by name (`.env*`, `*.pem`, `*.key`, `id_*`, `credentials*`) or by content (a
+   private key header, a known token prefix), and files over 5 MB, are listed and left out unless ticked.
+2. **Stop at a rest.** Wait for the turn to end, or interrupt it if the user says so. The local agent
+   stays open but gets no input.
+3. **Pack.** `git bundle` of the commits origin lacks; a temporary index (`GIT_INDEX_FILE`) holding the
+   working tree, written with `git write-tree`. The user's index, files and refs are not touched.
+   That tree's id is the content hash; the real index's tree is sent as well, to restore what was staged.
+4. **Send** over the control link's ssh into a new folder on the box, never an existing worktree.
+5. **Unpack and prove.** The box fetches the bundle, checks the tree out, runs `write-tree` on what is
+   really on its disk and answers with commit and tree id. Any difference: the new folder is removed,
+   and the agent goes on locally.
+6. **Resume.** Claude's `<id>.jsonl` is copied under the box's project folder and resumed by id, with a
+   first message naming the new folder. Codex's session file is unverified across machines, and agy is
+   unknown: both would start with a summary, and say so.
+7. **Only then** end the local process. Its worktree and conversation stay until the user removes them.
+
+Back is the same in reverse, always into a new worktree on a new branch, never into a folder with
+changes. The box is not stopped before the Mac's hash matches.
+
+Tests before it ships: round trips between two temporary repositories with staged, unstaged, deleted,
+renamed, binary, executable, symlinked and untracked files; a transfer cut off at each step; a file
+changed during packing. Then one signed-in resume each way on a real box. Open: submodules and Git LFS
+(refuse, in words, at first).
 
 ## What a box may do
 
@@ -204,5 +292,6 @@ this Mac.
 - **It can't stall Tako.** Bodies are capped at 1 MB, JSON-RPC ids at 256 bytes, and answers are
   written off the main thread with a timeout.
 
-Known gaps: a box can still hold many connections open at once (each is bounded, their number isn't),
-and one that always claims to be working keeps its box from stopping on idle.
+Known gaps: a box can still hold many connections open at once (each is bounded, their number isn't).
+Code on a box that keeps it busy on purpose runs until the daily limit. Boxes made before 2026-12-22
+carry no Mac label, so the clean-up doesn't see them if Tako's record of them is lost.

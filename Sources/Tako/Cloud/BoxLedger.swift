@@ -1,0 +1,126 @@
+import Foundation
+
+/// What this Mac's boxes cost, counted here rather than asked of boat, so the daily limit holds
+/// when boat's API is down. Saved as `cloud/usage.json` before anything that costs money is asked
+/// for: a box nobody wrote down is a box nobody stops.
+struct BoxLedger: Codable, Equatable {
+    /// boat's price for its default machine; others multiply it (`BoxInfo.billingMultiplier`).
+    static let dollarsPerHour = 0.036
+    static let kept: TimeInterval = 7 * 86_400
+
+    /// One paid stretch of one box.
+    struct Run: Codable, Equatable {
+        /// The box's id, or the create request's key until boat has answered with one.
+        var box: String
+        var project: String
+        var start: Date
+        /// When Tako saw it stop; nil while it runs.
+        var end: Date?
+        /// The auto-stop last asked of boat: with no word from it, the run ends here.
+        var deadline: Date
+        var multiplier: Double
+
+        var dollarsPerSecond: Double { BoxLedger.dollarsPerHour * multiplier / 3600 }
+        func stopped(by now: Date) -> Date { min(end ?? now, now, max(deadline, start)) }
+        func isOpen(at now: Date) -> Bool { end == nil && deadline > now }
+    }
+
+    var runs: [Run] = []
+    /// Create requests whose outcome isn't known yet, by project, to repeat rather than redo.
+    var creating: [String: Pending] = [:]
+
+    struct Pending: Codable, Equatable {
+        var request: BoxCreateRequest
+        var at: Date
+    }
+
+    // MARK: - Runs
+
+    /// The box runs (or is about to) until `deadline` at the latest. A run nobody saw end is taken
+    /// up again, so a box found running past its auto-stop is paid for in full; `close` first when
+    /// it is known to have stopped.
+    mutating func open(box: String, project: String, until deadline: Date, multiplier: Double?, now: Date) {
+        if let index = runs.lastIndex(where: { $0.box == box && $0.end == nil }) {
+            runs[index].deadline = max(runs[index].deadline, deadline)
+            if let multiplier { runs[index].multiplier = multiplier }
+            return
+        }
+        runs.append(Run(box: box, project: project, start: now, end: nil, deadline: deadline,
+                        multiplier: multiplier ?? runs.last { $0.box == box }?.multiplier ?? 1))
+    }
+
+    mutating func close(box: String, now: Date) {
+        for index in runs.indices where runs[index].box == box && runs[index].end == nil {
+            runs[index].end = runs[index].stopped(by: now)
+        }
+    }
+
+    /// The box was never started after all: nothing was paid.
+    mutating func cancel(box: String, openedAt start: Date) {
+        runs.removeAll { $0.box == box && $0.end == nil && $0.start == start }
+    }
+
+    mutating func rename(_ old: String, to box: String) {
+        for index in runs.indices where runs[index].box == old { runs[index].box = box }
+    }
+
+    mutating func prune(now: Date) {
+        runs.removeAll { !$0.isOpen(at: now) && $0.stopped(by: now) < now.addingTimeInterval(-Self.kept) }
+    }
+
+    func hasOpenRun(at now: Date) -> Bool { runs.contains { $0.isOpen(at: now) } }
+    func openRun(_ box: String, at now: Date) -> Run? { runs.last { $0.box == box && $0.isOpen(at: now) } }
+
+    // MARK: - Money
+
+    /// Dollars spent since midnight.
+    func spentToday(now: Date, calendar: Calendar = .current) -> Double {
+        let midnight = calendar.startOfDay(for: now)
+        return runs.reduce(0) { $0 + max(0, $1.stopped(by: now).timeIntervalSince(max($1.start, midnight))) * $1.dollarsPerSecond }
+    }
+
+    /// The seconds `box` may be told to run from now: what is left of today's limit once every
+    /// other box has used all the time it was already given. The limit then holds even if this
+    /// Mac sleeps or loses boat for the rest of the day.
+    func secondsLeft(for box: String?, multiplier: Double? = nil, limit: Double, now: Date, calendar: Calendar = .current) -> Double {
+        let own = runs.last { $0.box == box }
+        let promised = runs.filter { $0.isOpen(at: now) && $0.box != box }
+            .reduce(0) { $0 + $1.deadline.timeIntervalSince(now) * $1.dollarsPerSecond }
+        let room = limit - spentToday(now: now, calendar: calendar) - promised
+        return max(0, room) / (Self.dollarsPerHour * (multiplier ?? own?.multiplier ?? 1) / 3600)
+    }
+}
+
+/// Why a box stopped, in the words its panes and the notification use.
+enum BoxStop: Equatable, Sendable {
+    case idle(minutes: Int)
+    /// An agent said it was working, but nothing on the box moved for this long.
+    case silent(minutes: Int)
+    case dailyLimit(dollars: Double)
+    case noPanes
+    /// boat stopped it: its auto-stop ran out while Tako couldn't extend it, or someone did.
+    case itself
+
+    var note: String {
+        switch self {
+        case .idle(let minutes): return "This project's box stopped after \(minutes) idle minutes."
+        case .silent(let minutes):
+            return "This project's box stopped: its agent was marked as working, but nothing on the box moved for \(minutes) minutes."
+        case .dailyLimit(let dollars):
+            return "This project's box stopped: today's limit for cloud boxes (\(CloudSettings.dollars(dollars))) is reached. " + CloudSettings.raiseLimitHint
+        case .noPanes: return "This project's box stopped: none of its agents was open."
+        case .itself: return "This project's box stopped on its own: its auto-stop ran out, or it was stopped outside Tako."
+        }
+    }
+
+    /// Said a few minutes ahead, while there is still time to do something about it.
+    func warning(minutesLeft: Int) -> String {
+        let soon = "The cloud box stops in \(max(1, minutesLeft)) min"
+        switch self {
+        case .idle: return soon + ": its agents are waiting. Answer one to keep it running; its files are kept either way."
+        case .silent(let minutes): return soon + ": nothing on it will have moved for \(minutes) minutes. Send the agent a message to keep it running."
+        case .dailyLimit(let dollars): return soon + ": today's limit (\(CloudSettings.dollars(dollars))) is nearly used. " + CloudSettings.raiseLimitHint
+        case .noPanes, .itself: return soon + "."
+        }
+    }
+}

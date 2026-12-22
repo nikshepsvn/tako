@@ -197,6 +197,11 @@ final class BridgeTests: XCTestCase {
         // Read from the parsed JSON: JSONSerialization writes "/" as "\\/" in the raw text.
         let permission = ((settings["hooks"] as? [String: Any])?["PermissionRequest"] as? [[String: Any]])?.first?["hooks"] as? [[String: Any]]
         XCTAssertEqual(permission?.first?["command"] as? String, "'/home/user/.tako/bin/ht' permission claude")
+        // Through the shim, which keeps an event that finds no tunnel; an HTTP hook would lose it.
+        for event in RemoteAgentConfig.claudeHookEvents {
+            let hook = ((settings["hooks"] as? [String: Any])?[event] as? [[String: Any]])?.first?["hooks"] as? [[String: Any]]
+            XCTAssertEqual(hook?.first?["command"] as? String, "'/home/user/.tako/bin/ht' hook claude", event)
+        }
     }
 
     func testGeneratedCodexWrapperUsesHTTPMCPAndTrustedHooks() {

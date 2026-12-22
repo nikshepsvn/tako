@@ -29,6 +29,8 @@ enum Doctor {
         /// Worktrees Tako made that are still on disk and no session uses.
         var idleWorktrees: [Date] = []
         var channels = Channels.off
+        /// `CloudDoctor`'s lines; none while cloud isn't used.
+        var cloud: [String] = []
     }
 
     enum Channels: Equatable {
@@ -66,7 +68,7 @@ enum Doctor {
         lines += [hooks(day), messages(day), notifications(day, now: snapshot.notifications), launches(day), teardown(day), gc(day)]
         lines.append("Now:")
         lines += [footprint(snapshot, day), agents(snapshot), helpers(snapshot), browser(snapshot),
-                  worktrees(snapshot), channels(snapshot.channels)]
+                  worktrees(snapshot), channels(snapshot.channels)] + snapshot.cloud
         return lines.joined(separator: "\n")
     }
 

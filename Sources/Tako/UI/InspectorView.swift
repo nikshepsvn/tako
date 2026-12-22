@@ -184,7 +184,7 @@ private struct ChangesView: View {
     private var path: String { session.spec.workPath }
     /// Reverting while the agent writes would race it.
     private var agentBusy: Bool { session.state == .working || session.state == .starting || session.state.needsAttention }
-    private var isWorktree: Bool { session.spec.worktreeBranch != nil || session.git?.isWorktree == true }
+    private var isWorktree: Bool { session.spec.isWorktree || session.git?.isWorktree == true }
     private var totals: DiffStat {
         DiffStat(added: files.reduce(0) { $0 + $1.added }, removed: files.reduce(0) { $0 + $1.removed }, files: files.count)
     }

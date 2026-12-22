@@ -433,7 +433,7 @@ final class SessionStore: ObservableObject {
         }
         // Sessions still to be restored keep their ports: they count as taken already.
         let others = knownSpecs.filter { $0.id != spec.id }
-        if spec.kind.isAgent, spec.worktreeBranch != nil || spec.worktreeName != nil {
+        if spec.kind.isAgent, spec.isWorktree {
             spec.portSlot = PortSlots.assign(current: spec.portSlot, taken: Set(others.compactMap(\.portSlot)))
         }
         if spec.kind.isAgent, spec.port == nil, let config = prepared.config {
@@ -462,7 +462,7 @@ final class SessionStore: ObservableObject {
         if !resume { startDevServerIfConfigured(for: session, config: prepared.config) } else { loadTurns(session) }
         if !resume { recordAgentStart(session, restarted: false) }
         // Claude copies `.worktreeinclude` files into its own worktrees.
-        if !resume, spec.kind != .claude, spec.worktreeBranch != nil { warmWorktree(session) }
+        if !resume, spec.kind != .claude, spec.isWorktree { warmWorktree(session) }
         // Without a prompt hook (Codex), an agent started with a task never rests before its
         // first turn, so that turn's start is recorded here.
         if spec.kind.adapter?.reportsPrompts == false, !resume, let task, !task.isEmpty {
@@ -475,7 +475,7 @@ final class SessionStore: ObservableObject {
     /// A project's `.tako.json` "dev" command runs next to each new agent workspace, on the
     /// agent's own port.
     private func startDevServerIfConfigured(for agent: TerminalSession, config: ProjectConfig?) {
-        guard agent.kind.isAgent, agent.spec.worktreeBranch != nil || agent.spec.worktreeName != nil,
+        guard agent.kind.isAgent, agent.spec.isWorktree,
               let port = agent.spec.port else { return }
         let path = agent.spec.workPath
         Workspaces.whenReady(path) { [weak self] in
@@ -911,8 +911,14 @@ enum SessionLaunchPreparation {
         var spec = original
         var errorMessage: UserFacingError?
         var isolationFailure: String?
+        // Cloud or this Mac is settled here, once, and saved: restoring and reattaching follow it
+        // even when the project's setting changes later. Before the worktree, since a cloud
+        // agent's is made on its box and never on this Mac.
+        if !resume, spec.cloud == nil, spec.sumi != true, CloudSettings.anyCloud {
+            spec.cloud = CloudSettings.isCloud(folder: spec.cwd)
+        }
         if !resume, worktree || isolateIfPossible {
-            switch Workspaces.prepare(spec: spec) {
+            switch spec.isCloud ? CloudTransport.workspace(for: spec) : Workspaces.prepare(spec: spec) {
             case .success(let prepared):
                 spec = prepared
             case .failure(let error):
@@ -927,11 +933,6 @@ enum SessionLaunchPreparation {
                                                    detail: "\(error.description.capitalizedFirst). Started in \(abbreviateHome(spec.cwd)) instead.")
                 }
             }
-        }
-        // Cloud or this Mac is settled here, once, and saved: restoring and reattaching follow it
-        // even when the project's setting changes later.
-        if !resume, spec.cloud == nil, spec.sumi != true, CloudSettings.anyCloud {
-            spec.cloud = CloudSettings.isCloud(folder: original.cwd) || CloudSettings.isCloud(folder: spec.cwd)
         }
         let config = !resume || spec.port == nil ? loadConfig(expandTilde(spec.cwd)) : nil
         let account = !resume && spec.account == nil ? ProjectAccounts.account(folder: original.cwd, kind: spec.kind) : nil

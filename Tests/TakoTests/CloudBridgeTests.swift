@@ -11,7 +11,8 @@ final class CloudBridgeTests: XCTestCase {
     override func setUp() {
         super.setUp()
         root = FileManager.default.temporaryDirectory.appendingPathComponent("cloud-bridge-\(UUID().uuidString)")
-        try? FileManager.default.createDirectory(at: root.appendingPathComponent("bin"), withIntermediateDirectories: true)
+        for name in ["bin", "shm"] { try? FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true) }
+        FlockStub.install(in: bin)
     }
 
     override func tearDown() {
@@ -81,6 +82,7 @@ final class CloudBridgeTests: XCTestCase {
     // MARK: - The box's ht shim and agy wrapper
 
     private var bin: URL { root.appendingPathComponent("bin") }
+    private var shm: URL { root.appendingPathComponent("shm") }
 
     private func stub(_ name: String, _ body: String) {
         let url = bin.appendingPathComponent(name)
@@ -94,7 +96,7 @@ final class CloudBridgeTests: XCTestCase {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = [file.path] + args
-        process.environment = env.merging(["PATH": bin.path + ":/usr/bin:/bin", "ROOT": root.path]) { $1 }
+        process.environment = env.merging(["PATH": bin.path + ":/usr/bin:/bin", "ROOT": root.path, "TAKO_SHM_DIR": shm.path]) { $1 }
         let input = Pipe()
         let out = Pipe()
         process.standardInput = input
@@ -108,21 +110,15 @@ final class CloudBridgeTests: XCTestCase {
     }
 
     func testTheShimAnswersAgyHooksAndCarriesMCP() throws {
-        // curl stand-in: logs its URL and body, answers like the bridge.
-        stub("curl", #"""
-        for a; do url="$a"; done
-        body=$(cat)
-        printf '%s %s\n' "$url" "$body" >> "$ROOT/curl.log"
-        case "$url" in
-          */mcp) case "$body" in *'"id"'*) printf '{"jsonrpc":"2.0","id":1,"result":{}}' ;; esac ;;
-        esac
-        """#)
+        stubBridge()
         let shim = RemoteAgentConfig(port: 47_830, home: "/home/user").htShim()
         XCTAssertEqual(try sh(shim, ["hook", "agy"], env: [:], stdin: "{}"), "{}\n", "agy gets its reply outside Tako too")
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("curl.log").path))
 
         let session = ["HT_SESSION_ID": "S", "HT_HOOK_TOKEN": "T", "TAKO_BRIDGE_PORT": "47830"]
         XCTAssertEqual(try sh(shim, ["hook", "agy"], env: session, stdin: #"{"hookEventName":"Stop"}"#), "{}\n")
+        // Hooks go out in the background; this waits for that.
+        _ = try sh(shim, ["flush"], env: [:], stdin: "")
         let mcp = try sh(shim, ["mcp"], env: session,
                          stdin: #"{"jsonrpc":"2.0","id":1,"method":"ping"}"# + "\n" + #"{"jsonrpc":"2.0","method":"notifications/initialized"}"# + "\n")
         XCTAssertEqual(mcp, #"{"jsonrpc":"2.0","id":1,"result":{}}"# + "\n", "one answer per request, none for a notification")
@@ -133,6 +129,55 @@ final class CloudBridgeTests: XCTestCase {
         http://127.0.0.1:47830/mcp {"jsonrpc":"2.0","method":"notifications/initialized"}
 
         """)
+    }
+
+    /// curl stand-in: logs its URL and body, answers like the bridge. With `$ROOT/down` there is
+    /// no tunnel; `$ROOT/args.log` gets every argument, as any process on the box could read them.
+    private func stubBridge() {
+        stub("curl", #"""
+        printf '%s\n' "$*" >> "$ROOT/args.log"
+        for a; do [ "$before" = --data-binary ] && from="$a"; before="$a"; url="$a"; done
+        if [ "$from" = @- ]; then body=$(cat); else body=$(cat "${from#@}"); fi
+        [ -f "$ROOT/down" ] && { case "$*" in *http_code*) printf 000 ;; esac; exit 7; }
+        printf '%s %s\n' "$url" "$body" >> "$ROOT/curl.log"
+        case "$url" in
+          */mcp) case "$body" in *'"id"'*) printf '{"jsonrpc":"2.0","id":1,"result":{}}' ;; esac ;;
+          */hook/*) printf 200 ;;
+        esac
+        """#)
+    }
+
+    /// The tunnel is down when a turn ends: the end is known once it is back, everything in order,
+    /// and a question the agent has moved on from isn't raised again.
+    func testHooksWaitForTheTunnelAndArriveInOrder() throws {
+        stubBridge()
+        let shim = RemoteAgentConfig(port: 47_830, home: "/home/user").htShim()
+        let session = ["HT_SESSION_ID": "S", "HT_HOOK_TOKEN": "T0PSECRET"]
+        let down = root.appendingPathComponent("down"), log = root.appendingPathComponent("curl.log")
+        try Data().write(to: down)
+        for body in [#"{"n":1}"#, #"{"notification_type":"permission_prompt"}"#, #"{"n":2}"#, #"{"hook_event_name":"Stop"}"#] {
+            _ = try sh(shim, ["hook", "claude"], env: session, stdin: body)
+        }
+        // An approval is asked now or not at all.
+        XCTAssertEqual(try sh(shim, ["permission", "claude"], env: session, stdin: #"{"ask":1}"#), "")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: log.path))
+        try FileManager.default.removeItem(at: down)
+        _ = try sh(shim, ["flush"], env: [:], stdin: "")
+        XCTAssertEqual(try String(contentsOf: log, encoding: .utf8), """
+        http://127.0.0.1:47830/hook/claude {"n":1}
+        http://127.0.0.1:47830/hook/claude {"n":2}
+        http://127.0.0.1:47830/hook/claude {"hook_event_name":"Stop"}
+
+        """)
+        // Nothing is sent twice, and the token is in a file only this user can read.
+        try FileManager.default.removeItem(at: log)
+        _ = try sh(shim, ["flush"], env: [:], stdin: "")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: log.path))
+        let arguments = try String(contentsOf: root.appendingPathComponent("args.log"), encoding: .utf8)
+        XCTAssertFalse(arguments.contains("T0PSECRET"), "a token in an argument is readable by every process on the box")
+        let auth = shm.appendingPathComponent("tako-hooks/S/auth")
+        XCTAssertEqual(try String(contentsOf: auth, encoding: .utf8), "header = \"X-HT-Session: S\"\nheader = \"Authorization: Bearer T0PSECRET\"\n")
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: auth.path)[.posixPermissions] as? Int, 0o600)
     }
 
     func testTheAgyWrapperAttachesTakosPluginOnlyInTako() throws {
@@ -176,25 +221,123 @@ final class CloudBridgeTests: XCTestCase {
                               "-R", "127.0.0.1:47830:127.0.0.1:51234", "tako-bx_a"])
         let poll = ControlLink.pollArguments(configPath: "/c", socketPath: "/s.sock", alias: "tako-bx_a")
         XCTAssertTrue(poll.contains("ControlMaster=no") && poll.contains("ControlPath=/s.sock"))
-        XCTAssertEqual(ControlLink.liveSessions("tako-1 0\ntako-2 1\ntako-3 0\nbad\n"), ["tako-1", "tako-3"])
         let socket = ControlLink.socketPath(boxID: "bx_abcd2345", home: "/Users/someone/Library/Application Support/a very long Tako home folder",
                                             temp: "/var/folders/ab/abcdefghijklmnopqrstuvwxyz0123/T")
         XCTAssertTrue(socket.utf8.count + 17 <= 104, "ssh binds <path>.<16 random chars> first")
         XCTAssertNotEqual(socket, ControlLink.socketPath(boxID: "bx_abcd2345", home: "/other", temp: "/var/folders/ab/abcdefghijklmnopqrstuvwxyz0123/T"))
     }
 
-    func testOnlyWorkingAgentsKeepABoxUp() {
-        let working = CloudSessions.workingProjects([("a", .working), ("b", .idle), ("c", .needsInput("approve")), ("b", .working), ("d", .starting)])
-        XCTAssertEqual(working, ["a", "b"])
+    /// The poll's script against a fake `/proc` and tmux: CPU time adds up over an agent's whole
+    /// process tree, whatever the processes are called.
+    func testThePollReadsWhatEachAgentsProcessesDo() throws {
+        stub("tmux", #"printf 'pane tako-a 0 1000 100\npane tako-b 1 990 555\n'"#)
+        let proc = root.appendingPathComponent("proc")
+        for (pid, stat) in [("100", "100 (sh) S 1 1 1 0 0 0 0 0 0 0 10 5 3 2 0"), ("101", "101 (we ird) x) S 100 1 1 0 0 0 0 0 0 0 100 50 0 0 0"),
+                            ("7", "7 (other) S 1 1 1 0 0 0 0 0 0 0 9999 0 0 0 0")] {
+            let folder = proc.appendingPathComponent(pid)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try (stat + "\n").write(to: folder.appendingPathComponent("stat"), atomically: true, encoding: .utf8)
+        }
+        let output = try sh(BoxSnapshot.script(work: true), [], env: ["HOME": root.path, "TAKO_PROC_DIR": proc.path], stdin: "")
+        let snapshot = try XCTUnwrap(BoxSnapshot(output), output)
+        XCTAssertEqual(snapshot.panes, ["tako-a": .init(alive: true, activity: 1000, ticks: 170), "tako-b": .init(alive: false, activity: 990, ticks: 0)])
+        XCTAssertNil(snapshot.unpushed, "no clone, nothing counted")
+        XCTAssertNil(BoxSnapshot(""), "no answer is not an empty box")
+    }
+
+    func testUnpushedAndChangedWorkOnTheBoxIsCounted() throws {
+        let repo = root.appendingPathComponent("work/web").path
+        try FileManager.default.createDirectory(atPath: repo + "/.tako/worktrees/w", withIntermediateDirectories: true)
+        _ = runGit(["-C", repo, "init", "-q"])
+        for name in ["one", "two"] { _ = runGit(["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", name]) }
+        for name in ["new", ".tako/worktrees/w/file"] { try "x".write(toFile: repo + "/" + name, atomically: true, encoding: .utf8) }
+        let output = try sh(BoxSnapshot.script(work: true), [], env: ["HOME": root.path, "TAKO_PROC_DIR": root.path], stdin: "")
+        let snapshot = try XCTUnwrap(BoxSnapshot(output))
+        XCTAssertEqual(snapshot.unpushed, 2)
+        XCTAssertEqual(snapshot.changed, 1, "worktree folders are not new files")
+    }
+
+    /// What keeps a box up is something happening on it, not a state that says so.
+    func testAnAgentCountsAsWorkingOnlyWhileSomethingMoves() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func at(_ seconds: Double) -> Date { start.addingTimeInterval(seconds) }
+        var pulse = AgentPulse()
+        pulse.note(.init(alive: true, activity: 5000, ticks: 100), boxNow: 5000, at: at(0))
+        pulse.note(.init(alive: true, activity: 5015, ticks: 110), boxNow: 5015, at: at(15))
+        XCTAssertFalse(pulse.isBusy(at: at(15)), "a spinner is not work")
+        XCTAssertFalse(pulse.isStill(since: at(0), at: at(15)))
+        // Esc: the screen stops, no hook comes.
+        for step in 2...12 { pulse.note(.init(alive: true, activity: 5015, ticks: 110), boxNow: 5000 + step * 15, at: at(Double(step) * 15)) }
+        XCTAssertTrue(pulse.isStill(since: at(10), at: at(180)))
+        XCTAssertFalse(pulse.isStill(since: at(100), at: at(180)), "a hook just now is a sign of life")
+        XCTAssertFalse(pulse.isStill(since: at(10), at: at(400)), "without a recent poll Tako can't say")
+        let stuck = BoxActivity(state: .working, lastHook: at(10), stateChanged: at(5), pulse: pulse, now: at(180))
+        XCTAssertEqual(stuck.lastSign, at(15))
+        // A build in the background, its agent at rest.
+        pulse.note(.init(alive: true, activity: 5015, ticks: 2000), boxNow: 5195, at: at(195))
+        let build = BoxActivity(state: .idle, lastHook: at(10), stateChanged: at(5), pulse: pulse, now: at(195))
+        XCTAssertEqual(build, BoxActivity(hasPanes: true, working: true, lastSign: at(195)))
+        // An idle prompt that redraws itself keeps nothing up.
+        var idle = AgentPulse()
+        idle.note(.init(alive: true, activity: 9000, ticks: 0), boxNow: 9000, at: at(900))
+        XCTAssertEqual(BoxActivity(state: .idle, lastHook: at(10), stateChanged: at(5), pulse: idle, now: at(900)),
+                       BoxActivity(hasPanes: true, working: false, lastSign: at(10)))
+        XCTAssertEqual(build.merged(with: stuck).lastSign, at(195))
+    }
+
+    // MARK: - The link's ssh
+
+    /// ssh stand-in: the master makes its socket and stays; the poll answers or hangs.
+    @MainActor
+    func testADeadLinkIsNoticedAndDialedAgain() async throws {
+        stub("ssh", #"""
+        case "$*" in
+          *" -N "*) echo dial >> "$ROOT/ssh.log"; for a; do case "$a" in ControlPath=*) touch "${a#ControlPath=}" ;; esac; done; exec /bin/sleep 60 ;;
+          *list-panes*) [ -f "$ROOT/dead" ] && exit 255; echo "now 5" ;;
+        esac
+        """#.replacingOccurrences(of: "$ROOT", with: root.path))
+        let endpoint = BoxEndpoint(boxID: "bx_abcd2345", user: "user", ipv6: "2001:db8::2d", host4: nil, port4: nil,
+                                   hostKeyAlias: "tako-bx_abcd2345", knownHostsPath: "/dev/null")
+        var port: UInt16?
+        var connections = 0
+        let link = ControlLink(endpoint: endpoint, configPath: "/none", socketPath: root.path + "/s.sock", localPort: { port },
+                               ssh: bin.appendingPathComponent("ssh").path) { connections += 1 }
+        defer { link.stop() }
+        func until(_ what: () -> Bool) async throws {
+            for _ in 0..<200 where !what() { try await Task.sleep(nanoseconds: 100_000_000) }
+        }
+        link.start()
+        try await Task.sleep(nanoseconds: 500_000_000)
+        port = 1
+        try await until { link.connected }
+        XCTAssertTrue(link.connected, "Tako's listener came up after the first try")
+        let alive = await link.poll()
+        XCTAssertEqual(alive?.now, 5)
+        try Data().write(to: root.appendingPathComponent("dead"))
+        // Another agent starts on the box: the link is asked, not believed.
+        link.start()
+        let missed = await link.poll()
+        XCTAssertNil(missed)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("dead"))
+        try await until { connections == 2 }
+        XCTAssertEqual(connections, 2)
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("ssh.log"), encoding: .utf8), "dial\ndial\n")
+    }
+
+    func testACommandThatHangsIsCutOff() {
+        let started = Date()
+        XCTAssertNil(ControlLink.output(of: "/bin/sleep", ["30"], within: 0.5))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10)
+        XCTAssertEqual(ControlLink.output(of: "/bin/echo", ["hi"], within: 5), "hi\n")
     }
 
     func testSleepRaisesTheTTLOfWorkingBoxesOnly() async throws {
         let provider = FakeBoxProvider()
         let directory = root.appendingPathComponent("cloud")
         let manager = BoxManager(provider: provider, directory: directory, now: { Date() }, pause: { _ in },
-                                 idleMinutes: { 20 }, publicKey: { "ssh-ed25519 AAAApub me@mac" })
+                                 limits: { BoxLimits() }, publicKey: { "ssh-ed25519 AAAApub me@mac" })
         let project = CloudProject(root: "/Users/me/Code/web", name: "web")
-        let endpoint = try await manager.ensureRunning(project, mayStart: true)
+        let endpoint = try await manager.ensureRunning(project, .start)
         let extended = await manager.extend([project.key, "not-running"], ttlSeconds: BoxManager.maxTTL)
         XCTAssertEqual(extended, [endpoint.boxID])
         XCTAssertEqual(provider.calls.last, "extend \(endpoint.boxID) ttl=7200")

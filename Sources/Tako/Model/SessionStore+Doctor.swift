@@ -31,6 +31,7 @@ extension SessionStore {
                 .filter { !live.contains($0.path) && FileManager.default.fileExists(atPath: $0.path) }.map(\.created)
             let config = try? Data(contentsOf: claudeConfig)
             snapshot.channels = Doctor.channels(enabled: channelsOn, claudeConfig: config, htPath: htPath)
+            snapshot.cloud = CloudDoctor.gather(now: now).map(CloudDoctor.lines) ?? []
             let report = Doctor.report(snapshot, events: EventLog.read(since: now.addingTimeInterval(-Doctor.window)))
             DispatchQueue.main.async { MainActor.assumeIsolated { completion(report) } }
         }

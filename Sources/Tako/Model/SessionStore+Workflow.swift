@@ -41,7 +41,7 @@ extension SessionStore {
 
     /// Reads a session's recorded turns (after a restart, or when the inspector opens).
     func loadTurns(_ session: TerminalSession) {
-        guard session.kind.isAgent else { return }
+        guard session.kind.isAgent, !session.spec.isCloud else { return }
         let path = session.spec.workPath, id = session.id.uuidString
         checkpointQueue(for: session).async { [weak session] in
             let turns = Checkpoints.turns(at: path, session: id)

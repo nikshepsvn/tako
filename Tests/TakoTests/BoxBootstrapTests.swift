@@ -20,13 +20,15 @@ final class BoxBootstrapTests: XCTestCase {
         super.setUp()
         root = FileManager.default.temporaryDirectory.appendingPathComponent("bootstrap-\(UUID().uuidString)")
         for dir in [home, shm, bin] { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
-        stub("sudo", #"echo "sudo $*" >> "$LOG"; if [ "$4" = install ] || [ "$5" = install ]; then printf '#!/bin/sh\n' > "$BIN/mosh-server"; chmod +x "$BIN/mosh-server"; fi; [ "$1" = -n ] && shift; [ "$1" = ufw ] && "$BIN/ufw" "$@" ; exit 0"#)
+        stub("sudo", #"echo "sudo $*" >> "$LOG"; case "$*" in *" install "*) printf '#!/bin/sh\n' > "$BIN/mosh-server"; chmod +x "$BIN/mosh-server" ;; esac; [ "$1" = -n ] && shift; [ "$1" = ufw ] && "$BIN/ufw" "$@" ; exit 0"#)
+        stub("sleep", #"echo "sleep $*" >> "$LOG""#)
+        FlockStub.install(in: bin)
         stub("ufw", #"echo "ufw $*" >> "$LOG""#)
         stub("git", #"""
         echo "git $*" >> "$LOG"
         case "$1" in
           clone) mkdir -p "$4/.git" ;;
-          rev-parse) exit 1 ;;
+          rev-parse) case "$*" in *origin/main) exit 0 ;; esac; exit 1 ;;
           worktree) if [ "$4" = -b ]; then mkdir -p "$6"; else mkdir -p "$4"; fi ;;
         esac
         exit 0
@@ -34,8 +36,8 @@ final class BoxBootstrapTests: XCTestCase {
         stub("tmux", #"""
         echo "tmux $*" >> "$LOG"
         case "$1" in
-          has-session) [ -f "$ROOT/tmux-session" ] ;;
-          new-session) env > "$ROOT/tmux-env"; touch "$ROOT/tmux-session" ;;
+          has-session) [ -f "$ROOT/tmux-session$3" ] ;;
+          new-session) env > "$ROOT/tmux-env"; touch "$ROOT/tmux-session=$4" ;;
           *) exit 0 ;;
         esac
         """#)
@@ -52,10 +54,10 @@ final class BoxBootstrapTests: XCTestCase {
         XCTAssertEqual(first.status, 0, first.output)
         XCTAssertEqual(first.output.split(separator: "\n"), ["bootstrapped", "cloned", "worktree", "created"])
         let calls = try String(contentsOf: log, encoding: .utf8)
-        XCTAssertTrue(calls.contains("apt-get install -y -qq mosh"), calls)
+        XCTAssertTrue(calls.contains("install -y -qq mosh"), calls)
         XCTAssertTrue(calls.contains("ufw allow 60000:60100/udp"), calls)
-        XCTAssertTrue(calls.contains("git clone -q https://github.com/me/web.git \(home.path)/work/web"), calls)
-        XCTAssertTrue(calls.contains("git worktree add -q -b ht/w .tako/worktrees/w HEAD"), calls)
+        XCTAssertTrue(calls.contains("git clone -q https://github.com/me/web.git \(home.path)/work/web.tako-clone"), calls)
+        XCTAssertTrue(calls.contains("git worktree add -q -b ht/w .tako/worktrees/w origin/main"), calls)
         XCTAssertTrue(calls.contains("tmux new-session -d -s tako-1a2b3c4d -x 200 -y 50 sh \(home.path)/.tako/sessions/tako-1a2b3c4d.sh"), calls)
         XCTAssertEqual(try String(contentsOf: home.appendingPathComponent(".tmux.conf"), encoding: .utf8), BoxBootstrap.tmuxConf + "\n")
         XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent(".tako/bootstrap-v\(BoxBootstrap.version)").path))
@@ -84,6 +86,7 @@ final class BoxBootstrapTests: XCTestCase {
         let env = BoxBootstrap.environment(for: plan, secrets: [:])
         _ = try run(env: env, stdin: "")
         try FileManager.default.removeItem(at: shm.appendingPathComponent("tako-firewall"))
+        try FileManager.default.removeItem(at: root.appendingPathComponent("tmux-session=tako-1a2b3c4d"))
         try FileManager.default.removeItem(at: log)
         _ = try run(env: env, stdin: "")
         let calls = try String(contentsOf: log, encoding: .utf8)
@@ -96,6 +99,125 @@ final class BoxBootstrapTests: XCTestCase {
         let result = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
         XCTAssertNotEqual(result.status, 0)
         XCTAssertTrue(result.output.contains("git clone https://github.com/me/web.git failed"), result.output)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("work/web").path))
+    }
+
+    // MARK: - Two at once, and steps cut off half way
+
+    /// Agents started together on a new box: one sets it up, the others wait for it.
+    func testAgentsStartedTogetherSetTheBoxUpOnce() throws {
+        // The clone takes a moment, so without the lock the others would start their own.
+        stub("git", #"""
+        echo "git $*" >> "$LOG"
+        case "$1" in
+          clone) /bin/sleep 0.5; mkdir -p "$4/.git" ;;
+          rev-parse) exit 1 ;;
+          worktree) mkdir -p "$6" ;;
+        esac
+        exit 0
+        """#)
+        let plans = ["a", "b", "c"].map { name -> CloudSessionPlan in
+            var plan = self.plan
+            plan.tmuxSession = "tako-" + name
+            plan.worktreePath = ".tako/worktrees/" + name
+            plan.worktreeBranch = "ht/" + name
+            return plan
+        }
+        let results = Results()
+        DispatchQueue.concurrentPerform(iterations: plans.count) { index in
+            let env = BoxBootstrap.environment(for: plans[index], secrets: [:])
+            results.add((try? run(env: env, stdin: "", name: "script-\(index).sh")) ?? (1, "didn't run"))
+        }
+        XCTAssertEqual(results.all.map(\.status), [0, 0, 0], "\(results.all)")
+        let outputs = results.all.map(\.output)
+        XCTAssertEqual(outputs.filter { $0.contains("cloned") }.count, 1)
+        XCTAssertEqual(outputs.filter { $0.contains("created") }.count, 3)
+        let calls = try String(contentsOf: log, encoding: .utf8)
+        XCTAssertEqual(calls.components(separatedBy: "git clone").count - 1, 1)
+        XCTAssertEqual(calls.components(separatedBy: "install -y -qq mosh").count - 1, 1)
+    }
+
+    private final class Results: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [(status: Int32, output: String)] = []
+        func add(_ item: (status: Int32, output: String)) { lock.withLock { items.append(item) } }
+        var all: [(status: Int32, output: String)] { lock.withLock { items } }
+    }
+
+    /// The box stopped in the middle of a clone: what is left is not a repository to work in.
+    func testAnUnfinishedCloneIsMadeAgainAndKeptAside() throws {
+        let repo = home.appendingPathComponent("work/web")
+        try FileManager.default.createDirectory(at: repo.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        try "mine".write(to: repo.appendingPathComponent("notes"), atomically: true, encoding: .utf8)
+        stub("git", #"case "$*" in *fsck*) exit 1 ;; clone*) mkdir -p "$4/.git" ;; rev-parse*) exit 1 ;; worktree*) mkdir -p "$6" ;; esac; exit 0"#)
+        let result = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertEqual(result.status, 0, result.output)
+        XCTAssertTrue(result.output.contains("cloned"), result.output)
+        XCTAssertEqual(BoxBootstrap.notes(in: result.output).filter { $0.contains("was incomplete") }.count, 1)
+        let kept = try FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent("work").path).filter { $0.contains(".broken-") }
+        let aside = try XCTUnwrap(kept.first, "nothing on the box is deleted")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent("work/\(aside)/notes").path))
+        // A whole clone from before the marker existed is kept as it is.
+        try FileManager.default.removeItem(at: repo.appendingPathComponent(".git/tako-complete"))
+        try FileManager.default.removeItem(at: root.appendingPathComponent("tmux-session=tako-1a2b3c4d"))
+        stub("git", #"case "$*" in rev-parse*) exit 1 ;; clone*) exit 1 ;; worktree*) mkdir -p "$6" ;; esac; exit 0"#)
+        let again = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertEqual(again.status, 0, again.output)
+        XCTAssertFalse(again.output.contains("incomplete"), again.output)
+    }
+
+    func testACloneThatFailsOnceIsTriedAgainAndARefusalIsNot() throws {
+        let git = { (said: String) in #"""
+        echo "git $*" >> "$LOG"
+        if [ "$1" = clone ]; then
+          [ -f "$ROOT/tried" ] || { touch "$ROOT/tried"; mkdir -p "$4/.git"; echo "fatal: \#(said)" >&2; exit 128; }
+          mkdir -p "$4/.git"
+        fi
+        [ "$1" = rev-parse ] && exit 1
+        exit 0
+        """# }
+        stub("git", git("Could not resolve host: github.com"))
+        let second = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertEqual(second.status, 0, second.output)
+        XCTAssertTrue(second.output.contains("cloned"), second.output)
+
+        try FileManager.default.removeItem(at: root.appendingPathComponent("tried"))
+        try FileManager.default.removeItem(at: home.appendingPathComponent("work/web"))
+        try FileManager.default.removeItem(at: root.appendingPathComponent("tmux-session=tako-1a2b3c4d"))
+        stub("git", git("repository 'https://github.com/me/web.git/' not found"))
+        let refused = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertNotEqual(refused.status, 0)
+        XCTAssertTrue(refused.output.contains("not found"), refused.output)
+        XCTAssertTrue(refused.output.contains(CloudSettings.githubTitle), refused.output)
+    }
+
+    /// ssh works without mosh, so a box that can't have it is still a box.
+    func testNoMoshIsNotedAndNotFatal() throws {
+        stub("sudo", "exit 1")
+        let result = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertEqual(result.status, 0, result.output)
+        XCTAssertTrue(BoxBootstrap.said("no-mosh", in: result.output))
+        XCTAssertTrue(BoxBootstrap.said("created", in: result.output))
+        XCTAssertTrue(BoxBootstrap.notes(in: result.output).contains { $0.contains("uses ssh") }, result.output)
+    }
+
+    func testAMissingBranchAndAFailedFetchAreSaid() throws {
+        _ = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        stub("git", #"echo "git $*" >> "$LOG"; case "$*" in *fetch*) exit 1 ;; "rev-parse --abbrev-ref HEAD") echo trunk ;; rev-parse*) exit 1 ;; worktree*) mkdir -p "$6" ;; esac; exit 0"#)
+        var next = plan
+        next.tmuxSession = "tako-next"
+        next.worktreePath = ".tako/worktrees/next"
+        next.worktreeBase = "feature/x"
+        let notes = BoxBootstrap.notes(in: try run(env: BoxBootstrap.environment(for: next, secrets: [:]), stdin: "").output)
+        XCTAssertTrue(notes.contains { $0.contains("couldn't fetch") }, "\(notes)")
+        XCTAssertTrue(notes.contains("branch feature/x isn't on GitHub, so the agent starts from trunk."), "\(notes)")
+    }
+
+    func testAgentsClosedWhileTheBoxWasAwayAreEnded() throws {
+        let env = BoxBootstrap.environment(for: plan, secrets: [:], ended: ["tako-gone", plan.tmuxSession, "bad; name"])
+        XCTAssertEqual(env["TAKO_END"], "tako-gone")
+        _ = try run(env: env, stdin: "")
+        XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains("tmux kill-session -t =tako-gone"))
     }
 
     func testOnlyPlainTokensArePassed() {
@@ -184,8 +306,9 @@ final class BoxBootstrapTests: XCTestCase {
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     }
 
-    private func run(env: [String: String], stdin: String, files: [RemoteAgentConfig.File] = []) throws -> (status: Int32, output: String) {
-        let script = root.appendingPathComponent("bootstrap.sh")
+    private func run(env: [String: String], stdin: String, files: [RemoteAgentConfig.File] = [],
+                     name: String = "bootstrap.sh") throws -> (status: Int32, output: String) {
+        let script = root.appendingPathComponent(name)
         try BoxBootstrap.script(files: files).write(to: script, atomically: true, encoding: .utf8)
         var environment = env
         environment["HOME"] = home.path
@@ -214,5 +337,25 @@ final class BoxBootstrapTests: XCTestCase {
         let data = out.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+}
+
+/// The box's `flock` (util-linux), which macOS lacks: locks the caller's open file, as it does.
+enum FlockStub {
+    static func install(in bin: URL) {
+        let url = bin.appendingPathComponent("flock")
+        let script = #"""
+        #!/usr/bin/perl
+        use Fcntl ':flock';
+        my $wait = 0;
+        if ($ARGV[0] eq '-w') { shift; $wait = shift; }
+        exit 0 if $ARGV[0] eq '-u';
+        open(my $file, '>&=', $ARGV[0]) or exit 1;
+        $SIG{ALRM} = sub { exit 1 };
+        alarm $wait if $wait;
+        exit(flock($file, LOCK_EX) ? 0 : 1);
+        """#
+        try? script.write(to: url, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     }
 }
