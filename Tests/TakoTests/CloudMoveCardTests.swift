@@ -33,6 +33,22 @@ final class CloudMoveCardTests: XCTestCase {
         XCTAssertTrue(alpha.surface === surface)
     }
 
+    /// Its card said "working" for good after a move, for what it had been asked before, and
+    /// everything queued waited with it.
+    func testAMovedAgentIsAtRestWhateverItWasAskedBefore() {
+        let alpha = MessagingFixture([("alpha", .idle)])["alpha"]
+        alpha.record(.prompt, "fix the build")
+        TerminalSessionFactory.surfaceOverride = { _ in FakeSurface() }
+        defer { TerminalSessionFactory.surfaceOverride = nil }
+        XCTAssertEqual(alpha.stateOnceUp, .working, "one started with a task is at it")
+        alpha.cloudMove = CloudMoveProgress(text: "Moving", holdsPane: false)
+        alpha.restart()
+        XCTAssertEqual(alpha.stateOnceUp, .idle)
+        alpha.cloudMove = nil
+        alpha.restart()
+        XCTAssertEqual(alpha.stateOnceUp, .working, "only the start that the move made")
+    }
+
     func testWhichAgentsCanMove() {
         let fixture = MessagingFixture([("alpha", .idle)]), alpha = fixture["alpha"]
         alpha.spec.agentSessionId = "11111111-2222-3333-4444-555555555555"

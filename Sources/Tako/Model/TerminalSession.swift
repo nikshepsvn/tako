@@ -159,6 +159,12 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// Whether the agent CLI process has been seen running in this terminal.
     var agentProcessSeen = false
+    /// Started again by a move (CloudMove): it was at rest when it left, and has been given nothing
+    /// to do since. What it was asked before is no sign of work.
+    var cameAtRest = false
+    /// What a CLI that is up and shows its prompt is doing, before its first hook says so.
+    var stateOnceUp: AgentState { !cameAtRest && timeline.contains { $0.kind == .prompt } ? .working : .idle }
+
     private(set) var createdAt = Date()
     /// Hook ordering: events stamped earlier than the newest applied one are stale.
     var lastHookSentAt: UInt64 = 0
@@ -330,6 +336,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         // Mid-move only the move itself starts it, at its new place.
         guard cloudMove?.holdsPane != true else { return }
         isMoving = false
+        cameAtRest = cloudMove != nil
         store?.dropAllApprovals(for: self)
         // Typed once the relaunched agent is ready, instead of lost with the old channel or prompt.
         requeueUnsubmitted()
