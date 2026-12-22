@@ -371,6 +371,8 @@ final class MoveScene {
         weak var scene: MoveScene?
         /// Runs in each pause of the BoxManager's.
         var whileWaiting: @MainActor () -> Void = {}
+        /// The answer to what a start costs extra; nil when nobody is there to give one.
+        var pays: Bool?
     }
 
     let card = Card()
@@ -416,6 +418,9 @@ final class MoveScene {
                            pause: { _ in await MainActor.run { card.whileWaiting() } }, limits: { BoxLimits() },
                            publicKey: { "ssh-ed25519 AAAApub t@mac" }, macID: "mac1",
                            isWanted: { key in await MainActor.run { card.scene?.moves?.isAtWork(on: key) ?? true } },
+                           mayPay: { project, _ in
+                               await MainActor.run { card.scene?.moves?.mayAsk(on: project.key) == true ? card.pays : nil }
+                           },
                            tell: { _, progress in
                                guard case .step(let text) = progress else { return }
                                Task { @MainActor in card.scene?.current?.boxSays(text) }

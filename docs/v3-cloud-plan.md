@@ -601,6 +601,7 @@ the mode it had on the box.
 and goes into the prompt after the move; the card says so. A picture is refused with a beep. Text pasted
 before that counts as a draft, and the move waits for it. A crash of Tako loses text that is kept. When boat
 makes the box's start wait, the card says which limit and for how long, and "Stop Moving" then starts no box.
+A start that costs extra at boat is asked about, as for a new agent, and a no leaves the agent where it is.
 
 After a crash the record decides before any session starts: earlier than `switched` the agent is where it
 was, from it on where it was going. The other copy is ended on the box, at its next setup if it is off.

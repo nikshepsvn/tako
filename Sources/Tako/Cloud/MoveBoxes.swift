@@ -39,6 +39,8 @@ final class MoveBoxes {
     private var reached: [String: BoxEndpoint] = [:]
     /// Moves that need a box, by its key, from before it is up.
     private var atWork: [String: Int] = [:]
+    /// Moves the user just clicked that wait for a box, by its key: they can be asked what more it costs.
+    private var clicked: [String: Int] = [:]
     /// Agents whose start on a box was sent and never answered: they may still appear there.
     private var unanswered: Set<String> = []
 
@@ -64,6 +66,9 @@ final class MoveBoxes {
 
     func isAtWork(on key: String) -> Bool { atWork[key] != nil }
 
+    /// Whether a move that may start the box with that key still waits for it.
+    func mayAsk(on key: String) -> Bool { clicked[key] != nil && isAtWork(on: key) }
+
     private func leave(_ project: CloudProject) {
         atWork[project.key] = atWork[project.key].flatMap { $0 > 1 ? $0 - 1 : nil }
         host.release(project)
@@ -79,9 +84,15 @@ final class MoveBoxes {
         host.hold(project)
         atWork[project.key, default: 0] += 1
         reached[project.key] = nil
+        if mayStart { clicked[project.key, default: 0] += 1 }
+        defer { if mayStart { clicked[project.key] = clicked[project.key].flatMap { $0 > 1 ? $0 - 1 : nil } } }
         let endpoint: BoxEndpoint
         do { endpoint = try await boxes.ensureRunning(project, mayStart ? .start : .attach) } catch BoxError.stopped {
             throw MoveFailure("its cloud box is stopped, and you haven't agreed to what starting it costs")
+        } catch BoxError.extraStart(let dollars, let reason, false) {
+            // Its own words send the user to a pane, which a move doesn't have.
+            throw MoveFailure("starting its box costs \(CloudSettings.dollars(dollars)) extra, because \(reason). Nothing was started. "
+                + "Move it again when you are at this Mac and not in Phone Mode, to be asked")
         }
         let shell = try await host.link(endpoint, project)
         reached[project.key] = endpoint

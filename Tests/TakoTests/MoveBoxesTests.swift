@@ -63,6 +63,25 @@ final class MoveBoxesTests: XCTestCase {
         XCTAssertEqual(scene.agent.did, ["save"])
     }
 
+    func testAMoveAsksBeforeAStartThatCostsExtra() async throws {
+        let full = BoxAccountLimits(hour: .init(limit: 25, remaining: 0), nextStartDollars: 0.05)
+        for (answer, why) in [(false, "You can try again later"), (nil, "Move it again when you are at this Mac")] as [(Bool?, String)] {
+            let scene = try MoveScene()
+            scene.boat.onLimits = { full }
+            scene.card.pays = answer
+            await refused(scene, why)
+            XCTAssertEqual(scene.boat.count("create"), 0)
+        }
+        let scene = try MoveScene()
+        scene.boat.onLimits = { full }
+        scene.card.pays = true
+        _ = try await scene.move()
+        XCTAssertEqual(scene.boat.count("create"), 1)
+        XCTAssertFalse(scene.moves?.mayAsk(on: scene.project.key) ?? true, "one click, one question")
+        let extra = await scene.boxes.ledger.extraStarts?.map(\.dollars)
+        XCTAssertEqual(extra, [0.05], "and it counts towards today's limit")
+    }
+
     // MARK: - Who may reach Tako
 
     func testTheBoxsCopyReachesTakoOnlyWhileItCounts() async throws {
@@ -236,6 +255,7 @@ final class MoveBoxProvider: BoxProvider, @unchecked Sendable {
     func fork(_ id: String, _ request: BoxCreateRequest) async throws -> BoxInfo { try await boat.fork(id, request) }
     func extend(_ id: String, ttlSeconds: Int) async throws { try await boat.extend(id, ttlSeconds: ttlSeconds) }
     func delete(_ id: String) async throws { try await boat.delete(id) }
+    func limits() async throws -> BoxAccountLimits? { try await boat.limits() }
     func list(label: String, value: String) async throws -> [BoxInfo] { try await boat.list(label: label, value: value) }
     func authorizeSSH(_ id: String, publicKey: String) async throws -> BoxAccess { try await boat.authorizeSSH(id, publicKey: publicKey) }
 }
