@@ -444,14 +444,12 @@ struct ControlHandler {
         withModel(request, for: spec, reply: reply) { [store] spec, model in
             let place = abbreviateHome(cwd) + (worktree ? " · own worktree" : "") + (model.map { " · " + $0 } ?? "")
             store.askToStartAgent("@\(parent.label) wants to start a \(kind.displayName) agent",
-                                  place: place, task: task, folder: cwd) { answer in
-                switch answer {
-                case .success(let permit):
-                    var spec = spec
-                    permit.apply(to: &spec)
-                    launchForAgent(spec, task: Self.delegatedBrief(task, parent: parent.label), worktree: worktree, parent: parent, reply: reply)
-                case .failure(let refusal): reply(.failure(refusal.description))
-                }
+                                  place: place, task: task, folder: cwd,
+                                  key: ["agent", parent.id.uuidString, kind.rawValue, cwd, place, request.label ?? "", task].joined(separator: "|"),
+                                  call: request.call, reply: reply) { permit, respond in
+                var spec = spec
+                permit.apply(to: &spec)
+                launchForAgent(spec, task: Self.delegatedBrief(task, parent: parent.label), worktree: worktree, parent: parent, reply: respond)
             }
         }
     }
@@ -468,7 +466,8 @@ struct ControlHandler {
 
     /// Through the steward, like Sumi's launches: the agent cap and the memory check hold however
     /// an agent is started, and in Phone Mode, where nobody confirms it, too.
-    private func launchForAgent(_ spec: LaunchSpec, task: String, worktree: Bool, parent: TerminalSession, reply: @escaping ControlServer.Reply) {
+    private func launchForAgent(_ spec: LaunchSpec, task: String, worktree: Bool, parent: TerminalSession,
+                                reply: @escaping (ControlResponse) -> Void) {
         let store = self.store
         let answer = LaunchAnswer()
         Steward.shared.enqueueLaunch { Task { @MainActor in
@@ -543,7 +542,7 @@ struct ControlHandler {
                               count: Int, reply: @escaping ControlServer.Reply) {
         let store = self.store
         let launch = { [self] (autoTrust: Bool) in
-            store.permitSumiStart(in: path, userApproved: request.userApproved == true) { answer in
+            store.permitSumiStart(in: path, userApproved: request.userApproved == true, call: request.call) { answer in
                 switch answer {
                 case .success(let permit):
                     launchForSumi(request, options: options, kind: kind, task: task, folder: path, count: count,
@@ -573,13 +572,14 @@ struct ControlHandler {
                     + "trust prompt. " + refusal.description))
             }
         }
-        store.startupGate.whenAnswered(path, ask: { done in
-            store.confirm("Trust \(place) for Sumi's agents?",
-                          "Sumi is starting \(kind.displayName) agents in \(place), a folder \(kind.displayName) hasn't been told to trust. "
-                          + "Trusting lets them read, edit and run files there; Tako answers each agent's trust prompt for you.",
-                          completion: done)
-        }) { approved in
-            approved ? launch(true) : reply(.failure("the user didn't trust \(place), so nothing was started"))
+        store.askUserForEach("Trust \(place) for Sumi's agents?",
+                             "Sumi is starting \(kind.displayName) agents in \(place), a folder \(kind.displayName) hasn't been told to trust. "
+                                 + "Trusting lets them read, edit and run files there; Tako answers each agent's trust prompt for you.",
+                             key: SessionStore.trustKey(path), call: request.call,
+                             declined: "the user didn't trust \(place), so nothing was started") { refusal in
+            if let refusal { return reply(.failure(refusal.description)) }
+            store.startupGate.approve(path)
+            launch(true)
         }
     }
 
@@ -981,7 +981,7 @@ struct ControlHandler {
         let userRequested = request.userRequested == true
         if let refusal = store.userRequestRefusal(userRequested) { return completion(.failure(refusal)) }
         let spec = target.spec
-        guard spec.kind.isAgent else { return close(target, userRequested: userRequested, completion: completion) }
+        guard spec.kind.isAgent else { return close(target, request, completion: completion) }
         DispatchQueue.global(qos: .userInitiated).async {
             let work = CloseRisk.Work.check(spec)
             DispatchQueue.main.async {
@@ -990,7 +990,7 @@ struct ControlHandler {
                     if !risk.isEmpty, let refusal = closeRefusal(target, risk, force: userRequested && request.force == true) {
                         return completion(.failure(refusal))
                     }
-                    close(target, userRequested: userRequested, completion: completion)
+                    close(target, request, completion: completion)
                 }
             }
         }
@@ -1008,14 +1008,14 @@ struct ControlHandler {
             .map { DelegationError("@\(target.label) left open: \(risk.text). \($0.description)") }
     }
 
-    private func close(_ target: TerminalSession, userRequested: Bool, completion: @escaping (Result<String, DelegationError>) -> Void) {
-        if userRequested { return closeNow(target, completion: completion) }
+    private func close(_ target: TerminalSession, _ request: ControlRequest, completion: @escaping (Result<String, DelegationError>) -> Void) {
+        if request.userRequested == true { return closeNow(target, completion: completion) }
         // Nobody is at the Mac to answer the sheet, and Phone Mode is no yes to a close.
         guard !store.isPhoneModeOn else {
             return completion(.failure(DelegationError("@\(target.label) left open: closing is the user's call. "
                 + "Ask them; if they say yes, call close_terminal again with user_requested true")))
         }
-        confirmClose(target, completion: completion)
+        confirmClose(target, call: request.call, completion: completion)
     }
 
     private func closeNow(_ target: TerminalSession, completion: @escaping (Result<String, DelegationError>) -> Void) {
@@ -1027,9 +1027,11 @@ struct ControlHandler {
         completion(.success("closed @\(target.label)"))
     }
 
-    private func confirmClose(_ target: TerminalSession, completion: @escaping (Result<String, DelegationError>) -> Void) {
-        store.confirm("Sumi wants to close @\(target.label)", abbreviateHome(target.spec.workPath)) { [store] approved in
-            guard approved else { return completion(.failure(DelegationError("the user kept @\(target.label) open"))) }
+    private func confirmClose(_ target: TerminalSession, call: String?, completion: @escaping (Result<String, DelegationError>) -> Void) {
+        store.askUserForEach("Sumi wants to close @\(target.label)", abbreviateHome(target.spec.workPath),
+                             key: "close|\(target.id)", call: call, declined: "the user kept @\(target.label) open",
+                             unanswered: "@\(target.label) stays open") { [store] refusal in
+            if let refusal { return completion(.failure(refusal)) }
             // It may have been closed while the sheet was up.
             guard store.sessions.contains(where: { $0.id == target.id }) else {
                 return completion(.success("@\(target.label) was already closed"))
