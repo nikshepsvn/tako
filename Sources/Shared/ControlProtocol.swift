@@ -87,7 +87,7 @@ struct ControlRequest: Codable {
     var pid: Int32?
     /// For `delegate` handle: the user's instructions for Sumi.
     var note: String?
-    /// For `approve` from Sumi in Phone Mode: the user said yes to this request on their phone.
+    /// From Sumi in Phone Mode: the user said yes to this (a request, a risky server) on their phone.
     var userApproved: Bool?
     /// For `approve` from Sumi: which of the agent's requests the answer is for.
     var requestID: String?
