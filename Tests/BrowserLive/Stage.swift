@@ -15,6 +15,30 @@ func until(_ limit: Double, _ done: () -> Bool) async -> Double? {
     return Date().timeIntervalSince(start)
 }
 
+/// How long the main thread, Tako's as far as this goes, is ever held up while it runs.
+@MainActor
+final class Hold {
+    private(set) var longest = 0.0
+    private var last = Date(), ticker: Timer?
+
+    init() {
+        let ticker = Timer(timeInterval: 0.01, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.longest = max(self.longest, Date().timeIntervalSince(self.last))
+                self.last = Date()
+            }
+        }
+        RunLoop.main.add(ticker, forMode: .common)
+        self.ticker = ticker
+    }
+
+    func end() -> Double {
+        ticker?.invalidate()
+        return longest
+    }
+}
+
 func rest(_ seconds: Double) async { try? await Task.sleep(for: .seconds(seconds)) }
 
 /// The window, and the user's hands.

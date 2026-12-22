@@ -115,10 +115,13 @@ final class Checks {
         check(isReady, "two cloud pages and one of the user's own are open")
         guard isReady, let ownWire = await wire(own), let pid = CloudChromium.shared.pid else { return }
 
+        let hold = Hold()
         kill(pid, SIGKILL)
         let told = await until(5) { first.cloudPage?.problem != nil && second.cloudPage?.problem != nil }
         check(told != nil, "killed: both tiles say so", "\(ms(told)), \(first.cloudPage?.problem ?? "nothing")")
         await rest(0.5)
+        let held = hold.end()
+        check(held < 0.3, "killed: Tako's main thread goes on", "held up for \(ms(held)) at most")
         stage.shoot("2-killed")
         check(await ownWire.run("1+1") == "2", "killed: the user's own page goes on")
         first.isHidden = true
@@ -152,14 +155,8 @@ final class Checks {
         }
         first.model.load(URL(string: "http://localhost:\(Self.onBox)/flood.html?\(kind)")!)
         // How long Tako's main thread is ever held up, and how large anything gets.
-        var longest = 0.0, last = Date(), mine: UInt64 = 0, theirs: UInt64 = 0
-        let ticker = Timer(timeInterval: 0.01, repeats: true) { _ in
-            MainActor.assumeIsolated {
-                longest = max(longest, Date().timeIntervalSince(last))
-                last = Date()
-            }
-        }
-        RunLoop.main.add(ticker, forMode: .common)
+        var mine: UInt64 = 0, theirs: UInt64 = 0
+        let hold = Hold()
         var stopped: Double?
         let start = Date()
         while Date().timeIntervalSince(start) < 25 {
@@ -172,7 +169,7 @@ final class Checks {
                 stage.shoot("2-flood-\(kind)")
             }
         }
-        ticker.invalidate()
+        let longest = hold.end()
         tool?.close()
         // The browser process may have ended with it, and then says so on both.
         let isTold = second.cloudPage?.tab != nil || second.cloudPage?.problem != nil
