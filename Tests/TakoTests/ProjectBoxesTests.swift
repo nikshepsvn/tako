@@ -127,6 +127,23 @@ final class ProjectBoxesTests: XCTestCase {
         XCTAssertEqual(answer, .full(1), "its agents already use what it has")
     }
 
+    func testBoatHasNotCountedABoxThatWasOnlyJustAskedFor() async throws {
+        let manager = manager(), places = places(manager)
+        // Two boxes run by Tako's own count; boat still says there is none.
+        for number in 1...2 { _ = try await manager.ensureRunning(box(number), .start) }
+        account = BoxAccountLimits(mostBoxes: 2, activeBoxes: 0)
+        let refusal = await places.refusal()
+        XCTAssertTrue(refusal?.contains("runs 2 boxes at once, and 2 are in use") == true, refusal ?? "a third box was offered")
+        // Counted by both, they aren't counted twice.
+        account = BoxAccountLimits(mostBoxes: 3, activeBoxes: 2)
+        let none = await places.refusal()
+        XCTAssertNil(none)
+        // Boxes started elsewhere take room too.
+        account = BoxAccountLimits(mostBoxes: 5, activeBoxes: 5)
+        let elsewhere = await places.refusal()
+        XCTAssertNotNil(elsewhere)
+    }
+
     func testBoatsOwnLimitIsSaidInWords() async throws {
         let manager = manager(), places = places(manager)
         account = BoxAccountLimits(mostBoxes: 2, activeBoxes: 1)
