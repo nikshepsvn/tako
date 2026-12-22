@@ -5,6 +5,11 @@ extension SessionStore {
     /// Payloads can be large (PostToolUse carries whole tool output), so they're parsed on a
     /// serial background queue and applied on main in arrival order.
     private nonisolated static let parseQueue = DispatchQueue(label: "dev.tako.hook-parse", qos: .userInitiated)
+    /// Usage has a queue of its own: `agy usage` starts a CLI that can take seconds, and on
+    /// `parseQueue` every agent's hooks, "needs you" included, waited behind it.
+    private nonisolated static let usageQueue = DispatchQueue(label: "dev.tako.usage", qos: .utility)
+    /// Asks a CLI for a conversation's usage. Replaced in tests.
+    nonisolated(unsafe) static var readUsage: (AgentAdapter, String, URL) -> CodexUsage.Reading? = { $0.usage(id: $1, root: $2) }
 
     private func parseOffMain(_ payload: String, then apply: @escaping @MainActor ([String: Any]) -> Void) {
         Self.parseQueue.async {
@@ -336,8 +341,8 @@ extension SessionStore {
         guard !session.spec.isCloud, let adapter = session.kind.adapter, let thread = session.spec.agentSessionId else { return }
         let root = (AccountStore.shared.account(session.spec.account, kind: session.kind)
             ?? AgentAccount(id: AgentAccount.defaultID, kind: session.kind, name: "Default")).homeDirectory
-        Self.parseQueue.async {
-            let reading = adapter.usage(id: thread, root: root)
+        Self.usageQueue.async {
+            let reading = Self.readUsage(adapter, thread, root)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self, weak session] in
                     guard let self, let session, let reading else { return }

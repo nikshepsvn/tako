@@ -153,6 +153,7 @@ private struct GeneralSettings: View {
                 Toggle("Put idle agents to sleep", isOn: $autoSleep).labelsHidden()
                     .onChange(of: autoSleep) { AppSettings.autoSleepEnabled = autoSleep }
             }
+            Text(BuildInfo.current.summary).font(Typeface.caption).foregroundStyle(Tone.faint).textSelection(.enabled)
         }
         .toggleStyle(.inkSwitch)
         .padding(Space.xl)

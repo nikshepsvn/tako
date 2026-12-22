@@ -209,10 +209,8 @@ extension SessionStore {
         var board = agentTools.boards[key] ?? TeamBoard()
         if !board.loaded {
             board.loaded = true
-            if persists, let file = Self.boardFile(key), let data = FileManager.default.contents(atPath: file) {
-                let decoder = JSONDecoder()
-                decoder.dateDecodingStrategy = .iso8601
-                board.notes = (try? decoder.decode([BoardNote].self, from: data)) ?? []
+            if persists, let file = Self.boardFile(key) {
+                board.notes = SavedListFile.read(URL(fileURLWithPath: file), as: BoardNote.self).entries
             }
         }
         board.dropExpired()
@@ -238,9 +236,9 @@ extension SessionStore {
         if persists, let file = Self.boardFile(key) {
             let notes = board.notes
             Self.persistQueue.async {
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                try? encoder.encode(notes).write(to: URL(fileURLWithPath: file), options: .atomic)
+                do { try SavedListFile.rewrite(notes, at: URL(fileURLWithPath: file)) } catch {
+                    EventLog.record("error", "couldn't save the team board: \(error)")
+                }
             }
         }
         return "posted note \(board.notes.count) to the \(Self.projectName(key)) board"

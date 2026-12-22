@@ -19,6 +19,11 @@ struct SidebarView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Space.xxs) {
+                        if !store.interruptedSessions.isEmpty {
+                            InterruptedRow(labels: store.interruptedSessions.map(\.label),
+                                           resume: { store.continueInterrupted() }, dismiss: { store.dismissInterrupted() })
+                                .padding(.top, Space.m)
+                        }
                         ForEach(store.projects, id: \.name) { project in
                             header(project.name, count: project.agents.count)
                             ForEach(project.agents) { session in
@@ -38,7 +43,7 @@ struct SidebarView: View {
                             ForEach(store.utilities) { UtilityRow(session: $0, store: store, actions: actions).id($0.id) }
                         }
                         if !store.recentlyClosed.isEmpty { recentlyClosed }
-                        if store.sessions.isEmpty && store.recentlyClosed.isEmpty {
+                        if store.sessions.isEmpty && store.recentlyClosed.isEmpty && !store.restoration.isUnderWay {
                             Text("Agents you start appear here, grouped by project.")
                                 .font(Typeface.callout)
                                 .foregroundStyle(Tone.muted)

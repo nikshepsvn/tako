@@ -14,9 +14,11 @@ func runMCPServer() -> Never {
         send: { request, completion in
             completion(Result { try sendControlRequest(request, timeout: agentToolSocketTimeout(request)) })
         })
-    let me: (@escaping (SessionInfo?) -> Void) -> Void = { $0(currentSelf(sessionID)) }
+    let me: (@escaping (SessionInfo?) -> Void) -> Void = { $0(lookUpSelf(sessionID).info) }
     let emit: ([String: Any]?) -> Void = { reply in if let reply { write(reply) } }
     var isSumi = false
+    // Tako couldn't say who this is yet, so the next request that needs it asks again.
+    var unsure = false
     // Stdin's EOF normally ends this; an agent killed outright may never send it.
     let parentWatch = ParentWatch.start { exit(0) }
 
@@ -30,10 +32,16 @@ func runMCPServer() -> Never {
 
         if method == "initialize" {
             if ProcessInfo.processInfo.environment["HT_CHANNELS"] == "1" { startChannelLoop() }
-            let info = currentSelf(sessionID)
+            let (info, answered) = lookUpSelf(sessionID)
             isSumi = info?.sumi == true
+            unsure = !answered
             core.handle(message, isSumi: isSumi, me: { $0(info) }, respond: emit)
             continue
+        }
+        if unsure, method == "tools/list" || method == "tools/call" {
+            let (info, answered) = lookUpSelf(sessionID)
+            isSumi = info?.sumi == true
+            unsure = !answered
         }
         // A wait holds its call for minutes; other calls (and pings) go on meanwhile.
         // start_agent too: it waits for its agents to come up, and Sumi starts several at once.
@@ -48,9 +56,12 @@ func runMCPServer() -> Never {
     exit(0)
 }
 
-private func currentSelf(_ sessionID: String?) -> SessionInfo? {
-    guard let sessionID, let response = try? sendControlRequest(ControlRequest(cmd: .list)) else { return nil }
-    return response.sessions?.first { $0.id == sessionID }
+/// This terminal as Tako lists it, and whether Tako answered. Waits two seconds at most: the CLI
+/// holds its own start for this handshake, so a busy Tako would otherwise stop every agent's.
+private func lookUpSelf(_ sessionID: String?) -> (info: SessionInfo?, answered: Bool) {
+    guard let sessionID else { return (nil, true) }
+    guard let response = try? sendControlRequest(ControlRequest(cmd: .list), timeout: 2) else { return (nil, false) }
+    return (response.sessions?.first { $0.id == sessionID }, true)
 }
 
 /// `ht heavy --` by the path this server runs from: agents' shells may not have `ht` on PATH.

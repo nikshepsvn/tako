@@ -83,15 +83,19 @@ extension SessionStore {
         }
     }
 
-    /// Polls the agents until each is ready, waiting on a screen, or gone, or `timeout` runs out,
-    /// then reports one line per agent. The screen is kept as it goes, so an agent whose
+    /// Looks at the agents until each is ready, waiting on a screen, or gone, or `timeout` runs
+    /// out, then reports one line per agent: whenever one changes state, and every `poll` seconds
+    /// for what only shows on screen. The screen is kept as it goes, so an agent whose
     /// terminal closed still shows its last words.
     func awaitStartup(_ started: [TerminalSession], timeout: TimeInterval, poll: TimeInterval = 0.5,
                       completion: @escaping ([String]) -> Void) {
         let deadline = Date().addingTimeInterval(timeout)
+        let id = UUID()
+        var finished = false
         var screens: [UUID: String] = [:]
         var outcomes: [UUID: StartupOutcome] = [:]
         func step() {
+            guard !finished else { return }
             for session in started where outcomes[session.id] == nil {
                 if sessions.contains(where: { $0.id == session.id }) {
                     let screen = session.surface.readViewport()
@@ -99,16 +103,30 @@ extension SessionStore {
                 }
                 if let outcome = startupOutcome(session) { outcomes[session.id] = outcome }
             }
-            if outcomes.count < started.count, Date() < deadline {
-                DispatchQueue.main.asyncAfter(deadline: .now() + poll) { step() }
-                return
-            }
+            guard outcomes.count == started.count || Date() >= deadline else { return }
+            finished = true
+            startupWaits[id] = nil
             completion(started.map { session in
                 Self.describeStartup(session.label, outcomes[session.id] ?? .stillStarting,
                                      screen: screens[session.id], waited: Int(timeout.rounded()))
             })
         }
-        step()
+        func tick() {
+            step()
+            guard !finished else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + poll) { tick() }
+        }
+        startupWaits[id] = { step() }
+        tick()
+    }
+
+    /// Something `awaitStartup` may be waiting for: an agent got ready, stopped on a screen, or quit.
+    func startupStateChanged(_ session: TerminalSession) {
+        guard session.kind.isAgent else { return }
+        if session.state == .starting { onAgentStarting?(); return }
+        // At work again, so there is nothing left to continue.
+        if session.state == .working { interrupted.remove(session.id) }
+        for step in Array(startupWaits.values) { step() }
     }
 
     static func describeStartup(_ label: String, _ outcome: StartupOutcome, screen: String?, waited: Int) -> String {

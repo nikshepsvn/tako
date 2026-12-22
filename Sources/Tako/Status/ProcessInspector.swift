@@ -89,6 +89,12 @@ final class ProcessInspector: @unchecked Sendable {
         timer?.schedule(deadline: .now(), repeating: interval, leeway: .milliseconds(Int(interval * 200)))
     }
 
+    /// One look at the processes now, between polls. `reply` runs on the inspector's queue; an
+    /// unreadable process table is an empty answer.
+    func look(_ reply: @escaping @Sendable ([String: ProcessSnapshot]) -> Void) {
+        queue.async { [weak self] in reply(self?.snapshot() ?? [:]) }
+    }
+
     // MARK: - Caller identity
 
     /// Fail closed: only ancestry proves a session, and only processes Tako did not spawn

@@ -13,6 +13,8 @@ enum Doctor {
 
     struct Snapshot {
         var now = Date()
+        /// Which build this is; empty in tests.
+        var build = ""
         var uptime: TimeInterval = 0
         var footprint: UInt64 = 0
         /// Banners shown and held back since the last hourly footprint line.
@@ -60,6 +62,7 @@ enum Doctor {
         let day = events.filter { snapshot.now.timeIntervalSince($0.date) <= window }
         var lines = ["Tako doctor · up \(SessionStore.duration(snapshot.uptime)) · \(size(snapshot.footprint))",
                      "Last 24 h (events.jsonl):"]
+        if !snapshot.build.isEmpty { lines.insert(snapshot.build, at: 1) }
         lines += [hooks(day), messages(day), notifications(day, now: snapshot.notifications), launches(day), teardown(day), gc(day)]
         lines.append("Now:")
         lines += [footprint(snapshot, day), agents(snapshot), helpers(snapshot), browser(snapshot),
