@@ -266,6 +266,10 @@ yes nothing is sent, and the pane says so.
 - **Stopping.** Tako takes the token off boxes that run and sends no more. A box that doesn't answer is named
   in Settings and told when it does, also after Tako was restarted; a stopped one has lost it already. A
   copy already made works until it ends or is revoked, and Tako says so.
+  The grant is looked at again right before a start sends anything (`CloudSignIns.lastCheck`), and once the
+  agent runs: a no said while a box starts takes the token off that box again.
+- **No answer.** A start waits 120 seconds for the sign-in question, then goes on and the CLI signs in on
+  the box; the pane says so. The question stays open, and a yes counts from the next start.
 
 ## Limits and recovery as built
 
@@ -291,8 +295,8 @@ is down. If that file or `boxes.json` can't be read, or can't be written, no box
   only, watches again a box it knows and stops one it doesn't. Another Mac's box is never touched.
 
 **What a box is given.** Create, resume and fork send `noEnv: true`, so none of the boat account's
-variables, secret files or sign-ins reach a box. It gets the Claude token if one is in the Keychain,
-and the GitHub sign-in only when the Run menu says so. Users, addresses and host keys from boat are
+variables, secret files or sign-ins reach a box. It gets a Codex token only for an account the user agreed
+to share, no Claude sign-in, and the GitHub sign-in only when the Run menu says so. Users, addresses and host keys from boat are
 checked before they become lines of an ssh config.
 
 **When something fails.**
