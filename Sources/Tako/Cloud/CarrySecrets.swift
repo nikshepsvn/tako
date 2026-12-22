@@ -40,7 +40,8 @@ enum CarrySecrets {
     }
 
     private static let shapes = [
-        Shape("a private key", ["PRIVATE KEY-----"], #"-----BEGIN [A-Z ]*PRIVATE KEY-----"#),
+        // With the start of the key itself: the first line is the same for every key.
+        Shape("a private key", ["PRIVATE KEY-----"], #"-----BEGIN [A-Z ]*PRIVATE KEY-----[^-]{0,300}"#),
         Shape("an API key", ["sk-", "k_live_", "whsec_", "hf_", "SG."],
               #"\bsk-[A-Za-z0-9_-]{24}[A-Za-z0-9_-]*|\b[rs]k_live_[A-Za-z0-9]{16}[A-Za-z0-9]*|\bwhsec_[A-Za-z0-9+/]{24}[A-Za-z0-9+/]*"#
                 + #"|\bhf_[A-Za-z0-9]{30}[A-Za-z0-9]*|\bSG\.[A-Za-z0-9_-]{16}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{16}[A-Za-z0-9_-]*"#),
