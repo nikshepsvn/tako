@@ -148,7 +148,7 @@ struct CodexAdapter: AgentAdapter {
     func arguments(for options: AgentOptions) -> [String] {
         var args: [String] = []
         if let model = options.model.flatMap(AgentOptions.validModel) { args += ["-m", model] }
-        if let effort = options.effort { args += ["-c", "model_reasoning_effort=\"\(effort.rawValue)\""] }
+        if let effort = options.effort?.argument { args += ["-c", "model_reasoning_effort=\"\(effort)\""] }
         switch options.mode {
         case .supervised?, .plan?: args += ["--ask-for-approval", "on-request", "--sandbox", "read-only"]
         case .acceptEdits?: args += ["--ask-for-approval", "on-request", "--sandbox", "workspace-write"]

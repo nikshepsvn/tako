@@ -138,7 +138,7 @@ struct AgyAdapter: AgentAdapter {
     func arguments(for options: AgentOptions) -> [String] {
         var args: [String] = []
         if let model = options.model.flatMap(AgentOptions.validModel) { args += ["--model", model] }
-        if let effort = options.effort { args += ["--effort", effort.rawValue] }
+        if let effort = options.effort?.argument { args += ["--effort", effort] }
         switch options.mode {
         case .acceptEdits?: args += ["--mode", "accept-edits"]
         case .plan?: args += ["--mode", "plan"]

@@ -147,6 +147,7 @@ struct ClaudeAdapter: AgentAdapter {
     func arguments(for options: AgentOptions) -> [String] {
         var args: [String] = []
         if let model = options.model.flatMap(AgentOptions.validModel) { args += ["--model", model] }
+        if let effort = options.effort?.argument { args += ["--effort", effort] }
         if let mode = options.mode {
             let value: String
             switch mode {
