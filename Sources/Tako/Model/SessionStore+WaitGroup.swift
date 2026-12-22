@@ -35,7 +35,7 @@ extension SessionStore {
         let group = WaitGroup(order: targets.map(\.id), mode: mode, reply: reply)
         // Targets already there answer at once, as a single wait would.
         for target in targets {
-            if let outcome = immediateOutcome(target, goal: goal) { group.outcomes[target.id] = outcome }
+            if let outcome = immediateOutcome(target, goal: goal, caller: caller) { group.outcomes[target.id] = outcome }
         }
         if group.isSatisfied { return finishGroup(group, timedOut: nil) }
         if let refusal = waitCapRefusal(caller) { return reply(refusal) }
@@ -51,8 +51,8 @@ extension SessionStore {
     }
 
     /// Why a wait on `session` is already over, or nil.
-    private func immediateOutcome(_ session: TerminalSession, goal: AgentWait.Goal) -> String? {
-        guard goal == .output else { return waitOutcome(session, goal: goal) }
+    private func immediateOutcome(_ session: TerminalSession, goal: AgentWait.Goal, caller: UUID?) -> String? {
+        guard goal == .output else { return waitOutcome(session, goal: goal, caller: caller) }
         guard case .exited = session.state else { return nil }
         return "@\(session.label) has exited (\(session.state.detail ?? "")); nothing more will print"
     }

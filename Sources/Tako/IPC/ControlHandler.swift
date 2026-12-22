@@ -217,6 +217,8 @@ struct ControlHandler {
         case .history where request.text == "list" && request.pattern?.isEmpty == false:
             guard callerSumi != nil else { reply(.failure("only Sumi reopens past sessions")); return }
             searchHistory(request, reply: reply)
+        case .send where callerAgent != nil:
+            sendFromAgent(request, reply: reply)
         case .orphans:
             orphans(request, reply: reply)
         case .wait:
@@ -248,11 +250,9 @@ struct ControlHandler {
         case .hook:
             // Hook events only count when the kernel traces them to the session they describe.
             guard let session = callerSession else { return .success() }
-            let payload = request.payload ?? "{}"
-            store.handleHook(source: request.source ?? "", session: session, payload: payload, sentAt: request.sentAt)
-            // `ht hook` prints this for the CLI: Codex's hooks, and Claude's without the listener.
-            let advice = store.adviseEditHook(sessionID: session.id.uuidString, payload: Data(payload.utf8))
-            return .success(text: advice.map { String(decoding: $0, as: UTF8.self) })
+            store.handleHook(source: request.source ?? "", session: session, payload: request.payload ?? "{}", sentAt: request.sentAt)
+            // The socket already answered `ht hook`, with any advice for the edit (ControlServer).
+            return .success()
         case .statusline:
             guard let session = callerSession else { return .success() }
             store.handleStatusLine(session: session, payload: request.payload ?? "{}")
@@ -340,6 +340,8 @@ struct ControlHandler {
             return notifyUser(request)
         case .board:
             return board(request)
+        case .result:
+            return taskResult(request)
         case .notify:
             guard let target = callerSession ?? (isUser ? resolve(request.target) : nil) else { return notFound(request.target) }
             store.sessionWantsAttention(target, title: "@\(target.label)", body: sanitizeMessage(request.text ?? ""))
@@ -412,7 +414,7 @@ struct ControlHandler {
 
     /// An agent delegating a subtask. Each new agent costs usage and works outside its parent's
     /// view, so the user confirms it. The child inherits the parent's account and permission
-    /// choices (never more), gets its own worktree by default, and is asked to report back.
+    /// choices (never more), gets its own worktree by default, and its result goes back by itself.
     private func startAgentForAgent(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         guard let parent = callerAgent, let kind = SessionKind(rawValue: request.kind ?? ""), kind.isAgent else {
             reply(.failure("kind must be claude, codex or agy"))
@@ -427,6 +429,7 @@ struct ControlHandler {
             reply(.failure("a new agent needs a task"))
             return
         }
+        if let refusal = MessageLimit.refusal(task, what: "task") { return reply(.failure(refusal)) }
         let cwd = request.cwd ?? parent.spec.workPath
         let worktree = request.worktree ?? true
         store.confirmUnlessPhoneMode(
@@ -443,16 +446,50 @@ struct ControlHandler {
                 spec.account = parent.spec.account ?? AgentAccount.defaultID
                 spec.options = parent.spec.options
             }
-            let brief = task + "\n\n(Delegated by @\(parent.label) through Tako. When you finish, use send_message to tell @\(parent.label) what you did and where.)"
-            Task { @MainActor [spec] in
-                let briefed = await store.withTeamBoard(brief, folder: cwd)
-                let child = await store.launch(spec, select: false, worktree: worktree, task: briefed)
-                child.record(.note, "Started by @\(parent.label)")
-                parent.record(.note, "Delegated to @\(child.label)")
-                var response = ControlResponse.success(text: "started @\(child.label); it will message you when done")
-                response.session = child.info()
-                reply(response)
+            spec.delegatedBy = Delegator(session: parent.id, label: parent.label)
+            launchForAgent(spec, task: Self.delegatedBrief(task, parent: parent.label), worktree: worktree, parent: parent, reply: reply)
+        }
+    }
+
+    /// The child's last reply goes back by itself (SessionStore+DelegatedResult), so it is told to
+    /// write that well instead of being asked to remember a message.
+    private static func delegatedBrief(_ task: String, parent: String) -> String {
+        task + "\n\n(Delegated by @\(parent) through Tako. When you finish, Tako sends @\(parent) your final reply with your branch and "
+            + "changed files, so end with what you did, where, and what is left. Use send_message to @\(parent) only for a question or news it needs before that.)"
+    }
+
+    /// Whether start_agent was already answered, with "queued".
+    @MainActor private final class LaunchAnswer { var sent = false }
+
+    /// Through the steward, like Sumi's launches: the agent cap and the memory check hold however
+    /// an agent is started, and in Phone Mode, where nobody confirms it, too.
+    private func launchForAgent(_ spec: LaunchSpec, task: String, worktree: Bool, parent: TerminalSession, reply: @escaping ControlServer.Reply) {
+        let store = self.store
+        let answer = LaunchAnswer()
+        Steward.shared.enqueueLaunch { Task { @MainActor in
+            // Held back for a while, it may start after the agent that wanted it is gone.
+            guard store.sessions.contains(where: { $0 === parent }) else {
+                if !answer.sent { reply(.failure("@\(parent.label) closed before the agent could start")) }
+                return
             }
+            let briefed = await store.withTeamBoard(task, folder: spec.cwd)
+            let child = await store.launch(spec, select: false, worktree: worktree, task: briefed)
+            child.record(.note, "Started by @\(parent.label)")
+            parent.record(.note, "Delegated to @\(child.label)")
+            store.addressBook.known[parent.id, default: [:]][child.label] = child.id
+            guard !answer.sent else {
+                parent.postLater(takoNotePrefix + "the agent you asked for has started as @\(child.label).", from: nil)
+                return
+            }
+            var response = ControlResponse.success(text: "started @\(child.label); its result comes to you by itself when it's done (or wait_for it)")
+            response.session = child.info()
+            reply(response)
+        } }
+        // The launch runs after this returns, so `sent` is set before it can read it.
+        if Steward.shared.queuedLaunches > 0 {
+            answer.sent = true
+            let why = Steward.shared.launchBlocker() ?? "memory is short"
+            reply(.success(text: "queued: \(why), so it starts when there's room. You'll be told its label then, and get its result when it's done"))
         }
     }
 
@@ -474,6 +511,7 @@ struct ControlHandler {
             reply(.failure("a new agent needs a task"))
             return
         }
+        if let refusal = MessageLimit.refusal(task, what: "task") { return reply(.failure(refusal)) }
         guard let folder = request.cwd, !folder.isEmpty else {
             reply(.failure("say which project folder the agent works in"))
             return
@@ -1017,30 +1055,63 @@ struct ControlHandler {
         guard let target = resolve(request.target) else { return notFound(request.target) }
         let text = sanitizeMessage(request.text ?? "")
         guard !text.isEmpty else { return .failure("message is empty") }
-        if let sender = callerAgent {
-            if sender.id == target.id { return .failure("that's this terminal") }
-            guard target.kind.isAgent else {
-                return .failure("@\(target.label) is a \(target.kind.displayName.lowercased()); agents can read it or restart it, not type into it")
-            }
-            let framed = agentMessagePrefix + "\(sender.label) (\(sender.kind.displayName), via Tako): \(singleLine(text))"
-            let result = target.deliver(framed, from: sender.label)
-            store.noteSent(result, text: framed, preview: text, from: sender, to: target)
-            // Sumi hears the reply to what it sent, without having to ask for a watch.
-            if sender.isSumi, !target.isSumi, store.sumiWatches[target.id] == nil {
-                store.sumiWatches[target.id] = ""
-            }
-            // Queued behind a dialog, the message waits on whoever answers it: say so, with the
-            // choices, so Sumi answers the dialog instead of assuming the message went through.
-            if sender.isSumi, result.lowercased().hasPrefix("queued"), target.dialogOnScreen {
-                let menu = PromptScreen.menu(target.surface.readViewport(), kind: target.kind)
-                let choices = menu.isEmpty ? "" : " Its choices: " + menu.map { "\($0.number). \($0.text)" }.joined(separator: "; ") + "."
-                return .success(text: result + ". @\(target.label) is showing a dialog, so the message waits until it's answered."
-                    + choices + " Answer it with choose_option or press_keys, or read_terminal to see it.")
-            }
-            return .success(text: result)
-        }
         guard isUser else { return .failure("not allowed from a detached process") }
-        return .success(text: target.deliver(text, submit: request.submit ?? true, from: nil))
+        let delivery = target.post(text, submit: request.submit ?? true, from: nil)
+        return delivery.accepted ? .success(text: delivery.reply) : .failure(delivery.reply)
+    }
+
+    /// send_message. The answer waits for Return to be pressed (a moment), so "delivered" is true
+    /// when it is said.
+    private func sendFromAgent(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
+        guard let sender = callerAgent else { return reply(.failure("not allowed from a detached process")) }
+        guard let target = resolve(request.target) else { return reply(notFound(request.target)) }
+        let text = sanitizeMessage(request.text ?? "")
+        if let refusal = sendRefusal(text, label: request.target, from: sender, to: target) { return reply(.failure(refusal)) }
+        let framed = agentMessagePrefix + "\(sender.label) (\(sender.kind.displayName), via Tako): \(singleLine(text))"
+        let delivery = target.post(framed, from: MessageSender(sender))
+        guard delivery.accepted else { return reply(.failure(delivery.reply)) }
+        // An answer goes to whoever wrote, also if another terminal takes the label meanwhile.
+        store.addressBook.known[target.id, default: [:]][sender.label] = sender.id
+        if sender.spec.delegatedBy?.session == target.id { sender.delegatedReport.messagedParent(delivery.id) }
+        // Sumi hears the reply to what it sent, without having to ask for a watch.
+        if sender.isSumi, !target.isSumi, store.sumiWatches[target.id] == nil {
+            store.sumiWatches[target.id] = ""
+        }
+        guard delivery.outcome == .delivered else {
+            return reply(.success(text: delivery.reply + (sender.isSumi && delivery.outcome == .queued ? dialogHint(target) : "")))
+        }
+        target.whenReturned(delivery.id) { held in
+            reply(.success(text: held.map { "Queued (message \(delivery.id)): NOT delivered yet; \($0). You'll be told when it lands, or if it can't." }
+                ?? delivery.reply))
+        }
+    }
+
+    /// Why this message doesn't go out at all, or nil.
+    private func sendRefusal(_ text: String, label: String?, from sender: TerminalSession, to target: TerminalSession) -> String? {
+        if text.isEmpty { return "message is empty" }
+        if sender.id == target.id { return "that's this terminal" }
+        guard target.kind.isAgent else {
+            return "@\(target.label) is a \(target.kind.displayName.lowercased()); agents can read it or restart it, not type into it"
+        }
+        if let refusal = MessageLimit.refusal(text) { return refusal }
+        if let label, UUID(uuidString: label) == nil,
+           let refusal = store.reusedLabelRefusal(label, from: sender, to: target) { return refusal }
+        // Sumi writes for the user.
+        if !sender.isSumi, let wait = store.addressBook.secondsToWait(from: sender.id, to: target.id) {
+            return "not sent: that's over \(AddressBook.perMinute) messages to @\(target.label) in a minute. "
+                + "Wait \(wait) s, and put what's left in one message"
+        }
+        return nil
+    }
+
+    /// Queued behind a dialog, the message waits on whoever answers it: say so, with the choices,
+    /// so Sumi answers the dialog instead of assuming the message went through.
+    private func dialogHint(_ target: TerminalSession) -> String {
+        guard target.dialogOnScreen else { return "" }
+        let menu = PromptScreen.menu(target.surface.readViewport(), kind: target.kind)
+        let choices = menu.isEmpty ? "" : " Its choices: " + menu.map { "\($0.number). \($0.text)" }.joined(separator: "; ") + "."
+        return ". @\(target.label) is showing a dialog, so the message waits until it's answered."
+            + choices + " Answer it with choose_option or press_keys, or read_terminal to see it."
     }
 
     /// Agents can read agents and servers. Shell scrollback can hold secrets, so only the user
@@ -1120,14 +1191,16 @@ struct ControlHandler {
         store.registerApproval(for: agent, source: request.source ?? "claude", payload: request.payload ?? "{}", reply: reply)
     }
 
-    /// Newlines would submit early in most TUIs; flatten so one message is one prompt.
-    private func singleLine(_ text: String) -> String {
-        text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " ⏎ ")
-    }
+}
+
+/// Newlines would submit early in most TUIs; flatten so one message is one prompt.
+func singleLine(_ text: String) -> String {
+    text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " ⏎ ")
 }
 
 /// Strips control characters (ESC, bracketed-paste markers, C0/C1) and bidi overrides from text
-/// that will be typed into a terminal or shown in the UI. Newlines and tabs survive.
+/// that will be typed into a terminal or shown in the UI. Newlines and tabs survive. Never shortens
+/// it: where there is a limit, the caller refuses what is over it (`MessageLimit`).
 func sanitizeMessage(_ text: String) -> String {
     let bidi: ClosedRange<UInt32> = 0x202A...0x202E
     let isolates: ClosedRange<UInt32> = 0x2066...0x2069
@@ -1137,11 +1210,13 @@ func sanitizeMessage(_ text: String) -> String {
         if value < 0x20 || (0x7F...0x9F).contains(value) { return false }
         return !bidi.contains(value) && !isolates.contains(value)
     }
-    return String(String.UnicodeScalarView(scalars)).prefix(8000).description
+    return String(String.UnicodeScalarView(scalars))
 }
 
 /// How Tako starts a message it types into an agent on another agent's behalf.
 let agentMessagePrefix = "Message from @"
+/// How Tako starts a note of its own to an agent (a receipt, a digest).
+let takoNotePrefix = "Tako: "
 
 func isAgentMessage(_ prompt: String) -> Bool {
     prompt.hasPrefix(agentMessagePrefix)

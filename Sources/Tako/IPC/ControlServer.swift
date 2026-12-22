@@ -10,6 +10,9 @@ final class ControlServer: @unchecked Sendable {
     /// The kernel's peer pid rides along for requests that lease resources per process (`heavy`).
     typealias Handler = @MainActor (ControlRequest, CallerIdentity, pid_t?, @escaping Reply) -> Void
     typealias Identify = @Sendable (pid_t) -> CallerIdentity
+    /// What a hook event prints for its agent: heads-up JSON for an edit inside another agent's
+    /// claim, else nil. Runs on this server's own threads and must not wait on the main one.
+    typealias Advisor = @Sendable (_ sessionID: String, _ payload: Data) -> Data?
 
     private static let maxRequestBytes = 1_000_000
     /// Commands whose reply can wait on the user or on another terminal.
@@ -18,14 +21,16 @@ final class ControlServer: @unchecked Sendable {
     private let path: String
     private let handler: Handler
     private let identify: Identify
+    private let advisor: Advisor?
     private var listenFD: Int32 = -1
     private var source: DispatchSourceRead?
     private let acceptQueue = DispatchQueue(label: "dev.tako.control.accept")
     private let ioQueue = DispatchQueue(label: "dev.tako.control.io", attributes: .concurrent)
 
-    init(path: String, identify: @escaping Identify, handler: @escaping Handler) {
+    init(path: String, identify: @escaping Identify, advisor: Advisor? = nil, handler: @escaping Handler) {
         self.path = path
         self.identify = identify
+        self.advisor = advisor
         self.handler = handler
     }
 
@@ -85,11 +90,11 @@ final class ControlServer: @unchecked Sendable {
         }
         request.call = nil
         let handler = self.handler
-        // Hook and statusline replies carry nothing: answer now so the agent never waits on main.
+        // Hook and statusline replies need nothing from main: answer now so the agent never waits on it.
         let immediate = request.cmd == .hook || request.cmd == .statusline
         let reply: Reply
         if immediate {
-            respond(client, .success())
+            respond(client, .success(text: advice(for: request, from: caller)))
             reply = { _ in }
         } else {
             // Work the user or another agent must finish first ends when its caller hangs up.
@@ -106,6 +111,12 @@ final class ControlServer: @unchecked Sendable {
         DispatchQueue.main.async { [request] in
             MainActor.assumeIsolated { handler(request, caller, peer, reply) }
         }
+    }
+
+    /// `ht hook` prints this for the CLI: Codex's hooks, and Claude's without the hook listener.
+    private func advice(for request: ControlRequest, from caller: CallerIdentity) -> String? {
+        guard request.cmd == .hook, case .session(let id) = caller, let payload = request.payload else { return nil }
+        return advisor?(id, Data(payload.utf8)).map { String(decoding: $0, as: UTF8.self) }
     }
 
     private func respond(_ client: Int32, _ response: ControlResponse) {

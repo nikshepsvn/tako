@@ -56,7 +56,7 @@ extension SessionStore {
     /// several agents in turn never blocks on one that finished first.
     func startWait(on target: TerminalSession, caller: UUID?, goal: AgentWait.Goal, regex: NSRegularExpression?,
                    timeout: TimeInterval, reply: @escaping ControlServer.Reply) {
-        if goal != .output, let outcome = waitOutcome(target, goal: goal) {
+        if goal != .output, let outcome = waitOutcome(target, goal: goal, caller: caller) {
             reply(.success(text: outcome))
             return
         }
@@ -93,16 +93,19 @@ extension SessionStore {
         return id
     }
 
-    /// Why a wait is over, or nil while it isn't. `done` is the turn ending: idle with no
-    /// subagent or queued message left, failed, exited, or blocked on the user (waiting longer
-    /// there helps nobody). Servers and shells are done when they exit.
-    func waitOutcome(_ session: TerminalSession, goal: AgentWait.Goal) -> String? {
+    /// Why a wait is over, or nil while it isn't. `done` is the turn ending: idle or failed with no
+    /// subagent or message left that it hasn't answered, exited, or blocked on the user (waiting
+    /// longer there helps nobody). Servers and shells are done when they exit. A parent waiting on
+    /// an agent it started gets that agent's whole result instead, a moment later.
+    func waitOutcome(_ session: TerminalSession, goal: AgentWait.Goal, caller: UUID? = nil) -> String? {
         let state = session.state
         switch goal {
         case .done:
             switch state {
-            case .idle where session.kind.isAgent && session.runningSubagents.isEmpty && session.pendingMessages.isEmpty,
-                 .failed, .exited, .needsInput:
+            case .idle where session.kind.isAgent && session.runningSubagents.isEmpty && isAnswered(session, for: caller),
+                 .failed where isAnswered(session, for: caller):
+                return describeResult(session)
+            case .exited, .needsInput:
                 return describeForWait(session)
             default:
                 return nil
@@ -115,6 +118,24 @@ extension SessionStore {
         case .output:
             return nil
         }
+    }
+
+    /// Nothing sent to the agent is still to be worked on, so what it says now answers all of it.
+    private func isAnswered(_ session: TerminalSession, for caller: UUID?) -> Bool {
+        session.pendingMessages.isEmpty && !session.submitInFlight && session.turnLog.isQuiet && !awaitsDelegatedReport(session, for: caller)
+    }
+
+    /// How its last turn ended, with its closing message when the summary holds only part of it.
+    private func describeResult(_ session: TerminalSession) -> String {
+        var text = describeForWait(session)
+        if let id = session.turnLog.neverStarted {
+            text += "\nIt never started on \(id == TurnTracker.launchTask ? "its task" : "message \(id)"); read_terminal shows its screen."
+        } else if let reply = session.lastReply, session.state == .idle, summarize(reply) != reply {
+            let number = session.turnLog.last?.number ?? 0
+            text += "\nIts final reply:\n" + Self.inlineOrFile(reply, name: "reply-\(session.id.uuidString.prefix(8).lowercased())-\(number)")
+        }
+        if session.state == .idle, let report = session.turnLog.taskReport { text += "\nIt says of its task: " + report.text }
+        return text
     }
 
     /// "@api is idle · Added /orders · 3 files changed, +40 −2", for whoever was waiting.
@@ -135,7 +156,7 @@ extension SessionStore {
                 checkOutputWait(id)
                 guard agentTools.waits[id] != nil, case .exited = session.state else { continue }
                 finishWait(id, "@\(session.label) exited (\(session.state.detail ?? "")) without printing a match")
-            } else if let outcome = waitOutcome(session, goal: wait.goal) {
+            } else if let outcome = waitOutcome(session, goal: wait.goal, caller: wait.caller) {
                 finishWait(id, outcome)
             }
         }
@@ -157,7 +178,7 @@ extension SessionStore {
         for id in ids { agentTools.waits[id] = nil }
     }
 
-    private func finishWait(_ id: UUID, _ text: String) {
+    func finishWait(_ id: UUID, _ text: String) {
         guard let wait = agentTools.waits.removeValue(forKey: id) else { return }
         wait.reply(.success(text: text))
     }
@@ -311,7 +332,7 @@ extension SessionStore {
         agentTools.askedHolders[key] = now
         let message = agentMessagePrefix + "\(claimant.label) (via Tako's team board): I'd like to edit \(path), which you claimed as \(claim.path). "
             + "If you're done with it, release it (team_board release)."
-        _ = holder.send(message, now: false)
+        holder.postLater(message, from: MessageSender(claimant))
     }
 
     func releaseFiles(_ paths: [String]?, by session: TerminalSession) -> String {

@@ -144,6 +144,55 @@ final class RestoreTests: XCTestCase {
         await eventually("it comes back once the old copy is gone") { store.sessions.map(\.label) == ["api", "web"] }
     }
 
+    // MARK: - Messages on their way when Tako stopped
+
+    private var messagesFile: URL { folder.appendingPathComponent("messages.json") }
+
+    private func saveMessage(_ text: String, to targets: [LaunchSpec]) throws {
+        let items = targets.map {
+            SavedMessages.Item(target: $0.id, targetLabel: $0.label, message: AgentMessage(text: text, from: nil), handedOver: false)
+        }
+        try JSONEncoder().encode(SavedMessages(issued: AgentMessage.issued, items: items)).write(to: messagesFile)
+    }
+
+    private func savedTargets() throws -> Set<UUID> {
+        Set(try JSONDecoder().decode(SavedMessages.self, from: Data(contentsOf: messagesFile)).items.map(\.target))
+    }
+
+    func testQuittingBeforeSessionsAreBackKeepsTheirMessages() throws {
+        let api = spec("api")
+        try save([api])
+        try saveMessage("still queued", to: [api])
+        let store = loadedStore()
+        store.messagesChanged()
+        store.flushPersist()
+        XCTAssertEqual(try savedTargets(), [api.id])
+    }
+
+    func testAHeldSessionsMessagesWaitWithIt() async throws {
+        let held = spec("api"), free = spec("web")
+        try save([held, free])
+        try saveMessage("still queued", to: [held, free])
+        let old = Process()
+        old.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        old.arguments = ["60"]
+        try old.run()
+        defer { old.terminate() }
+        let start = try XCTUnwrap(SessionReaper.facts(old.processIdentifier)?.start)
+        let copies = OldCopies(processes: [TrackedProcess(pid: old.processIdentifier, start: start, session: held.id.uuidString)])
+
+        let store = loadedStore()
+        await store.restoreSessions(oldCopies: copies, patience: 30)
+        XCTAssertEqual(store.sessions.first?.pendingMessages, ["still queued"])
+        SessionStore.persistQueue.sync {}
+        XCTAssertEqual(try savedTargets(), [held.id, free.id], "saved again with the held session's in it")
+        old.terminate()
+        await eventually("its message comes back with it") {
+            store.sessions.first { $0.id == held.id }?.pendingMessages == ["still queued"]
+        }
+        XCTAssertTrue(store.messagesHeld.isEmpty)
+    }
+
     /// A crash just after a close leaves the session in both saved lists.
     func testASessionThatIsOpenOrComingBackIsNotReopened() async throws {
         let api = spec("api", .codex, conversation: "c1")

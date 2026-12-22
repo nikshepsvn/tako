@@ -57,6 +57,7 @@ extension SessionStore {
             stop.words = message.isEmpty ? nil : message
             session.limitStop = stop
             reason = stop.text()
+            session.turnLog.ending = (.limited, reason)
         case "unauthorized":
             session.signInNeeded = true
             reason = "Signed out · sign in to carry on"

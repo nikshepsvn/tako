@@ -8,7 +8,7 @@ import Foundation
 let agentToolDefinitions: [[String: Any]] = [
     [
         "name": "wait_for",
-        "description": "Wait for another terminal instead of polling read_terminal. until done (default): its turn ends (idle, failed, exited) or it waits on the user; returns at once if already at rest. pattern: instead wait for a new output line matching this regex (e.g. \"ready|error\"). Returns its state and summary, or the line. terminals: wait on several, until all (default) or any is done; returns each one's outcome.",
+        "description": "Wait for another terminal instead of polling read_terminal. until done (default): it has answered everything sent to it (idle, failed, exited) or waits on the user; at once if already at rest. pattern: instead wait for a new output line matching this regex (e.g. \"ready|error\"). Returns its state and final reply, or the line. terminals: wait on several, until all (default) or any is done; returns each one's outcome.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -73,6 +73,19 @@ let agentToolDefinitions: [[String: Any]] = [
             "required": ["text"],
         ],
     ],
+    [
+        "name": "task_result",
+        "description": "When a brief asks for it: say how your task ended, last thing before ending your turn. Tako adds branch and changed files.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "status": ["type": "string", "enum": ["done", "blocked", "question"]],
+                "summary": ["type": "string", "description": "What you did, what blocks you, or the question"],
+                "tests": ["type": "string", "description": "Checks run and their result"],
+            ],
+            "required": ["status", "summary"],
+        ],
+    ],
 ]
 
 /// wait_for's timeout, in seconds. The cap stays under Claude Code's 30-minute idle limit for
@@ -116,6 +129,11 @@ func agentToolRequest(_ name: String, _ arguments: [String: Any]) -> ControlRequ
     case "notify_user":
         req = ControlRequest(cmd: .notify)
         req.text = arguments["text"] as? String
+    case "task_result":
+        req = ControlRequest(cmd: .result)
+        req.text = arguments["status"] as? String
+        req.label = arguments["summary"] as? String
+        req.note = arguments["tests"] as? String
     default:
         return nil
     }

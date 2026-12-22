@@ -38,6 +38,7 @@ enum ControlCommand: String, Codable {
     case changes       // target's diff: text = branch | uncommitted, patch, paths
     case board         // the project's team board: text = read | note | claim | release
     case logs          // target's output filtered: pattern (grep), errors in submit, since, lines
+    case result        // how the caller's task ended: text = done | blocked | question, label = summary, note = tests
     // Sumi's on-demand cleanup:
     case orphans       // processes Tako started whose terminal is gone: text = list | kill, targets = pids
     case doctor        // Tako's health summary, for the user (`ht doctor`) or Sumi

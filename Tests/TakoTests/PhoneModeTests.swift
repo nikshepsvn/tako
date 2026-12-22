@@ -66,6 +66,29 @@ final class PhoneModeTests: XCTestCase {
         XCTAssertFalse(store.adoptIntoPhoneMode(late), "adopted once")
     }
 
+    /// Nobody confirms a worker's start_agent in Phone Mode, so the agent cap is what bounds it.
+    func testAWorkersNewAgentWaitsForRoomUnderTheCap() {
+        let (store, api, _) = fixture()
+        store.setPhoneMode(true)
+        let saved = Steward.shared.policy
+        Steward.shared.policy.maxActiveAgents = 0
+        defer {
+            // Its parent gone, the launch still waiting starts nothing.
+            store.close(api)
+            Steward.shared.policy = saved
+            Steward.shared.drainLaunches()
+        }
+        var request = ControlRequest(cmd: .new)
+        request.kind = "claude"
+        request.text = "add tests"
+        let before = Steward.shared.queuedLaunches
+        var answer: ControlResponse?
+        ControlHandler(store: store, caller: .session(api.id.uuidString)).handle(request) { answer = $0 }
+        XCTAssertTrue(answer?.text?.hasPrefix("queued: 0 agents are already working (the cap)") == true, answer?.text ?? answer?.error ?? "no answer")
+        XCTAssertEqual(Steward.shared.queuedLaunches, before + 1)
+        XCTAssertEqual(store.sessions.count, 2, "nothing started")
+    }
+
     func testOrdinaryRequestsAreAllowedWithoutWaiting() {
         let (store, api, _) = fixture()
         store.setPhoneMode(true)

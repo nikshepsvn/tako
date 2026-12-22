@@ -37,7 +37,7 @@ final class ChannelAckTests: XCTestCase {
         store.channelConfirmationDue(id)
         XCTAssertTrue(store.channelUnconfirmed.isEmpty)
         XCTAssertNil(store.channelLastSeen[api.id], "later messages are typed until the poller shows up again")
-        XCTAssertFalse(store.pushViaChannel("next one", to: api))
+        XCTAssertFalse(store.pushViaChannel(AgentMessage(text: "next one", from: nil), to: api))
     }
 
     func testAnOlderHtThatNeverAcksKeepsTheOldBehaviour() {
@@ -50,7 +50,7 @@ final class ChannelAckTests: XCTestCase {
         XCTAssertTrue(store.channelUnconfirmed.isEmpty, "nothing waits on an ack that will never come")
 
         // Picked up from the inbox on the next poll works the same way.
-        XCTAssertTrue(store.pushViaChannel("queued one", to: api))
+        XCTAssertTrue(store.pushViaChannel(AgentMessage(text: "queued one", from: nil), to: api))
         store.subscribeChannel(api, acks: nil, reply: { handed = $0 })
         XCTAssertEqual(handed?.messages, ["queued one"])
         XCTAssertTrue(store.channelUnconfirmed.isEmpty)
@@ -64,7 +64,7 @@ final class ChannelAckTests: XCTestCase {
         store.subscribeChannel(api, acks: [], reply: { _ in })
         var handed: ControlResponse?
         store.subscribeChannel(api, acks: [], reply: { handed = $0 })
-        XCTAssertTrue(store.pushViaChannel("one", to: api))
+        XCTAssertTrue(store.pushViaChannel(AgentMessage(text: "one", from: nil), to: api))
         XCTAssertEqual(handed?.messages, ["one"])
         XCTAssertEqual(store.channelUnconfirmed.count, 1)
     }

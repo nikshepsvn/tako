@@ -188,6 +188,8 @@ final class SafetyAndReviewTests: XCTestCase {
     func testSanitizeStripsEscapesAndBidi() {
         let hostile = "hi\u{1b}[201~\u{1b}]0;x\u{07}\u{202E}there\nnext"
         XCTAssertEqual(sanitizeMessage(hostile), "hi[201~]0;xthere\nnext")
+        let long = String(repeating: "a", count: 20_000)
+        XCTAssertEqual(sanitizeMessage(long).count, 20_000, "what is too long is refused by the caller, never cut here")
     }
 
     func testSafeIdentifiers() {

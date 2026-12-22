@@ -52,6 +52,7 @@ final class SumiBrainTests: XCTestCase {
         XCTAssertEqual(web.pendingMessages.count, 1)
         XCTAssertTrue(web.pendingMessages[0].contains("plan task web"), web.pendingMessages[0])
         XCTAssertTrue(web.pendingMessages[0].contains("wire the page"), web.pendingMessages[0])
+        XCTAssertEqual(web.queue[0].sender, "sumi", "Sumi hears if the brief can't be delivered")
 
         store.flushSumiDigest(now: Date().addingTimeInterval(SumiDigest.window))
         let report = sumi.pendingMessages.joined()

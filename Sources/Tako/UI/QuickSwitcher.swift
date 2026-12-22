@@ -266,7 +266,11 @@ struct QuickSwitcherView: View {
         dismiss()
         switch current[index].kind {
         case .session(let session): store.select(session)
-        case .message(let session, let text): _ = session.send(text, now: false)
+        case .message(let session, let text):
+            if let delivery = session.sendFollowUp(text, now: false), !delivery.accepted {
+                store.lastError = UserFacingError(headline: "Message not sent",
+                                                  detail: "@\(session.label) has exited. Restart it, then send this again:\n\n\(text)")
+            }
         case .action(let action): action()
         }
     }

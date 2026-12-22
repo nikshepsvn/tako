@@ -8,42 +8,11 @@ final class SentMessageLog: ObservableObject {
     static let perSender = 20
     static let senders = 40
 
-    enum Outcome: Equatable {
-        /// Typed into the target's prompt right away.
-        case delivered
-        /// Waiting in the target's queue for it to be free.
-        case queued
-        /// Handed to the target's channel, which hasn't confirmed it reached Claude yet.
-        case channelUnconfirmed
-        /// Still queued after a long while; it lands when the target is free.
-        case stillWaiting
-        /// The channel never confirmed it, so Tako typed it instead.
-        case typedInstead
-        case dropped(String)
-
-        var title: String {
-            switch self {
-            case .delivered: return "delivered"
-            case .queued: return "queued"
-            case .channelUnconfirmed: return "channel unconfirmed"
-            case .stillWaiting: return "still waiting"
-            case .typedInstead: return "typed instead"
-            case .dropped: return "dropped"
-            }
-        }
-
-        /// Settled: nothing more will happen to it.
-        var isFinal: Bool {
-            switch self {
-            case .delivered, .typedInstead, .dropped: return true
-            default: return false
-            }
-        }
-    }
+    typealias Outcome = MessageOutcome
 
     struct Entry: Identifiable, Equatable {
         let id = UUID()
-        /// Tako's id for it ("m12" queued, "c7" channel); nil when it was typed straight in.
+        /// Tako's id for it, e.g. "m12".
         var messageID: String?
         let target: String
         let preview: String
@@ -52,14 +21,14 @@ final class SentMessageLog: ObservableObject {
         var updatedAt: Date
     }
 
-    /// Sender label → its messages, newest last.
-    @Published private(set) var bySender: [String: [Entry]] = [:]
+    /// Sender's session → its messages, newest last. By id: a label can pass to another terminal.
+    @Published private(set) var bySender: [UUID: [Entry]] = [:]
     /// Message id → sender, to find an entry when its outcome arrives.
-    private var senderOf: [String: String] = [:]
+    private var senderOf: [String: UUID] = [:]
 
-    func entries(for sender: String) -> [Entry] { bySender[sender] ?? [] }
+    func entries(for sender: UUID) -> [Entry] { bySender[sender] ?? [] }
 
-    func record(_ entry: Entry, from sender: String) {
+    func record(_ entry: Entry, from sender: UUID) {
         var list = bySender[sender] ?? []
         list.append(entry)
         if list.count > Self.perSender {
@@ -74,10 +43,12 @@ final class SentMessageLog: ObservableObject {
     }
 
     /// A later outcome for message `id`. Ignored for messages no agent sent, or already settled
-    /// (a late "still waiting" mustn't undo "delivered").
+    /// (a late "still waiting" mustn't undo "delivered"); only "delivered" goes on to "seen".
     func update(_ id: String, _ outcome: Outcome, at now: Date = Date()) {
         guard let sender = senderOf[id], var list = bySender[sender],
-              let index = list.lastIndex(where: { $0.messageID == id }), !list[index].outcome.isFinal else { return }
+              let index = list.lastIndex(where: { $0.messageID == id }) else { return }
+        let current = list[index].outcome
+        guard !current.isFinal || (current == .delivered && outcome == .seen) else { return }
         list[index].outcome = outcome
         list[index].updatedAt = now
         bySender[sender] = list
@@ -85,32 +56,47 @@ final class SentMessageLog: ObservableObject {
 }
 
 extension SessionStore {
-    /// send_message's reply to an agent, read back as an outcome. `framed` is the text handed to
-    /// `deliver`, which finds the channel message's id when it went that way.
-    func noteSent(_ reply: String, text framed: String, preview: String, from sender: TerminalSession,
-                  to target: TerminalSession, now: Date = Date()) {
-        let outcome: SentMessageLog.Outcome
-        var id: String?
-        if reply.hasPrefix("Queued (message ") {
-            outcome = .queued
-            id = reply.dropFirst("Queued (message ".count).split(separator: ")").first.map(String.init)
-        } else if reply.hasSuffix("(channel)") {
-            id = channelMessageID(framed, to: target)
-            outcome = reply.hasPrefix("sent to") ? .channelUnconfirmed : .delivered
-        } else if reply.hasPrefix("not delivered: ") {
-            outcome = .dropped(String(reply.dropFirst("not delivered: ".count)))
-        } else if reply.hasPrefix("delivered to") {
-            outcome = .delivered
-        } else {
-            return
-        }
-        sentMessages.record(.init(messageID: id, target: target.label, preview: String(preview.prefix(120)),
-                                  sentAt: now, outcome: outcome, updatedAt: now), from: sender.label)
+    /// Opens a message's record: what its sender sees in its Activity tab, and a line in
+    /// events.jsonl. `messageOutcome` closes it.
+    func noteSent(_ message: AgentMessage, to target: TerminalSession, _ outcome: MessageOutcome) {
+        logMessage(message, to: target, outcome)
+        guard let sender = message.from?.id else { return }
+        sentMessages.record(.init(messageID: message.id, target: target.label, preview: Self.preview(message),
+                                  sentAt: message.queuedAt, outcome: outcome, updatedAt: Date()), from: sender)
     }
 
-    /// The id of the channel message just handed to (or waiting for) `target`'s poller.
-    private func channelMessageID(_ text: String, to target: TerminalSession) -> String? {
-        if let waiting = channelInbox[target.id]?.last(where: { $0.text == text }) { return waiting.id }
-        return channelUnconfirmed.first { $0.value.session == target.id && $0.value.message.text == text }?.key
+    /// The message without the "Message from @…:" Tako put before it.
+    private static func preview(_ message: AgentMessage) -> String {
+        guard message.text.hasPrefix(agentMessagePrefix), let colon = message.text.range(of: "): ") else {
+            return String(message.text.prefix(120))
+        }
+        return String(message.text[colon.upperBound...].prefix(120))
     }
+
+    /// One line per change of a message's state, never its text. `final` is true exactly once.
+    func logMessage(_ message: AgentMessage, to target: TerminalSession, _ outcome: MessageOutcome, via path: String? = nil) {
+        var fields: [String: Any] = [
+            "id": message.id, "from": message.from.map(currentLabel) ?? "-", "to_session": target.id.uuidString,
+            "outcome": outcome.title, "final": outcome.isFinal && outcome != .seen,
+            "waited_s": Int(Date().timeIntervalSince(message.queuedAt)),
+        ]
+        if let sender = message.from?.id { fields["from_session"] = sender.uuidString }
+        if let path { fields["via"] = path }
+        EventLog.record("message", session: target.label,
+                        "\(message.id) \(outcome.title)" + (outcome.failure.map { ": " + $0 } ?? ""), fields: fields)
+    }
+
+    /// What the sender is called now, or was when it closed.
+    func currentLabel(_ sender: MessageSender) -> String {
+        sessions.first { $0.id == sender.id }?.label ?? sender.label
+    }
+
+    /// The terminal behind a label a caller passed as the sender.
+    func sender(labeled label: String) -> MessageSender {
+        MessageSender(id: sessions.first { $0.label == label }?.id, label: label)
+    }
+}
+
+extension MessageSender {
+    @MainActor init(_ session: TerminalSession) { self.init(id: session.id, label: session.label) }
 }
