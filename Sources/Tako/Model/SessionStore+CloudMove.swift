@@ -240,8 +240,8 @@ final class SessionMover: MovingAgent {
         return PromptScreen.claudeMode(screen.split(separator: "\n").suffix(5).joined(separator: "\n"))
     }
 
-    func mayRunHere(_ files: [String]) async -> Bool {
-        await store.confirmed(CloudMoveQuestion.trustTitle(session.label), CloudMoveQuestion.trustText(files))
+    func mayRunHere(_ found: MoveTrust.Found) async -> Bool {
+        await store.confirmed(CloudMoveQuestion.trustTitle(session.label), CloudMoveQuestion.trustText(found))
     }
 
     func endPane() async {
@@ -309,7 +309,7 @@ struct CloudMoveQuestion: Sendable {
             lines.append("Its commits, uncommitted changes and whole conversation come along, into a new folder and branch here, and so do its stashes and other unpushed branches, as branches. Files git ignores stay on the box.")
             lines.append("Code and a conversation from the box will then run on this Mac, with your files and sign-ins in reach. "
                 + "It may do no more without asking than it could here before, or than your own new agents can.")
-            lines.append("Tako asks again if files that Claude loads or runs by itself aren't what this Mac has. \(Self.notFollowed)")
+            lines.append("Tako asks again if files that Claude or git loads or runs by itself aren't what this Mac has, or if a command in your settings could run such a file. \(Self.notFollowed)")
         }
         lines.append("Commands and dev servers it has running, and subagents that haven't finished, end here and don't come along."
             + (stops.isEmpty ? "" : " Now that is \(stops.joined(separator: " and "))."))
@@ -329,14 +329,24 @@ struct CloudMoveQuestion: Sendable {
 
     static func trustTitle(_ label: String) -> String { "Start @\(label) on this Mac with files from its box?" }
 
-    private static let notFollowed = "It looks at the scripts that hooks name, but not at what those scripts call in turn."
+    private static let notFollowed = "It can't see what those files, or your skills and plugins, call in turn."
 
     /// The names come from the box, so they are shown as plain text and not without end.
-    static func trustText(_ files: [String]) -> String {
-        let shown = files.prefix(12).map { String(BoxText.printable($0).prefix(100)) }
-        return "Claude follows, loads or runs these by itself, as you and without asking, and they aren't what this Mac has:\n\n"
-            + shown.joined(separator: "\n") + (files.count > shown.count ? "\nand \(files.count - shown.count) more" : "")
-            + "\n\n\(notFollowed) Allow only what you know. Otherwise the agent stays on its box, where you can look at them."
+    static func trustText(_ found: MoveTrust.Found) -> String {
+        func list(_ lines: [String]) -> String {
+            lines.prefix(12).map { String(BoxText.printable($0).prefix(100)) }.joined(separator: "\n") + (lines.count > 12 ? "\nand \(lines.count - 12) more" : "")
+        }
+        var parts: [String] = []
+        if !found.files.isEmpty {
+            parts.append("Claude or git follows, loads or runs these by itself, as you and without asking, and they aren't what this Mac has:\n\n" + list(found.files))
+        }
+        if !found.commands.isEmpty {
+            // One of the user's own can have a key in it, which needn't be on the screen.
+            let shown = found.commands.map { CarrySecrets.added(Data($0.utf8)) == nil ? $0 : ($0.split(separator: " ").first ?? "") + " … (holds a secret)" }
+            parts.append("Your settings run these by themselves. Files in the project aren't what this Mac has, and Tako can't tell whether these commands would run one:\n\n" + list(shown))
+        }
+        parts.append("\(notFollowed.replacingOccurrences(of: "It can't", with: "Tako can't")) Allow only what you know. Otherwise the agent stays on its box, where you can look at them.")
+        return parts.joined(separator: "\n\n")
     }
 
     @MainActor

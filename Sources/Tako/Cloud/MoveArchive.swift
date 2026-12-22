@@ -11,7 +11,7 @@ struct MoveLimits: Sendable {
     /// Bytes that are free where a path is.
     var room: @Sendable (String) -> Int = MoveLimits.free
 
-    static func free(_ path: String) -> Int {
+    @Sendable static func free(_ path: String) -> Int {
         let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
         // The first counts what macOS clears when it is needed; some disks only know the second.
         return max(Int(values?.volumeAvailableCapacityForImportantUsage ?? 0), values?.volumeAvailableCapacity ?? 0)

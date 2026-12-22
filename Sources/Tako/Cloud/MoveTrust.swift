@@ -5,8 +5,9 @@ import Foundation
 /// the instructions it follows. On the box they could do little harm; here they could. So before anything starts they are
 /// compared with what this Mac already has, and the user decides about the rest.
 ///
-/// It sees the files themselves and those their commands name, not what such a script calls in turn;
-/// both questions on the way back say so.
+/// It also looks at what the user's own settings run (`MoveCommands`): a command that may lead to a
+/// file the box changed is a question too. What such files call in turn it doesn't see, nor what
+/// skills and plugins do; both questions on the way back say so.
 enum MoveTrust {
     /// The commits this Mac trusts such files from.
     struct Known: Sendable {
@@ -26,16 +27,34 @@ enum MoveTrust {
         Git.run(["rev-parse", "-q", "--verify", "--end-of-options", name + "^{commit}"], at: root)
     }
 
-    /// The files in `folder` that Claude would load or run and that `known` doesn't have just like
-    /// this, by path, and those missing that the agent started out with: they may have held it back.
-    /// An older state of the default branch counts as known too. Blocking.
-    static func changed(in folder: String, known: Known) throws -> [String] {
+    struct Found: Equatable, Sendable {
+        /// Paths in the project.
+        var files: [String] = []
+        /// Commands of settings that may be the user's own, which may run files that differ.
+        var commands: [String] = []
+        var isEmpty: Bool { files.isEmpty && commands.isEmpty }
+    }
+
+    /// The files in `folder` that Claude or git would load or run and that `known` doesn't have just
+    /// like this, those missing that the agent started out with (they may have held it back), and the
+    /// commands that can't be followed. An older state of the default branch counts as known too.
+    /// `account` is the config folder of the agent's account, `project` its checkout. Blocking.
+    static func found(in folder: String, known: Known, project: String, account: URL) throws -> Found {
         let why = "git couldn't compare what Claude runs by itself"
         let older = known.main.flatMap { Git.run(["merge-base", "HEAD", $0], at: folder) }
         let commits = Array(Set([known.main, known.left, older].compactMap { $0 }))
-        let here = try found(in: folder, or: why)
+        let differing = try differing(in: folder, from: commits, or: why)
+        let hooks = gitHooks(in: folder)
+        var here = try loaded(in: folder, or: why)
+        let settings = named(by: settings(in: folder, project: project, account: account), in: folder, differing: differing)
+        here.formUnion(settings.files)
+        here.formUnion(instructions(from: here, in: folder))
+        if let hooks {
+            var seen: Set<String> = []
+            walk(hooks, in: folder, real: CloudTransport.realPath(folder), seen: &seen, into: &here)
+        }
         let before = try (known.left ?? older ?? known.main).map {
-            try list(["ls-tree", "-r", "-z", "--name-only", $0], at: folder, or: why).filter(isLoaded)
+            try list(["ls-tree", "-r", "-z", "--name-only", $0], at: folder, or: why).filter { path in isLoaded(path) || hooks.map { path.hasPrefix($0 + "/") } == true }
         } ?? []
         let removed = before.filter { !exists(folder + "/" + $0) }.map { $0 + " (removed)" }
 
@@ -49,7 +68,18 @@ enum MoveTrust {
                 if let id { trusted[index].insert(id) }
             }
         }
-        return (paths.indices.filter { !trusted[$0].contains(now[$0]) }.map { paths[$0] } + odd + removed).sorted()
+        return Found(files: (paths.indices.filter { !trusted[$0].contains(now[$0]) }.map { paths[$0] } + odd + removed).sorted(),
+                     commands: settings.commands)
+    }
+
+    /// Every file that no trusted commit has like this.
+    private static func differing(in folder: String, from commits: [String], or why: String) throws -> Set<String> {
+        var all: Set<String>?
+        for commit in commits {
+            let paths = Set(try list(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", commit], at: folder, or: why))
+            all = all?.intersection(paths) ?? paths
+        }
+        return try (all ?? Set(list(["ls-files", "-z"], at: folder, or: why))).union(list(["ls-files", "-z", "--others"], at: folder, or: why))
     }
 
     // MARK: - Which files
@@ -67,7 +97,7 @@ enum MoveTrust {
         return ["claude.md", "claude.local.md", "agents.md"].contains((path as NSString).lastPathComponent) || path.contains("/.claude/rules/")
     }
 
-    private static func found(in folder: String, or why: String) throws -> Set<String> {
+    private static func loaded(in folder: String, or why: String) throws -> Set<String> {
         var paths = Set(try list(["ls-files", "-z", "--cached", "--others"], at: folder, or: why).filter(isLoaded).filter { exists(folder + "/" + $0) })
         // As the disk has them, whatever git calls them, and through links to other folders.
         let real = CloudTransport.realPath(folder)
@@ -76,13 +106,24 @@ enum MoveTrust {
             paths.remove(path)
             walk(path, in: folder, real: real, seen: &seen, into: &paths)
         }
-        for settings in [".claude/settings.json", ".claude/settings.local.json", ".mcp.json"] {
-            guard let data = FileManager.default.contents(atPath: folder + "/" + settings) else { continue }
-            for name in named(in: data) {
-                var isFolder: ObjCBool = false
-                if FileManager.default.fileExists(atPath: folder + "/" + name, isDirectory: &isFolder), !isFolder.boolValue { paths.insert(name) }
-            }
-        }
+        return paths
+    }
+
+    /// Where git looks for its hooks, when that is in the project: they run at the user's next commit.
+    /// Where the folder isn't there yet, the one above it, which is what an installer makes it from.
+    private static func gitHooks(in folder: String) -> String? {
+        // One line each, "local<tab>.githooks", the last one counts. "command" is Tako's own: its git runs no hooks.
+        let said = Git.run(["config", "--type=path", "--show-scope", "--get-all", "core.hooksPath"], at: folder)?.split(separator: "\n") ?? []
+        guard let set = said.last(where: { !$0.hasPrefix("command\t") })?.split(separator: "\t", maxSplits: 1).last.map(String.init) else { return nil }
+        let real = CloudTransport.realPath(folder)
+        var place = set.hasPrefix("/") ? set : folder + "/" + set
+        while !exists(place), place.count > 1 { place = (place as NSString).deletingLastPathComponent }
+        place = CloudTransport.realPath(place)
+        return place.hasPrefix(real + "/") ? String(place.dropFirst(real.count + 1)) : nil
+    }
+
+    private static func instructions(from paths: Set<String>, in folder: String) -> Set<String> {
+        var paths = paths
         // Instructions take in other files, and those take in more.
         var unread = paths.filter(isInstructions), read: Set<String> = []
         while let path = unread.popFirst() {
@@ -135,32 +176,54 @@ enum MoveTrust {
         }
     }
 
-    /// Paths in the project that the commands in a settings file name. A settings file that changed
-    /// is on the list already, so this only has to read ones the user has.
-    static func named(in settings: Data) -> Set<String> {
-        var strings: [String] = []
-        func collect(_ value: Any) {
-            if let text = value as? String { strings.append(text) }
-            (value as? [Any])?.forEach(collect)
-            (value as? [String: Any])?.values.forEach(collect)
+    /// What settings say, by the name the user is shown for them; nil for a file that isn't JSON.
+    private static func settings(in folder: String, project: String, account: URL) -> [(name: String, contents: Any?)] {
+        func read(_ path: String) -> (isThere: Bool, object: [String: Any]?) {
+            guard let data = FileManager.default.contents(atPath: path) else { return (exists(path), nil) }
+            return (true, (try? JSONSerialization.jsonObject(with: data)) as? [String: Any])
         }
-        if var object = (try? JSONSerialization.jsonObject(with: settings)) as? [String: Any] {
+        var all: [(name: String, contents: Any?)] = []
+        for (place, name) in [".claude/settings.json", ".claude/settings.local.json", ".mcp.json"].map({ (folder + "/" + $0, $0) })
+            + [(account.appendingPathComponent("settings.json").path, abbreviateHome(account.path) + "/settings.json")] {
+            var file = read(place)
             // Rules name files too, but don't run them.
-            object["permissions"] = nil
-            collect(object)
-        } else {
-            strings = [String(decoding: settings, as: UTF8.self)]
+            file.object?["permissions"] = nil
+            if file.isThere { all.append((name, file.object)) }
         }
+        // The default account keeps its state beside its folder (FolderTrust). Only the servers in it count.
+        let state = (account.lastPathComponent == ".claude" ? account.deletingLastPathComponent() : account).appendingPathComponent(".claude.json").path
+        let file = read(state)
+        if let object = file.object {
+            let projects = object["projects"] as? [String: Any] ?? [:]
+            let servers = [object] + [project, folder].compactMap { projects[$0] as? [String: Any] }
+            all.append((abbreviateHome(state), servers.compactMap { $0["mcpServers"] }))
+        } else if file.isThere { all.append((abbreviateHome(state), nil)) }
+        return all
+    }
+
+    /// The project's files that settings name, to be compared, and the commands that can't be followed
+    /// to theirs. With nothing of the box's in the project, those do what they always did.
+    private static func named(by settings: [(name: String, contents: Any?)], in folder: String, differing: Set<String>) -> (files: Set<String>, commands: [String]) {
+        let follow = MoveCommands(folder: folder, real: CloudTransport.realPath(folder), differing: differing)
         let inPath = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-/@+"))
-        var names: Set<String> = []
-        for word in strings.flatMap({ $0.components(separatedBy: inPath.inverted) }) where !word.isEmpty {
-            if ["npm", "pnpm", "yarn", "bun"].contains(word) { names.insert("package.json") }
-            if word == "make" { names.insert("Makefile") }
-            var path = word.hasPrefix("CLAUDE_PROJECT_DIR/") ? String(word.dropFirst("CLAUDE_PROJECT_DIR/".count)) : word
-            path = path.split(separator: "/").filter { $0 != "." }.joined(separator: "/")
-            if !path.isEmpty, !path.split(separator: "/").contains("..") { names.insert(path) }
+        var files: Set<String> = [], unknown: [String] = []
+        for (name, contents) in settings {
+            guard let contents else {
+                unknown.append(name + " (can't be read)")
+                continue
+            }
+            let said = MoveCommands.read(contents, folder: folder)
+            for command in said.commands {
+                if let found = follow.files(of: command) { files.formUnion(found) } else if !unknown.contains(command.text) { unknown.append(command.text) }
+            }
+            for word in said.texts.flatMap({ $0.components(separatedBy: inPath.inverted) }) {
+                let path = word.replacingOccurrences(of: "CLAUDE_PROJECT_DIR/", with: "").split(separator: "/").filter { $0 != "." }.joined(separator: "/")
+                var isFolder: ObjCBool = false
+                guard !path.isEmpty, !path.split(separator: "/").contains(".."), FileManager.default.fileExists(atPath: folder + "/" + path, isDirectory: &isFolder) else { continue }
+                files.formUnion(isFolder.boolValue ? MoveCommands.beneath(path, in: differing).filter { exists(folder + "/" + $0) } : [path])
+            }
         }
-        return names
+        return (files.filter { !$0.isEmpty }, differing.isEmpty ? [] : unknown)
     }
 
     // MARK: - Asking git

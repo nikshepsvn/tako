@@ -354,7 +354,13 @@ final class FakeMovingAgent: MovingAgent {
     /// The user's answer about the box's files, and the files they were asked about.
     var allows = true
     var askedAbout: [[String]] = []
-    func mayRunHere(_ files: [String]) async -> Bool { askedAbout.append(files); did.append("ask"); return allows }
+    var askedCommands: [[String]] = []
+    func mayRunHere(_ found: MoveTrust.Found) async -> Bool {
+        askedAbout.append(found.files)
+        askedCommands.append(found.commands)
+        did.append("ask")
+        return allows
+    }
     func endPane() async { did.append("end") }
     func relaunch(as spec: LaunchSpec) {
         self.spec = spec

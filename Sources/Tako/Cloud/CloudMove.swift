@@ -14,8 +14,8 @@ protocol MovingAgent: AnyObject {
     func currentSpec() -> LaunchSpec
     /// How much it may do without asking, as its screen shows it; nil when Tako has no name for it.
     var mode: PermissionMode? { get }
-    /// Asks the user whether an agent may start here with these files from the box (`MoveTrust`).
-    func mayRunHere(_ files: [String]) async -> Bool
+    /// Asks the user whether an agent may start here with what `MoveTrust` found.
+    func mayRunHere(_ found: MoveTrust.Found) async -> Bool
     /// Ends the process in the pane, and returns once it is gone. For a cloud agent that is only
     /// the pane's connection: the agent stays on its box.
     func endPane() async
@@ -322,7 +322,7 @@ final class CloudMove {
         try await Task.detached { try MoveArchive.unpack(data, into: scratch, limit: sizes[1]); try landing.land(scratch) }.value
         var isOut = false
         do {
-            let foreign = try await Task.detached { try MoveTrust.changed(in: new.workPath, known: known) }.value
+            let foreign = try await Task.detached { try MoveTrust.found(in: new.workPath, known: known, project: project.root, account: history.root) }.value
             if !foreign.isEmpty {
                 agent.show("Waiting for your answer: may it start here?", holdsKeys: true)
                 guard await agent.mayRunHere(foreign) else { throw MoveFailure("you didn't want its files to run on this Mac", isCancel: true) }
