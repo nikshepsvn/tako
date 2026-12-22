@@ -85,6 +85,7 @@ struct CloudSettingsView: View {
                 Text(isReady ? "Cloud is ready. Nothing has been started." : "No box can start until everything needed is there.")
                     .font(Typeface.callout).foregroundStyle(Tone.muted)
                 Spacer(minLength: Space.m)
+                Button("Boxes…") { NSApp.sendAction(#selector(AppDelegate.showCloudBoxes(_:)), to: nil, from: nil) }
                 Button("New Cloud Agent…", action: newCloudAgent)
                     .buttonStyle(.primaryAction)
                     .disabled(!isReady)

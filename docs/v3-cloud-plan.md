@@ -292,6 +292,15 @@ takes `where`: `mac`, `cloud`, or nothing for the project's setting.
   the agent cap. When a local start has to wait and there is a boat key, the reply says the cloud wouldn't.
   Nothing goes there by itself.
 
+## The Boxes list
+
+"Cloud Boxes…" in the Run menu, or "Boxes…" in Settings › Cloud (`UI/BoxListView.swift`, `Cloud/BoxList.swift`):
+each box with its project, state, agents, dollars today and what isn't pushed. It is made from Tako's own
+records, so opening it asks boat nothing. **Stop** asks first only when an agent is at work. **Delete** is
+for a stopped box whose agents are closed; it always asks, says what Tako last saw there that exists
+nowhere else, and does nothing if that has changed since, if boat says the box runs, or if it belongs to
+another Mac. Project names are kept in `cloud/projects.json`, since a box's record holds only a key.
+
 ## Moving an agent (design, not built)
 
 Left out because losing work is the one failure it must not have, and that needs a run against a real

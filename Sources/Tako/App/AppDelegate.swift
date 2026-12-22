@@ -507,6 +507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     @objc func cleanUpWorktrees(_ sender: Any?) { windowController?.presentWorktreeCleanup() }
+    @objc func showCloudBoxes(_ sender: Any?) { windowController?.presentCloudBoxes() }
     @objc func toggleInspectorPane(_ sender: Any?) { windowController?.toggleInspector() }
     @objc func toggleSidebarPane(_ sender: Any?) { windowController?.toggleSidebar() }
     @objc func toggleSumi(_ sender: Any?) { windowController?.toggleSumi() }

@@ -62,6 +62,11 @@ final class ProjectActionsMenu: NSObject, NSMenuDelegate {
         if let root = store.selected?.git?.mainRoot, cloud.isReady || CloudSettings.isCloud(projectRoot: root) {
             cloudItems = [.separator()] + projectCloudItems(root)
         }
+        if cloud.isReady || CloudSessions.active != nil {
+            let boxes = NSMenuItem(title: "Cloud Boxes…", action: #selector(AppDelegate.showCloudBoxes(_:)), keyEquivalent: "")
+            boxes.toolTip = "Every project's box: what runs on it, what it costs, and Stop"
+            cloudItems += (cloudItems.isEmpty ? [.separator()] : []) + [boxes]
+        }
         if !cloud.isReady {
             let setUp = NSMenuItem(title: "Set Up Cloud…", action: #selector(AccountsController.showCloud(_:)), keyEquivalent: "")
             setUp.target = AccountsController.shared

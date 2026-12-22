@@ -1,0 +1,104 @@
+import Foundation
+
+/// What deleting a box loses for good, as Tako last saw it.
+enum BoxLoss: Equatable, Sendable {
+    /// Everything was pushed when Tako looked, at this time.
+    case nothingSeen(Date)
+    case work(BoxWork)
+    /// Tako never got to look.
+    case unknown
+    /// boat has deleted the disk already.
+    case gone
+
+    init(_ record: BoxRecord) {
+        if record.expired == true { self = .gone }
+        else if let work = record.work { self = work.isEmpty ? .nothingSeen(work.checkedAt) : .work(work) }
+        else { self = .unknown }
+    }
+
+    /// Said before the user confirms. Tako looks every five minutes, so what came later isn't known.
+    func sentence(now: Date) -> String {
+        switch self {
+        case .gone: return "boat has deleted its disk already, so nothing more is lost."
+        case .nothingSeen(let date): return "Everything on it was pushed when Tako last looked, \(elapsed(since: date, now: now)) ago. Anything newer is lost."
+        case .work(let work):
+            return "It has \(work.summary) that exist nowhere else, as of \(elapsed(since: work.checkedAt, now: now)) ago. They are lost. To keep them, start an agent of the project and have it push."
+        case .unknown: return "Tako couldn't look at what is on it. Anything that wasn't pushed is lost."
+        }
+    }
+
+    /// Whether the button has to say more than "Delete".
+    var isSerious: Bool {
+        switch self {
+        case .work, .unknown: return true
+        case .nothingSeen, .gone: return false
+        }
+    }
+}
+
+/// One line of the Boxes list. Made from Tako's own records alone: opening the list asks boat nothing.
+struct BoxRow: Identifiable, Equatable {
+    enum State: Equatable { case running, stopped(Date?), gone }
+
+    /// The key of the box's record.
+    var id: String
+    var project: String
+    var boxID: String
+    var state: State
+    var agents: [String]
+    var dollarsToday: Double
+    var loss: BoxLoss
+
+    /// Deleting takes the disk away under an open agent, so those are closed first.
+    var mayDelete: Bool { state != .running && agents.isEmpty }
+
+    var stateText: String {
+        switch state {
+        case .running: return "Running"
+        case .stopped: return "Stopped"
+        case .gone: return "Disk deleted"
+        }
+    }
+
+    var workText: String {
+        switch loss {
+        case .nothingSeen: return "None seen"
+        case .work(let work): return work.summary
+        case .unknown: return "Not known"
+        case .gone: return "Gone"
+        }
+    }
+
+    static func rows(records: [String: BoxRecord], running: Set<String>, ledger: BoxLedger, names: [String: String],
+                     agents: [String: [String]], now: Date, calendar: Calendar = .current) -> [BoxRow] {
+        let midnight = calendar.startOfDay(for: now)
+        return records.map { key, record in
+            BoxRow(id: key, project: names[key] ?? "Unnamed project", boxID: record.boxID,
+                   state: running.contains(key) ? .running : record.expired == true ? .gone : .stopped(record.stoppedAt),
+                   agents: agents[key] ?? [], dollarsToday: ledger.spent(project: key, since: midnight, now: now), loss: BoxLoss(record))
+        }
+        .sorted { ($0.state == .running ? 0 : 1, $0.project, $0.boxID) < ($1.state == .running ? 0 : 1, $1.project, $1.boxID) }
+    }
+}
+
+/// Which project a record's key stands for: the records hold only the key, and the list has to name
+/// projects whose agents are all closed.
+enum BoxNames {
+    static let file = "projects.json"
+    private static let lock = NSLock()
+
+    static func all(in directory: URL = CloudSessions.directory) -> [String: String] {
+        (try? CloudFile.read(directory.appendingPathComponent(file), empty: [String: String]())) ?? [:]
+    }
+
+    static func note(_ project: CloudProject, in directory: URL = CloudSessions.directory) {
+        lock.withLock {
+            var names = all(in: directory)
+            guard names[project.key] != project.name else { return }
+            names[project.key] = project.name
+            do { try JSONEncoder().encode(names).write(to: directory.appendingPathComponent(file), options: .atomic) } catch {
+                NSLog("Tako cloud: couldn't save \(file): \(error)")
+            }
+        }
+    }
+}
