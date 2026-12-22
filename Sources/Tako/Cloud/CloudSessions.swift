@@ -69,6 +69,7 @@ final class CloudSessions {
     /// Box id per box key (`CloudProject.key`), from the last attach.
     private var boxIDs: [String: String] = [:]
     private var links: [String: ControlLink] = [:]
+    private let routes = BoxRoutes()
     /// The agents' dev servers: what listens, and what was opened on this Mac.
     private(set) lazy var ports = CloudPorts(isReserved: CloudSessions.isPortReserved) { [weak self] box, action, forward in
         await self?.links[box]?.forward(action, forward) ?? false
@@ -115,8 +116,8 @@ final class CloudSessions {
         self.provider = provider
         // Dollars allowed before a restart still hold, from the first box on.
         _ = SwarmBook.shared
-        self.boxes = BoxManager(provider: provider, directory: Self.directory, isWanted: { key in
-            await MainActor.run { CloudSessions.active?.hasAgents(on: key) ?? true }
+        self.boxes = BoxManager(provider: provider, directory: Self.directory, isWanted: { id in
+            await MainActor.run { CloudSessions.active?.cloudIDs.contains(id) ?? true }
         }, mayPay: { project, offer in
             await CloudSessions.active?.mayPay(project, offer)
         }, tell: { key, progress in
@@ -359,8 +360,14 @@ final class CloudSessions {
         await localState?.value
         // Reattaching to an agent that runs is no start.
         if BoxBootstrap.said("created", in: started.output) { finishing[id] = (clock, started.kind, Date()) }
+        var forceSSH = CloudSettings.sshOnly || BoxBootstrap.said("no-mosh", in: started.output)
+        // mosh needs IPv6. Looked up since the box was reached (`connect`), so this is known by now.
+        if !forceSSH, await routes.find(started.endpoint) == .ipv4 {
+            forceSSH = true
+            note("this Mac can't reach the box over IPv6 right now, which mosh needs, so this pane uses ssh: typing will feel slower.", feed)
+        }
         return CloudTransport.readyFile(endpoint: started.endpoint, session: plan.tmuxSession, configPath: configURL(started.endpoint).path,
-                                        forceSSH: CloudSettings.sshOnly || BoxBootstrap.said("no-mosh", in: started.output))
+                                        forceSSH: forceSSH)
     }
 
     /// What a start sent to the box, until its setup has said what arrived.
@@ -378,8 +385,6 @@ final class CloudSessions {
 
     /// From the click on, also while a question is open.
     private func isStartUnderWay(on key: String) -> Bool { starting.keys.contains { plan($0)?.project.key == key } }
-
-    private func hasAgents(on key: String) -> Bool { cloudIDs.contains { plan($0)?.project.key == key } }
 
     private func request(_ plan: CloudSessionPlan, _ ask: BoxManager.Ask, fresh: Bool, feed: PaneFeed, clock: StartClock,
                          signingIn: Task<BoxSignIn?, Never>) -> BoxStart.Request {
@@ -404,6 +409,7 @@ final class CloudSessions {
         let config = configURL(endpoint)
         try CloudTransport.sshConfig(for: endpoint).write(to: config, atomically: true, encoding: .utf8)
         boxIDs[project.key] = endpoint.boxID
+        Task { [routes] in _ = await routes.find(endpoint) }
         await leftoversEnded.value
         startLink(endpoint, configPath: config.path, project: project)
     }
@@ -419,7 +425,13 @@ final class CloudSessions {
 
     /// What concerns a box is said in the pane of every agent waiting for it.
     private func tellAll(_ project: String, _ progress: BoxProgress) {
-        for feed in feeds.values where feed.project == project { tell(feed, progress) }
+        let open = feeds.values.filter { $0.project == project }
+        open.forEach { tell($0, progress) }
+        // A note that comes once the starts are over goes to the agents' timelines.
+        guard open.isEmpty, case .note(let text) = progress else { return }
+        for id in cloudIDs where plan(id)?.project.key == project {
+            note(text, PaneFeed(sessionID: id.uuidString, project: project, directory: sessionsDir))
+        }
     }
 
     private func account(_ plan: CloudSessionPlan) -> AgentAccount? {
@@ -500,6 +512,7 @@ final class CloudSessions {
 
     private func startLink(_ endpoint: BoxEndpoint, configPath: String, project: CloudProject) {
         if let link = links[endpoint.boxID], link.configPath == configPath {
+            link.endpoint = endpoint
             link.start()
             return
         }
@@ -509,7 +522,7 @@ final class CloudSessions {
         let boxID = endpoint.boxID
         let link = ControlLink(endpoint: endpoint, configPath: configPath, socketPath: socket, freePort: {
             _ = try? await provider.run(boxID, command: ControlLink.freePortCommand, env: [:], stdin: nil, timeoutSeconds: 20)
-        }, boxIsUp: { [boxes] in await boxes.isUp(project) }) { [weak self] in
+        }, boxIsUp: { [boxes] in await boxes.isUp(project) }, routes: routes) { [weak self] in
             // Back in touch (a restart, a wake, a new network): the box's clock restarts.
             guard let self else { return }
             Task { await self.boxes.extend([project.key], ttlSeconds: nil) }
@@ -851,6 +864,7 @@ final class CloudSessions {
     private func observeSleep() {
         guard !observingSleep else { return }
         observingSleep = true
+        routes.watchNetwork()
         // Quitting ends the tunnels; otherwise they outlive Tako and hold the boxes' ports.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.links.values.forEach { $0.stop() } }
@@ -859,7 +873,10 @@ final class CloudSessions {
             MainActor.assumeIsolated { self?.willSleep() }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.links.values.forEach { $0.reconnect() } }
+            MainActor.assumeIsolated {
+                self?.routes.forgetAll()
+                self?.links.values.forEach { $0.reconnect() }
+            }
         }
     }
 

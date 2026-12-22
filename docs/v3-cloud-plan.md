@@ -142,7 +142,8 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
   through `~/.tako/bin/<cli>`. Each session's RAM env file adds `HT_SESSION_ID`, `HT_HOOK_TOKEN`,
   `HT_LABEL`, `TAKO_BRIDGE_PORT` and, for Claude with channels on, `HT_CHANNELS=1`.
 - **ControlLink** (`Cloud/ControlLink.swift`): one `ssh -N -R 127.0.0.1:47830:127.0.0.1:<Bridge.port>`
-  per box, reconnecting with backoff (1 s to 30 s, switching IPv6/IPv4 when a try dies early) and at
+  per box, reconnecting with backoff (1 s to 30 s, switching IPv6/IPv4 when a try dies early; which of
+  the two answers is found out beside the dial, see **Routes** below) and at
   once when the Mac wakes. It ends an ssh left by a Tako that crashed (through its control socket), and
   when something on the box holds the port it ends that and dials again. It is
   also the ControlMaster for a poll every 15 s: which tmux sessions live, when each last printed, the
@@ -173,6 +174,13 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
   to the 2 h ceiling. On every link reconnect (wake, new network, restart) Tako extends it again.
   The boat API key never leaves the Mac.
 
+- **Routes** (`Cloud/BoxRoutes.swift`): boat's boxes don't always have an IPv6 address this Mac can reach
+  (on 22 December 2026 new ones got private `fdb0:` addresses, which swallow everything), and ssh takes 10 s to
+  give up on one. So a plain TCP connect goes to both addresses while ssh dials IPv6: if IPv6 hasn't answered
+  after 500 ms and IPv4 has, the link starts over on IPv4. The answer is kept for 10 minutes for that
+  box, and forgotten when a link fails or ends, the network changes or the Mac wakes. A pane is given mosh only if
+  IPv6 answers; otherwise it says why it uses ssh, and the next attach asks again. Where IPv6 answers but UDP doesn't
+  get through, mosh gives up after about 20 s and the pane changes to ssh.
 - **Checked on a real box** once, with the generated `ht` standing in for an agent: hooks (Claude's and agy's),
   an approval, MCP calls, the sleep TTL, a killed link, a taken port, and a crash and relaunch of Tako.
   `LIVE_LINK=1 Tests/CloudHarness/run.sh features <repo>` checks all of these again (see the live
@@ -367,12 +375,19 @@ boat doesn't refuse at 12: it takes $0.03 or more per extra start from the accou
 - Starts of Tako's own that boat may not have counted yet are waited for when they could use up what is left.
 - When the numbers can't be read (a key for boxes only, or an error) boxes start as before and the log says so.
   The price is then not counted. `boat billing extra-starts fail` makes boat refuse extra starts instead.
+- A slow answer holds a start up for 10 s at most, counted from the question, and the start then goes ahead without
+  it. It is 2 s when an answer from the last 10 minutes showed clear room: no price, and more starts left in every
+  window than Tako has made since. The base box isn't started without an answer.
+- A price that comes after its start is added to today's spend and noted in the pane. Nobody was asked about that one.
 - Between Tako's look and its start, a start made elsewhere can take the last included one. Tako doesn't see that price.
 
 **A pane closed while its agent starts.** Tako looks before the box, the files, the link and each setup
 script, and starts or sends nothing more for it. A setup that is already on its way runs to its end, and its agent is
 ended then. Until that is certain the box's record keeps the note (`ended`), and a poll that sees such an
 agent ends it. A box others wait for goes on.
+
+A box that isn't running is started only while an agent that asked for that start is still there. Another open pane of
+the same box asked for nothing and doesn't count (`BoxManager.checkWanted`).
 
 **Questions don't keep a box on.** A start counts as work only once its questions are answered.
 

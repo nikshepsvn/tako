@@ -243,7 +243,8 @@ enum CloudTransport {
       started=$(date +%s)
       if [ "$use_ssh" -eq 0 ] && [ -n "$TAKO_MOSH" ]; then
         attach "$TAKO_MOSH"
-        if [ "$rc" -ne 0 ] && [ $(($(date +%s) - started)) -lt 20 ] && [ ! -f "$st/$id.stopped" ]; then
+        # Where UDP doesn't get through, mosh gives up 20 s after ssh has signed in.
+        if [ "$rc" -ne 0 ] && [ $(($(date +%s) - started)) -lt 30 ] && [ ! -f "$st/$id.stopped" ]; then
           use_ssh=1
           say "mosh couldn't connect (exit $rc); using ssh."
         fi

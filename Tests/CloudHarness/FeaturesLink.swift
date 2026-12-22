@@ -64,10 +64,17 @@ extension Scenario {
 
     private func configPath(_ box: String) -> String { cloud.appendingPathComponent("ssh/\(box).config").path }
 
-    /// The box by its IPv6 address where there is one, as the link takes it.
+    /// The box by its IPv4 address where there is one: that one answers from every network.
     private func alias(_ box: String) -> String {
         let config = (try? String(contentsOfFile: configPath(box), encoding: .utf8)) ?? ""
-        return config.contains("Host tako-\(box)\n") ? "tako-\(box)" : "tako-\(box)-4"
+        return config.contains("Host tako-\(box)-4\n") ? "tako-\(box)-4" : "tako-\(box)"
+    }
+
+    /// Whether this Mac reaches the box over IPv6, which mosh needs.
+    private func answersOverIPv6(_ box: String) async -> Bool {
+        let lines = ((try? String(contentsOfFile: configPath(box), encoding: .utf8)) ?? "").components(separatedBy: "\n")
+        guard let host = lines.firstIndex(of: "Host tako-\(box)"), let name = lines[host...].first(where: { $0.hasPrefix("  HostName ") }) else { return false }
+        return await BoxRoutes.connects(host: String(name.dropFirst("  HostName ".count)), port: 22, seconds: 5)
     }
 
     /// The pid of the link's ssh, as its control socket reports it.
@@ -162,15 +169,18 @@ extension Scenario {
     private func mosh(_ a: Agent, _ box: String) async throws {
         let loop = try? String(contentsOf: cloud.appendingPathComponent("sessions/\(a.id).pid"), encoding: .utf8)
         check("no shell of this Mac is left behind the pane", loop?.trimmingCharacters(in: .whitespacesAndNewlines) == "\(a.pane.pid)", loop ?? "no loop")
+        guard await answersOverIPv6(box) else {
+            return say("     NOT CHECKED: mosh. This Mac can't reach the box over IPv6; the pane runs \(processes(a).map(\.name))")
+        }
         if moshes(a).isEmpty {
             guard try await changeToMosh(a, box) else { return }
         } else {
             say("     the box had mosh from the start, so there was no change from ssh to see")
         }
         let first = moshes(a)
-        // One that ends sooner than 20 s counts as never connected, and ssh takes over.
-        try await Task.sleep(for: .seconds(22))
-        check("mosh: it still holds the pane after 22 s", !first.isEmpty && moshes(a) == first, "the pane runs \(processes(a).map(\.name))\n" + paneLines(a))
+        // One that ends sooner than 30 s counts as never connected, and ssh takes over.
+        try await Task.sleep(for: .seconds(32))
+        check("mosh: it still holds the pane after 32 s", !first.isEmpty && moshes(a) == first, "the pane runs \(processes(a).map(\.name))\n" + paneLines(a))
         guard !first.isEmpty, moshes(a) == first else { return }
         let old = try await life(a, box), mark = a.pane.mark, killed = Date()
         first.forEach { kill($0, SIGKILL) }
