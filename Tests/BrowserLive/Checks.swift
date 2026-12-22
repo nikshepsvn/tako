@@ -126,9 +126,9 @@ final class Checks {
         await rest(1)
         check(first.cloudPage?.tile == nil, "killed: showing the tile again doesn't open it")
         first.cloudPage?.reload()
-        check(await until(20) { first.cloudPage?.tab != nil } != nil, "killed: Reload brings it back", first.cloudPage?.problem ?? "")
+        check(await until(20) { first.cloudPage?.tab != nil && CloudChromium.shared.pid != pid } != nil, "killed: Reload brings it back", first.cloudPage?.problem ?? "")
 
-        guard let next = CloudChromium.shared.pid else { return check(false, "stuck: there is a process to stop") }
+        guard let next = CloudChromium.shared.pid, next != pid else { return check(false, "stuck: there is a process to stop") }
         await rest(2)
         kill(next, SIGSTOP)
         let ended = await until(40) { first.cloudPage?.problem != nil }
@@ -142,6 +142,14 @@ final class Checks {
     private func floodIt(_ kind: String, _ first: BrowserSurfaceView, _ second: BrowserSurfaceView, _ stage: Stage, _ ownWire: Wire) async {
         for tile in [first, second] where tile.cloudPage?.tab == nil { tile.cloudPage?.reload() }
         guard await until(30, { first.cloudPage?.tab != nil && second.cloudPage?.tab != nil }) != nil else { return check(false, "flood of \(kind): two pages open") }
+        // Chromium keeps the lines for a tool that listens and doesn't take them.
+        var tool: Wire?
+        if kind == "console" {
+            tool = await wire(first)
+            check(tool != nil, "flood of console: a tool listens")
+            await tool?.send("Runtime.enable")
+            tool?.isDeaf = true
+        }
         first.model.load(URL(string: "http://localhost:\(Self.onBox)/flood.html?\(kind)")!)
         // How long Tako's main thread is ever held up, and how large anything gets.
         var longest = 0.0, last = Date(), mine: UInt64 = 0, theirs: UInt64 = 0
@@ -165,6 +173,10 @@ final class Checks {
             }
         }
         ticker.invalidate()
+        tool?.close()
+        // The browser process may have ended with it, and then says so on both.
+        let isTold = second.cloudPage?.tab != nil || second.cloudPage?.problem != nil
+        check(isTold, "flood of \(kind): the other cloud page goes on or says why not", second.cloudPage?.problem ?? "goes on")
         let what = first.cloudPage?.problem ?? (first.model.terminated != nil ? "the page was stopped: \(first.cloudPage?.stop.detail ?? "")" : "the page still runs")
         note("flood of \(kind): " + (stopped.map { String(format: "after %.1f s ", $0) } ?? "") + what)
         note(String(format: "flood of %@: Tako at most %.0f MB, the browser process %.0f MB", kind, Double(mine) / 1_048_576, Double(theirs) / 1_048_576))

@@ -31,6 +31,8 @@ final class Stage {
         window = NSWindow(contentRect: NSRect(origin: CGPoint(x: 60, y: 60), size: size), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.title = "BrowserLive"
         window.isReleasedWhenClosed = false
+        // As Tako's (MainWindowController).
+        window.appearance = NSAppearance(named: .darkAqua)
         window.animationBehavior = .none
         window.acceptsMouseMovedEvents = true
         window.makeKeyAndOrderFront(nil)
@@ -128,6 +130,12 @@ final class Stage {
     }
 }
 
+/// Says what macOS makes of a key.
+final class KeyProbe: NSTextView {
+    private(set) var commands: [String] = []
+    override func doCommand(by selector: Selector) { commands.append(NSStringFromSelector(selector)) }
+}
+
 extension NSView {
     func first<View: NSView>(_ type: View.Type) -> View? {
         if let found = self as? View { return found }
@@ -167,6 +175,8 @@ final class Wire {
     private var session: String?
     private var last = 0
     private var waiting: [Int: CheckedContinuation<[String: Any], Never>] = [:]
+    /// Takes nothing more off the connection, as an agent's tool that is stuck.
+    var isDeaf = false
 
     init?(port: Int, target isTarget: ([String: Any]) -> Bool) async {
         guard let address = await DevToolsSocket.browserAddress(port: port) else { return nil }
@@ -191,11 +201,13 @@ final class Wire {
                     if let reply = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let id = reply["id"] as? Int {
                         self.waiting.removeValue(forKey: id)?.resume(returning: reply["result"] as? [String: Any] ?? ["error": "\(reply["error"] ?? "")"])
                     }
-                    self.receive()
+                    if !self.isDeaf { self.receive() }
                 }
             }
         }
     }
+
+    func close() { socket.cancel() }
 
     @discardableResult
     func send(_ method: String, _ parameters: [String: Any] = [:], seconds: Double = 20) async -> [String: Any] {

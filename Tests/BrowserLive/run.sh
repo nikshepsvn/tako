@@ -122,8 +122,20 @@ for how in killed quit; do
   if [ -z "$left" ]; then echo "PASS $how: all $(echo $pids | wc -w | tr -d ' ') processes are gone within $second s" | say
   else echo "FAIL $how: still running after 5 s: $(ps -o comm= -p "$(echo $left | tr ' ' ',')" | sed 's#.*/##' | tr '\n' ' ')" | say; kill -9 $left 2>/dev/null; fi
 done
-folders=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'tako-cloud-browser-*' | wc -l | tr -d ' ')
-[ "$folders" = 0 ] && echo "PASS no folder of its is left" | say || echo "FAIL $folders folders are left" | say
+for _ in $(seq 10); do
+  folders=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'tako-cloud-browser-*')
+  [ -z "$folders" ] && break
+  sleep 0.5
+done
+if [ -z "$folders" ]; then echo "PASS no folder of its is left" | say
+else
+  echo "FAIL $(echo "$folders" | wc -l | tr -d ' ') folders are left" | say
+  # What is in one of them says who made it again.
+  (cd "$(echo "$folders" | head -1)" && find . | head -20 | sed 's/^/NOTE left: /') | say
+fi
+# Also those that Chromium started while it was ending.
+left=$(ps -axo comm= | grep -F "$APP/" | sed 's#.*/##' | sort | uniq -c | tr '\n' ' ')
+[ -z "$left" ] && echo "PASS no process of the app is left" | say || echo "FAIL processes are left: $left" | say
 if [ $HAD_TAKO = 0 ]; then [ ! -e "$HOME/.tako" ] && echo "PASS nothing made a .tako folder at home" | say || echo "FAIL something made a .tako folder at home" | say; fi
 
 cat <<'LIST' | say

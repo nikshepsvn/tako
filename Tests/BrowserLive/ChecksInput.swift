@@ -73,6 +73,7 @@ extension Checks {
             await rest(0.2)
             check(await value() == wanted, what, await value())
         }
+        await probe(stage, wire, view)
         // "x" stands at the end; the line is cut from its start with one of the Control keys of every Mac field.
         stage.key(0, .maskControl)
         await rest(0.2)
@@ -89,6 +90,25 @@ extension Checks {
         stage.key(6, .maskCommand)
         await rest(0.3)
         check(await value() != "two", "Command-Z takes it back", await value())
+    }
+
+    /// Where a Command key gets lost, if it does: in macOS, on the way, or in the page.
+    private func probe(_ stage: Stage, _ wire: Wire, _ view: CefMetalHostView) async {
+        note("the page's last keys (key, code, number, trusted, caret): " + (await wire.run("raw.slice(-9).join(' | ')")))
+        await wire.run("text.setSelectionRange(3,3);1")
+        for command in ["moveToLeftEndOfLine", "moveToEndOfParagraph"] {
+            let answer = await wire.send("Input.dispatchKeyEvent", ["type": "rawKeyDown", "modifiers": 4, "windowsVirtualKeyCode": 37, "key": "ArrowLeft", "code": "ArrowLeft", "commands": [command]])
+            note("\(command) by the tools' own connection: caret at \(await wire.run("text.selectionStart")) \(answer)")
+        }
+        let probe = KeyProbe(frame: CGRect(x: 0, y: 0, width: 10, height: 10))
+        stage.window.contentView?.addSubview(probe)
+        stage.window.makeFirstResponder(probe)
+        stage.key(Stage.Key.left, [.maskCommand, .maskNumericPad, .maskSecondaryFn])
+        stage.key(Stage.Key.left, .maskCommand)
+        note("macOS makes of Command-Left: \(probe.commands.joined(separator: " "))")
+        probe.removeFromSuperview()
+        stage.window.makeFirstResponder(view)
+        await wire.run("text.focus();text.setSelectionRange(text.value.length,text.value.length);1")
     }
 
     private func clipboard(_ stage: Stage, _ wire: Wire, _ view: CefMetalHostView, _ fresh: () async -> Void, _ value: () async -> String) async {
@@ -249,7 +269,9 @@ extension Checks {
             await rest(0.7)
             let done = await value()
             if composing == "nihongo" { note("UNCHECKED Japanese by keyboard: the input method was chosen but didn't take the keys") } else {
-                check(composing.hasPrefix("にほんご") && done == "日本語", "Japanese by keyboard", "\(composing), then \(done)")
+                // macOS turns the kana into kanji while one types, or at the space bar.
+                let kana = await wire.run("log.some(l=>l==='compositionupdate にほんご')?'seen':'not seen'")
+                check(kana == "seen" && done == "日本語", "Japanese by keyboard", "kana \(kana), \(composing), then \(done)")
             }
         } else { note("UNCHECKED Japanese by keyboard: its input method can't be chosen here") }
         _ = await stage.choose("com.apple.keylayout.US")
