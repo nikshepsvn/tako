@@ -321,9 +321,9 @@ final class CloudSessions {
         let localState = starts && !attended ? noteLocalState(plan, feed) : nil
         let say: CloudCarry.Note = { [weak self] in self?.note($0, feed) }
         // Said once the box is up, when the start waits for it; before that the box is the news.
-        let doing: CloudCarry.Note = { [weak self] in
+        let doing: CloudCarry.Note = {
             parcels.doing = $0
-            if parcels.isBoxUp { self?.tell(feed, .step($0)) }
+            if parcels.isBoxUp { feed.showBeside(BoxText.printable($0), asks: $0 == CloudCarry.waitsForAnswer) }
         }
         let gathering = Task { [carry, plan] in
             let load = await carry.gather(plan, attended: attended, note: say, doing: doing)
@@ -341,9 +341,13 @@ final class CloudSessions {
             let load = await gathering.value
             guard await self?.cloudIDs.contains(id) == true else { return [:] }
             let sent = await carry.send(load, plan: plan, to: box.id, note: say, doing: doing)
-            await MainActor.run { parcels.sent = sent }
+            await MainActor.run {
+                parcels.sent = sent
+                feed.showBeside(nil)
+            }
             return BoxCarry.environment(sent.parcels)
         }
+        request.boxWaits = { Task { @MainActor in feed.boxWaits() } }
         request.lastCheck = { [signIns, account = account(plan)] signIn, box in
             await MainActor.run {
                 let checked = signIns.lastCheck(signIn, account: account, box: box, note: say)
@@ -393,7 +397,10 @@ final class CloudSessions {
     /// What the start waits for from here on is said: this Mac's part, if that isn't over.
     private func boxIsUp(_ parcels: Parcels, _ feed: PaneFeed) {
         parcels.isBoxUp = true
-        tell(feed, .step(parcels.doing ?? "Connecting to the box"))
+        tell(feed, .step("Connecting to the box"))
+        guard let doing = parcels.doing else { return }
+        feed.showBeside(BoxText.printable(doing), asks: doing == CloudCarry.waitsForAnswer)
+        feed.boxWaits()
     }
 
     /// A box is at work from when its last question is answered until its setup is over.

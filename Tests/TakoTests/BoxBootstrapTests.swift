@@ -438,6 +438,23 @@ final class BoxBootstrapTests: XCTestCase {
         XCTAssertEqual(try run(env: env, stdin: "", files: newer.files(), light: true).output, "attached\n")
     }
 
+    /// Sent while the Mac still looks at what goes along; the agent's own part follows.
+    func testTheBoxsOwnPartMakesTheCloneAndStartsNoAgent() throws {
+        let files = RemoteAgentConfig(port: 47_830, home: home.path).files()
+        let env = BoxBootstrap.environment(for: plan, secrets: ["GH_TOKEN": "gho_abc123"], home: home.path)
+        let box = try run(env: env, stdin: "", files: files, boxOnly: true)
+        XCTAssertEqual(box.status, 0, box.output)
+        XCTAssertTrue(BoxBootstrap.said("cloned", in: box.output) && BoxBootstrap.said("box-ready", in: box.output), box.output)
+        XCTAssertFalse(BoxBootstrap.said("worktree", in: box.output) || BoxBootstrap.said("created", in: box.output), box.output)
+        let left = try FileManager.default.contentsOfDirectory(atPath: shm.path)
+        XCTAssertFalse(left.contains { $0.hasSuffix(".env") || $0.contains("step") }, "\(left)")
+        let agent = try run(env: env, stdin: "", files: files, light: true)
+        XCTAssertEqual(agent.status, 0, agent.output)
+        XCTAssertTrue(BoxBootstrap.said("worktree", in: agent.output) && BoxBootstrap.said("created", in: agent.output), agent.output)
+        XCTAssertFalse(BoxBootstrap.said("cloned", in: agent.output), agent.output)
+        try waitForMosh()
+    }
+
     /// With the real git: the checkout happens outside the lock, and one that was cut off is
     /// finished by the next start instead of leaving the agent an empty folder.
     func testWorktreesAreCheckedOutWholeByRealGit() throws {
@@ -575,9 +592,9 @@ final class BoxBootstrapTests: XCTestCase {
     }
 
     private func run(env: [String: String], stdin: String, files: [RemoteAgentConfig.File] = [],
-                     name: String = "bootstrap.sh", light: Bool = false) throws -> (status: Int32, output: String) {
+                     name: String = "bootstrap.sh", light: Bool = false, boxOnly: Bool = false) throws -> (status: Int32, output: String) {
         let script = root.appendingPathComponent(name)
-        try BoxBootstrap.script(files: files, light: light).write(to: script, atomically: true, encoding: .utf8)
+        try BoxBootstrap.script(files: files, light: light, boxOnly: boxOnly).write(to: script, atomically: true, encoding: .utf8)
         var environment = env
         environment["HOME"] = home.path
         environment["TAKO_SHM_DIR"] = shm.path

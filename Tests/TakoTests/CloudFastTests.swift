@@ -89,13 +89,16 @@ final class CloudFastTests: XCTestCase {
     }
 
     private static func isFull(_ script: String) -> Bool { !script.contains("] || exit \(BoxBootstrap.notReady)") }
+    /// The box's own part, sent while this Mac still looks at what goes along.
+    private static func isBoxOnly(_ script: String) -> Bool { script.contains("\"$shm/tako-step-$s\"; exit 0") }
 
     // MARK: - Order
 
     /// Sign-ins begin before the box is up, and the setup doesn't wait for the ssh key or the link.
     func testStepsThatDoNotNeedEachOtherOverlap() async throws {
         let trail = Trail(), setupRuns = Door(), boxAsked = Door()
-        provider.onRun = { _, env, _ in
+        provider.onRun = { script, env, _ in
+            if Self.isBoxOnly(script) { return Self.result("took: clone 900\nnote: about the box\nbox-ready\n") }
             trail.add("setup")
             XCTAssertEqual(env["TAKO_CARRY"], "env:abc:1", "the setup puts in place what was sent")
             await setupRuns.open()
@@ -188,7 +191,7 @@ final class CloudFastTests: XCTestCase {
         XCTAssertEqual(provider.count("create"), 1)
         XCTAssertEqual(provider.count("sshkey"), 1)
         XCTAssertEqual(trail.all.filter { $0 == "full" }.count, 1, "\(trail.all)")
-        XCTAssertEqual(trail.all.filter { $0 == "light" }.count, 11)
+        XCTAssertEqual(trail.all.filter { $0 == "light" }.count, 12, "whoever had the clone made still has its own part to do")
         XCTAssertTrue((trail.all.firstIndex(of: "light") ?? 0) > 1, "the others wait for the box")
         XCTAssertEqual(Set(trail.all.filter { $0.hasPrefix("done ") }).count, 12, "each has its own session")
         XCTAssertEqual(Set(links.all).count, 1)
@@ -225,13 +228,18 @@ final class CloudFastTests: XCTestCase {
     /// Sharing may end between the click and the setup; what goes to the box is decided last.
     func testASignInIsCheckedRightBeforeItIsSent() async throws {
         let sent = Trail()
-        provider.onRun = { _, env, _ in
+        provider.onRun = { script, env, stdin in
+            if Self.isBoxOnly(script) {
+                XCTAssertEqual(Set(env.keys), ["TAKO_REPO_NAME", "TAKO_REPO_URL", "TAKO_SESSION", "TAKO_HOME", "GH_TOKEN"], "the clone needs no more")
+                XCTAssertEqual(stdin, "")
+                return Self.result("box-ready\n")
+            }
             sent.add(env["TAKO_LOGIN"] ?? "sent")
             return Self.result("box-ready\ncreated\n")
         }
         let start = BoxStart(boxes: manager(), provider: provider, gate: SetupGate(), pause: { _ in })
         var one = request(1, "web")
-        one.signIns = { BoxStart.SignIns(token: "t", secrets: [:], account: BoxSignIn(kind: .codex, account: "a", way: .sent)) }
+        one.signIns = { BoxStart.SignIns(token: "t", secrets: ["GH_TOKEN": "g", "CLAUDE_CODE_OAUTH_TOKEN": "c"], account: BoxSignIn(kind: .codex, account: "a", way: .sent)) }
         one.lastCheck = { signIn, box in
             sent.add("checked \(box.hasPrefix("bx_"))")
             return signIn.map { BoxSignIn(kind: $0.kind, account: $0.account, way: .box) }
@@ -1456,8 +1464,8 @@ final class CloudFastTests: XCTestCase {
     /// Closed at each point: from there on nothing is started or sent.
     func testNothingIsStartedOrSentForAClosedPane() async throws {
         let isOpen = Flag(false), sent = Trail()
-        provider.onRun = { _, _, _ in
-            sent.add("setup")
+        provider.onRun = { script, _, _ in
+            if !Self.isBoxOnly(script) { sent.add("setup") }
             return Self.result("box-ready\ncreated\n")
         }
         let start = BoxStart(boxes: manager(), provider: provider, gate: SetupGate(), pause: { _ in })
@@ -1482,8 +1490,7 @@ final class CloudFastTests: XCTestCase {
             return signIn
         }
         await attempt(one)
-        XCTAssertEqual(sent.all, [], "closed before the setup")
-        XCTAssertEqual(provider.count("start") + provider.count("run"), 0)
+        XCTAssertEqual(sent.all, [], "closed before the setup: the box may have its clone by then, and no more")
     }
 
     func testAClosedPaneTakesNothingFromThoseThatShareItsBox() async throws {
@@ -1533,20 +1540,103 @@ final class CloudFastTests: XCTestCase {
     /// While a question is open an idle box stays an idle one.
     func testABoxIsAtWorkOnlyOnceTheQuestionsAreAnswered() async throws {
         let trail = Trail()
-        provider.onRun = { _, _, _ in
-            trail.add("setup")
+        let cloned = Door()
+        provider.onRun = { script, _, _ in
+            trail.add(Self.isBoxOnly(script) ? "clone" : "setup")
             return Self.result("box-ready\ncreated\n")
         }
         let start = BoxStart(boxes: manager(), provider: provider, gate: SetupGate(), pause: { _ in })
         var one = request(1)
+        one.boxWaits = { Task { await cloned.open() } }
         one.carry = { _ in
-            try? await Task.sleep(nanoseconds: 50_000_000)
+            await cloned.pass()
             trail.add("answered")
             return [:]
         }
         one.busy = { trail.add($0 ? "at work" : "done") }
         _ = try await start.run(one)
-        XCTAssertEqual(trail.all, ["answered", "at work", "setup", "done"])
+        XCTAssertEqual(trail.all, ["at work", "clone", "done", "answered", "at work", "setup", "done"])
+    }
+
+    // MARK: - The clone beside this Mac's part
+
+    /// The clone took minutes once this Mac had looked for minutes; now neither waits.
+    func testTheBoxClonesWhileThisMacStillLooks() async throws {
+        let trail = Trail(), cloned = Door()
+        provider.onRun = { script, env, _ in
+            trail.add(Self.isBoxOnly(script) ? "clone" : Self.isFull(script) ? "full" : "light")
+            if Self.isBoxOnly(script) {
+                XCTAssertNil(env["TAKO_CARRY"])
+                await cloned.open()
+                return Self.result("took: queue 5\ntook: clone 900\nclone-tries: 2\nnote: about the box\nbox-ready\n")
+            }
+            return Self.result("took: queue 7\nbox-ready\nnote: about the agent\ncreated\n")
+        }
+        let start = BoxStart(boxes: manager(), provider: provider, gate: SetupGate(), pause: { _ in })
+        var one = request(1)
+        let said = Told()
+        one.tell = { said.add($0) }
+        one.carry = { _ in
+            // Were the clone started after this Mac's part, this would wait forever.
+            await cloned.pass()
+            trail.add("looked")
+            return ["TAKO_CARRY": "work:abc:1"]
+        }
+        let ready = try await start.run(one)
+        XCTAssertEqual(trail.all, ["clone", "looked", "light"])
+        XCTAssertTrue(BoxBootstrap.said("created", in: ready.output))
+        XCTAssertEqual(said.notes, ["about the box", "about the agent"], "both scripts are heard")
+        XCTAssertEqual(BoxBootstrap.times(in: ready.output), [.queue: 12, .clone: 900])
+        XCTAssertEqual(BoxBootstrap.cloneTries(in: ready.output), 2)
+
+        // The clone is there: one command, as before.
+        _ = try await start.run(request(2))
+        XCTAssertEqual(trail.all.dropFirst(3), ["light"])
+    }
+
+    func testAFailedCloneEndsTheStartWithoutWaitingForThisMac() async throws {
+        let never = Door(), trail = Trail()
+        provider.onRun = { script, _, _ in
+            trail.add(Self.isBoxOnly(script) ? "clone" : "setup")
+            return BoxCommandResult(exitCode: 1, stdout: "", stderr: "git clone failed: not found\n", timedOut: false)
+        }
+        let start = BoxStart(boxes: manager(), provider: provider, gate: SetupGate(), pause: { _ in })
+        var one = request(1)
+        one.carry = { _ in
+            await never.pass()
+            return [:]
+        }
+        do {
+            _ = try await start.run(one)
+            XCTFail("it started")
+        } catch { XCTAssertTrue("\(error)".contains("git clone failed: not found"), "\(error)") }
+        XCTAssertEqual(trail.all, ["clone"], "nobody repeats what has just failed")
+        await never.open()
+    }
+
+    /// One line for two things at once.
+    @MainActor
+    func testThePaneShowsTheBoxThenThisMacAndAQuestionAboveBoth() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let feed = PaneFeed(sessionID: "s", project: "p", directory: directory, nonce: "9-1")
+        func line() -> String? { try? String(contentsOf: directory.appendingPathComponent("s.step.9-1"), encoding: .utf8) }
+        feed.show("Connecting to the box")
+        feed.showBeside("Checking this Mac's unpushed work")
+        feed.boxWaits()
+        XCTAssertEqual(line(), "Checking this Mac's unpushed work")
+        feed.show("Copying the project to the box")
+        XCTAssertEqual(line(), "Copying the project to the box")
+        feed.showBeside("Waiting for your answer", asks: true)
+        feed.show("Copying the project to the box")
+        XCTAssertEqual(line(), "Waiting for your answer", "or nobody would know they are asked")
+        feed.showBeside("Checking this Mac's unpushed work")
+        XCTAssertEqual(line(), "Copying the project to the box")
+        feed.boxWaits()
+        XCTAssertEqual(line(), "Checking this Mac's unpushed work")
+        feed.showBeside(nil)
+        feed.boxWaits()
+        feed.show("Setting up the agent on the box")
+        XCTAssertEqual(line(), "Setting up the agent on the box")
     }
 
     // MARK: - Sizes and the daily limit
