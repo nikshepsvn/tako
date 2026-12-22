@@ -42,9 +42,9 @@ extension SessionStore {
             guard !name.isEmpty else { continue }
             let pattern = name.hasPrefix("@") ? String(name.dropFirst()).lowercased() : name.lowercased()
             if pattern == "all" || pattern == "*" {
-                orderedSessions.filter { $0.kind.isAgent && !$0.isSumi }.forEach(add)
+                orderedSessions.filter { $0.kind.isAgent && !$0.isSumi && !$0.isChromeHelper }.forEach(add)
             } else if pattern.contains("*") || pattern.contains("?") {
-                let matches = orderedSessions.filter { !$0.isSumi && fnmatch(pattern, $0.label, 0) == 0 }
+                let matches = orderedSessions.filter { !$0.isSumi && !$0.isChromeHelper && fnmatch(pattern, $0.label, 0) == 0 }
                 if matches.isEmpty { unknown.append(raw) }
                 matches.forEach(add)
             } else if let session = find(name) {

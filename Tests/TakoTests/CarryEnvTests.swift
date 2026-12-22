@@ -1,0 +1,301 @@
+import Foundation
+import XCTest
+@testable import Tako
+
+/// A project's env files on their way to its box: found, asked about, put in place, and never in
+/// anybody's way there.
+@MainActor
+final class CarryEnvTests: XCTestCase {
+    private func mode(_ path: String) -> Int? {
+        (try? FileManager.default.attributesOfItem(atPath: path))?[.posixPermissions] as? Int
+    }
+
+    // MARK: - Finding and deciding
+
+    func testEnvFilesAreFoundByNameAndNothingElse() throws {
+        let scene = try CarryScene()
+        for path in [".env", "apps/web/.env.local", "apps/api/.env.production", "node_modules/x/.env", "dist/.env", ".env.example", ".env.local.sample", ".env.bak"] {
+            scene.mac.write(scene.root, path, "A=1\nexport B = two\n# C=3\n\nnot a variable\n")
+        }
+        scene.mac.write(scene.root, "loose/prod.env", "X=1\n")
+        scene.mac.write(scene.userHome, ".ssh/id_test", "k\n")
+        try FileManager.default.createSymbolicLink(atPath: scene.root + "/.env.link", withDestinationPath: scene.userHome + "/.ssh/id_test")
+        scene.mac.write(scene.mac.folder, "shared/.env", "S=1\n")
+        try FileManager.default.createSymbolicLink(atPath: scene.root + "/.env.shared", withDestinationPath: scene.mac.folder + "/shared/.env")
+        scene.mac.write(scene.root, ".env.huge", String(repeating: "A=1\n", count: 100_000))
+
+        let found = try XCTUnwrap(EnvFiles.find(in: scene.root, home: scene.userHome))
+        XCTAssertEqual(found.files.map(\.path), [".env", ".env.shared", "apps/api/.env.production", "apps/web/.env.local", "loose/prod.env"])
+        XCTAssertEqual(found.files.first?.summary, ".env (2 variables)")
+        XCTAssertEqual(found.files.filter(\.looksLikeProduction).map(\.path), ["apps/api/.env.production", "loose/prod.env"])
+        XCTAssertEqual(found.leftOut.map(\.path), [".env.huge", ".env.link"])
+        XCTAssertNil(EnvFiles.find(in: scene.mac.folder + "/missing"))
+    }
+
+    func testAnAnswerCoversWhatWasAskedAndANewFileIsAskedAbout() {
+        let files = [".env", ".env.production"].map { EnvFile(path: $0, contents: Data()) }
+        XCTAssertEqual(EnvChoice.sort(files, by: nil).new, files)
+        let choice = EnvChoice().answered(asked: files.map(\.path), picked: [".env"])
+        XCTAssertEqual(EnvChoice.sort(files, by: choice).send.map(\.path), [".env"])
+        XCTAssertEqual(EnvChoice.sort(files, by: choice).new, [])
+        let new = EnvFile(path: "apps/web/.env", contents: Data())
+        XCTAssertEqual(EnvChoice.sort(files + [new], by: choice).new, [new])
+        XCTAssertEqual(EnvChoice.sort(files, by: choice.answered(asked: files.map(\.path), picked: [])).send, [], "a yes can be taken back")
+    }
+
+    // MARK: - Asking
+
+    func testTheUserIsAskedOnceAndTheirChoiceIsKept() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        scene.mac.write(scene.root, ".env.production", "P=1\n")
+        var asked: [EnvQuestion] = []
+        scene.carry.ask = { asked.append($0); return $0.ticked }
+        try await scene.start(scene.plan("one"))
+        XCTAssertEqual(asked.map { $0.files.map(\.path) }, [[".env", ".env.production"]])
+        XCTAssertEqual(asked.first?.ticked, [".env"], "production is the user's to tick")
+        XCTAssertEqual(scene.onBox(".env", in: "one"), "A=1\n")
+        XCTAssertNil(scene.onBox(".env.production", in: "one"))
+        XCTAssertTrue(scene.notes.contains("Env files sent to the box, as you agreed: .env (1 variable)."), "\(scene.notes)")
+
+        let calls = scene.box.calls.count
+        try await scene.start(scene.plan("two"))
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertEqual(scene.box.calls.count, calls + 1, "nothing changed, so nothing is sent")
+        XCTAssertEqual(scene.onBox(".env", in: "two"), "A=1\n", "a new worktree gets what the box has")
+
+        // Somebody who isn't there is never asked, and what was agreed still goes.
+        scene.mac.write(scene.root, ".env", "A=2\n")
+        try await scene.start(scene.plan("three"), attended: false)
+        XCTAssertEqual(asked.count, 1)
+        for agent in [nil, "one", "two", "three"] { XCTAssertEqual(scene.onBox(".env", in: agent), "A=2\n") }
+    }
+
+    func testOneAnswerHoldsForAllOfTheProjectsBoxes() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        var asked = 0, notes: [String] = []
+        scene.carry.ask = { asked += 1; return $0.ticked }
+        for number in 1...3 {
+            var plan = scene.plan("agent\(number)")
+            plan.box = number
+            let load = await scene.carry.gather(plan, attended: number == 1) { notes.append($0) }
+            let sent = await scene.carry.send(load, plan: plan, to: "bx_\(number)") { notes.append($0) }
+            scene.carry.finish(plan, sent: nil, output: nil) { notes.append($0) }
+            XCTAssertNotNil(sent.digests[.env], "box \(number) has none yet: \(notes)")
+        }
+        XCTAssertEqual(asked, 1)
+    }
+
+    func testWithNobodyThereTheAgentStartsWithoutAndSaysSo() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        try await scene.start(scene.plan("one"), attended: false)
+        XCTAssertNil(scene.onBox(".env", in: "one"))
+        XCTAssertTrue(scene.notes.contains { $0.contains("haven't been asked yet: .env.") }, "\(scene.notes)")
+        XCTAssertNil(try CarryRecord.read(scene.directory).env.values.first, "not being asked is no answer")
+    }
+
+    func testWithNoWindowToAskInTheAgentStartsWithoutAndIsAskedAboutAgain() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        scene.carry.ask = { _ in nil }
+        try await scene.start(scene.plan("one"))
+        XCTAssertNil(scene.onBox(".env", in: "one"))
+        XCTAssertTrue(scene.notes.contains { $0.contains("no window to ask in: .env.") }, "\(scene.notes)")
+        scene.carry.ask = { $0.ticked }
+        try await scene.start(scene.plan("two"))
+        XCTAssertEqual(scene.onBox(".env", in: "two"), "A=1\n")
+    }
+
+    func testANoIsKeptAndSendsNothing() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        var asked = 0
+        scene.carry.ask = { _ in asked += 1; return [] }
+        try await scene.start(scene.plan("one"))
+        try await scene.start(scene.plan("two"))
+        XCTAssertEqual(asked, 1)
+        XCTAssertNil(scene.onBox(".env", in: "two"))
+    }
+
+    /// The question stays open: the start doesn't.
+    func testAnAnswerThatComesLateStillSendsTheFiles() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        var answer: CheckedContinuation<Set<String>?, Never>?
+        scene.carry.ask = { _ in await withCheckedContinuation { answer = $0 } }
+        scene.carry.pause = { _ in }
+        try await scene.start(scene.plan("one"))
+        XCTAssertNil(scene.onBox(".env", in: "one"))
+        XCTAssertTrue(scene.notes.contains { $0.contains("the agent starts without") }, "\(scene.notes)")
+        try XCTUnwrap(answer).resume(returning: [".env"])
+        for _ in 0..<200 where !scene.notes.contains(where: { $0.hasPrefix("Env files sent") }) { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(scene.onBox(".env", in: "one"), "A=1\n", "\(scene.notes)")
+    }
+
+    func testANewFileIsAskedAboutWithoutHoldingTheStart() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        scene.carry.ask = { $0.ticked }
+        try await scene.start(scene.plan("one"))
+        scene.mac.write(scene.root, "apps/web/.env.local", "W=1\n")
+        var asked: EnvQuestion?, answer: CheckedContinuation<Set<String>?, Never>?
+        scene.carry.ask = { asked = $0; return await withCheckedContinuation { answer = $0 } }
+        scene.carry.pause = { _ in XCTFail("the start waits for nobody") }
+        try await scene.start(scene.plan("two"))
+        XCTAssertEqual(asked?.files.map(\.path), ["apps/web/.env.local"], "by name, and only the new one")
+        XCTAssertEqual(scene.onBox(".env", in: "two"), "A=1\n")
+        answer?.resume(returning: [])
+    }
+
+    /// An agent from before env files travelled: opening it again must not wait for an answer.
+    func testAnAgentThatHasRunBeforeIsNotHeldByTheQuestion() async throws {
+        let scene = try CarryScene()
+        try await scene.start(scene.plan("one"))
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        var answer: CheckedContinuation<Set<String>?, Never>?
+        scene.carry.ask = { _ in await withCheckedContinuation { answer = $0 } }
+        scene.carry.pause = { _ in XCTFail("the start waits for nobody") }
+        var again = scene.plan("one")
+        again.firstStart = false
+        try await scene.start(again)
+        XCTAssertNil(scene.onBox(".env", in: "one"))
+        for _ in 0..<200 where answer == nil { try await Task.sleep(nanoseconds: 10_000_000) }
+        try XCTUnwrap(answer).resume(returning: [])
+    }
+
+    func testARecordThatCantBeReadSendsNothing() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        try CloudSettings.makePrivateFolder(scene.directory)
+        let file = scene.directory.appendingPathComponent(CarryRecord.file)
+        try "{".write(to: file, atomically: true, encoding: .utf8)
+        try await scene.start(scene.plan("one"))
+        XCTAssertNil(scene.onBox(".env", in: "one"))
+        XCTAssertTrue(scene.notes.contains { $0.contains("can't read carry.json") }, "\(scene.notes)")
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "{")
+    }
+
+    // MARK: - On the box
+
+    func testFilesArePrivateAndGitIgnoresThemThere() async throws {
+        let scene = try CarryScene()
+        // Not covered by the clone's rules: the exclude file has to do it.
+        scene.mac.write(scene.root, "my app/[x]/prod.env", "A=1\n")
+        scene.carry.ask = { Set($0.files.map(\.path)) }
+        try await scene.start(scene.plan("one"))
+        for agent in [nil, "one"] {
+            let place = scene.place(agent)
+            XCTAssertEqual(scene.onBox("my app/[x]/prod.env", in: agent), "A=1\n")
+            XCTAssertEqual(mode(place + "/my app/[x]/prod.env"), 0o600)
+            XCTAssertEqual(scene.mac.git(place, "status", "--porcelain"), "")
+        }
+        let exclude = try String(contentsOfFile: scene.clone + "/.git/info/exclude", encoding: .utf8)
+        XCTAssertEqual(exclude.components(separatedBy: "prod.env").count, 2, "once, for all worktrees")
+        XCTAssertEqual(mode(scene.box.home.path + "/.tako/carry"), 0o700)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scene.box.shm.path + "/tako-carry/tako-one"), "nothing stays in RAM")
+    }
+
+    func testAFileChangedOnTheBoxStaysAndIsNamed() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        scene.carry.ask = { $0.ticked }
+        try await scene.start(scene.plan("one"))
+        scene.mac.write(scene.place("one"), ".env", "A=box\n")
+        try await scene.start(scene.plan("two"))
+        XCTAssertFalse(scene.notes.contains { $0.contains("Changed on the box") }, "this Mac has nothing newer")
+        scene.mac.write(scene.root, ".env", "A=2\n")
+        try await scene.start(scene.plan("three"))
+        XCTAssertEqual(scene.onBox(".env", in: "one"), "A=box\n")
+        XCTAssertEqual(scene.onBox(".env", in: "two"), "A=2\n")
+        XCTAssertTrue(scene.notes.contains { $0.contains("Changed on the box") && $0.contains(": .env.") }, "\(scene.notes)")
+    }
+
+    func testAWithdrawnFileIsTakenBackUnlessItWasChangedThere() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        scene.carry.ask = { $0.ticked }
+        try await scene.start(scene.plan("one"))
+        try await scene.start(scene.plan("two"))
+        scene.mac.write(scene.place("one"), ".env", "A=box\n")
+        var record = try CarryRecord.read(scene.directory)
+        let key = scene.plan("one").project.key
+        record.env[key] = record.env[key]?.answered(asked: [".env"], picked: [])
+        try record.write(scene.directory)
+        try await scene.start(scene.plan("three"))
+        XCTAssertEqual(scene.onBox(".env", in: "one"), "A=box\n")
+        for agent in [nil, "two", "three"] { XCTAssertNil(scene.onBox(".env", in: agent)) }
+        XCTAssertTrue(scene.notes.contains { $0.contains("removed from the box: .env.") }, "\(scene.notes)")
+    }
+
+    func testAFileTheRepositoryTracksThereIsLeftAlone() async throws {
+        let scene = try CarryScene()
+        // Committed on GitHub, but not in this Mac's older checkout.
+        let other = scene.mac.folder + "/other"
+        scene.mac.git(scene.mac.folder, "clone", "-q", scene.mac.folder + "/origin.git", other)
+        scene.mac.write(other, "config.env", "theirs\n")
+        scene.mac.git(other, "add", "-f", "config.env")
+        scene.mac.git(other, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "env")
+        scene.mac.git(other, "push", "-q", "origin", "HEAD:main")
+        scene.mac.write(scene.root, "config.env", "mine\n")
+        scene.carry.ask = { $0.ticked }
+        try await scene.start(scene.plan("one"))
+        XCTAssertEqual(scene.onBox("config.env"), "theirs\n")
+        XCTAssertTrue(scene.notes.contains { $0.contains("git there would commit it: config.env.") }, "\(scene.notes)")
+    }
+
+    /// An agent that is still running keeps the files it started with; the next start brings news.
+    func testARunningAgentsFilesAreNotChangedUnderIt() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        scene.carry.ask = { $0.ticked }
+        try await scene.start(scene.plan("one"))
+        scene.mac.write(scene.root, ".env", "A=2\n")
+        var again = scene.plan("one")
+        again.firstStart = false
+        let result = try await scene.start(again)
+        XCTAssertEqual(result.stdout, "attached\n")
+        XCTAssertEqual(scene.onBox(".env", in: "one"), "A=1\n")
+        scene.box.endAgents()
+        try await scene.start(again)
+        XCTAssertEqual(scene.onBox(".env", in: "one"), "A=2\n")
+    }
+
+    // MARK: - Values
+
+    /// A value is in standard input, base64, and in the file on the box. Nowhere else.
+    func testNoValueIsInACommandANoteAnErrorOrTheRecord() async throws {
+        let secret = "canary-7f3a9b"
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "TOKEN=\(secret)\n")
+        scene.mac.write(scene.root, "notes.txt", "-----BEGIN PRIVATE KEY-----\n\(secret)\n")
+        scene.mac.write(scene.userHome, ".claude/CLAUDE.md", "key: ghp_\(String(repeating: "a1", count: 18))\(secret)\n")
+        scene.carry.ask = { $0.ticked }
+        var said: [String] = []
+        try await scene.start(scene.plan("one"))
+        said += scene.notes
+        scene.mac.write(scene.place("one"), ".env", "TOKEN=\(secret)-box\n")
+        scene.mac.write(scene.root, ".env", "TOKEN=\(secret)-2\n")
+        try await scene.start(scene.plan("two"))
+        said += scene.notes
+        scene.mac.write(scene.root, ".env", "TOKEN=\(secret)-3\n")
+        scene.box.refuses = "base64 -d"
+        try await scene.start(scene.plan("three"))
+        said += scene.notes
+        XCTAssertTrue(said.contains { $0.contains("couldn't send the env files") }, "\(said)")
+        XCTAssertEqual(scene.onBox(".env", in: "two"), "TOKEN=\(secret)-2\n")
+
+        let encoded = Data("TOKEN=\(secret)".utf8).base64EncodedString().prefix(20)
+        var seen = said + scene.box.outputs + scene.box.calls.flatMap { [$0.command] + $0.env.map { "\($0.key)=\($0.value)" } }
+        for file in try FileManager.default.subpathsOfDirectory(atPath: scene.directory.path) {
+            seen.append(try String(contentsOf: scene.directory.appendingPathComponent(file), encoding: .utf8))
+        }
+        for text in seen {
+            XCTAssertFalse(text.contains(secret), text)
+            XCTAssertFalse(text.contains(encoded), text)
+        }
+        XCTAssertNil(scene.onBox("notes.txt", in: "one"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scene.box.home.path + "/.claude/CLAUDE.md"))
+    }
+}

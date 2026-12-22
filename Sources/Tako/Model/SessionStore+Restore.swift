@@ -75,6 +75,9 @@ extension SessionStore {
     /// Every session that exists, in list order, whether or not it has come back yet.
     var knownSpecs: [LaunchSpec] { restoration.merged(sessions.map(\.relaunchSpec)) }
 
+    /// What sessions.json holds. A Chrome helper ends with Tako: it is never opened again unasked.
+    var savedSpecs: [LaunchSpec] { knownSpecs.filter { $0.chromeHelperFor == nil } }
+
     // MARK: - Reading
 
     /// Reads what the last run saved, before anything can save over it. The sessions themselves
@@ -98,7 +101,7 @@ extension SessionStore {
         // A dev server whose agent is gone isn't restored, unless that agent may be an entry
         // this build can't read.
         let specs = saved.missing > 0 ? saved.entries : Self.ownedDevServers(saved.entries)
-        return specs.map { spec in
+        return specs.filter { $0.chromeHelperFor == nil }.map { spec in
             var spec = spec
             // Drop summaries derived from the old title-only heuristic.
             if spec.summary == spec.label { spec.summary = nil }

@@ -11,7 +11,7 @@ struct CloudSessionPlan: Codable, Equatable {
     var repoURL: String
     /// The agent's folder relative to ~/work/<repo>; empty for the repo root.
     var remoteDir: String
-    /// Tako-made worktrees (Codex): created on the box at this path relative to the clone.
+    /// The agent's own worktree: created on the box at this path relative to the clone.
     var worktreePath: String?
     var worktreeBranch: String?
     var worktreeBase: String?
@@ -28,6 +28,8 @@ struct CloudSessionPlan: Codable, Equatable {
     var firstStart: Bool?
     /// Which of the project's boxes it is on; nil for the first.
     var box: Int?
+    /// The checkout on this Mac the agent was started in, whose work goes along (LocalWork).
+    var localRoot: String?
     /// The user started it, here: they can be asked, and their uncommitted work goes along.
     var byUser: Bool?
     /// Whose sign-in it runs on (BoxSignIn); nil for the CLI's default account.
@@ -272,12 +274,19 @@ enum CloudTransport {
         if let task, !task.isEmpty { plan.firstCommand = RemoteAgentCommand.line(for: spec, resume: resume, task: task) }
         if resume { plan.firstStart = false }
         plan.box = spec.cloudBox.map(CloudProject.number(of:)).flatMap { $0 > 1 ? $0 : nil }
+        plan.localRoot = info.root
         plan.label = spec.label
         plan.kind = spec.kind
         plan.account = spec.account
         plan.channels = spec.kind == .claude && SessionStore.channelsEnabled
         let cwd = expandTilde(spec.cwd)
-        if spec.worktreeName == nil, let branch = spec.worktreeBranch {
+        if let name = spec.worktreeName, let branch = spec.worktreeBranch, isSafePathPart(name), isSafeRef(branch) {
+            // Where Claude would make it, but made before Claude starts, so that this Mac's work
+            // and env files are in it. The command goes in there by itself.
+            plan.worktreePath = ".claude/worktrees/\(name)"
+            plan.worktreeBranch = branch
+            plan.worktreeBase = spec.baseBranch.flatMap { isSafeRef($0) ? $0 : nil }
+        } else if spec.worktreeName == nil, let branch = spec.worktreeBranch {
             let folder = ((isTakoWorktree(cwd) ? cwd : branch) as NSString).lastPathComponent
             guard isSafePathPart(folder), isSafeRef(branch) else { return .failure(.command("Can't mirror worktree \(folder) on the box")) }
             plan.worktreePath = ".tako/worktrees/\(folder)"
@@ -347,13 +356,17 @@ enum RemoteAgentCommand {
         let prompt = task.flatMap { $0.isEmpty ? nil : " -- " + shellQuote($0) } ?? ""
         if adapter.assignsSessionID, let id = spec.agentSessionId, isSafeIdentifier(id) {
             let name = " --name \(shellQuote(spec.label))"
-            let worktree = spec.worktreeName.map { " --worktree \(shellQuote($0))" } ?? ""
+            // In the worktree Tako made for it; Claude makes its own where there is none.
+            let worktree = spec.worktreeName.map { name in
+                let folder = ".claude/worktrees/\(shellQuote(name))"
+                return "[ -d \(folder) ] && cd \(folder) || set -- --worktree \(shellQuote(name))\n  "
+            } ?? ""
             let enter = spec.worktreeName.map { "[ -d .claude/worktrees/\(shellQuote($0)) ] && cd .claude/worktrees/\(shellQuote($0))\n  " } ?? ""
             return """
             if ls "$HOME"/.claude/projects/*/\(id).jsonl >/dev/null 2>&1; then
               \(enter)exec \(cli)\(name) --resume \(shellQuote(id))\(options)\(extra)
             else
-              exec \(cli)\(name) --session-id \(shellQuote(id))\(worktree)\(options)\(extra)\(prompt)
+              \(worktree)exec \(cli)\(name) --session-id \(shellQuote(id))\(worktree.isEmpty ? "" : " \"$@\"")\(options)\(extra)\(prompt)
             fi
             """
         }

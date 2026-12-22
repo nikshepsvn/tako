@@ -30,7 +30,10 @@ final class AgentBrowser {
     /// agents stay inside Tako's browsers.
     nonisolated static var agentsMayUseOutsideChrome: Bool {
         get { UserDefaults.standard.bool(forKey: "agentsUseOutsideChrome") }
-        set { UserDefaults.standard.set(newValue, forKey: "agentsUseOutsideChrome") }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "agentsUseOutsideChrome")
+            if !newValue { ChromeHelpers.settingTurnedOff() }
+        }
     }
 
     private(set) var startError: String?

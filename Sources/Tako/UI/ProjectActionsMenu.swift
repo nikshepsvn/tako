@@ -7,6 +7,7 @@ final class ProjectActionsMenu: NSObject, NSMenuDelegate {
     private let store: SessionStore
     private let menu = NSMenu(title: "Actions")
     private var cloudItems: [NSMenuItem] = []
+    private let carry = CarryMenu()
 
     init(store: SessionStore) {
         self.store = store
@@ -89,7 +90,7 @@ final class ProjectActionsMenu: NSObject, NSMenuDelegate {
         github.target = self
         github.state = CloudSettings.sharesGitHub ? .on : .off
         github.toolTip = CloudSettings.githubWarning
-        return [item, github]
+        return [item, github] + carry.items(root: root)
     }
 
     @objc private func toggleGitHub(_ sender: NSMenuItem) {

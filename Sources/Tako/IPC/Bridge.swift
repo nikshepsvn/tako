@@ -138,9 +138,10 @@ final class BridgeRouter: @unchecked Sendable {
                 send(ControlRequest(cmd: .list)) { found((try? $0.get())?.sessions?.first { $0.id == session }) }
             }
             let answer: ([String: Any]?) -> Void = { reply in
-                guard let reply = reply.map(Self.forBox) else { return connection.respond(status: "202 Accepted") }
+                guard let reply = reply.map({ AskChrome.offered(Self.forBox($0)) }) else { return connection.respond(status: "202 Accepted") }
                 connection.respond(status: "200 OK", contentType: "application/json", body: Self.json(reply))
             }
+            if AskChrome.isCall(message) { return AskChrome.answer(message, from: caller, store: store, respond: answer) }
             if let refused = BridgeScope.refusal(message) { return answer(refused) }
             core.handle(message, isSumi: false, me: me, respond: answer)
         }

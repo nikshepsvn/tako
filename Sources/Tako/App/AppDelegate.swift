@@ -257,7 +257,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store.adviseEditHook(sessionID: sessionID, payload: payload)
         }) { request, caller, peer, reply in
             if request.cmd == .heavy { Steward.shared.handleHeavy(request, caller: caller, peer: peer, reply: reply); return }
-            ControlHandler(store: store, caller: caller).handle(request, reply: reply)
+            ChromeHelperGate(store: store, caller: caller).pass(request, reply: reply) {
+                ControlHandler(store: store, caller: caller).handle($0, reply: $1)
+            }
         }
         do {
             try server.start()

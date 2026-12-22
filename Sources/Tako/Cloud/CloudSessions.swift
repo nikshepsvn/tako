@@ -53,6 +53,7 @@ final class CloudSessions {
     let provider: BoxProvider
     let boxes: BoxManager
     let signIns = CloudSignIns.shared
+    let carry: CloudCarry
     /// Session ids launched on Cloud this run, so local sessions never touch the file checks.
     private(set) var cloudIDs: Set<UUID> = []
     private var watcher: DispatchSourceFileSystemObject?
@@ -79,6 +80,8 @@ final class CloudSessions {
     private var notesWritten = 0
     /// The sessions behind the panes, as of the last tick.
     private var known: [UUID: Weak] = [:]
+    /// Notes for a card that the first tick hasn't seen yet.
+    private var unrecorded: [UUID: [String]] = [:]
     private struct Weak { weak var session: TerminalSession? }
     /// Sessions whose tmux session a poll has seen: only these can be found gone.
     private var seenOnBox: Set<UUID> = []
@@ -97,6 +100,8 @@ final class CloudSessions {
         signIns.send = { box, script, env in
             (try? await provider.run(box, command: script, env: env, stdin: nil, timeoutSeconds: 60))?.succeeded == true
         }
+        self.carry = CloudCarry(provider: provider, directory: Self.directory)
+        carry.boxIsUp = { [boxes] in await boxes.isUp($0) != false }
     }
 
     // MARK: - Launch
@@ -244,7 +249,12 @@ final class CloudSessions {
         let credentials = Task.detached { [id = plan.sessionID] in (token: HookServer.remoteToken(for: id), secrets: Self.secrets()) }
         let signingIn = try await startSignIn(plan, nonce: nonce, ask)
         let starts = plan.firstStart != false
-        let localState = starts ? noteLocalState(plan, nonce: nonce) : nil
+        let attended = isAttended(plan, nonce: nonce, ask)
+        let localState = starts && !attended ? noteLocalState(plan, nonce: nonce) : nil
+        let say: CloudCarry.Note = { [weak self] in self?.note($0, sessionID: sessionID, nonce: nonce) }
+        let gathering = Task { [carry, plan] in await carry.gather(plan, attended: attended, note: say) }
+        var isCarried = false
+        defer { if !isCarried { Task { [carry, plan] in _ = await gathering.value; carry.finish(plan, sent: nil, output: nil, note: say) } } }
         let endpoint = try await boxes.ensureRunning(project, ask)
         // The link first, so it is up by the time the agent's first hooks fire.
         let configURL = sshDir.appendingPathComponent("\(endpoint.boxID).config")
@@ -260,13 +270,17 @@ final class CloudSessions {
         let bridge = BoxBootstrap.bridgeEnvironment(for: plan, token: token, port: ControlLink.boxPort)
         let setup = BoxSetup(provider: provider, boxID: endpoint.boxID)
         let signIn = await signingIn.value
+        let load = await carry.send(await gathering.value, plan: plan, to: endpoint.boxID, note: say)
+        let variables = BoxBootstrap.environment(for: plan, secrets: secrets, signIn: signIn, bridge: bridge, home: home, ended: record?.ended ?? [])
         let result = try await setup.run(BoxBootstrap.script(files: config.files()),
-                                         env: BoxBootstrap.environment(for: plan, secrets: secrets, signIn: signIn, bridge: bridge, home: home, ended: record?.ended ?? []),
+                                         env: variables.merging(BoxCarry.environment(load.parcels)) { $1 },
                                          stdin: BoxBootstrap.launcher(for: plan), isSetUp: record?.bootstrapVersion == BoxBootstrap.version)
         await boxes.markBootstrapped(project, version: BoxBootstrap.version)
         if let ended = record?.ended { await boxes.ended(ended, project: project) }
         for text in BoxBootstrap.notes(in: result.stdout) { note(text, sessionID: sessionID, nonce: nonce) }
         if let id = UUID(uuidString: sessionID), let signIn, let account = account(plan) { signIns.started(id, signIn, account: account, box: endpoint.boxID) }
+        isCarried = true
+        carry.finish(plan, sent: load, output: result.stdout, note: say)
         // The task was for the first start only, and the agent now runs with it, whether this
         // command started it or one whose answer was lost; a later recreate resumes instead.
         if starts || plan.firstCommand != nil || plan.replace != nil {
@@ -310,7 +324,8 @@ final class CloudSessions {
         return plan.byUser == true || !nonce.hasSuffix("-1")
     }
 
-    /// Tells a new agent's pane what of this Mac's checkout the box doesn't have.
+    /// Tells the pane of a new agent the user didn't start what of this Mac's checkout the box
+    /// doesn't have. For one they did, that work goes along (CloudCarry).
     private func noteLocalState(_ plan: CloudSessionPlan, nonce: String) -> Task<Void, Never> {
         Task { [weak self] in
             let state = await Task.detached { LocalState.read(plan.projectRoot) }.value
@@ -325,7 +340,8 @@ final class CloudSessions {
         let text = BoxText.printable(text)
         notesWritten += 1
         try? text.write(to: sessionsDir.appendingPathComponent("\(sessionID).note.\(nonce).\(notesWritten)"), atomically: true, encoding: .utf8)
-        UUID(uuidString: sessionID).flatMap { known[$0]?.session }?.record(.note, text)
+        guard let id = UUID(uuidString: sessionID) else { return }
+        if let session = known[id]?.session { session.record(.note, text) } else { unrecorded[id, default: []].append(text) }
     }
 
     /// What every agent on a box gets; its own sign-in comes from CloudSignIns.
@@ -354,9 +370,28 @@ final class CloudSessions {
             Task { await self.boxes.extend([project.key], ttlSeconds: nil) }
             self.pollPanes()
         }
-        link.onDrop = { [weak self] in self?.ports.dropped(box: boxID) }
+        link.onDrop = { [weak self] in
+            guard let self else { return }
+            self.ports.dropped(box: boxID)
+            TerminalSessionFactory.store?.chromeHelpers.linkDropped(self.agents(onBox: boxID))
+        }
         links[endpoint.boxID] = link
         link.start()
+    }
+
+    /// The open link to the box a session runs on.
+    func openLink(of id: UUID) -> (ControlLink, CloudSessionPlan)? {
+        guard let plan = plan(id), let link = boxIDs[plan.project.key].flatMap({ links[$0] }), link.connected else { return nil }
+        return (link, plan)
+    }
+
+    private func agents(onBox box: String) -> [UUID] {
+        cloudIDs.filter { id in plan(id).flatMap { boxIDs[$0.project.key] } == box }.map { $0 }
+    }
+
+    /// Whether the agent's box can reach Tako right now.
+    func isLinked(_ id: UUID) -> Bool {
+        plan(id).flatMap { boxIDs[$0.project.key] }.flatMap { links[$0]?.connected } == true
     }
 
     private func stopLink(project key: String) {
@@ -478,6 +513,7 @@ final class CloudSessions {
         for session in sessions where cloudIDs.contains(session.id) {
             guard let plan = plan(session.id) else { continue }
             known[session.id] = Weak(session: session)
+            unrecorded.removeValue(forKey: session.id)?.forEach { session.record(.note, $0) }
             let key = plan.project.key
             byProject[key, default: []].append(session)
             settle(session, now: now)
@@ -648,6 +684,7 @@ final class CloudSessions {
         known[spec.id] = nil
         ports.closed(spec.id)
         signIns.ended(spec.id)
+        unrecorded[spec.id] = nil
         if let key = plan?.project.key, !cloudIDs.contains(where: { self.plan($0)?.project.key == key }) { stopLink(project: key) }
         for suffix in [".json", ".stopped"] {
             try? FileManager.default.removeItem(at: sessionsDir.appendingPathComponent(spec.id.uuidString + suffix))
