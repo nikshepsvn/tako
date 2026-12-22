@@ -231,11 +231,20 @@ private let toolDefinitions: [[String: Any]] = [
     ],
 ]
 
+/// start_server as Sumi has it: only Sumi can bring the user's yes to a risky command.
+private func takingUserApproved(_ tool: [String: Any]) -> [String: Any] {
+    guard tool["name"] as? String == "start_server", var schema = tool["inputSchema"] as? [String: Any],
+          var properties = schema["properties"] as? [String: Any] else { return tool }
+    properties["user_approved"] = ["type": "boolean", "description": "The user said yes to this risky command"]
+    schema["properties"] = properties
+    return tool.merging(["inputSchema": schema]) { _, new in new }
+}
+
 /// Sumi's tools: reading and messaging like any agent, plus starting agents anywhere,
 /// arranging the view, and closing terminals. No renaming: it stays @sumi.
 private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
     ["list_terminals", "send_message", "read_terminal", "start_server"].contains($0["name"] as? String)
-} + [
+}.map(takingUserApproved) + [
     [
         "name": "start_agent",
         "description": "Start Claude Code, Codex or Antigravity (agy) agents on a task in a project folder, without asking the user (they asked you). Each gets its own git worktree when the folder is a repo. count starts several on the same task (labels get -1, -2, …) in a grid; for different tasks, call once per task, side by side. In a folder the CLI doesn't trust yet, Tako asks the user once and then answers each agent's trust prompt; in Phone Mode, ask the user and pass user_approved. Replies once each agent is ready, waiting on a screen, or exited (with its last lines), or after wait seconds. Set model or effort only if the user asked; a wrong name lists the valid ones.",
@@ -593,6 +602,7 @@ func mcpToolRequest(_ name: String, _ given: [String: Any], sessionID: String?, 
     case "restart_server":
         req = ControlRequest(cmd: .restart)
         req.target = arguments["terminal"] as? String
+        req.userApproved = arguments["user_approved"] as? Bool
     case "stop_server":
         req = ControlRequest(cmd: .close)
         req.target = arguments["terminal"] as? String
@@ -755,6 +765,7 @@ func mcpToolRequest(_ name: String, _ given: [String: Any], sessionID: String?, 
         req.command = arguments["command"] as? String
         // A relative folder stays as typed: Tako knows which worktree the agent works in.
         req.cwd = (arguments["cwd"] as? String).map { ($0 as NSString).expandingTildeInPath }
+        req.userApproved = arguments["user_approved"] as? Bool
     default:
         guard let extra = sumiBoardRequest(name, arguments) ?? agentToolRequest(name, arguments) else {
             return .failure(MCPToolError(message: "unknown tool \(name)"))
