@@ -24,28 +24,11 @@ final class DevToolsGateServer: @unchecked Sendable {
 
     /// The port it listens on, or nil when it can't.
     func start() async -> UInt16? {
-        let secret = self.secret
-        let parameters = DevToolsSocket.parameters { options in
-            options.setClientRequestHandler(self.queue) { _, headers in
-                let known = headers.contains { $0.name.caseInsensitiveCompare(Self.secretHeader) == .orderedSame && $0.value == secret }
-                let isPage = headers.contains { $0.name.caseInsensitiveCompare("Origin") == .orderedSame }
-                return NWProtocolWebSocket.Response(status: known && !isPage ? .accept : .reject, subprotocol: nil)
-            }
-        }
-        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
-        guard let listener = try? NWListener(using: parameters) else { return nil }
-        queue.sync { self.listener = listener }
-        listener.newConnectionHandler = { [weak self] in self?.accept($0) }
-        return await withCheckedContinuation { continuation in
-            let answered = OnceFlag()
-            listener.stateUpdateHandler = { state in
-                switch state {
-                case .ready: if answered.take() { continuation.resume(returning: listener.port?.rawValue) }
-                case .failed, .cancelled: if answered.take() { continuation.resume(returning: nil) }
-                default: break
-                }
-            }
-            listener.start(queue: queue)
+        guard let listener = await DevToolsSocket.listen(on: queue, secret: (Self.secretHeader, secret), accept: { [weak self] in self?.accept($0) })
+        else { return nil }
+        return queue.sync {
+            self.listener = listener
+            return listener.port?.rawValue
         }
     }
 

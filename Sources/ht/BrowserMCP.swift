@@ -8,6 +8,8 @@ import Foundation
 ///   start on that call. If the server exits, the next call starts it again.
 /// - `pageId` defaults to the agent's own browser and stops being required, so agents never act
 ///   on another agent's page by accident; passing another browser's pageId is still allowed.
+/// - Pages of agents on cloud boxes aren't there at all: the server talks to Chromium through a gate
+///   that knows only the user's own (UserPagesGate).
 /// - `list_pages` names each page's Tako browser, so agents can find others by @label.
 /// - `new_page` opens another Tako browser owned by this agent (a tab the user can see under it)
 ///   and makes it the default; `close_page` closes only tabs the agent opened, never its first
@@ -41,14 +43,14 @@ private final class BrowserProxy: @unchecked Sendable {
     private var cancelled: Set<String> = []
     private var child: Process?
     private var toChild: FileHandle?
+    /// What the running server sees of Chromium.
+    private var gate: UserPagesGateServer?
     /// Agent requests the running server hasn't answered, by id key; failed if it exits.
     private var pending: [String: Any] = [:]
     private var hiddenReplies: [String: [String: Any]] = [:]
     private var hiddenWaiters: [String: DispatchSemaphore] = [:]
     private var rewrites: [String: Rewrite] = [:]
     private var pages = BrowserPages()
-    /// Pages of agents on cloud boxes, which are kept out of what local agents see.
-    private var cloudPages: Set<Int> = []
     private var ownLabel: String?
     /// A different endpoint Tako reported while the server was running; the next call restarts there.
     private var movedEndpoint: String?
@@ -128,13 +130,31 @@ private final class BrowserProxy: @unchecked Sendable {
 
     private var serverRunning: Bool { withState { self.child != nil } }
 
-    /// Starts chrome-devtools-mcp at `browserURL` and replays the agent's handshake to it.
+    /// The gate to the browser at `browserURL`, and the address chrome-devtools-mcp gets for it.
+    private func openGate() -> (gate: UserPagesGateServer, address: String)? {
+        guard let port = URLComponents(string: browserURL)?.port else { return nil }
+        let gate = UserPagesGateServer(browserPort: port)
+        let done = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var address: String?
+        Task.detached {
+            address = await gate.start()
+            done.signal()
+        }
+        done.wait()
+        return address.map { (gate, $0) }
+    }
+
+    /// Starts chrome-devtools-mcp at a gate to `browserURL` and replays the agent's handshake to it.
     private func startServer() -> Bool {
+        guard let (gate, address) = openGate() else {
+            FileHandle.standardError.write(Data("ht: couldn't open the way to Tako's browser at \(browserURL)\n".utf8))
+            return false
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         // npx stays running as the server's parent (~80MB), so run a cached copy with node directly.
         let command = cachedServerScript().map { ["node", $0] } ?? ["npx", "-y", chromeDevtoolsMCP]
-        process.arguments = command + ["--browser-url", browserURL,
+        process.arguments = command + ["--ws-endpoint", address,
                                        "--no-usage-statistics", "--no-performance-crux"]
         var environment = ProcessInfo.processInfo.environment
         environment["CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS"] = "1"
@@ -145,11 +165,13 @@ private final class BrowserProxy: @unchecked Sendable {
         process.standardError = FileHandle.standardError
         do { try process.run() } catch {
             FileHandle.standardError.write(Data("ht: couldn't start chrome-devtools-mcp (\(command[0])): \(error)\n".utf8))
+            gate.close()
             return false
         }
         withState {
             self.child = process
             self.toChild = input.fileHandleForWriting
+            self.gate = gate
         }
         Thread.detachNewThread { [self] in relayChildOutput(from: output, of: process) }
         // Their replies are ours to swallow: the agent already got them. The first start may
@@ -207,6 +229,12 @@ private final class BrowserProxy: @unchecked Sendable {
 
     /// The server exited: fail what it was asked and let the next call start a new one.
     private func childGone(_ process: Process) {
+        withState { () -> UserPagesGateServer? in
+            // A server started since has its own.
+            guard self.child == nil || self.child === process else { return nil }
+            defer { self.gate = nil }
+            return self.gate
+        }?.close()
         let (orphans, waiters) = withState { () -> ([Any], [DispatchSemaphore]) in
             if self.child === process {
                 self.child = nil
@@ -528,13 +556,13 @@ private final class BrowserProxy: @unchecked Sendable {
         guard let listing = hiddenCall("list_pages", [:]) else { return 0 }
         let previous = withState { self.pages.current }
         var map: [Int: String] = [:]
-        var untagged = 0, cloud: Set<Int> = []
+        var untagged = 0
         for page in pageNumbers(in: listing) {
             // Only reads the tag, so there's no DOM to wait for.
             let reply = hiddenCall("evaluate_script", ["pageId": page, "function": "() => window.__tako ?? null",
                                                        "waitForStableDom": false], timeout: 5)
             if let reply, let tag = pageTag(in: reply) {
-                if tag.hasPrefix(BrowserToolList.cloudTagPrefix) { cloud.insert(page) } else { map[page] = tag }
+                map[page] = tag
                 continue
             }
             // Navigation wipes the tag until the load ends; keep what the page was known as.
@@ -543,7 +571,6 @@ private final class BrowserProxy: @unchecked Sendable {
         }
         withState {
             self.pages.current = map
-            self.cloudPages = cloud
             self.mapRefreshedAt = Date()
         }
         return untagged
@@ -626,7 +653,7 @@ private final class BrowserProxy: @unchecked Sendable {
             result["tools"] = offered.tools
         case .listPages:
             let own = withState { self.ownLabel }
-            let (opened, closed, cloud) = withState { (self.openedLabels, self.closedLabels, self.cloudPages) }
+            let (opened, closed) = withState { (self.openedLabels, self.closedLabels) }
             let labels = withState { () -> [Int: String] in
                 self.pages.tell()
                 return self.pages.current
@@ -635,7 +662,6 @@ private final class BrowserProxy: @unchecked Sendable {
                 for index in content.indices {
                     guard let text = content[index]["text"] as? String else { continue }
                     content[index]["text"] = text.split(separator: "\n", omittingEmptySubsequences: false).compactMap { line -> String? in
-                        if let page = pageNumber(in: line), cloud.contains(page) { return nil }
                         guard let page = pageNumber(in: line), let label = labels[page] else { return String(line) }
                         if closed.contains(label) { return nil }
                         return line + "  — @\(label)" + (label == own ? " (your browser)" : opened.contains(label) ? " (your tab)" : "")

@@ -132,7 +132,11 @@ final class CloudBrowserToolTests: XCTestCase {
         for method in ["Target.attachToTarget", "Target.getTargetInfo"] {
             XCTAssertFalse(gate.fromClient(["id": 6, "method": method, "params": ["targetId": "P2", "flatten": true]]).pass, method)
         }
-        XCTAssertTrue(gate.fromClient(["id": 7, "method": "Target.getTargets"]).pass)
+        XCTAssertEqual(gate.fromClient(["id": 7, "method": "Target.getTargets"]).toBrowser.count, 1)
+        // A page of any box names its workers, at any length: Chromium isn't asked about those.
+        let asked = gate.fromClient(["id": 8, "method": "Target.setDiscoverTargets", "params": ["discover": true, "filter": [[String: Any]()]]]).toBrowser.first
+        let kinds = ((asked?["params"] as? [String: Any])?["filter"] as? [[String: Any]])?.compactMap { $0["type"] as? String }
+        XCTAssertEqual(kinds, ["browser", "tab", "page", "iframe", "service_worker"])
         let listed = gate.fromBrowser(["id": 7, "result": ["targetInfos": [["targetId": "P1"], ["targetId": "P2"]]]])
         let infos = (listed.toClient.first?["result"] as? [String: Any])?["targetInfos"] as? [[String: Any]]
         XCTAssertEqual(infos?.compactMap { $0["targetId"] as? String }, ["P1"])

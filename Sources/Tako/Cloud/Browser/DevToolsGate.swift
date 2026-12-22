@@ -16,16 +16,7 @@ struct DevToolsGate {
         var page: String
     }
 
-    /// What to send where after a message.
-    struct Output {
-        var toBrowser: [[String: Any]] = []
-        var toClient: [[String: Any]] = []
-        /// The message itself goes on unchanged.
-        var pass = false
-
-        static let passed = Output(pass: true)
-        static let dropped = Output()
-    }
+    typealias Output = DevToolsOutput
 
     private(set) var tabs: [Tab]
     /// Targets the client may hear of: the tabs, their pages and what those contain.
@@ -86,7 +77,7 @@ struct DevToolsGate {
     mutating func fromClient(_ message: [String: Any]) -> Output {
         guard let id = message["id"] as? Int, id >= 0, id < Self.firstOwnID, let method = message["method"] as? String else { return .dropped }
         let params = message["params"] as? [String: Any] ?? [:]
-        guard let session = message["sessionId"] as? String else { return toBrowserItself(id, method, params) }
+        guard let session = message["sessionId"] as? String else { return toBrowserItself(id, method, params, message) }
         guard let tab = sessions[session] else { return refuse(id, session, "there is no such session") }
         if method == "Page.bringToFront" { return answer(id, session) }
         if let problem = Self.problem(method, params) { return refuse(id, session, problem) }
@@ -97,9 +88,10 @@ struct DevToolsGate {
         return .passed
     }
 
-    private mutating func toBrowserItself(_ id: Int, _ method: String, _ params: [String: Any]) -> Output {
+    private mutating func toBrowserItself(_ id: Int, _ method: String, _ params: [String: Any], _ message: [String: Any]) -> Output {
         switch method {
-        case "Browser.getVersion", "Target.setDiscoverTargets": return .passed
+        case "Browser.getVersion": return .passed
+        case "Target.setDiscoverTargets": return Output(toBrowser: [TargetFilter.narrowed(message)])
         // Tako's pages have contexts of their own that no client should name.
         case "Target.getBrowserContexts": return answer(id, nil, ["browserContextIds": [String]()])
         case "Target.setAutoAttach":
@@ -110,7 +102,7 @@ struct DevToolsGate {
             return Output(toBrowser: tabs.map { attach($0) })
         case "Target.getTargets":
             listings.insert(id)
-            return .passed
+            return Output(toBrowser: [TargetFilter.narrowed(message)])
         case "Target.getTargetInfo", "Target.attachToTarget":
             guard let target = params["targetId"] as? String, known.contains(target), method == "Target.getTargetInfo" || params["flatten"] as? Bool == true
             else { return refuse(id, nil, "there is no such page") }
