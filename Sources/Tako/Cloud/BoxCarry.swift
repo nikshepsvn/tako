@@ -10,12 +10,29 @@ import Foundation
 /// version ever sent; a file on the box whose hash isn't among them is somebody's work and stays.
 /// Nothing here ends the setup: what goes wrong is a note for the pane.
 ///
-/// Says "carried-<kind>" for each parcel that is in place.
+/// Says "carried-<kind>" for each parcel that is in place, and "missing-<kind>" for env files or
+/// setup that weren't there whole: the Mac then sends them once more, to this agent alone.
 enum BoxCarry {
     /// What to unpack: "<kind>:<sha256>:<parts>", with ":shared" after it when agents that start
     /// together use one copy; separated by spaces. The hashes are of what the
     /// parcels hold, so they too travel as a variable and not in the command, which boat keeps.
     static let variable = "TAKO_CARRY"
+
+    /// By kind too: env files and setup that are both empty have the same hash.
+    static func sharedFolder(_ kind: CarryParcel.Kind, _ digest: String) -> String { "shared-\(kind.rawValue)-\(digest)" }
+
+    /// Succeeds when an agent that joins an upload finished a while ago can still use it: its last
+    /// part is there, or an agent before it has put the files in the store.
+    static let isThere = #"""
+    [ "$(cat "$HOME/.tako/carry/$TAKO_STORE/parcel" 2>/dev/null)" = "$TAKO_DIGEST" ] ||
+      [ -f "${TAKO_SHM_DIR:-/dev/shm}/tako-carry/$TAKO_FOLDER/part.$TAKO_PART" ]
+    """#
+
+    static func question(_ parcel: CarryParcel, parts: String, project: String) -> [String: String] {
+        let store = parcel.kind == .env ? "env-" + project : parcel.kind.rawValue
+        return ["TAKO_STORE": store, "TAKO_DIGEST": parcel.digest, "TAKO_PART": parts,
+                "TAKO_FOLDER": sharedFolder(parcel.kind, parcel.digest) + "/" + parcel.kind.rawValue]
+    }
 
     static func environment(_ parcels: [String]) -> [String: String] {
         parcels.isEmpty ? [:] : [variable: parcels.joined(separator: " ")]
@@ -29,13 +46,20 @@ enum BoxCarry {
     for item in ${TAKO_CARRY:-}; do
       kind=${item%%:*}; rest=${item#*:}; sum=${rest%%:*}; rest=${rest#*:}
       shared=""
-      case "$rest" in *:shared) shared="$shm/tako-carry/shared-$sum"; rest=${rest%:shared} ;; esac
+      case "$rest" in *:shared) shared="$shm/tako-carry/shared-$kind-$sum"; rest=${rest%:shared} ;; esac
       # An agent that started a moment earlier brought the same.
       case "$kind" in
         setup) has setup "$sum" && { refill_setup; echo carried-setup; continue; } ;;
         env) has "env-$name" "$sum" && { place_env; echo carried-env; continue; } ;;
       esac
-      unpack "$kind" "$sum" "$rest" || { echo "note: what this Mac sent ($kind) arrived incomplete, so it wasn't used. It is sent again with the next start."; continue; }
+      unpack "$kind" "$sum" "$rest" || {
+        case "$kind" in
+          work) echo "note: This Mac's unpushed work arrived incomplete, so the agent starts from what is on GitHub." ;;
+          env) echo missing-env; [ -d "$HOME/.tako/carry/env-$name" ] && place_env ;;
+          *) echo "missing-$kind" ;;
+        esac
+        continue
+      }
       case "$kind" in
         work) work ;;
         setup) place_setup "$sum" ;;

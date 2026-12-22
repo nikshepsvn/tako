@@ -34,6 +34,8 @@ final class CloudCarry {
         var box = ""
         var parcels: [String] = []
         var digests: [CarryParcel.Kind: String] = [:]
+        /// Env files and setup, to send once more should the box say they weren't there.
+        var again: [CarryParcel] = []
         var notes: [CarryParcel.Kind: String] = [:]
     }
 
@@ -49,7 +51,7 @@ final class CloudCarry {
     /// A start that went on while the question was open, on one of the project's boxes.
     private struct Ahead { var plan: CloudSessionPlan; var box: String; var note: Note }
     /// One upload for the agents that start together, until the last of them has set up.
-    private struct Shared { var task: Task<String, Error>; var users: Set<String> }
+    private struct Shared { var task: Task<String, Error>; var users: Set<String>; var isDone = false }
 
     /// Open questions, by project: agents started together wait for the same answer.
     private var asking: [String: Task<Void, Never>] = [:]
@@ -59,6 +61,7 @@ final class CloudCarry {
     private var starting: [String: Int] = [:]
     private var late: [String: Ahead] = [:]
     private var uploads: [String: Shared] = [:]
+    private var deliveries = 0
     /// What is being read on this Mac, for agents that start together.
     private var findingEnv: [String: Task<(files: [EnvFile], leftOut: [LeftOut])?, Never>] = [:]
     private var collecting: Task<AgentSetup, Never>?
@@ -219,15 +222,15 @@ final class CloudCarry {
         if !load.starts, await runs(plan, on: box) { return Sent(box: box) }
 
         for parcel in parcels {
-            let (upload, isFirst) = shared(parcel, box: box, session: plan.sessionID)
             // Said by one of the agents that start together.
-            if isFirst, parcel.kind == .setup, let setup = load.setup {
+            if uploads[Self.uploadKey(parcel, box: box)] == nil, parcel.kind == .setup, let setup = load.setup {
                 if record.saidSetup != true, !setup.files.isEmpty { note(setup.firstNote) }
                 if let text = setup.leftOutNote { note(text) }
             }
             do {
-                sent.parcels.append(try await upload.value)
+                sent.parcels.append(try await upload(parcel, plan: plan, box: box))
                 sent.digests[parcel.kind] = parcel.digest
+                if parcel.kind != .work { sent.again.append(parcel) }
             } catch {
                 note("Tako couldn't send \(Self.words(parcel.kind)) to the box, so the agent starts without: \(error).")
             }
@@ -235,19 +238,46 @@ final class CloudCarry {
         return sent
     }
 
-    private func shared(_ parcel: CarryParcel, box: String, session: String) -> (task: Task<String, Error>, isFirst: Bool) {
-        let key = "\(box) \(parcel.kind.rawValue) \(parcel.digest)"
+    private static func uploadKey(_ parcel: CarryParcel, box: String) -> String { "\(box) \(parcel.kind.rawValue) \(parcel.digest)" }
+
+    /// The upload this agent shares with those that start beside it. It depends on none of them:
+    /// one that another agent began and that failed, or whose parts are gone, is made anew.
+    private func upload(_ parcel: CarryParcel, plan: CloudSessionPlan, box: String) async throws -> String {
+        let key = Self.uploadKey(parcel, box: box)
+        if let joined = uploads[key] {
+            uploads[key]?.users.insert(plan.sessionID)
+            if let token = try? await joined.task.value {
+                guard joined.isDone else { return token }
+                let parts = token.split(separator: ":").dropFirst(2).first.map(String.init) ?? "1"
+                let answer = try? await provider.run(box, command: BoxCarry.isThere, env: BoxCarry.question(parcel, parts: parts, project: plan.projectName),
+                                                     stdin: nil, timeoutSeconds: 20)
+                // Without an answer the setup script finds out.
+                guard let answer, !answer.succeeded, !answer.timedOut else { return token }
+                if uploads[key]?.task == joined.task { uploads[key] = nil }
+            }
+        }
+        return try await shared(parcel, key: key, box: box, session: plan.sessionID).value
+    }
+
+    private func shared(_ parcel: CarryParcel, key: String, box: String, session: String) -> Task<String, Error> {
         if let running = uploads[key] {
             uploads[key]?.users.insert(session)
-            return (running.task, false)
+            return running.task
         }
         let upload = CarryUpload(provider: provider, boxID: box, retry: BoxRetry(pause: pause))
         let task = Task {
             // One that failed isn't kept for the next agent.
-            do { return try await upload.share(parcel) } catch { self.uploads[key] = nil; throw error }
+            do {
+                let token = try await upload.share(parcel)
+                self.uploads[key]?.isDone = true
+                return token
+            } catch {
+                self.uploads[key] = nil
+                throw error
+            }
         }
         uploads[key] = Shared(task: task, users: [session])
-        return (task, true)
+        return task
     }
 
     private func release(_ session: String) {
@@ -290,7 +320,12 @@ final class CloudCarry {
         let key = plan.project.key
         starting[key] = starting[key].flatMap { $0 > 1 ? $0 - 1 : nil }
         release(plan.sessionID)
-        if let sent, let output { arrived(sent, output: output, note: note) }
+        if let sent, let output {
+            arrived(sent, output: output, note: note)
+            for parcel in sent.again where BoxBootstrap.said("missing-" + parcel.kind.rawValue, in: output) {
+                Task { await deliver(parcel, plan: plan, box: sent.box, text: sent.notes[parcel.kind], note: note) }
+            }
+        }
         // Not waited for: the pane attaches meanwhile.
         if late[key] != nil { Task { await deliverLate(key) } }
     }
@@ -314,17 +349,25 @@ final class CloudCarry {
         guard await boxIsUp(plan.project) else { return note("The box has stopped. The env files go along with the next start.") }
         guard let found = await envFiles(plan.projectRoot).value, let record = record(note),
               let env = envParcel(found.files, key: answerKey(plan), box: box, record: record) else { return }
+        await deliver(env.parcel, plan: plan, box: box, text: env.note, note: note)
+    }
+
+    /// To a box whose agent has started, for this agent alone.
+    private func deliver(_ parcel: CarryParcel, plan: CloudSessionPlan, box: String, text: String?, note: @escaping Note) async {
         do {
-            let session = "late-" + plan.tmuxSession
-            let parcel = try await CarryUpload(provider: provider, boxID: box, retry: BoxRetry(pause: pause)).send(env.parcel, session: session)
-            let variables = ["TAKO_SESSION": session, "TAKO_REPO_NAME": plan.projectName].merging(BoxCarry.environment([parcel])) { $1 }
+            // A folder of its own: the script removes it at the end, and another may be on its way.
+            deliveries += 1
+            let session = "late-\(deliveries)-" + plan.tmuxSession
+            let token = try await CarryUpload(provider: provider, boxID: box, retry: BoxRetry(pause: pause)).send(parcel, session: session)
+            let variables = ["TAKO_SESSION": session, "TAKO_REPO_NAME": plan.projectName].merging(BoxCarry.environment([token])) { $1 }
             let result = try await provider.run(box, command: BoxCarry.late, env: variables, stdin: nil, timeoutSeconds: 600)
             guard result.succeeded else { throw BoxError.command(String(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).suffix(200))) }
             BoxBootstrap.notes(in: result.stdout).forEach(note)
-            arrived(Sent(box: box, parcels: [parcel], digests: [.env: env.parcel.digest], notes: env.note.map { [.env: $0] } ?? [:]),
+            guard !BoxBootstrap.said("missing-" + parcel.kind.rawValue, in: result.stdout) else { throw BoxError.command("they arrived incomplete") }
+            arrived(Sent(box: box, parcels: [token], digests: [parcel.kind: parcel.digest], notes: text.map { [parcel.kind: $0] } ?? [:]),
                     output: result.stdout, note: note)
         } catch {
-            note("Tako couldn't send the env files to the box: \(error). They go along with the next start.")
+            note("Tako couldn't send \(Self.words(parcel.kind)) to the box: \(error). Sent again with the next start.")
         }
     }
 
