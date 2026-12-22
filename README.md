@@ -480,7 +480,7 @@ Tests/TakoTests       state machine, layout tree, checkpoints (real Git), agent 
 
 ### Status
 
-Tako is young and moves fast. On macOS 26 with Claude Code 2.1, it builds from source and passes its 662 tests (pure logic, the status state machine, the layout tree, checkpoints against real Git, Codex log parsing, accounts, process lifecycle, the Link protocol, real libghostty teardown), and `scripts/smoke.sh` passes all 54 of its end-to-end checks. These paths are verified live:
+Tako is young and moves fast. On macOS 26 with Claude Code 2.1, it builds from source and passes its 1,241 tests (pure logic, the status state machine, the layout tree, checkpoints against real Git, Codex log parsing, accounts, process lifecycle, the Link protocol, real libghostty teardown), and `scripts/smoke.sh` passes all 54 of its end-to-end checks. These paths are verified live:
 - labels and messaging
 - hook status
 - approvals from cards, notifications and `ht` (Allow / Always / Deny with reason)
