@@ -9,23 +9,13 @@ import CefKit
 
 /// Ends this process and Chromium's helpers. Works while the main thread is stuck.
 func end(_ code: Int32 = 0) -> Never {
+    OwnFolder.removeOnceGone()
+    // The group Tako started it in, with helpers Chromium starts at this very moment. Who ended it on
+    // purpose doesn't ask how; a code is for telling Tako, which then ends the group itself.
+    if code == 0, getpgrp() == getpid() { kill(0, SIGKILL) }
     for child in ProcessUsage.children(of: getpid()) { kill(child, SIGKILL) }
-    if let folder = OwnFolder.path { clearAway(folder) }
     _exit(code)
 }
-
-/// Chromium's own threads still write in there until the exit, and a file that comes or goes in the
-/// middle of it makes a removal fail.
-private func clearAway(_ folder: String) {
-    for _ in 0..<50 {
-        try? FileManager.default.removeItem(atPath: folder)
-        guard FileManager.default.fileExists(atPath: folder) else { return }
-        usleep(10_000)
-    }
-}
-
-/// Set once, by the first line, before any other thread asks.
-enum OwnFolder { nonisolated(unsafe) static var path: String? }
 
 signal(SIGPIPE, SIG_IGN)
 CEFApplication.install()
