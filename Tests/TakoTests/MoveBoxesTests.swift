@@ -25,6 +25,98 @@ final class MoveBoxesTests: XCTestCase {
         XCTAssertEqual(scene.agent.did, ["save"])
     }
 
+    /// GitHub's sign-in is asked for as it is for a new agent: before there is a box to pay for.
+    func testAProjectABoxCantCopyIsAskedAboutBeforeABoxStarts() async throws {
+        let scene = try MoveScene(), consent = GitHubConsent()
+        var isShared = false, looks = 0, answers = [false, true]
+        consent.look = { _ in .needsSignIn }
+        consent.hasSignIn = { true }
+        consent.isShared = { isShared }
+        consent.share = { isShared = true }
+        func settle(isThere: Bool) {
+            scene.mayRead = { [unowned scene] project in
+                looks += 1
+                XCTAssertEqual(scene.boat.count("create"), 0)
+                try await consent.settle(project.name, url: "https://github.com/me/web.git", agent: "1", ask: isThere ? { _, _ in answers.removeFirst() } : nil)
+            }
+        }
+        for isThere in [false, true] {
+            settle(isThere: isThere)
+            await refused(scene, "No box was started for it")
+            XCTAssertFalse(isShared)
+            XCTAssertEqual(scene.boat.count("create"), 0)
+            XCTAssertFalse(scene.agent.shown.contains("Packing its work and conversation"))
+            XCTAssertEqual(Set(scene.agent.did), ["save"])
+        }
+        XCTAssertEqual(answers, [true], "nobody there is no question")
+        let cloud = try await scene.move()
+        XCTAssertTrue(isShared)
+        // The box has its clone, and the way home needs none.
+        scene.agent.spec = cloud
+        scene.agent.spec = try await scene.move(from: cloud)
+        XCTAssertEqual(looks, 3)
+    }
+
+    func testStoppingTheMoveTakesTheQuestionDown() async throws {
+        let scene = try MoveScene()
+        var isGone = false
+        scene.mayRead = { [unowned scene] _ in
+            scene.current?.cancel()
+            while !Task.isCancelled { await Task.yield() }
+            isGone = true
+            throw CancellationError()
+        }
+        await refused(scene, "you stopped the move")
+        for _ in 0..<500 where !isGone { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertTrue(isGone)
+        XCTAssertEqual(scene.boat.count("create"), 0)
+    }
+
+    func testAnotherBoxIsAskedAboutTooAndThePriceComesLast() async throws {
+        let scene = try MoveScene(), agent = scene.agent
+        var order: [String] = []
+        scene.mayRead = { order.append("read \($0.box)") }
+        agent.settles = [2, 2].map { box in { project in
+            order.append("price")
+            var other = project
+            other.box = box
+            return MoveSettled(project: other)
+        } }
+        _ = try? await scene.move()
+        XCTAssertEqual(order, ["read 1", "price", "read 2", "price"])
+    }
+
+    // MARK: - A box that is still being set up
+
+    /// A new agent's box clones while this Mac still reads what goes along, in a script of its own.
+    func testAMoveWaitsForACloneThatRunsByItself() async throws {
+        let scene = try MoveScene(), box = scene.box, root = box.root.path
+        box.stub("git", #"""
+        case " $* " in
+          *" clone "*) echo clone >> "$ROOT/git-did"; while [ ! -f "$ROOT/go" ]; do /bin/sleep 0.05; done; /usr/bin/git "$@" || exit; echo cloned >> "$ROOT/git-did"; exit ;;
+          *" worktree add "*) echo worktree >> "$ROOT/git-did" ;;
+        esac
+        exec /usr/bin/git "$@"
+        """#)
+        func did() -> [String] { ((try? String(contentsOfFile: root + "/git-did", encoding: .utf8)) ?? "").split(separator: "\n").map(String.init) }
+        func until(_ isSo: () -> Bool) async throws { for _ in 0..<1000 where !isSo() { try await Task.sleep(nanoseconds: 5_000_000) } }
+
+        let files = RemoteAgentConfig(port: ControlLink.boxPort, home: box.home.path).files()
+        let env = BoxBootstrap.environment(for: scene.scene.plan("other"), secrets: [:], home: box.home.path)
+        let clone = Task.detached { try await box.run("bx", command: BoxBootstrap.script(files: files, boxOnly: true), env: env, stdin: "", timeoutSeconds: 60) }
+        try await until { did() == ["clone"] }
+        let move = Task { try await scene.move() }
+        try await until { box.calls.contains { $0.env["TAKO_HOLD"] != nil } }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertEqual(did(), ["clone"], "nothing is put beside a clone that isn't there yet")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scene.scene.clone))
+        FileManager.default.createFile(atPath: root + "/go", contents: nil)
+        let cloned = try await clone.value, cloud = try await move.value
+        XCTAssertTrue(BoxBootstrap.said("box-ready", in: cloned.stdout), cloned.stderr)
+        XCTAssertEqual(did(), ["clone", "cloned", "worktree"], "one clone, and the agent's folder after it")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scene.onBox(cloud)))
+    }
+
     func testABoxThatStopsMidwayIsntStartedAgain() async throws {
         let scene = try MoveScene()
         scene.afterFill = { _ in for id in scene.boat.boxes.keys { scene.boat.boxes[id]?.state = .archived } }

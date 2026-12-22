@@ -298,6 +298,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             guard let self else { completion(false); return }
             // Taken back when the agent that asked gives up (SessionStore+HeldQuestion).
             self.store.agentTools.dismissQuestion = self.agentConfirmations.ask(title, message, offer: self.store.agentTools.swarmBeingAsked,
+                                                                                          buttons: self.store.agentTools.buttonsBeingAsked,
                                                                                           completion: completion)
         }
         store.notifier.onConfirmationActivate = { [weak self] in

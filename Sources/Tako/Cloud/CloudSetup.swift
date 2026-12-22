@@ -115,6 +115,10 @@ final class CloudSetup: ObservableObject {
     /// Nil until the first look.
     @Published private(set) var facts: CloudSetupFacts?
     @Published private(set) var notices: [CloudSetupRow.Item: Notice] = [:]
+    /// Projects set to Cloud that no box can read without this Mac's GitHub sign-in. GitHub is
+    /// asked again after ten minutes, or for other projects: the screen refreshes much more often.
+    @Published private(set) var privateProjects: [String] = []
+    private var lookedAt: (projects: Set<String>, at: Date)?
     /// The pane with `claude setup-token` was opened from here.
     @Published private(set) var connectingClaude = false
 
@@ -123,12 +127,15 @@ final class CloudSetup: ObservableObject {
     private let directory: URL
     private let now: @Sendable () -> Date
     private let checkKey: @Sendable (String) async throws -> BoatProvider.KeyCheck
+    private let findPrivate: @Sendable (Set<String>) -> [String]
     private var looks = 0
     private var isPreview = false
 
     init(availability: CloudAvailability? = nil, sshKey: BoxSSHKey = BoxSSHKey(), directory: URL = CloudSessions.directory,
          now: @escaping @Sendable () -> Date = { Date() },
-         checkKey: @escaping @Sendable (String) async throws -> BoatProvider.KeyCheck = { key in try await BoatProvider(apiKey: { key }).checkKey() }) {
+         checkKey: @escaping @Sendable (String) async throws -> BoatProvider.KeyCheck = { key in try await BoatProvider(apiKey: { key }).checkKey() },
+         findPrivate: @escaping @Sendable (Set<String>) -> [String] = { TestHost.isActive ? [] : GitHubAccess.privateProjects($0) }) {
+        self.findPrivate = findPrivate
         self.availability = availability ?? .shared
         self.sshKey = sshKey
         self.directory = directory
@@ -154,6 +161,15 @@ final class CloudSetup: ObservableObject {
         let found = await Task.detached { CloudSetupFacts.gather(sshKey: sshKey, directory: directory, now: now) }.value
         if look == looks, facts != found { facts = found }
         await availability.refresh()
+        await lookAtProjects()
+    }
+
+    private func lookAtProjects() async {
+        let roots = CloudSettings.cloudRoots
+        if let lookedAt, lookedAt.projects == roots, now().timeIntervalSince(lookedAt.at) < 600 { return }
+        lookedAt = (roots, now())
+        let found = await Task.detached { [findPrivate] in findPrivate(roots) }.value
+        if roots == lookedAt?.projects { privateProjects = found }
     }
 
     // MARK: - boat key

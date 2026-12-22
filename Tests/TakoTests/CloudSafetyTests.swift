@@ -48,6 +48,32 @@ final class CloudSafetyTests: XCTestCase {
         return session
     }
 
+    /// While the box is set up the pane holds Tako's own lines, for minutes at times. The agent's
+    /// screen, and its time to get past it, begin once the pane is attached.
+    func testTheBoxsSetupIsNoStartupScreenOfTheAgents() throws {
+        let surface = FakeSurface()
+        TerminalSessionFactory.surfaceOverride = { _ in surface }
+        defer { TerminalSessionFactory.surfaceOverride = nil }
+        var spec = LaunchSpec(label: "web", kind: .claude, cwd: "/workspace/atlas")
+        spec.cloud = true
+        let agent = TerminalSession(spec: spec, resume: false)
+        agent.agentProcessSeen = true
+        surface.screen = "[tako] Starting this project's cloud box...\n[tako] Setting up the agent on the box... 170 s"
+        let ready = Date().addingTimeInterval(170)
+        agent.checkTrustPrompt(now: ready)
+        XCTAssertEqual(agent.state, .starting)
+
+        for name in ["pid", "attached"] {
+            try "\(getpid())".write(to: CloudSessions.directory.appendingPathComponent("sessions/\(agent.id.uuidString).\(name)"), atomically: true, encoding: .utf8)
+        }
+        surface.screen = "Welcome to a screen Tako doesn't know"
+        agent.checkTrustPrompt(now: ready)
+        agent.checkTrustPrompt(now: ready.addingTimeInterval(15))
+        XCTAssertEqual(agent.state, .starting, "Claude has only just begun to draw")
+        agent.checkTrustPrompt(now: ready.addingTimeInterval(21))
+        XCTAssertEqual(agent.state, .needsInput(TerminalSession.startupScreenReason))
+    }
+
     private final class Received: @unchecked Sendable {
         private let lock = NSLock()
         private var items: [String] = []

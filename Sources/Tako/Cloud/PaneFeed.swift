@@ -10,6 +10,11 @@ final class PaneFeed {
     private let directory: URL
     private var nonce: String?
     private var step: String?
+    /// What this Mac does at the same time. The pane has room for one line, and the box's part
+    /// takes longer, so this shows while the box has nothing to say or the user is asked something.
+    private var beside: String?
+    private var asks = false
+    private var shown: String? { asks ? beside ?? step : step ?? beside }
     private var waiting: [String] = []
     private var written = 0
 
@@ -20,15 +25,32 @@ final class PaneFeed {
     /// The pane's request has arrived: it reads files named after it from now on.
     func open(_ nonce: String) {
         self.nonce = nonce
-        step.map(show)
+        refresh()
         waiting.forEach(note)
         waiting = []
     }
 
     func show(_ text: String) {
         step = text
-        guard let nonce else { return }
-        write(text, to: "\(sessionID).step.\(nonce)")
+        refresh()
+    }
+
+    /// `asks`: it waits for the user. Nil once this Mac's part is over.
+    func showBeside(_ text: String?, asks: Bool = false) {
+        (beside, self.asks) = (text, asks)
+        refresh()
+    }
+
+    /// The box waits for this Mac's part, if that isn't over.
+    func boxWaits() {
+        guard beside != nil else { return }
+        step = nil
+        refresh()
+    }
+
+    private func refresh() {
+        guard let nonce, let shown else { return }
+        write(shown, to: "\(sessionID).step.\(nonce)")
     }
 
     func note(_ text: String) {

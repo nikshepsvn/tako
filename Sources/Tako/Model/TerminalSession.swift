@@ -665,10 +665,12 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Claude Code and Codex ask to trust a new folder, and Codex to sign in, before any hook
     /// fires, so only the screen shows it. Polled; reads the screen only before the first hook
     /// (while starting, or in the first two minutes) and while the prompt is up.
-    func checkTrustPrompt() {
-        guard kind.isAgent, !isAsleep else { return }
-        if kind == .claude, Date().timeIntervalSince(startupScreensSince) < 120, answerStartupScreen() { return }
-        let mayShow = lastHookAt == .distantPast && (state == .starting || Date().timeIntervalSince(createdAt) < 120)
+    func checkTrustPrompt(now: Date = Date()) {
+        // Until a cloud agent's pane is attached it shows Tako's own lines about its box.
+        guard kind.isAgent, !isAsleep, reachable else { return }
+        if spec.isCloud, attachedSince ?? .distantPast < createdAt { attachedSince = now }
+        if kind == .claude, now.timeIntervalSince(startupScreensSince) < 120, answerStartupScreen() { return }
+        let mayShow = lastHookAt == .distantPast && (state == .starting || now.timeIntervalSince(onScreenSince) < 120)
         if kind == .claude, checkAccountDialog() { return }
         guard showingTrustPrompt || mayShow else { return }
         let screen = surface.readViewport()
@@ -680,7 +682,7 @@ final class TerminalSession: ObservableObject, Identifiable {
                 pendingQuestion = PendingQuestion.fromScreen(screen, question: reason)
             }
         } else if kind == .claude, !PromptScreen.hasTrustDialog(screen) {
-            let stuck = isStuckOnStartupScreen(screen)
+            let stuck = isStuckOnStartupScreen(screen, now: now)
             if !stuck, pendingQuestion?.selectsByNumber == true { pendingQuestion = nil }
             trustPromptSeen(stuck, reason: Self.startupScreenReason)
             if stuck, pendingQuestion == nil, !PromptScreen.menu(screen).isEmpty {
@@ -718,8 +720,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Claude reports SessionStart as soon as it's up. Running for a while without it, and not
     /// showing its prompt, it is on a screen Tako doesn't know (first-run theme or login picker,
     /// a new notice): someone has to answer it, and nothing typed may land there meanwhile.
-    private func isStuckOnStartupScreen(_ screen: String) -> Bool {
-        guard agentProcessSeen, lastHookAt == .distantPast, Date().timeIntervalSince(createdAt) > 20,
+    private func isStuckOnStartupScreen(_ screen: String, now: Date) -> Bool {
+        guard agentProcessSeen, lastHookAt == .distantPast, now.timeIntervalSince(onScreenSince) > 20,
               state == .starting || showingTrustPrompt else { return false }
         return !screen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !PromptScreen.showsClaudePrompt(screen)
     }
@@ -728,8 +730,13 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// When startup screens may still come: launch, or the trust prompt's answer, since Claude
     /// shows the development channel warning only after trust. Left 18 minutes on the trust
     /// prompt, an agent used to be past the window and stuck on the warning instead.
-    private var startupScreensSince: Date { max(createdAt, trustAnsweredAt) }
+    private var startupScreensSince: Date { max(onScreenSince, trustAnsweredAt) }
     private var trustAnsweredAt = Date.distantPast
+    /// When the CLI's screen could first be seen: at launch, for a cloud agent once its box was
+    /// ready, which can take minutes.
+    private var onScreenSince: Date { max(createdAt, attachedSince ?? .distantPast) }
+    /// The pane's first attach since `createdAt`; later ones show a conversation, not a start.
+    private var attachedSince: Date?
 
     /// Screens Claude shows at startup because of how Tako launched it, answered the way the
     /// launch already decided; left up, they block sessions started from the phone. They can come

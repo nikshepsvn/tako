@@ -16,6 +16,9 @@ final class MoveBoxes {
         var admit: (UUID, CloudProject) -> Void
         var forget: (UUID) -> Void
         var note: (CloudSessionPlan, String) -> Void
+        /// Whether a box could copy this project from GitHub; may ask for the agent with that id, and
+        /// throws why not. Before a box starts, as for a new agent.
+        var mayRead: (UUID, CloudProject) async throws -> Void
         /// How the agent's account signs in on a box; may ask, so it comes before a box starts.
         var signIn: (LaunchSpec) async -> BoxSignIn?
         /// The last look before a sign-in goes to a box: the user may have stopped sharing it.
@@ -70,6 +73,11 @@ final class MoveBoxes {
         let move = UUID(), stay = Stay()
         return MovePlaces(
             signIn: host.signIn,
+            mayRead: { project in
+                // It has its clone.
+                guard await self.boxes.record(for: project)?.bootstrapVersion == nil else { return }
+                try await self.host.mayRead(session, project)
+            },
             reach: { project in
                 let (endpoint, shell) = try await self.reach(project, mayStart: mayStart, by: move)
                 stay.at = endpoint

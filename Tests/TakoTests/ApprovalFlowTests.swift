@@ -187,6 +187,20 @@ final class ApprovalFlowTests: XCTestCase {
 
     // MARK: - What an agent asks Tako itself
 
+    /// A question may name its answers; which one is a yes stays the same.
+    @MainActor
+    func testAQuestionCanNameItsAnswers() throws {
+        var answers: [Bool] = []
+        for press in [true, false] {
+            let confirmation = AgentConfirmation(title: "Use it?", message: "web", buttons: ("Use My GitHub Sign-In", "Not Now")) { answers.append($0) }
+            let buttons = try XCTUnwrap(confirmation.buttons)
+            XCTAssertEqual([buttons.allow.title, buttons.deny.title], ["Use My GitHub Sign-In", "Not Now"])
+            XCTAssertEqual([buttons.allow.keyEquivalent, buttons.deny.keyEquivalent], ["", ""], "no key means yes")
+            (press ? buttons.allow : buttons.deny).performClick(nil)
+        }
+        XCTAssertEqual(answers, [true, false])
+    }
+
     func testAnAgentsConfirmationTakesNeitherTheKeyboardNorReturn() throws {
         var answer: Bool?
         let confirmation = AgentConfirmation(title: "Start a server?", message: "pnpm dev") { answer = $0 }

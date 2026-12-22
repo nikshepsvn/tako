@@ -39,6 +39,8 @@ protocol MovingAgent: AnyObject {
 struct MovePlaces {
     /// How the agent signs in on its box, asked before one starts.
     var signIn: (LaunchSpec) async -> BoxSignIn?
+    /// Throws when a box couldn't copy the project from GitHub, before there is one; may ask the user.
+    var mayRead: (CloudProject) async throws -> Void
     /// The box, up and linked. It stays up until `leave`.
     var reach: (CloudProject) async throws -> BoxShell
     var leave: (CloudProject) -> Void
@@ -96,6 +98,8 @@ final class CloudMove {
     private var heard = false
     /// The user's answer about the box's files, once there is one.
     private var mayRun: Bool?
+    /// Whether a box can copy the project, once that is known.
+    private var access: Result<Void, Error>?
     private var signIn: BoxSignIn?
     private(set) var wasInterrupted = false
     /// The branches that came home besides its own, for the user.
@@ -155,10 +159,12 @@ final class CloudMove {
             signIn = await places.signIn(record.old)
             try await rest(interrupting: interrupting)
             while true {
-                let settled = try await agent.settle(record.project)
+                let asked = record.project
+                try await mayRead(asked)
+                let settled = try await agent.settle(asked)
                 record.box = settled.project.box
                 // Choosing a box can be a question too, open for as long as the user likes.
-                if !settled.asked, try agent.isResting() { break }
+                if !settled.asked, settled.project == asked, try agent.isResting() { break }
                 try await rest(interrupting: settled.interrupting)
             }
             record.old = agent.currentSpec()
@@ -200,6 +206,23 @@ final class CloudMove {
             seen = try agent.isResting() ? seen + 1 : 0
             if seen < 2 { await pause(0.5) }
         }
+    }
+
+    /// The question can be open for as long as the user likes: no box runs for it. The price is looked
+    /// at after it.
+    private func mayRead(_ project: CloudProject) async throws {
+        guard record.direction == .toBox else { return }
+        agent.show("Checking whether a box can read this project", holdsKeys: false)
+        access = nil
+        let look = Task {
+            do { access = .success(try await places.mayRead(project)) } catch { access = .failure(error) }
+        }
+        while access == nil, !isCancelled { await pause(0.5) }
+        guard !isCancelled, let access else {
+            look.cancel()
+            throw MoveFailure("you stopped the move", isCancel: true)
+        }
+        try access.get()
     }
 
     private func command(_ script: String, _ env: [String: String]) async throws -> String {

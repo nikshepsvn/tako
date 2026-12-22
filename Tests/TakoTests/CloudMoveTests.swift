@@ -453,6 +453,7 @@ final class MoveScene {
     /// The one the last move used.
     private(set) var moves: MoveBoxes?
     var lastCheck: (BoxSignIn?) -> BoxSignIn? = { $0 }
+    var mayRead: (CloudProject) async throws -> Void = { _ in }
     /// What CloudSessions was asked for, and how often the box is still held up.
     var log: [String] = []
     /// What came onto its card once a move was over.
@@ -621,6 +622,7 @@ final class MoveScene {
             admit: { [self] in log.append("admit \($1.projectKey)") },
             forget: { [self] _ in log.append("forget") },
             note: { _, _ in },
+            mayRead: { [self] in try await mayRead($1) },
             signIn: { [self] in agreedSignIn ?? BoxSignIn(kind: .claude, account: $0.account ?? AgentAccount.defaultID, way: .box) },
             lastCheck: { [self] _, signIn, _ in lastCheck(signIn) },
             signedIn: { [self] _, _, _ in log.append("signed in") },

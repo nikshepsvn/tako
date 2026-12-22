@@ -20,6 +20,8 @@ struct AgentToolsState {
     /// Numbers the user sets in a question on screen, by its key, and those of the one being asked now.
     var swarmOffers: [String: SwarmOffer] = [:]
     var swarmBeingAsked: SwarmOffer?
+    /// What the answers to the question being asked now are called, when not Allow and Don't Allow.
+    var buttonsBeingAsked: (allow: String, deny: String)?
     /// Where each server_logs cursor stopped reading.
     var logMarks = LogMarks()
     /// Tests stand in for a terminal's output here.

@@ -92,8 +92,9 @@ enum BoxBootstrap {
     }
 
     /// Reads TAKO_* variables (see `environment`) and the launcher on stdin; writes `files` first,
-    /// or, when `light`, leaves unless they are there.
-    static func script(files: [RemoteAgentConfig.File], light: Bool = false) -> String {
+    /// or, when `light`, leaves unless they are there. `boxOnly` ends once the box has its clone:
+    /// what is the agent's own comes later.
+    static func script(files: [RemoteAgentConfig.File], light: Bool = false, boxOnly: Bool = false) -> String {
         """
         #!/bin/sh
         \(prelude)
@@ -220,6 +221,7 @@ enum BoxBootstrap {
         touch "$ready"
         exec 9>&-
         echo box-ready
+        \(boxOnly ? "rm -f \"$shm/tako-step-$s\"; exit 0" : "")
 
         # The checkout is the slow part and needs no lock; the marker says it isn't finished.
         if [ -n "${TAKO_WT_PATH:-}" ]; then
@@ -457,7 +459,8 @@ enum BoxBootstrap {
         for line in output.split(separator: "\n") where line.hasPrefix("took: ") {
             let words = line.split(separator: " ")
             guard words.count == 3, let part = Part(rawValue: String(words[1])), let ms = Int(words[2]), (0...Int(BoxSetup.longest) * 1000).contains(ms) else { continue }
-            times[part] = ms
+            // The box's own part and the agent's may have been two scripts.
+            times[part, default: 0] += ms
         }
         return times
     }

@@ -35,6 +35,23 @@ final class CarrySetupTests: XCTestCase {
         XCTAssertTrue(setup.leftOutNote?.contains("private/notes.md (CLAUDE.md imports it from outside ~/.claude)") == true, "\(setup.leftOut)")
     }
 
+    /// There can be any number of skills after the last one that fits: files nobody may read show
+    /// that only their sizes were looked at.
+    func testWhatDoesntFitIsLeftOutBeforeItIsRead() throws {
+        let scene = try CarryScene()
+        let skills = scene.userHome + "/.claude/skills/"
+        scene.mac.write(scene.userHome, ".claude/skills/a/SKILL.md", String(repeating: "a", count: 600))
+        for name in ["b", "c"] {
+            scene.mac.write(scene.userHome, ".claude/skills/\(name)/SKILL.md", String(repeating: name, count: name == "b" ? 600 : 2000))
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: skills + name + "/SKILL.md")
+        }
+        var limits = AgentSetup.Limits()
+        (limits.total, limits.item) = (1000, 1500)
+        let setup = AgentSetup.collect(home: scene.userHome, limits: limits)
+        XCTAssertEqual(setup.files.map(\.path), [".claude/skills/a/SKILL.md"])
+        XCTAssertEqual(setup.leftOut, [LeftOut(path: "~/.claude/skills/b", why: "no room left"), LeftOut(path: "~/.claude/skills/c", why: "too big")])
+    }
+
     func testWhatCantGoIsNamed() throws {
         let scene = try CarryScene()
         let home = scene.userHome

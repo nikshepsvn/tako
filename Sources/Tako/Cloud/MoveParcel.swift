@@ -30,7 +30,7 @@ struct MoveParcel: Sendable {
         // No branch is called "", so the work always comes with its commit and tree.
         switch LocalWork.pack(folder, base: "", limits: limits) {
         case .work(let work): return work
-        case .refused(let why): throw MoveFailure(why)
+        case .refused(let why, _): throw MoveFailure(why)
         case .nothing: throw MoveFailure("git couldn't describe the agent's folder")
         }
     }

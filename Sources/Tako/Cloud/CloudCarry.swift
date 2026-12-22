@@ -21,6 +21,8 @@ struct EnvQuestion: Equatable, Sendable {
 final class CloudCarry {
     typealias Note = @MainActor (String) -> Void
 
+    static let waitsForAnswer = "Waiting for your answer about the env files"
+
     /// Everything read on this Mac for one start.
     struct Load {
         var starts: Bool
@@ -67,6 +69,7 @@ final class CloudCarry {
     private var findingEnv: [String: Task<(files: [EnvFile], leftOut: [LeftOut])?, Never>] = [:]
     private var collecting: Task<AgentSetup, Never>?
     private var packing: [String: Task<LocalWork.Outcome, Never>] = [:]
+    private let refusals = LocalWork.Refusals()
 
     init(provider: BoxProvider, directory: URL) {
         self.provider = provider
@@ -78,22 +81,30 @@ final class CloudCarry {
 
     // MARK: - Reading and asking, while the box starts
 
-    /// `attended`: the user started this and is at the Mac. Pair with `finish`, also after a failure.
-    func gather(_ plan: CloudSessionPlan, attended: Bool, note: @escaping Note) async -> Load {
+    /// `attended`: the user started this and is at the Mac. `doing` hears what this waits for, for
+    /// the pane. Pair with `finish`, also after a failure.
+    func gather(_ plan: CloudSessionPlan, attended: Bool, note: @escaping Note, doing: @escaping Note = { _ in }) async -> Load {
         starting[plan.project.key, default: 0] += 1
         var load = Load(starts: plan.firstStart != false)
         let env = envFiles(plan.projectRoot)
         let setup = CloudSettings.sendsSetup ? agentSetup() : nil
         let work = load.starts && attended ? localWork(plan) : nil
 
+        doing("Looking for this project's env files")
         if let found = await env.value {
             load.env = found.files
             if load.starts, !found.leftOut.isEmpty { note("Env files that stay on this Mac: \(LeftOut.list(found.leftOut)).") }
-            await settle(found.files, plan: plan, attended: attended, note: note)
+            await settle(found.files, plan: plan, attended: attended, note: note, doing: doing)
         } else {
             note("Git couldn't list this project's env files, so none were sent.")
         }
+        if setup != nil { doing("Reading your agent setup") }
         load.setup = await setup?.value
+        if work != nil { doing("Checking this Mac's unpushed work") }
+        func sayLeft(_ leftOut: [LeftOut]) {
+            let rest = leftOut.filter { out in !load.env.contains { $0.path == out.path } }
+            if !rest.isEmpty { note("Left on this Mac, not on the box: \(LeftOut.list(rest)).") }
+        }
         switch await work?.value {
         case .work(var packed)?:
             // Env files have their own question.
@@ -101,10 +112,10 @@ final class CloudCarry {
             load.work = packed
             if let text = packed.leftOutNote { note(text) }
         case .nothing(let leftOut)?:
-            let rest = leftOut.filter { out in !load.env.contains { $0.path == out.path } }
-            if !rest.isEmpty { note("Left on this Mac, not on the box: \(LeftOut.list(rest)).") }
-        case .refused(let why)?:
+            sayLeft(leftOut)
+        case .refused(let why, let leftOut)?:
             note("This Mac's unpushed work can't go to the box: \(why). The agent starts from what is on GitHub.")
+            sayLeft(leftOut)
         case nil:
             break
         }
@@ -137,8 +148,8 @@ final class CloudCarry {
         let root = plan.localRoot ?? plan.projectRoot, base = plan.worktreePath == nil ? nil : plan.worktreeBase
         let key = root + "\n" + (base ?? "")
         if let running = packing[key] { return running }
-        let task = Task { [workLimits] in
-            let outcome = await Task.detached { LocalWork.find(root: root, base: base, limits: workLimits) }.value
+        let task = Task { [workLimits, refusals] in
+            let outcome = await Task.detached { LocalWork.find(root: root, base: base, limits: workLimits, refusals: refusals) }.value
             self.packing[key] = nil
             return outcome
         }
@@ -147,7 +158,7 @@ final class CloudCarry {
     }
 
     /// Returns once it is known what may go: at once when everything was asked about before.
-    private func settle(_ found: [EnvFile], plan: CloudSessionPlan, attended: Bool, note: @escaping Note) async {
+    private func settle(_ found: [EnvFile], plan: CloudSessionPlan, attended: Bool, note: @escaping Note, doing: Note) async {
         let key = answerKey(plan)
         guard let record = record(note) else { return }
         let choice = record.env[key]
@@ -169,6 +180,7 @@ final class CloudCarry {
         // that has run before did so without the files, and may still be running.
         guard choice == nil, plan.firstStart != false, let open = asking[key] else { return }
         note("Tako's window asks which env files may go to the box. The agent waits up to \(Int(patience)) seconds for that.")
+        doing(Self.waitsForAnswer)
         if await !answered(open) {
             note("Nobody has said yet whether \(names) may go to the box, so the agent starts without. Say yes and they follow.")
         } else if (try? CarryRecord.read(directory))?.env[key] == nil {
@@ -206,7 +218,7 @@ final class CloudCarry {
 
     // MARK: - Sending, once the box is up
 
-    func send(_ load: Load, plan: CloudSessionPlan, to box: String, note: @escaping Note) async -> Sent {
+    func send(_ load: Load, plan: CloudSessionPlan, to box: String, note: @escaping Note, doing: Note = { _ in }) async -> Sent {
         let key = answerKey(plan)
         // From here on an answer comes too late for this start.
         if asking[key] != nil { wentAhead[key, default: [:]][plan.project.key] = Ahead(plan: plan, box: box, note: note) }
@@ -223,6 +235,7 @@ final class CloudCarry {
         if !load.starts, await runs(plan, on: box) { return Sent(box: box) }
 
         for parcel in parcels {
+            doing("Sending \(Self.words(parcel.kind)) to the box (\(LocalWork.size(parcel.data.count)))")
             // Said by one of the agents that start together.
             if uploads[Self.uploadKey(parcel, box: box)] == nil, parcel.kind == .setup, let setup = load.setup {
                 if record.saidSetup != true, !setup.files.isEmpty { note(setup.firstNote) }
