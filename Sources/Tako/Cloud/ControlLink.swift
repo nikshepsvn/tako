@@ -248,7 +248,7 @@ final class ControlLink {
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
             task.arguments = args
-            guard let result = try? ChildProcess.run(task), result.succeeded else { return nil }
+            guard let result = try? ChildProcess.run(task, timeout: 20), result.succeeded else { return nil }
             return ControlLink.liveSessions(String(decoding: result.output, as: UTF8.self))
         }.value
     }

@@ -63,7 +63,8 @@ final class WorkspaceStats: @unchecked Sendable {
     }
 
     static let fullInterval: TimeInterval = 300
-    /// The slowest poll asks about every agent each two minutes; past this it was closed.
+    /// `DiffPace` asks about every agent each minute, or on the poll after that (30 s at the
+    /// slowest, see `PollPace`); one not asked about for this long was closed.
     private static let forgetAfter: TimeInterval = 600
 
     private let git: GitRunner
