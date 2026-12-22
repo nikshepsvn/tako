@@ -274,7 +274,7 @@ private func ghosttyReadClipboard(_ userdata: UnsafeMutableRawPointer?, _ locati
     return MainActor.assumeIsolated {
         guard let view = surfaceView(fromUserdata: ud), let surface = view.surface else { return false }
         let pasteboard = location == GHOSTTY_CLIPBOARD_SELECTION
-            ? NSPasteboard(name: NSPasteboard.Name("dev.tako.selection"))
+            ? NSPasteboard.takoSelection
             : NSPasteboard.general
         guard let text = pasteboardText(pasteboard) else { return false }
         text.withCString { ghostty_surface_complete_clipboard_request(surface, $0, st, false) }
@@ -310,7 +310,7 @@ private func ghosttyWriteClipboard(_ userdata: UnsafeMutableRawPointer?, _ locat
     let isSelection = location == GHOSTTY_CLIPBOARD_SELECTION
     DispatchQueue.main.async {
         let pasteboard = isSelection
-            ? NSPasteboard(name: NSPasteboard.Name("dev.tako.selection"))
+            ? NSPasteboard.takoSelection
             : NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
@@ -326,7 +326,12 @@ private func ghosttyCloseSurface(_ userdata: UnsafeMutableRawPointer?, _ process
     }
 }
 
-private func pasteboardText(_ pasteboard: NSPasteboard) -> String? {
+extension NSPasteboard {
+    /// What was last selected in a terminal.
+    static var takoSelection: NSPasteboard { NSPasteboard(name: NSPasteboard.Name("dev.tako.selection")) }
+}
+
+func pasteboardText(_ pasteboard: NSPasteboard) -> String? {
     if let urls = pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty,
        urls.allSatisfy(\.isFileURL) {
         return urls.map { shellEscape($0.path) }.joined(separator: " ")

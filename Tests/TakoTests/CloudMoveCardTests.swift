@@ -25,6 +25,35 @@ final class CloudMoveCardTests: XCTestCase {
         XCTAssertTrue(alpha.pendingMessages.contains { $0.contains("mine") })
     }
 
+    /// A paste used to go into the copy that was about to end, and was gone with it.
+    func testPastedTextWaitsForTheMoveToo() async throws {
+        let fixture = MessagingFixture([("alpha", .idle)])
+        let alpha = fixture["alpha"], surface = fixture.surface("alpha")
+        XCTAssertFalse(alpha.surfaceTakesText("before"), "without a move it goes to the agent")
+        alpha.cloudMove = CloudMoveProgress(text: "Moving once this turn ends")
+        XCTAssertFalse(alpha.surfaceTakesText("still here"), "and until it is packed")
+        alpha.cloudMove = CloudMoveProgress(text: "Sending", holdsKeys: true)
+        XCTAssertTrue(alpha.surfaceTakesText("two\nlines"))
+        XCTAssertEqual(alpha.cloudMove?.line, "Sending. What you typed goes in after the move")
+        XCTAssertTrue(alpha.surfaceTakesText(nil), "a picture is refused, not sent to the old copy")
+        SessionMover(alpha, in: fixture.store).show("Starting it on the box", holdsKeys: true)
+        XCTAssertEqual(alpha.cloudMove?.keepsText, true, "the next step still says so")
+        XCTAssertEqual(surface.typed, [])
+        alpha.endCloudMove()
+        try await eventually("it is in the prompt, not submitted") { surface.typed == ["two\nlines"] }
+        XCTAssertEqual(surface.returns, 0)
+    }
+
+    /// Pasted text in the prompt is a draft: a move that starts now would lose it.
+    func testAMoveWaitsForPastedText() throws {
+        let fixture = MessagingFixture([("alpha", .idle)])
+        let alpha = fixture["alpha"], mover = SessionMover(alpha, in: fixture.store)
+        XCTAssertTrue(try mover.isResting())
+        alpha.surface.sendText("pasted")
+        alpha.surfaceUserEdited(clearsDraft: false)
+        XCTAssertFalse(try mover.isResting())
+    }
+
     func testOnlyTheMoveStartsItsTerminalAgain() {
         let fixture = MessagingFixture([("alpha", .idle)])
         let alpha = fixture["alpha"], surface = alpha.surface

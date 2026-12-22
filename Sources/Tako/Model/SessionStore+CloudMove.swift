@@ -8,6 +8,10 @@ struct CloudMoveProgress: Equatable {
     var holdsKeys = false
     /// Only the move may start the terminal again.
     var holdsPane = true
+    /// The user typed or pasted something that waits.
+    var keepsText = false
+
+    var line: String { text + (keepsText ? ". What you typed goes in after the move" : "") }
 }
 
 /// Moving an agent to its project's cloud box and back. Only ever because the user clicked it here
@@ -210,7 +214,7 @@ final class SessionMover: MovingAgent {
     func interrupt() { _ = session.surface.pressKey(named: "esc") }
 
     func show(_ text: String, holdsKeys: Bool) {
-        let next = CloudMoveProgress(text: text, holdsKeys: holdsKeys)
+        let next = CloudMoveProgress(text: text, holdsKeys: holdsKeys, keepsText: session.cloudMove?.keepsText == true)
         if session.cloudMove != next { session.cloudMove = next }
     }
 

@@ -26,6 +26,9 @@ protocol TerminalSurfaceEvents: AnyObject {
     func surfaceMentionRequested()
     /// True when the host takes this keystroke instead of the program (a sleeping agent).
     func surfaceInterceptsKey(_ event: NSEvent) -> Bool
+    /// The same for text that doesn't come from keys: a paste, a drop, dictation. Nil is something
+    /// that isn't text.
+    func surfaceTakesText(_ text: String?) -> Bool
 }
 
 struct SurfaceLaunch {
@@ -582,7 +585,11 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
 
     override func otherMouseDown(with event: NSEvent) {
         lastKeyWasAt = false
+        // The middle button pastes what was last selected in a terminal.
+        let text = pasteboardText(.takoSelection)
+        if text != nil, events?.surfaceTakesText(text) == true { return }
         sendMouseButton(GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_MIDDLE, event)
+        if text != nil { events?.surfaceUserEdited(clearsDraft: false) }
     }
 
     override func otherMouseUp(with event: NSEvent) {
@@ -774,7 +781,20 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     // MARK: - Menu actions
 
     @objc func copy(_ sender: Any?) { performBinding("copy_to_clipboard") }
-    @objc func paste(_ sender: Any?) { lastKeyWasAt = false; performBinding("paste_from_clipboard") }
+    @objc func paste(_ sender: Any?) {
+        lastKeyWasAt = false
+        let text = pasteboardText(.general)
+        if events?.surfaceTakesText(text) == true { return }
+        performBinding("paste_from_clipboard")
+        if text != nil { events?.surfaceUserEdited(clearsDraft: false) }
+    }
+
+    /// Text of the user's that doesn't come from keys. It is a draft in the prompt, like typed text.
+    private func insertFromUser(_ text: String) {
+        if events?.surfaceTakesText(text) == true { return }
+        sendText(text)
+        events?.surfaceUserEdited(clearsDraft: false)
+    }
     @objc override func selectAll(_ sender: Any?) { performBinding("select_all") }
     @objc func clearScreen(_ sender: Any?) { performBinding("clear_screen") }
     @objc func increaseFontSize(_ sender: Any?) { performBinding("increase_font_size:1") }
@@ -849,7 +869,7 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
             keyTextAccumulator?.append(chars)
             return
         }
-        sendText(chars)
+        insertFromUser(chars)
     }
 
     override func doCommand(by selector: Selector) {
@@ -883,11 +903,11 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let pasteboard = sender.draggingPasteboard
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty {
-            sendText(urls.map { $0.isFileURL ? shellEscape($0.path) : $0.absoluteString }.joined(separator: " "))
+            insertFromUser(urls.map { $0.isFileURL ? shellEscape($0.path) : $0.absoluteString }.joined(separator: " "))
             return true
         }
         if let text = pasteboard.string(forType: .string) {
-            sendText(text)
+            insertFromUser(text)
             return true
         }
         return false

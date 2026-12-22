@@ -507,12 +507,31 @@ final class TerminalSession: ObservableObject, Identifiable {
         retryPendingMessages()
     }
 
+    /// What the user puts in now has no agent to go to: it sleeps, wakes, or is about to be another
+    /// copy at another place.
+    private var keepsInput: Bool { isAsleep || isWaking || (cloudMove?.holdsKeys == true && !dialogOnScreen) }
+
+    /// Text that is pasted, dropped or dictated meanwhile joins the typed draft. What can't be kept
+    /// (a picture) is refused with a beep.
+    private func keepWhileAway(_ text: String?) -> Bool {
+        guard keepsInput else { return false }
+        if isAsleep, cloudMove == nil { store?.wake(self) }
+        guard let text, !text.isEmpty else { NSSound.beep(); return true }
+        wakeDraft += text
+        cloudMove?.keepsText = true
+        return true
+    }
+
     /// Keystrokes while asleep or waking: the first wakes it; printable text is kept as a draft
     /// and Return queues it as a message, so nothing reaches the bare shell.
     private func interceptWhileAsleep(_ event: NSEvent) -> Bool {
-        guard isAsleep || isWaking || (cloudMove?.holdsKeys == true && !dialogOnScreen) else { return false }
+        guard keepsInput else { return false }
         if isAsleep, cloudMove == nil { store?.wake(self) }
-        if !event.modifierFlags.isDisjoint(with: [.command, .control]) { return true }
+        if !event.modifierFlags.isDisjoint(with: [.command, .control]) {
+            // Control-V pastes a picture into Claude, for one.
+            if cloudMove != nil { NSSound.beep() }
+            return true
+        }
         let chars = event.characters ?? ""
         switch chars {
         case "\r":
@@ -524,6 +543,7 @@ final class TerminalSession: ObservableObject, Identifiable {
             // Function and arrow keys arrive as private-use characters.
             if chars.unicodeScalars.allSatisfy({ $0.value >= 0x20 && !(0xF700...0xF8FF).contains($0.value) }) {
                 wakeDraft += chars
+                cloudMove?.keepsText = true
             }
         }
         return true
@@ -1261,6 +1281,8 @@ extension TerminalSession: TerminalSurfaceEvents {
     func surfaceInterceptsKey(_ event: NSEvent) -> Bool {
         interceptWhileAsleep(event)
     }
+
+    func surfaceTakesText(_ text: String?) -> Bool { keepWhileAway(text) }
 }
 
 @MainActor
