@@ -416,7 +416,7 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
                 "terminal": ["type": "string", "description": "Label, e.g. \"@api\""],
                 "option": ["type": "integer", "description": "The option's number, starting at 1"],
                 "options": ["type": "array", "items": ["type": "integer"], "description": "Instead of option: one number per question of a form, in order"],
-                "user_approved": ["type": "boolean", "description": "The user said yes to the risky request this menu approves"],
+                "user_approved": ["type": "boolean", "description": "The user said yes to this choice: needed for a risky request, or an option that allows more than this one request"],
                 "terminals": terminalsSchema,
                 "user_requested": userRequestedSchema,
             ],
@@ -424,13 +424,13 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
     ],
     [
         "name": "press_keys",
-        "description": "Press keys in an agent's terminal as the user would, then see the screen: for what the other tools don't cover, such as moving through menus, toggling a multi-select (space), leaving a dialog (esc), cycling Claude's mode (shift-tab). Names: enter, esc, tab, shift-tab, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, a letter or digit, or ctrl-/shift-/alt- with one of those. Never ctrl-c twice in a row: that quits Claude. Same rules as choose_option.",
+        "description": "Press keys in an agent's terminal as the user would, then see the screen: for what the other tools don't cover, such as moving through menus, toggling a multi-select (space), leaving a dialog (esc). For the permission mode use set_mode: shift-tab needs the user's yes. Names: enter, esc, tab, shift-tab, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, a letter or digit, or ctrl-/shift-/alt- with one of those. Never ctrl-c twice in a row: that quits Claude. Same rules as choose_option.",
         "inputSchema": [
             "type": "object",
             "properties": [
                 "terminal": ["type": "string", "description": "Label, e.g. \"@api\""],
                 "keys": ["type": "array", "items": ["type": "string"], "description": "Pressed in order, e.g. [\"down\", \"down\", \"enter\"]"],
-                "user_approved": ["type": "boolean", "description": "The user said yes to the risky request these keys approve"],
+                "user_approved": ["type": "boolean", "description": "The user said yes to what these keys approve"],
             ],
             "required": ["terminal", "keys"],
         ],
