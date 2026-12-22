@@ -7,7 +7,7 @@ extension SessionStore {
     /// background shells still running (quitting would end them), can sleep.
     func canSleep(_ session: TerminalSession) -> Bool {
         // A cloud agent's memory is its box's, which stops on its own.
-        guard session.kind.isAgent, !session.spec.isCloud, !session.isSumi, !session.isAsleep, !session.isWaking,
+        guard session.kind.isAgent, !session.spec.isCloud, !session.isSumi, !session.isAsleep, !session.isWaking, session.cloudMove == nil,
               session.state == .idle, session.runningSubagents.isEmpty, session.backgroundShells == 0, session.pendingMessages.isEmpty, session.inputIsEmpty,
               let id = session.spec.agentSessionId, isSafeIdentifier(id) else { return false }
         if session.kind.adapter?.canSleep(session.spec) == false { return false }

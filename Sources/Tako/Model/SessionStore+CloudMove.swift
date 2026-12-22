@@ -1,0 +1,296 @@
+import AppKit
+import SwiftUI
+
+/// An agent's move as its card shows it.
+struct CloudMoveProgress: Equatable {
+    var text: String
+    /// What the user types is kept for the prompt at the new place.
+    var holdsKeys = false
+    /// Only the move may start the terminal again.
+    var holdsPane = true
+}
+
+/// Moving an agent to its project's cloud box and back. Only ever because the user clicked it here
+/// and said yes to what goes; `CloudMove` does the work.
+extension SessionStore {
+    private var moveJournal: MoveJournal { MoveJournal(directory: stateDirectory.appendingPathComponent("cloud")) }
+
+    /// Claude only: Codex asks which folder to use when a conversation comes from another one, and
+    /// agy hasn't been shown to find a copied conversation.
+    static func canMoveBetweenMachines(_ session: TerminalSession) -> Bool {
+        session.kind == .claude && !session.isSumi && session.spec.agentSessionId.map(isSafeIdentifier) == true
+    }
+
+    /// Waiting for an answer, on its way already, or gone.
+    static func mayMoveNow(_ session: TerminalSession) -> Bool {
+        if case .exited = session.state { return false }
+        return canMoveBetweenMachines(session) && session.cloudMove == nil && !session.isMoving && !session.isWaking && !session.state.needsAttention
+    }
+
+    // MARK: - Asking
+
+    /// Reads what would go, off the main thread, then asks.
+    func requestCloudMove(_ session: TerminalSession) {
+        guard Self.mayMoveNow(session), cloudMoves[session.id] == nil else { NSSound.beep(); return }
+        let spec = session.spec
+        let sharing = sessions.filter { $0 !== session && $0.kind.isAgent && !$0.spec.isCloud && $0.spec.workPath == spec.workPath }.map { "@" + $0.label }
+        Task { @MainActor [weak self, weak session] in
+            let look = await Task.detached { CloudMoveQuestion.read(spec, sharing: sharing) }.value
+            guard let self, let session else { return }
+            switch look {
+            case .failure(let failure):
+                self.report(UserFacingError(headline: "@\(session.label) can't move now.", detail: failure.why.prefix(1).uppercased() + failure.why.dropFirst() + "."))
+            case .success(var question):
+                question.stops = Self.stoppedByMove(session)
+                question.isWorking = session.state == .working
+                CloudMoveQuestion.ask(question, label: session.label) { [weak self, weak session] answer in
+                    guard let self, let session, let answer else { return }
+                    self.startCloudMove(session, project: question.project, interrupting: answer == .interrupt)
+                }
+            }
+        }
+    }
+
+    // MARK: - Moving
+
+    func startCloudMove(_ session: TerminalSession, project: CloudProject, interrupting: Bool, places: MovePlaces? = nil) {
+        // The question may have been open for a while.
+        guard Self.mayMoveNow(session) || (session.state.needsAttention && session.cloudMove == nil), cloudMoves[session.id] == nil else { return }
+        let toBox = !session.spec.isCloud
+        let mover = SessionMover(session, in: self)
+        let move = CloudMove(mover, direction: toBox ? .toBox : .toMac, spec: session.spec, project: project,
+                             places: places ?? CloudSessions.shared.movePlaces(), journal: moveJournal)
+        cloudMoves[session.id] = move
+        session.cloudMove = CloudMoveProgress(text: "Moving")
+        session.record(.note, toBox ? "Moving to the cloud" : "Moving to this Mac")
+        Task { @MainActor in
+            do {
+                let new = try await move.run(interrupting: interrupting)
+                session.record(.note, toBox ? "Moved to the cloud with its conversation and its work. Its folder on this Mac stays as it is"
+                    : "Moved to this Mac with its conversation and its work, into \(abbreviateHome(new.workPath))")
+                if !toBox { self.warmWorktree(session) }
+            } catch {
+                let why = "\(error)", place = toBox ? "on this Mac" : "in the cloud"
+                session.record(.note, "Not moved, it goes on \(place): \(why)")
+                if (error as? MoveFailure)?.isCancel != true {
+                    self.report(UserFacingError(headline: "@\(session.label) is still \(place).", detail: why.prefix(1).uppercased() + why.dropFirst() + "."))
+                }
+            }
+            self.cloudMoves[session.id] = nil
+            session.endCloudMove()
+            if self.closingAfterMove.remove(session.id) != nil { self.close(session) }
+        }
+    }
+
+    /// Closing waits for the move, which ends at its next step if it still can.
+    func closeAfterMove(_ session: TerminalSession) {
+        closingAfterMove.insert(session.id)
+        cloudMoves[session.id]?.cancel()
+        session.cloudMove?.text = "Closing once the move has stopped"
+    }
+
+    /// A hook event of a session that is moving. True for one of the box's copy before the move
+    /// counts: it isn't the agent yet, so its card doesn't show it.
+    func moveHeard(from session: TerminalSession, json: [String: Any], overBridge: Bool) -> Bool {
+        guard let move = cloudMoves[session.id] else { return false }
+        let isCopy = move.record.direction == .toBox ? overBridge : !overBridge
+        // Under the same conversation: a CLI that didn't find it would have started a new one.
+        if isCopy, json["hook_event_name"] as? String == "SessionStart", json["session_id"] as? String == move.record.old.agentSessionId {
+            move.reportedIn()
+        }
+        return overBridge && !session.spec.isCloud
+    }
+
+    // MARK: - After a crash
+
+    /// Puts each agent whose move was cut off where the record of it says it lives. Runs before
+    /// anything is started or saved.
+    func cloudMovesSettled(_ specs: [LaunchSpec]) -> [LaunchSpec] {
+        let found = moveJournal.unfinished()
+        found.unreadable.forEach { EventLog.record("error", "couldn't read the record of a move: \($0)") }
+        movesCutOff = found.records
+        guard !found.records.isEmpty else { return specs }
+        let homes = Dictionary(found.records.map { ($0.session, $0.home) }, uniquingKeysWith: { $1 })
+        return specs.map { spec in homes[spec.id].map(spec.living) ?? spec }
+    }
+
+    /// Ends what a cut-off move left at the other place, once the sessions are back and before
+    /// their queued messages go on.
+    func finishMovesCutOff() {
+        let records = movesCutOff
+        movesCutOff = []
+        guard !records.isEmpty else { return }
+        for record in records {
+            let session = sessions.first { $0.id == record.session }
+            if record.hasSwitched, let notice = record.notice, session != nil || restoration.waiting[record.session] != nil,
+               !messagesHeld.contains(where: { $0.target == record.session && $0.message.text == notice }) {
+                messagesHeld.insert(.init(target: record.session, targetLabel: record.old.label, message: AgentMessage(text: notice, from: nil), handedOver: false), at: 0)
+            }
+            let place = record.home.isCloud ? "in the cloud" : "on this Mac"
+            var note = record.hasSwitched ? "Tako stopped during its move, which was done: it goes on \(place)"
+                : "Tako stopped during its move, so it goes on \(place), where it was"
+            if record.direction == .toMac, !record.hasSwitched, let new = record.new, FileManager.default.fileExists(atPath: new.workPath) {
+                note += ". What had arrived here is a copy, in \(abbreviateHome(new.workPath))"
+            }
+            session?.record(.note, note)
+            if record.direction == .toBox, record.hasSwitched, record.old.isWorktree {
+                let folder = record.old.workPath
+                DispatchQueue.global(qos: .utility).async { MoveGit.lock(folder) }
+            }
+        }
+        Task { @MainActor in
+            for record in records where record.leavesCopyOnBox { await CloudSessions.shared.endCopy(of: record.session, project: record.project) }
+            guard await persistNow() else { return }
+            records.forEach { moveJournal.remove($0.session) }
+        }
+    }
+}
+
+/// The card of a real session, for `CloudMove`.
+@MainActor
+final class SessionMover: MovingAgent {
+    private let session: TerminalSession
+    private unowned let store: SessionStore
+
+    init(_ session: TerminalSession, in store: SessionStore) { (self.session, self.store) = (session, store) }
+
+    var needsUser: Bool { session.state.needsAttention || session.dialogOnScreen }
+
+    func isResting() throws -> Bool {
+        if case .exited = session.state { throw MoveFailure("it has exited. Restart it first") }
+        // Its CLI has quit, so nothing writes to the conversation.
+        if session.isAsleep { return true }
+        guard session.reachable, !session.isWaking, !session.submitInFlight, store.channelInbox[session.id]?.isEmpty != false,
+              !store.channelUnconfirmed.values.contains(where: { $0.session == session.id }) else { return false }
+        switch session.state {
+        case .idle, .failed: break
+        default: return false
+        }
+        guard !session.dialogOnScreen else { return false }
+        guard session.inputIsEmpty else {
+            show("Moving once you send or clear what is in its prompt", holdsKeys: false)
+            return false
+        }
+        return true
+    }
+
+    func interrupt() { _ = session.surface.pressKey(named: "esc") }
+
+    func show(_ text: String, holdsKeys: Bool) {
+        let next = CloudMoveProgress(text: text, holdsKeys: holdsKeys)
+        if session.cloudMove != next { session.cloudMove = next }
+    }
+
+    func currentSpec() -> LaunchSpec {
+        store.keepChosenModes(session)
+        return session.spec
+    }
+
+    func endPane() async {
+        await withCheckedContinuation { continuation in session.endForMove { continuation.resume() } }
+    }
+
+    func relaunch(as spec: LaunchSpec) {
+        session.spec = session.spec.living(at: spec)
+        store.persist()
+        session.cloudMove?.holdsPane = false
+        session.restart()
+        session.cloudMove?.holdsPane = true
+    }
+
+    func save(_ notice: String?) async -> Bool {
+        if let notice { session.restoreQueue([AgentMessage(text: notice, from: nil)]) }
+        return await store.persistNow()
+    }
+}
+
+/// What the user is told before an agent moves.
+struct CloudMoveQuestion: Sendable {
+    enum Answer { case move, interrupt }
+
+    var toBox: Bool
+    var project: CloudProject
+    /// Nil on the way back: only the box can say.
+    var work: LocalWork?
+    var sharing: [String]
+    var hasOwnFolder: Bool
+    var cost: CloudStart?
+    var stops: [String] = []
+    var isWorking = false
+
+    /// Blocking: packs the work once to say exactly what goes, and why it can't when it can't.
+    static func read(_ spec: LaunchSpec, sharing: [String]) -> Result<CloudMoveQuestion, MoveFailure> {
+        guard let root = GitInspector.query(expandTilde(spec.cwd))?.mainRoot else { return .failure(MoveFailure("its folder isn't a git repository")) }
+        let project = CloudProject(root: root, name: (root as NSString).lastPathComponent)
+        do {
+            if case .failure(let error) = CloudTransport.plan(for: spec.living(at: CloudMove.onBox(spec, root: root, branch: nil, taken: [])), resume: true, task: nil) {
+                return .failure(MoveFailure("\(error)"))
+            }
+            return .success(CloudMoveQuestion(toBox: !spec.isCloud, project: project, work: spec.isCloud ? nil : try MoveParcel.work(spec.workPath),
+                                              sharing: spec.isCloud ? [] : sharing, hasOwnFolder: spec.hasOwnWorktree,
+                                              cost: CloudStart.read(folder: root, anywhere: true)))
+        } catch { return .failure(error as? MoveFailure ?? MoveFailure(error.localizedDescription)) }
+    }
+
+    func title(_ label: String) -> String { toBox ? "Move @\(label) to the cloud?" : "Move @\(label) to this Mac?" }
+
+    var text: String {
+        var lines: [String] = []
+        if let work {
+            func count(_ number: Int, _ one: String) -> String? { number > 0 ? "\(number) \(one)\(number == 1 ? "" : "s")" : nil }
+            let parts = [count(work.commits, "unpushed commit"), count(work.changed, "changed file"), count(work.added, "new file")].compactMap { $0 }
+            lines.append("Goes along: " + (work.branch.map { "branch \($0)" } ?? "its commit") + (parts.isEmpty ? "" : " with " + parts.joined(separator: ", "))
+                + ", and the whole conversation, which can hold secrets the agent has read.")
+            lines.append("Stays here: files git ignores" + (work.leftOut.isEmpty ? "" : ", and \(LeftOut.list(work.leftOut))") + ".")
+        } else {
+            lines.append("Its commits, uncommitted changes and whole conversation come along, into a new folder and branch here. Files git ignores stay on the box.")
+        }
+        lines.append(stops.isEmpty ? "Dev servers and commands it started don't come along." : "This ends \(stops.joined(separator: " and ")), and dev servers it started.")
+        if !sharing.isEmpty {
+            lines.append("\(sharing.joined(separator: " and ")) \(sharing.count == 1 ? "works" : "work") in the same folder. A copy of all uncommitted changes there goes along, "
+                + "and from then on the two no longer see each other's changes.")
+        }
+        if !toBox, !hasOwnFolder { lines.append("It shares the box's main folder, so a copy of what other agents changed there comes along too.") }
+        if toBox { lines.append("Its folder here stays as it is.") }
+        if let cost { lines.append(cost.note) }
+        return lines.joined(separator: "\n\n")
+    }
+
+    @MainActor
+    static func ask(_ question: CloudMoveQuestion, label: String, then: @escaping @MainActor (Answer?) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = question.title(label)
+        alert.informativeText = question.text
+        alert.addButton(withTitle: question.isWorking ? "Move When the Turn Ends" : "Move")
+        if question.isWorking { alert.addButton(withTitle: "Interrupt and Move") }
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        presentAlert(alert, in: nil) { response in
+            switch response {
+            case .alertFirstButtonReturn: then(.move)
+            case .alertSecondButtonReturn where question.isWorking: then(.interrupt)
+            default: then(nil)
+            }
+        }
+    }
+}
+
+/// The card menu's items for moving an agent between this Mac and its project's box.
+struct CloudMoveItems: View {
+    @ObservedObject var session: TerminalSession
+
+    var body: some View {
+        if let store = session.store, SessionStore.canMoveBetweenMachines(session) {
+            if session.cloudMove != nil {
+                Button("Stop Moving") { store.cloudMoves[session.id]?.cancel() }
+                    .disabled(store.cloudMoves[session.id]?.canCancel != true)
+            } else if session.spec.isCloud {
+                Button("Move to This Mac…") { store.requestCloudMove(session) }
+                    .disabled(!SessionStore.mayMoveNow(session))
+            } else if CloudAvailability.shared.hasKey || CloudSettings.anyCloud {
+                Button("Move to Cloud…") { store.requestCloudMove(session) }
+                    .disabled(!SessionStore.mayMoveNow(session))
+                    .help("Continue this agent on the project's cloud box, with its conversation and its work")
+            }
+        }
+    }
+}

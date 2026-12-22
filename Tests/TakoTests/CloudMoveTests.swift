@@ -1,0 +1,396 @@
+import Foundation
+import XCTest
+@testable import Tako
+
+/// Both ends of a move for real: git repositories, the box's own scripts, a conversation in a home
+/// that isn't anyone's, ssh and tmux played by scripts. Whatever happens, one agent is left.
+@MainActor
+final class CloudMoveTests: XCTestCase {
+    // MARK: - There
+
+    func testEverythingArrivesOnTheBoxAndNothingHereChanges() async throws {
+        let scene = try MoveScene()
+        try scene.makeWork()
+        let mac = scene.mac, before = scene.files(scene.folder), index = mac.git(scene.folder, "write-tree"), git = scene.files(scene.root + "/.git", git: true)
+        let new = try await scene.move()
+
+        XCTAssertTrue(new.isCloud)
+        let place = scene.onBox(new)
+        XCTAssertEqual(scene.files(place), before)
+        XCTAssertEqual(mac.git(place, "rev-parse", "HEAD"), mac.git(scene.folder, "rev-parse", "HEAD"))
+        XCTAssertEqual(mac.git(place, "write-tree"), index, "staged there is what was staged here, no more")
+        XCTAssertEqual(mac.git(place, "rev-parse", "--abbrev-ref", "HEAD"), "topic")
+        XCTAssertEqual(scene.boxTalks(), [scene.boxTalk(new)])
+        XCTAssertEqual(try String(contentsOfFile: scene.boxTalk(new), encoding: .utf8), MoveScene.talk)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scene.boxTalk(new).replacingOccurrences(of: ".jsonl", with: "/subagents/agent-1.jsonl")))
+
+        XCTAssertEqual(scene.files(scene.folder), before, "its folder here stays as it was")
+        XCTAssertEqual(scene.files(scene.root + "/.git", git: true).filter { !$0.key.hasSuffix("/locked") }, git, "and so does the repository")
+        XCTAssertTrue(mac.git(scene.root, "worktree", "list", "--porcelain").contains("locked its agent moved to a cloud box"))
+        XCTAssertEqual(scene.agent.did, ["end", "relaunch cloud", "save"], "the one here ends only after the box's has reported in")
+        XCTAssertEqual(scene.agent.saved.first??.contains("Left on the Mac: server.pem (key file)"), true, "\(scene.agent.saved)")
+        XCTAssertEqual(scene.journal.unfinished().records, [])
+        XCTAssertTrue(scene.box.isRunning(scene.tmux))
+        for call in scene.box.calls { XCTAssertFalse(call.command.contains("a secret it read"), "the conversation goes over ssh only") }
+    }
+
+    func testAnAgentInTheMainCheckoutGetsAFolderOfItsOwn() async throws {
+        let scene = try MoveScene(ownWorktree: false)
+        scene.mac.write(scene.root, "note.txt", "x\n")
+        let new = try await scene.move()
+        XCTAssertTrue(new.hasOwnWorktree)
+        XCTAssertEqual(new.baseBranch, "main")
+        XCTAssertEqual(try String(contentsOfFile: scene.onBox(new) + "/note.txt", encoding: .utf8), "x\n")
+        XCTAssertFalse(scene.mac.git(scene.root, "worktree", "list", "--porcelain").contains("locked"))
+    }
+
+    // MARK: - And back
+
+    func testTheWorkOfBothSidesComesBackIntoANewFolder() async throws {
+        let scene = try MoveScene()
+        try scene.makeWork()
+        let cloud = try await scene.move()
+        let place = scene.onBox(cloud), left = scene.files(scene.folder)
+        scene.mac.git(place, "config", "user.name", "t")
+        scene.mac.git(place, "config", "user.email", "t@example.invalid")
+        scene.mac.git(place, "commit", "-q", "-m", "on the box")
+        scene.mac.write(place, "from box", "new there\n")
+        try FileManager.default.removeItem(atPath: place + "/edited")
+        scene.mac.git(place, "rm", "-q", "--cached", "script")
+        try (MoveScene.talk + "{\"more\":1}\n").write(toFile: scene.boxTalk(cloud), atomically: true, encoding: .utf8)
+        let there = scene.files(place), index = scene.mac.git(place, "write-tree")
+
+        let home = try await scene.move(from: cloud)
+        XCTAssertFalse(home.isCloud)
+        XCTAssertNotEqual(home.workPath, scene.folder, "never over the folder it left")
+        XCTAssertEqual(scene.files(home.workPath), there)
+        XCTAssertEqual(scene.mac.git(home.workPath, "rev-parse", "HEAD"), scene.mac.git(place, "rev-parse", "HEAD"))
+        XCTAssertEqual(scene.mac.git(home.workPath, "write-tree"), index)
+        XCTAssertEqual(scene.mac.git(scene.root, "for-each-ref", "refs/tako"), "")
+        XCTAssertEqual(scene.files(scene.folder), left)
+        XCTAssertEqual(scene.macTalks(), [AgentTranscript.projectFolder(home.workPath)], "one conversation Claude can find")
+        let talk = scene.home.appendingPathComponent("projects/\(AgentTranscript.projectFolder(home.workPath))/\(MoveScene.id).jsonl")
+        XCTAssertEqual(try String(contentsOf: talk, encoding: .utf8), MoveScene.talk + "{\"more\":1}\n")
+        XCTAssertFalse(scene.box.isRunning(scene.tmux), "the box's copy has ended")
+        XCTAssertEqual(scene.agent.did.suffix(3), ["end", "relaunch local", "save"])
+
+        // And there again: the box's older copies are out of the way.
+        let again = try await scene.move(from: home)
+        XCTAssertNotEqual(scene.onBox(again), place)
+        XCTAssertEqual(scene.files(scene.onBox(again)), there)
+        XCTAssertEqual(scene.boxTalks(), [scene.boxTalk(again)])
+    }
+
+    // MARK: - Failures
+
+    private func assertStaysHere(_ scene: MoveScene, _ part: String, file: StaticString = #filePath, line: UInt = #line) async {
+        do {
+            _ = try await scene.move()
+            XCTFail("it moved", file: file, line: line)
+        } catch { XCTAssertTrue("\(error)".contains(part), "\(error)", file: file, line: line) }
+        XCTAssertFalse(scene.agent.did.contains("end"), "the one here was never touched", file: file, line: line)
+        XCTAssertFalse(scene.box.isRunning(scene.tmux), "and there is no other", file: file, line: line)
+        XCTAssertEqual(scene.boxTalks(), [], file: file, line: line)
+        XCTAssertEqual(scene.journal.unfinished().records, [], file: file, line: line)
+        XCTAssertFalse(scene.agent.saved.contains { $0 != nil }, "nobody is told of a move", file: file, line: line)
+    }
+
+    func testAnythingDifferentOnTheBoxStopsTheMove() async throws {
+        let scene = try MoveScene()
+        try scene.makeWork()
+        scene.afterFill = { scene.mac.write($0, "edited", "somebody else's\n") }
+        await assertStaysHere(scene, "isn't what this Mac has")
+        let more = try MoveScene()
+        more.afterFill = { more.mac.write($0, "extra", "x\n") }
+        await assertStaysHere(more, "isn't what this Mac has")
+    }
+
+    func testAConversationThatArrivesDamagedStopsTheMove() async throws {
+        let scene = try MoveScene()
+        scene.ssh("cat >/dev/null; mkdir -p \"$HOME/.tako/moves\"; for d in \"$HOME\"/.tako/moves/*; do :; done; exec /bin/sh -c \"$(printf %s \"$last\" | sed 's/&& cat >/\\&\\& echo broken >/')\"")
+        await assertStaysHere(scene, "arrived incomplete")
+    }
+
+    func testAChangeHereWhileItMovesStopsIt() async throws {
+        let scene = try MoveScene()
+        scene.afterFill = { _ in scene.mac.write(scene.folder, "late", "x\n") }
+        await assertStaysHere(scene, "changed while it was moving")
+        let talking = try MoveScene()
+        talking.onStart = { try? (MoveScene.talk + "{}\n").write(toFile: talking.macTalk, atomically: true, encoding: .utf8); return true }
+        await assertStaysHere(talking, "went on working")
+    }
+
+    func testACopyThatNeverReportsInIsEnded() async throws {
+        let scene = try MoveScene()
+        scene.onStart = { false }
+        await assertStaysHere(scene, "didn't report in")
+    }
+
+    func testSecretsInCommitsLfsAndMergesKeepItHere() async throws {
+        let scene = try MoveScene()
+        scene.mac.commit(scene.folder, "server.pem", "x\n")
+        await assertStaysHere(scene, "server.pem")
+        let lfs = try MoveScene()
+        lfs.mac.write(lfs.folder, ".gitattributes", "*.psd filter=lfs\n")
+        lfs.mac.write(lfs.folder, "a.psd", "x\n")
+        await assertStaysHere(lfs, "a.psd goes through a git filter")
+    }
+
+    func testTheUserCanStopItUntilTheCopyStarts() async throws {
+        let scene = try MoveScene()
+        scene.afterFill = { _ in scene.current?.cancel() }
+        await assertStaysHere(scene, "you stopped the move")
+    }
+
+    func testOnTheWayBackAFailureLeavesItOnTheBox() async throws {
+        let scene = try MoveScene()
+        let cloud = try await scene.move()
+        scene.agent.did = []
+        scene.agent.reports = false
+        do { _ = try await scene.move(from: cloud); XCTFail("it moved") } catch { XCTAssertTrue("\(error)".contains("didn't report in"), "\(error)") }
+        XCTAssertEqual(scene.agent.did, ["end", "relaunch local", "end", "relaunch cloud", "save"])
+        XCTAssertTrue(scene.box.isRunning(scene.tmux))
+        XCTAssertEqual(scene.macTalks(), [], "no copy here that could be resumed by mistake")
+        XCTAssertEqual(scene.mac.git(scene.root, "worktree", "list", "--porcelain").components(separatedBy: "worktree ").count - 1, 2, "the new folder is gone")
+    }
+
+    // MARK: - A crash after every step
+
+    func testACrashAfterAnyStepLeavesOneAgent() async throws {
+        for step in MoveRecord.Step.allCases {
+            let scene = try MoveScene()
+            do { _ = try await scene.move(crashAt: step); XCTFail("no crash at \(step)") } catch { XCTAssertTrue(error is CloudMove.Crash, "\(error)") }
+            let record = try XCTUnwrap(scene.journal.unfinished().records.first)
+            XCTAssertEqual(record.step, step)
+            XCTAssertEqual(record.home.isCloud, step == .switched, "\(step)")
+            // Every copy that may run and isn't the agent is on the list to be ended.
+            XCTAssertEqual(record.leavesCopyOnBox, step == .starting, "\(step)")
+            if step == .switched {
+                XCTAssertTrue(scene.box.isRunning(scene.tmux))
+                XCTAssertEqual(scene.boxTalks().count, 1)
+                XCTAssertNotNil(record.notice)
+            } else {
+                XCTAssertFalse(scene.box.isRunning(scene.tmux), "nothing starts there before the step is written")
+            }
+        }
+    }
+
+    func testACrashOnTheWayBackLeavesOneAgent() async throws {
+        for step in MoveRecord.Step.allCases {
+            let scene = try MoveScene()
+            let cloud = try await scene.move()
+            do { _ = try await scene.move(from: cloud, crashAt: step); XCTFail("no crash at \(step)") } catch { XCTAssertTrue(error is CloudMove.Crash, "\(error)") }
+            let record = try XCTUnwrap(scene.journal.unfinished().records.first)
+            XCTAssertEqual(record.home.isCloud, step != .switched, "\(step)")
+            XCTAssertEqual(record.leavesCopyOnBox, step == .switched, "the box's is the agent until then")
+            XCTAssertTrue(scene.box.isRunning(scene.tmux))
+        }
+    }
+
+    func testAStepThatCantBeWrittenDownIsntTaken() async throws {
+        let scene = try MoveScene()
+        try "x".write(toFile: scene.mac.folder + "/journal", atomically: true, encoding: .utf8)
+        await assertStaysHere(scene, "couldn't write down the move")
+        XCTAssertEqual(scene.box.calls.count, 0)
+    }
+
+    func testARecordKeepsWhatTheSessionBecameMeanwhile() throws {
+        var old = LaunchSpec(label: "old", kind: .claude, cwd: "/r")
+        old.agentSessionId = "id"
+        var now = old
+        now.label = "renamed"
+        let place = CloudMove.onBox(old, root: "/r", branch: "main", taken: [])
+        let moved = now.living(at: place)
+        XCTAssertEqual(moved.label, "renamed")
+        XCTAssertTrue(moved.isCloud)
+        XCTAssertEqual(moved.worktreeName, place.worktreeName)
+        XCTAssertEqual(moved.living(at: old), now)
+    }
+}
+
+/// An agent's card without a terminal.
+@MainActor
+final class FakeMovingAgent: MovingAgent {
+    var spec: LaunchSpec
+    var did: [String] = []
+    var saved: [String?] = []
+    var reports = true
+    var onLocalStart: () -> Void = {}
+    var needsUser = false
+    init(_ spec: LaunchSpec) { self.spec = spec }
+    func isResting() throws -> Bool { true }
+    func interrupt() { did.append("interrupt") }
+    func show(_ text: String, holdsKeys: Bool) {}
+    func currentSpec() -> LaunchSpec { spec }
+    func endPane() async { did.append("end") }
+    func relaunch(as spec: LaunchSpec) {
+        self.spec = spec
+        did.append("relaunch " + (spec.isCloud ? "cloud" : "local"))
+        if !spec.isCloud, reports { onLocalStart() }
+    }
+    func save(_ notice: String?) async -> Bool { did.append("save"); saved.append(notice); return true }
+}
+
+/// An agent in a worktree of a project whose box is a folder.
+@MainActor
+final class MoveScene {
+    static let id = "11111111-2222-3333-4444-555555555555"
+    static let talk = "{\"type\":\"user\",\"text\":\"a secret it read\"}\n"
+
+    let scene: CarryScene
+    let agent: FakeMovingAgent
+    let journal: MoveJournal
+    let home: URL
+    var afterFill: (String) -> Void = { _ in }
+    /// Whether the box's copy reports in once it is started.
+    var onStart: () -> Bool = { true }
+    private(set) var current: CloudMove?
+    private let sshPath: String
+
+    var mac: GitFixture { scene.mac }
+    var box: LocalBox { scene.box }
+    var root: String { scene.root }
+    let folder: String
+    let macTalk: String
+    var tmux: String { CloudTransport.tmuxSession(for: agent.spec.id) }
+
+    init(ownWorktree: Bool = true) throws {
+        scene = try CarryScene()
+        var spec = LaunchSpec(label: "alpha", kind: .claude, cwd: scene.root)
+        spec.agentSessionId = Self.id
+        if ownWorktree {
+            spec.worktreeName = "alpha"
+            spec.worktreeBranch = "topic"
+            spec.baseBranch = "main"
+            scene.mac.git(scene.root, "worktree", "add", "-q", "-b", "topic", spec.workPath)
+        }
+        folder = spec.workPath
+        agent = FakeMovingAgent(spec)
+        journal = MoveJournal(directory: URL(fileURLWithPath: scene.mac.folder + "/journal"))
+        home = URL(fileURLWithPath: scene.userHome + "/.claude")
+        let project = home.appendingPathComponent("projects/" + AgentTranscript.projectFolder(folder))
+        try FileManager.default.createDirectory(at: project.appendingPathComponent(Self.id + "/subagents"), withIntermediateDirectories: true)
+        try "{}\n".write(to: project.appendingPathComponent(Self.id + "/subagents/agent-1.jsonl"), atomically: true, encoding: .utf8)
+        macTalk = project.appendingPathComponent(Self.id + ".jsonl").path
+        try Self.talk.write(toFile: macTalk, atomically: true, encoding: .utf8)
+        sshPath = scene.mac.folder + "/ssh"
+        ssh("exec /bin/sh -c \"$last\"")
+        let tmux = #"""
+        #!/bin/sh
+        case "$1" in
+          has-session) [ -f "$ROOT/tmux$3" ] ;;
+          new-session) touch "$ROOT/tmux=$4" ;;
+          kill-session) rm "$ROOT/tmux$3" 2>/dev/null ;;
+          list-sessions) ls "$ROOT" | sed -n 's/^tmux=//p' ;;
+        esac
+        """#
+        try tmux.write(toFile: scene.box.root.path + "/bin/tmux", atomically: false, encoding: .utf8)
+    }
+
+    /// Plays ssh: runs the command in the box's home.
+    func ssh(_ body: String) {
+        let text = "#!/bin/sh\nfor last; do :; done\nexport HOME='\(box.home.path)'\n\(body)\n"
+        try? text.write(toFile: sshPath, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sshPath)
+    }
+
+    /// One of every kind of change, two commits, and a file that must stay.
+    func makeWork() throws {
+        for name in ["edited", "staged", "both", "deleted", "renamed", "script"] { mac.write(folder, name, name + "\n") }
+        try Data((0..<4000).map { UInt8($0 % 251) }).write(to: URL(fileURLWithPath: folder + "/binary"))
+        mac.git(folder, "add", "-A")
+        mac.git(folder, "commit", "-q", "-m", "one")
+        mac.commit(folder, "two")
+        mac.write(folder, "edited", "changed, not staged\n")
+        mac.write(folder, "staged", "changed and staged\n")
+        mac.write(folder, "both", "staged\n")
+        mac.git(folder, "add", "staged", "both")
+        mac.write(folder, "both", "and changed again")
+        try FileManager.default.removeItem(atPath: folder + "/deleted")
+        mac.git(folder, "mv", "renamed", "sub dir")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder + "/script")
+        try Data((0..<5000).map { UInt8($0 % 249) }).write(to: URL(fileURLWithPath: folder + "/binary"))
+        mac.write(folder, "new/\u{fc}ml\u{e4}ut 'quoted'", "new\n")
+        mac.write(folder, "server.pem", "x\n")
+    }
+
+    func move(from spec: LaunchSpec? = nil, crashAt: MoveRecord.Step? = nil) async throws -> LaunchSpec {
+        let spec = spec ?? agent.spec
+        let project = CloudProject(root: root, name: "repo")
+        let move = CloudMove(agent, direction: spec.isCloud ? .toMac : .toBox, spec: spec, project: project, places: places(), journal: journal)
+        move.pause = { _ in await Task.yield() }
+        move.patience = 5
+        if let crashAt { move.crash = { if $0 == crashAt { throw CloudMove.Crash() } } }
+        agent.onLocalStart = { [weak move] in move?.reportedIn() }
+        current = move
+        return try await move.run(interrupting: false)
+    }
+
+    private func places() -> MovePlaces {
+        let shell = BoxShell(configPath: "/dev/null", socketPath: "/dev/null", aliases: ["box"], ssh: sshPath), box = box, home = home
+        return MovePlaces(
+            reach: { _ in shell }, leave: { _ in },
+            run: { try await box.run("bx", command: $1, env: $2, stdin: nil, timeoutSeconds: 60) },
+            fill: { [self] plan, work in
+                let parcel = try await CarryUpload(provider: box, boxID: "bx").send(work.parcel, session: plan.tmuxSession)
+                let result = try await setUp(plan, BoxCarry.environment([parcel]).merging(["TAKO_HOLD": "1", "TAKO_END": plan.tmuxSession]) { $1 })
+                afterFill(box.home.path + "/work/repo/" + (plan.worktreePath ?? ""))
+                return result
+            },
+            start: { [self] plan in
+                _ = try await setUp(plan, [:])
+                if onStart() { current?.reportedIn() }
+            },
+            end: { plan in
+                _ = try? await box.run("bx", command: "tmux kill-session -t =\(plan.tmuxSession)", env: [:], stdin: nil, timeoutSeconds: 20)
+            },
+            letGo: { _ in },
+            plan: { [self] spec in
+                var plan = scene.plan(spec.id.uuidString)
+                plan.tmuxSession = CloudTransport.tmuxSession(for: spec.id)
+                plan.worktreePath = CloudTransport.worktreeFolder(for: spec)
+                plan.worktreeBranch = spec.worktreeBranch
+                plan.worktreeBase = spec.baseBranch
+                return plan
+            },
+            history: { spec in
+                let transcript = "projects/\(AgentTranscript.projectFolder(spec.workPath))/\(Self.id).jsonl"
+                guard FileManager.default.fileExists(atPath: home.appendingPathComponent(transcript).path) else { return MoveHistory(root: home, items: []) }
+                let beside = (transcript as NSString).deletingPathExtension
+                return MoveHistory(root: home, items: [beside, transcript].filter { FileManager.default.fileExists(atPath: home.appendingPathComponent($0).path) })
+            })
+    }
+
+    private func setUp(_ plan: CloudSessionPlan, _ extra: [String: String]) async throws -> BoxCommandResult {
+        try await box.run("bx", command: BoxBootstrap.script, env: BoxBootstrap.environment(for: plan, secrets: [:]).merging(extra) { $1 },
+                          stdin: BoxBootstrap.launcher(for: plan), timeoutSeconds: 600)
+    }
+
+    func onBox(_ spec: LaunchSpec) -> String { scene.clone + "/" + (CloudTransport.worktreeFolder(for: spec) ?? "") }
+    func boxTalk(_ spec: LaunchSpec) -> String {
+        box.home.path + "/.claude/projects/" + AgentTranscript.projectFolder(CloudTransport.realPath(onBox(spec))) + "/\(Self.id).jsonl"
+    }
+
+    private func talks(_ projects: String) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: projects)) ?? []).filter { FileManager.default.fileExists(atPath: "\(projects)/\($0)/\(Self.id).jsonl") }
+    }
+    func boxTalks() -> [String] { talks(box.home.path + "/.claude/projects").map { box.home.path + "/.claude/projects/\($0)/\(Self.id).jsonl" } }
+    func macTalks() -> [String] { talks(home.path + "/projects") }
+
+    /// Every file by content; without what must stay on this Mac.
+    func files(_ root: String, git: Bool = false) -> [String: String] {
+        var found: [String: String] = [:]
+        for case let path as String in FileManager.default.enumerator(atPath: root) ?? .init() {
+            let full = root + "/" + path
+            guard git || (path != ".git" && !path.hasPrefix(".git/")), path != "server.pem",
+                  let attributes = try? FileManager.default.attributesOfItem(atPath: full), attributes[.type] as? FileAttributeType == .typeRegular else { continue }
+            let runs = ((attributes[.posixPermissions] as? Int) ?? 0) & 0o100 != 0
+            found[path] = (runs ? "x " : "") + CarryParcel.hex(FileManager.default.contents(atPath: full) ?? Data())
+        }
+        return found
+    }
+}
+
+extension LocalBox {
+    func isRunning(_ session: String) -> Bool { FileManager.default.fileExists(atPath: root.appendingPathComponent("tmux=" + session).path) }
+}

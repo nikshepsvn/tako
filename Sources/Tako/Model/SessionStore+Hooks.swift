@@ -42,6 +42,7 @@ extension SessionStore {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
                     guard let self, let session = self.session(forEnvironmentID: sessionID) else { return }
+                    if self.moveHeard(from: session, json: json, overBridge: CloudRegistry.contains(sessionID)) { return }
                     self.applyHook(source: source, session: session, json: json, sentAt: sentAt)
                 }
             }
@@ -79,6 +80,7 @@ extension SessionStore {
             session.lastHookSentAt = sentAt
         }
         session.lastHookAt = Date()
+        if source == "claude" { _ = moveHeard(from: session, json: json, overBridge: false) }
         // Before the agent's first edit, so the edit hook can check it against others' claims.
         registerClaimWorkspace(session)
         switch source {

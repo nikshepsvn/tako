@@ -1,0 +1,271 @@
+import Foundation
+
+/// What of an agent leaves this Mac besides its commits and changes (LocalWork packs those): what
+/// was staged, and the conversation with everything Claude keeps beside it.
+struct MoveParcel: Sendable {
+    var work: LocalWork
+    /// Everything GitHub lacks fits in `work`; this holds "staged" and the conversation, zipped.
+    var data: Data
+    /// The index's id once the staged part is in place, and the transcript's hash.
+    var staged: String
+    var talk: String
+
+    /// Blocking: git, and reads the conversation. Nothing in the repository or the history changes.
+    /// `root` is the account's config folder, `items` the conversation in it, its transcript last.
+    static func pack(folder: String, id: String, items: [String], root: URL, limits: LocalWork.Limits = .init()) throws -> MoveParcel {
+        let work = try work(folder, limits: limits)
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("tako-move-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let inside = scratch.appendingPathComponent("x")
+        try FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let index = try MoveGit.staged(folder, work: work, scratch: scratch)
+        try index.diff.write(to: inside.appendingPathComponent("staged"))
+        let talk = try MoveTalk.collect(items, id: id, from: root, into: inside)
+        return MoveParcel(work: work, data: try MoveArchive.pack(inside), staged: index.tree, talk: talk)
+    }
+
+    /// The folder's commits and changes, or why they can't go. A move takes all of it or nothing.
+    static func work(_ folder: String, limits: LocalWork.Limits = .init()) throws -> LocalWork {
+        if let path = MoveGit.filtered(folder) {
+            throw MoveFailure("\(path) goes through a git filter such as LFS, which Tako can't move yet. Commit and push it first")
+        }
+        // No branch is called "", so the work always comes with its commit and tree.
+        switch LocalWork.pack(folder, base: "", limits: limits) {
+        case .work(let work):
+            if let module = work.leftOut.first(where: { $0.why == "a submodule" }) {
+                throw MoveFailure("submodule \(module.path) has changes, which Tako can't move yet. Commit and push it first")
+            }
+            return work
+        case .refused(let why): throw MoveFailure(why)
+        case .nothing: throw MoveFailure("git couldn't describe the agent's folder")
+        }
+    }
+}
+
+enum MoveGit {
+    private static let diff = ["diff-tree", "-r", "-p", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
+                               "--no-color", "--src-prefix=a/", "--dst-prefix=b/"]
+
+    static func run(_ arguments: [String], at folder: String, environment: [String: String] = [:], input: Data? = nil,
+                    or why: String) throws -> Data {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: Git.executable)
+        process.arguments = ["-C", folder, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"] + arguments
+        process.environment = ProcessInfo.processInfo.environment
+            .merging(["GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "GIT_LITERAL_PATHSPECS": "1"]) { $1 }.merging(environment) { $1 }
+        let result = try ChildProcess.run(process, input: input, capturesErrors: true, timeout: 120)
+        guard result.succeeded else {
+            let said = String(decoding: result.errors, as: UTF8.self).split(separator: "\n").last.map { ": " + BoxText.printable(String($0)) } ?? ""
+            throw MoveFailure(why + said)
+        }
+        return result.output
+    }
+
+    static func line(_ arguments: [String], at folder: String, environment: [String: String] = [:], or why: String) throws -> String {
+        String(decoding: try run(arguments, at: folder, environment: environment, or: why), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The staged part as a diff on top of the commit, and the index it makes. Files `work` leaves
+    /// here are left out of it too, and so is one whose staged version holds a secret.
+    static func staged(_ folder: String, work: LocalWork, scratch: URL) throws -> (diff: Data, tree: String) {
+        let root = try line(["rev-parse", "--show-toplevel"], at: folder, or: "git couldn't find the agent's checkout")
+        let objects = try line(["rev-parse", "--path-format=absolute", "--git-path", "objects"], at: root, or: "git can't find its objects")
+        let own = scratch.appendingPathComponent("objects")
+        try FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
+        let aside = ["GIT_INDEX_FILE": scratch.appendingPathComponent("index").path, "GIT_OBJECT_DIRECTORY": own.path,
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES": "\"" + objects.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""]
+        let why = "git couldn't read what is staged"
+        let stays = Set(work.leftOut.map(\.path))
+        // ":<old mode> <new mode> <old id> <new id> <status>", then the path.
+        let fields = try run(["diff-index", "--cached", "-z", "--no-renames", "--abbrev=64", work.commit], at: root, or: why)
+            .split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+        var update = ""
+        for index in stride(from: 0, to: fields.count - 1, by: 2) {
+            let info = fields[index].dropFirst().split(separator: " ").map(String.init), path = fields[index + 1]
+            guard info.count == 5, info[4] != "U" else { throw MoveFailure("a merge isn't finished in \(path)") }
+            guard !stays.contains(path), info[1] != "160000", CarrySecrets.name(path) == nil else { continue }
+            if info[4] != "D" {
+                let new = try run(["cat-file", "blob", info[3]], at: root, or: why)
+                let old = info[4] == "A" ? nil : try? run(["cat-file", "blob", info[2]], at: root, or: why)
+                if CarrySecrets.added(new, since: old) != nil { continue }
+            }
+            update += info[4] == "D" ? "0 \(String(repeating: "0", count: work.commit.count))\t\(path)\0" : "\(info[1]) \(info[3])\t\(path)\0"
+        }
+        _ = try run(["read-tree", work.commit], at: root, environment: aside, or: why)
+        if !update.isEmpty { _ = try run(["update-index", "-z", "--index-info"], at: root, environment: aside, input: Data(update.utf8), or: why) }
+        let tree = try line(["write-tree"], at: root, environment: aside, or: why)
+        return (try run(diff + [work.commit, tree], at: root, environment: aside, or: why), tree)
+    }
+
+    /// A changed file whose contents in git aren't what is on the disk (LFS and the like).
+    static func filtered(_ folder: String) -> String? {
+        guard let status = Git.run(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], at: folder, trim: false) else { return nil }
+        let paths = status.split(separator: "\0").map { String($0.dropFirst(3)) }
+        guard !paths.isEmpty, let root = Git.run(["rev-parse", "--show-toplevel"], at: folder),
+              let said = try? run(["check-attr", "-z", "--stdin", "filter"], at: root, input: Data(paths.map { $0 + "\0" }.joined().utf8), or: "") else { return nil }
+        let fields = said.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+        return stride(from: 0, to: fields.count - 2, by: 3).first { !["unspecified", "unset"].contains(fields[$0 + 2]) }.map { fields[$0] }
+    }
+
+    /// Marks the folder an agent moved out of. Git then refuses to remove it, and Tako's own
+    /// clean-up leaves a lock it didn't make alone, until the user takes it off.
+    static func lock(_ folder: String) {
+        // Claude's own lock names a process that has just ended.
+        _ = Git.run(["worktree", "unlock", folder], at: folder)
+        _ = Git.run(["worktree", "lock", "--reason", "its agent moved to a cloud box; the files here are as it left them", folder], at: folder)
+    }
+
+    /// The first of "name", "name-2", "name-3" that isn't taken.
+    static func fresh(_ name: String, taken: Set<String>) -> String {
+        taken.contains(name) ? (2...).lazy.map { "\(name)-\($0)" }.first { !taken.contains($0) } ?? name : name
+    }
+}
+
+/// A conversation as files: the transcript, and what Claude keeps beside it for that id.
+enum MoveTalk {
+    /// Copies `items` (paths under `root`, the transcript last) into `folder` as talk/, file-history/
+    /// and tasks/. Returns the transcript's hash.
+    static func collect(_ items: [String], id: String, from root: URL, into folder: URL) throws -> String {
+        let fm = FileManager.default
+        guard let transcript = items.last else { throw MoveFailure("its saved conversation wasn't found on this Mac") }
+        try fm.createDirectory(at: folder.appendingPathComponent("talk"), withIntermediateDirectories: true)
+        for item in items.dropLast() {
+            let first = item.split(separator: "/").first.map(String.init) ?? ""
+            let target = folder.appendingPathComponent(["file-history", "tasks"].contains(first) ? item : "talk/\(id)")
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: root.appendingPathComponent(item), to: target)
+        }
+        let copy = folder.appendingPathComponent("talk/\(id).jsonl")
+        try fm.copyItem(at: root.appendingPathComponent(transcript), to: copy)
+        return CarryParcel.hex(try Data(contentsOf: copy))
+    }
+
+    /// Puts a conversation from a box where Claude looks for one resumed in `workFolder`. The copy
+    /// that stayed here when it left is kept under another name: with two, Claude may take either.
+    static func place(_ folder: URL, id: String, workFolder: String, root: URL) throws -> String {
+        let fm = FileManager.default
+        let projects = root.appendingPathComponent("projects"), home = projects.appendingPathComponent(AgentTranscript.projectFolder(workFolder))
+        let staging = folder.appendingPathComponent("home")
+        let inProject = "projects/" + AgentTranscript.projectFolder(workFolder)
+        try fm.createDirectory(at: staging.appendingPathComponent(inProject), withIntermediateDirectories: true)
+        var items: [String] = []
+        for (from, to) in [("talk/\(id)", inProject + "/" + id), ("file-history/\(id)", "file-history/\(id)"), ("tasks/\(id)", "tasks/\(id)"),
+                           ("talk/\(id).jsonl", inProject + "/\(id).jsonl")] where fm.fileExists(atPath: folder.appendingPathComponent(from).path) {
+            try fm.createDirectory(at: staging.appendingPathComponent(to).deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.moveItem(at: folder.appendingPathComponent(from), to: staging.appendingPathComponent(to))
+            items.append(to)
+        }
+        guard items.last?.hasSuffix(".jsonl") == true else { throw MoveFailure("the box didn't send the conversation") }
+        if case .failure(let failure) = ConversationCopy.copy(items, from: staging, to: root) { throw MoveFailure(failure.explanation) }
+        return CarryParcel.hex(try Data(contentsOf: home.appendingPathComponent("\(id).jsonl")))
+    }
+
+    /// Other copies of the transcript under `root`.
+    static func others(id: String, workFolder: String, root: URL) -> [URL] {
+        let projects = root.appendingPathComponent("projects"), own = AgentTranscript.projectFolder(workFolder)
+        return ((try? FileManager.default.contentsOfDirectory(atPath: projects.path)) ?? []).filter { $0 != own }.sorted()
+            .map { projects.appendingPathComponent($0).appendingPathComponent("\(id).jsonl") }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    static func setAside(_ file: URL) throws {
+        try FileManager.default.moveItem(at: file, to: file.appendingPathExtension("replaced-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(4))"))
+    }
+}
+
+/// tar and gzip, by the system's own tar.
+enum MoveArchive {
+    static func pack(_ folder: URL) throws -> Data {
+        let file = folder.deletingLastPathComponent().appendingPathComponent("parcel")
+        // Without the Mac's extra attributes, which Linux's tar complains about.
+        try tar(["-czf", file.path, "--no-xattrs", "--no-mac-metadata", "-C", folder.path, "."], or: "the conversation couldn't be packed")
+        return try Data(contentsOf: file)
+    }
+
+    /// Unpacks what a box sent into a new `folder`. Only plain files and folders are taken.
+    static func unpack(_ data: Data, into folder: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let file = folder.appendingPathComponent("parcel")
+        try data.write(to: file)
+        try tar(["-xzf", file.path, "--no-same-owner", "-C", folder.path], or: "what the box sent couldn't be unpacked")
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey]
+        guard let walk = fm.enumerator(at: folder, includingPropertiesForKeys: keys) else { throw MoveFailure("what the box sent couldn't be read") }
+        for case let url as URL in walk {
+            let values = try url.resourceValues(forKeys: Set(keys))
+            guard values.isRegularFile == true || values.isDirectory == true else { throw MoveFailure("the box sent a link where a file belongs") }
+        }
+    }
+
+    private static func tar(_ arguments: [String], or why: String) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.merging(["COPYFILE_DISABLE": "1"]) { $1 }
+        guard try ChildProcess.run(process, capturesErrors: true, timeout: 300).succeeded else { throw MoveFailure(why) }
+    }
+}
+
+/// Puts what a box packed into a new worktree on a new branch here, and proves it is the same. The
+/// agent's old folder and every other one stay as they are.
+struct MoveLanding: Sendable {
+    var root: String
+    var path: String
+    var branch: String
+    /// By the box: the commit, the folder's id, the index's id.
+    var commit: String
+    var tree: String
+    var staged: String
+
+    /// Blocking. Undone again when anything differs.
+    func land(_ folder: URL) throws {
+        guard [commit, tree, staged].allSatisfy({ $0.range(of: "^[0-9a-f]{40,64}$", options: .regularExpression) != nil }) else {
+            throw MoveFailure("the box gave no commit to compare with")
+        }
+        guard !FileManager.default.fileExists(atPath: path), Git.run(["show-ref", "--verify", "refs/heads/" + branch], at: root) == nil else {
+            throw MoveFailure("\(abbreviateHome(path)) or its branch is there already")
+        }
+        do { try fill(folder) } catch {
+            undo()
+            throw error
+        }
+    }
+
+    private var ref: String { "refs/tako/move/" + (path as NSString).lastPathComponent }
+
+    private func fill(_ folder: URL) throws {
+        let bundle = folder.appendingPathComponent("commits").path
+        func has(_ id: String) -> Bool { Git.run(["cat-file", "-e", id + "^{commit}"], at: root) != nil }
+        if !has(commit) {
+            let needs = ((try? String(contentsOf: folder.appendingPathComponent("needs"), encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+            if needs.contains(where: { !has($0) }) || !FileManager.default.fileExists(atPath: bundle) {
+                _ = try MoveGit.run(["fetch", "-q", "--no-tags", "origin"], at: root, or: "git couldn't fetch from GitHub")
+            }
+            if FileManager.default.fileExists(atPath: bundle) {
+                _ = try MoveGit.run(["fetch", "-q", "--no-tags", bundle, "HEAD:" + ref], at: root, or: "git couldn't read the commits from the box")
+            }
+        }
+        guard has(commit) else { throw MoveFailure("commit \(commit.prefix(8)) didn't arrive") }
+        _ = try MoveGit.run(["worktree", "add", "-q", "-b", branch, path, commit], at: root, or: "git couldn't make a folder for the agent")
+        let why = "the uncommitted changes didn't apply"
+        try apply(folder.appendingPathComponent("changes"), ["--index"], or: why)
+        guard try MoveGit.line(["rev-parse", "HEAD"], at: path, or: why) == commit, try MoveGit.line(["write-tree"], at: path, or: why) == tree,
+              Git.run(["diff", "--quiet"], at: path) != nil else { throw MoveFailure("what arrived isn't what the box has") }
+        _ = try MoveGit.run(["reset", "-q"], at: path, or: why)
+        try apply(folder.appendingPathComponent("staged"), ["--cached"], or: "what was staged didn't apply")
+        guard try MoveGit.line(["write-tree"], at: path, or: why) == staged else { throw MoveFailure("what is staged isn't what the box has staged") }
+        _ = Git.run(["update-ref", "-d", ref], at: root)
+    }
+
+    private func apply(_ patch: URL, _ options: [String], or why: String) throws {
+        guard let size = try FileManager.default.attributesOfItem(atPath: patch.path)[.size] as? Int, size > 0 else { return }
+        _ = try MoveGit.run(["apply", "--binary", "--whitespace=nowarn"] + options + [patch.path], at: path, or: why)
+    }
+
+    /// Only for a folder this made, in which no agent has worked.
+    func undo() {
+        _ = Git.run(["worktree", "remove", "--force", path], at: root)
+        _ = Git.run(["branch", "-D", branch], at: root)
+        _ = Git.run(["update-ref", "-d", ref], at: root)
+    }
+}

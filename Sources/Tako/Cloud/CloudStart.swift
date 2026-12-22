@@ -12,10 +12,11 @@ struct CloudStart: Equatable, Sendable {
     /// What today's limit has left; nil when Tako can't read what boxes cost.
     var left: Double?
 
-    /// Nil when the folder's agents run on this Mac. Blocking: asks Git.
-    static func read(folder: String, directory: URL = CloudSessions.directory, limit: Double = CloudSettings.dailyDollars,
+    /// Nil when the folder's agents run on this Mac, unless asked about `anywhere`: one agent that
+    /// moves to the box. Blocking: asks Git.
+    static func read(folder: String, anywhere: Bool = false, directory: URL = CloudSessions.directory, limit: Double = CloudSettings.dailyDollars,
                      now: Date = Date()) -> CloudStart? {
-        guard CloudSettings.isCloud(folder: folder) else { return nil }
+        guard anywhere || CloudSettings.isCloud(folder: folder) else { return nil }
         let path = expandTilde(folder)
         let root = GitInspector.query(path)?.mainRoot ?? path
         let key = CloudProject(root: root, name: (root as NSString).lastPathComponent).key

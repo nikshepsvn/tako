@@ -118,6 +118,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published var signInNeeded = false
     /// Being taken to another account: its CLI is ending and nothing may be typed or reported.
     private(set) var isMoving = false
+    /// On its way to a cloud box or back (SessionStore+CloudMove). Its messages wait meanwhile.
+    @Published var cloudMove: CloudMoveProgress?
 
     /// It is at work again, or somewhere else: what stopped it, and a scheduled continue, are past.
     func forgetFailure() {
@@ -308,6 +310,8 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// Kills the current process and starts the same spec again. Queued messages survive.
     func restart() {
+        // Mid-move only the move itself starts it, at its new place.
+        guard cloudMove?.holdsPane != true else { return }
         isMoving = false
         store?.dropAllApprovals(for: self)
         // Typed once the relaunched agent is ready, instead of lost with the old channel or prompt.
@@ -316,7 +320,8 @@ final class TerminalSession: ObservableObject, Identifiable {
         endSleep()
         isWaking = false
         resumeAwaitsExit = false
-        wakeDraft = ""
+        // Typed while it moved: it goes into the prompt at the new place.
+        if cloudMove == nil { wakeDraft = "" }
         userDraftInProgress = false
         flushScheduled = false
         shellAtPrompt = false
@@ -455,7 +460,10 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// or has failed, and delivered when it next goes idle or works.
     private func deliverWakeDraft() {
         let draft = wakeDraft
-        guard !draft.isEmpty, state == .idle || state == .working else { return }
+        guard !draft.isEmpty, cloudMove == nil, reachable, state == .idle || state == .working else { return }
+        // What Tako tells an agent that moved comes first.
+        guard !(draftFollowsQueue && state == .idle && !queue.isEmpty) else { return }
+        draftFollowsQueue = false
         wakeDraft = ""
         // A draft holds queued messages back, as one the user typed would.
         userDraftInProgress = true
@@ -464,11 +472,21 @@ final class TerminalSession: ObservableObject, Identifiable {
         }
     }
 
+    private var draftFollowsQueue = false
+
+    /// The move to or from a cloud box is over, wherever that left the agent: what waited goes in.
+    func endCloudMove() {
+        cloudMove = nil
+        draftFollowsQueue = !wakeDraft.isEmpty
+        deliverWakeDraft()
+        retryPendingMessages()
+    }
+
     /// Keystrokes while asleep or waking: the first wakes it; printable text is kept as a draft
     /// and Return queues it as a message, so nothing reaches the bare shell.
     private func interceptWhileAsleep(_ event: NSEvent) -> Bool {
-        guard isAsleep || isWaking else { return false }
-        if isAsleep { store?.wake(self) }
+        guard isAsleep || isWaking || (cloudMove?.holdsKeys == true && !dialogOnScreen) else { return false }
+        if isAsleep, cloudMove == nil { store?.wake(self) }
         if !event.modifierFlags.isDisjoint(with: [.command, .control]) { return true }
         let chars = event.characters ?? ""
         switch chars {
@@ -710,6 +728,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     func retryPendingMessages() {
         guard !queue.isEmpty, kind.isAgent else { return }
         noticeStaleQueued()
+        if cloudMove != nil { return }
         if isAsleep { store?.wake(self); return }
         guard nextToLand != nil, !isWaking else { return }
         flushPendingMessages()
@@ -719,7 +738,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// agent CLI is running (they'd run as shell commands), not after it exited. Codex stays
     /// "starting" until its first turn, so a running CLI counts as ready once its prompt is drawn.
     var atRest: Bool {
-        if isAsleep || isMoving || !reachable { return false }
+        if isAsleep || isMoving || cloudMove != nil || !reachable { return false }
         switch state {
         case .idle, .failed: return true
         // Claude reports SessionStart once up; before that, a running CLI may still be on a
@@ -899,6 +918,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         if kind.isAgent, case .exited = state {
             return refused("@\(label) has exited", "not delivered: @\(label) has exited; restart it first")
         }
+        if cloudMove != nil { return queued(message, "is moving to another machine; it gets the message once it is there") }
         if kind.isAgent, isAsleep || isWaking {
             defer { if isAsleep { store?.wake(self) } }
             return queued(message, "was asleep; it wakes with the same conversation and gets the message once ready")
@@ -963,6 +983,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Types exactly what a person at the keyboard would, straight in: no queueing behind a dialog
     /// or a draft, no "Message from" framing. For Sumi answering a free-text field or a menu.
     func typeAsUser(_ text: String, submit: Bool) {
+        if cloudMove != nil { enqueue(AgentMessage(text: text, from: nil)); return }
         // A dialog that is up is what they are answering; one that opens meanwhile isn't.
         let answering = state.needsAttention || dialogOnScreen
         type(text, submit: submit, countsAsWork: submit && !dialogOnScreen, answersDialog: answering)
@@ -975,7 +996,7 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// Sends a queued message right away instead of waiting for the turn to end.
     func sendQueuedNow(at index: Int) {
-        guard queue.indices.contains(index), reachable, atRest || state == .working, !submitInFlight, !dialogOnScreen, inputIsEmpty else { return }
+        guard queue.indices.contains(index), reachable, cloudMove == nil, atRest || state == .working, !submitInFlight, !dialogOnScreen, inputIsEmpty else { return }
         land(queue.remove(at: index))
     }
 
@@ -1008,7 +1029,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// held back from that turn.
     private var nextToLand: Int? {
         if atRest { return queue.isEmpty ? nil : 0 }
-        guard state == .working, !isAsleep, reachable else { return nil }
+        guard state == .working, !isAsleep, cloudMove == nil, reachable else { return nil }
         return queue.firstIndex(where: \.steers)
     }
 

@@ -35,7 +35,7 @@ extension SessionStore {
     func move(_ session: TerminalSession, to account: AgentAccount) -> Bool {
         let accounts = AccountStore.shared
         let current = accounts.given(session.spec.account, kind: session.kind)
-        guard session.kind.isAgent, account.kind == session.kind, current.id != account.id, !session.isMoving else { return false }
+        guard session.kind.isAgent, account.kind == session.kind, current.id != account.id, !session.isMoving, session.cloudMove == nil else { return false }
         // Every cloud agent runs on the box's one sign-in: a move would only change the card.
         guard !session.spec.isCloud else {
             report(UserFacingError(headline: "@\(session.label) wasn't moved.", detail: "Cloud agents all use the cloud box's sign-in."))
@@ -58,7 +58,7 @@ extension SessionStore {
 
     /// The model, effort and mode it is on now, which may not be the ones it was launched with: the
     /// relaunch passes these, and would otherwise undo what the user changed since.
-    private func keepChosenModes(_ session: TerminalSession) {
+    func keepChosenModes(_ session: TerminalSession) {
         session.spec = session.relaunchSpec
         guard session.kind == .claude, !session.isAsleep else { return }
         var options = session.spec.options ?? AgentOptions()

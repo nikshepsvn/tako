@@ -528,4 +528,113 @@ final class CloudSessions {
         plans[id] = plan
         return plan
     }
+
+    // MARK: - Moving an agent (CloudMove)
+
+    func movePlaces() -> MovePlaces {
+        MovePlaces(
+            reach: { [self] in try await reachForMove($0) },
+            leave: { [self] in leaveAfterMove($0) },
+            run: { [self] project, script, env in
+                guard let box = boxIDs[project.key] else { throw BoxError.command("the box isn't up") }
+                return try await provider.run(box, command: script, env: env, stdin: nil, timeoutSeconds: 600)
+            },
+            fill: { [self] in try await fillForMove($0, with: $1) },
+            start: { [self] plan in
+                guard let id = UUID(uuidString: plan.sessionID) else { throw BoxError.command("no session to start") }
+                CloudRegistry.add(id, project: plan.project.key)
+                _ = try await setUpForMove(plan)
+            },
+            end: { [self] plan in
+                guard let id = UUID(uuidString: plan.sessionID) else { return }
+                await endCopy(of: id, project: plan.project)
+            },
+            letGo: { [self] in letGo($0) },
+            plan: { spec in try await Task.detached { try CloudTransport.plan(for: spec, resume: true, task: nil).get() }.value },
+            history: { spec in
+                let root = AccountStore.shared.given(spec.account, kind: spec.kind).homeDirectory
+                return await Task.detached {
+                    let cwd = expandTilde(spec.cwd), cwds = [spec.workPath, cwd] + (GitInspector.query(cwd).map { [$0.mainRoot] } ?? [])
+                    return MoveHistory(root: root, items: spec.agentSessionId.flatMap { spec.kind.adapter?.conversationItems(id: $0, cwds: cwds, root: root) } ?? [])
+                }.value
+            })
+    }
+
+    /// The box up and linked; it counts as being set up, so nothing stops it, until `leaveAfterMove`.
+    private func reachForMove(_ project: CloudProject) async throws -> BoxShell {
+        preparing[project.key, default: 0] += 1
+        try install()
+        startWatching()
+        let endpoint = try await boxes.ensureRunning(project, .start)
+        let config = sshDir.appendingPathComponent("\(endpoint.boxID).config")
+        try CloudTransport.sshConfig(for: endpoint).write(to: config, atomically: true, encoding: .utf8)
+        boxIDs[project.key] = endpoint.boxID
+        await leftoversEnded.value
+        startLink(endpoint, configPath: config.path, project: project)
+        return BoxShell(endpoint: endpoint, configPath: config.path)
+    }
+
+    private func leaveAfterMove(_ project: CloudProject) {
+        preparing[project.key] = preparing[project.key].flatMap { $0 > 1 ? $0 - 1 : nil }
+        if preparing[project.key] == nil, !cloudIDs.contains(where: { plan($0)?.project.key == project.key }) { stopLink(project: project.key) }
+    }
+
+    /// The clone, the agent's folder with `work` in it, the user's setup and env files as for a new
+    /// agent, and nothing started.
+    private func fillForMove(_ plan: CloudSessionPlan, with work: LocalWork) async throws -> BoxCommandResult {
+        guard let box = boxIDs[plan.project.key] else { throw BoxError.command("the box isn't up") }
+        let session = UUID(uuidString: plan.sessionID).flatMap { id in TerminalSessionFactory.store?.sessions.first { $0.id == id } }
+        let say: CloudCarry.Note = { session?.record(.note, BoxText.printable($0)) }
+        // The user has just clicked, so there is somebody to ask about env files.
+        let load = await carry.gather(plan, attended: true, note: say)
+        var sent: CloudCarry.Sent?, output: String?
+        defer { carry.finish(plan, sent: sent, output: output, note: say) }
+        let rest = await carry.send(load, plan: plan, to: box, note: say)
+        sent = rest
+        let parcel = try await CarryUpload(provider: provider, boxID: box).send(work.parcel, session: plan.tmuxSession)
+        // An earlier copy of this agent, from before it last moved back, ends first.
+        let result = try await setUpForMove(plan, extra: BoxCarry.environment([parcel] + rest.parcels).merging(["TAKO_HOLD": "1"]) { $1 }, ending: [plan.tmuxSession])
+        output = result.stdout
+        return result
+    }
+
+    private func setUpForMove(_ plan: CloudSessionPlan, extra: [String: String] = [:], ending: [String] = []) async throws -> BoxCommandResult {
+        let endpoint = try await boxes.ensureRunning(plan.project, .attach)
+        let credentials = await Task.detached { [id = plan.sessionID] in (token: HookServer.remoteToken(for: id), secrets: Self.secrets()) }.value
+        let record = await boxes.record(for: plan.project), home = "/home/\(endpoint.user)"
+        var env = BoxBootstrap.environment(for: plan, secrets: credentials.secrets,
+                                           bridge: BoxBootstrap.bridgeEnvironment(for: plan, token: credentials.token, port: ControlLink.boxPort),
+                                           home: home, ended: record?.ended ?? [])
+        if !ending.isEmpty { env["TAKO_END"] = ([env["TAKO_END"]].compactMap { $0 } + ending).joined(separator: " ") }
+        let files = RemoteAgentConfig(port: ControlLink.boxPort, home: home).files()
+        let result = try await BoxSetup(provider: provider, boxID: endpoint.boxID)
+            .run(BoxBootstrap.script(files: files), env: env.merging(extra) { $1 }, stdin: BoxBootstrap.launcher(for: plan),
+                 isSetUp: record?.bootstrapVersion == BoxBootstrap.version)
+        await boxes.markBootstrapped(plan.project, version: BoxBootstrap.version)
+        // A plain start leaves this agent's own name on the list: only `ending` has ended it.
+        await boxes.ended((record?.ended ?? []).filter { $0 != plan.tmuxSession } + ending, project: plan.project)
+        return result
+    }
+
+    /// Forgets a cloud session without ending its agent on the box.
+    private func letGo(_ id: UUID) {
+        cloudIDs.remove(id)
+        CloudRegistry.remove(id)
+        (plans[id], pulses[id], known[id], unrecorded[id]) = (nil, nil, nil, nil)
+        seenOnBox.remove(id)
+        for suffix in [".json", ".stopped"] { try? FileManager.default.removeItem(at: sessionsDir.appendingPathComponent(id.uuidString + suffix)) }
+    }
+
+    /// Ends the copy of an agent that lives on this Mac. Written down first: a box that is stopped
+    /// or out of reach ends it on its next setup.
+    func endCopy(of id: UUID, project: CloudProject) async {
+        let session = CloudTransport.tmuxSession(for: id)
+        guard let box = await boxes.record(for: project)?.boxID else { return }
+        await boxes.endLater(session, project: project)
+        guard await boxes.running.contains(project.key) else { return }
+        let command = "tmux kill-session -t =\(session) 2>/dev/null; tmux has-session -t =\(session) 2>/dev/null && exit 1; "
+            + "rm -rf \"$HOME/.tako/sessions/\(session).sh\" \"/dev/shm/tako-hooks/\(id.uuidString)\""
+        let ran = try? await provider.run(box, command: command, env: [:], stdin: nil, timeoutSeconds: 20)
+        if ran?.succeeded == true { await boxes.ended([session], project: project) }
+    }
 }

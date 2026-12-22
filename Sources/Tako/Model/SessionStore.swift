@@ -38,6 +38,12 @@ final class SessionStore: ObservableObject {
     var sumiConsent = SumiConsent()
     /// Folder trust for Sumi's agents, asked once per folder (SessionStore+Startup).
     let startupGate = StartupGate()
+    /// Agents on their way to a cloud box or back.
+    var cloudMoves: [UUID: CloudMove] = [:]
+    /// Moves the last run of Tako was cut off in, until their agents are back.
+    var movesCutOff: [MoveRecord] = []
+    /// Agents the user closed while they moved.
+    var closingAfterMove: Set<UUID> = []
     /// Sumi's plan, memory and learned approvals (SumiBrain), on disk beside the sessions.
     lazy var sumiBrain = SumiBrain(directory: persists ? ControlPaths.supportDirectory : nil)
     var sumiDigestRetryScheduled = false
@@ -523,6 +529,8 @@ final class SessionStore: ObservableObject {
     }
 
     func close(_ session: TerminalSession) {
+        // A move ends first: closed in the middle, it could leave its copy running.
+        guard cloudMoves[session.id] == nil else { return closeAfterMove(session) }
         // An agent's browsers are its tools: left behind they'd become loose tiles, each holding
         // a Chromium renderer.
         // Its workspace's dev server goes too: restored without it, it would hold the port forever.
@@ -821,6 +829,21 @@ final class SessionStore: ObservableObject {
         }
         saveDesk(waiting: true)
         flushMessages()
+    }
+
+    /// Writes the sessions and what is queued for them; true once both are on disk.
+    func persistNow() async -> Bool {
+        guard mayPersist else { return !persists }
+        persistWork?.cancel()
+        persistWork = nil
+        messagesChanged()
+        let specs = knownSpecs, unreadable = restoration.unreadable, url = stateFile
+        return await withCheckedContinuation { continuation in
+            Self.persistQueue.async {
+                let done: Void? = try? SavedListFile.encode(specs, unreadable: unreadable, pretty: true).write(to: url, options: .atomic)
+                continuation.resume(returning: done != nil)
+            }
+        }
     }
 
     nonisolated private static func write(_ specs: [LaunchSpec], unreadable: [Data], to url: URL) {

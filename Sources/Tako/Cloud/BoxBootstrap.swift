@@ -177,6 +177,8 @@ enum BoxBootstrap {
         fi
         wait "$mosh"
         command -v mosh-server >/dev/null 2>&1 || echo no-mosh
+        # An agent on its way here (CloudMove) starts with a second run, once its folder is proven.
+        [ -n "${TAKO_HOLD:-}" ] && { cat >/dev/null; echo held; exit 0; }
 
         launcher="$HOME/.tako/sessions/$s.sh"
         cat > "$launcher" || fail "can't write the launcher"

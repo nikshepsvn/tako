@@ -284,6 +284,7 @@ struct AgentRow: View {
 
     /// The one line under the name: what it's doing now, else what it last said.
     private var detailLine: (text: String, mono: Bool, color: Color)? {
+        if let move = session.cloudMove { return (move.text, false, Tone.muted) }
         switch session.state {
         case .failed(let reason):
             if let resume = session.resumeAt { return (LimitActions.waiting(until: resume), false, Tone.muted) }
@@ -1341,6 +1342,7 @@ struct SessionMenu: View {
                 }
             }
         }
+        CloudMoveItems(session: session)
         if session.kind == .claude {
             Button("Continue on Phone…") { session.openRemoteControl() }
         }
