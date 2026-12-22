@@ -161,6 +161,9 @@ final class BoxPlaces {
         return yes.boxes
     }
 
+    /// The user has said yes to more than `count` boxes today, so nobody asks for the next one again.
+    func isAllowed(more count: Int, _ project: CloudProject) -> Bool { allowance(project) > count }
+
     func agree(_ boxes: Int, for agent: UUID) { agreed[agent] = boxes }
     /// For this launch only.
     func takeAgreed(for agent: UUID) -> Int? { agreed.removeValue(forKey: agent) }
