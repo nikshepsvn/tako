@@ -616,7 +616,8 @@ Mac's side), `MoveScripts` (the box's) and `SessionStore+CloudMove` (card, quest
 2. **Rest.** Waits for the turn to end, or presses Esc if the user picks that. Messages queue from the
    yes on; keys are kept from the packing on. The yes (`MoveYes`) holds for 10 minutes and for its price:
    if the turn ends later, the box costs more or has stopped since, the same question comes again. In
-   Phone Mode, where nobody can answer it, the move ends instead.
+   Phone Mode, where nobody can answer it, the move ends instead. The questions that come later, with the box up
+   and paid for (its files, the CLI's own in the new pane), are a no after 10 minutes, and the card says so.
 3. **Pack.** `LocalWork` for commits and changes, plus what was staged, plus the transcript with its
    subagent files, file history and tasks.
 4. **Send and prove.** The work goes the way a new agent's does (`BoxCarry`), with the setup script held

@@ -5,13 +5,13 @@ import XCTest
 /// What an agent has besides its commits and changes: each of it arrives, or is refused by name.
 @MainActor
 final class MoveHomeTests: XCTestCase {
-    private func refused(_ scene: MoveScene, from: LaunchSpec? = nil, _ parts: String..., file: StaticString = #filePath, line: UInt = #line) async {
+    private func refused(_ scene: MoveScene, from: LaunchSpec? = nil, _ parts: String..., did: [String] = ["save"], file: StaticString = #filePath, line: UInt = #line) async {
         scene.agent.did = []
         do {
             _ = try await scene.move(from: from)
             XCTFail("it moved", file: file, line: line)
         } catch { for part in parts { XCTAssertTrue("\(error)".contains(part), "\(error)", file: file, line: line) } }
-        XCTAssertEqual(scene.agent.did, ["save"], "it goes on where it was", file: file, line: line)
+        XCTAssertEqual(scene.agent.did, did, "it goes on where it was", file: file, line: line)
         XCTAssertEqual(scene.parcels(), [], "nothing waits on the box", file: file, line: line)
     }
 
@@ -261,6 +261,44 @@ final class MoveHomeTests: XCTestCase {
             spec.worktreeBranch = own
             XCTAssertEqual(CloudMove.onMac(spec, root: git.root, mode: .supervised).worktreeBranch, here)
         }
+    }
+
+    // MARK: - Nobody there
+
+    /// The box is paid for by the minute, and stayed up for as long as the question did.
+    func testAQuestionNobodyAnswersIsANoAfterTenMinutes() async throws {
+        let scene = try MoveScene(), (cloud, place) = try await moved(scene)
+        scene.mac.write(place, ".mcp.json", "{}")
+        var start: Date?, hours = 0.0
+        scene.agent.onAsk = { start = scene.clock }
+        scene.agent.isAway = { [unowned scene] in start.map { scene.clock < $0 + hours * 3600 } ?? false }
+        hours = 2
+        await refused(scene, from: cloud, "nobody answered within 10 minutes", did: ["ask", "question gone", "save"])
+        XCTAssertEqual(scene.held, 0, "and the box isn't held up any more")
+        XCTAssertLessThan(scene.clock.timeIntervalSince(try XCTUnwrap(start)), 660)
+        // Nine minutes are fine.
+        hours = 0.15
+        let home = try await scene.move(from: cloud)
+        XCTAssertFalse(home.isCloud)
+    }
+
+    /// The same for what the copy asks in its own pane, such as whether to trust the folder.
+    func testACopyThatWaitsForNobodyIsEndedAfterTenMinutes() async throws {
+        let scene = try MoveScene()
+        var hours = 2.0
+        let start = { [unowned scene] in scene.agent.isAway = { [begun = scene.clock] in scene.clock < begun + hours * 3600 } }
+        scene.agent.asksInItsPane = true
+        scene.onStart = { start(); return false }
+        await refused(scene, "waited 10 minutes for an answer")
+        XCTAssertFalse(scene.box.isRunning(scene.tmux))
+        XCTAssertEqual(scene.held, 0)
+        scene.onStart = { true }
+        let cloud = try await scene.move()
+        scene.agent.reports = false
+        scene.agent.onShow = { if $0 == "Starting it on this Mac" { start() } }
+        await refused(scene, from: cloud, "waited 10 minutes for an answer", did: ["end", "relaunch local", "end", "relaunch cloud", "save"])
+        XCTAssertEqual(scene.held, 0)
+        hours = 0
     }
 
     // MARK: - How much a box may send

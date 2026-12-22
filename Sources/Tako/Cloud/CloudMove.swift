@@ -19,7 +19,8 @@ protocol MovingAgent: AnyObject {
     func currentSpec() -> LaunchSpec
     /// How much it may do without asking, as its screen shows it; nil when Tako has no name for it.
     var mode: PermissionMode? { get }
-    /// Asks the user whether an agent may start here with what `MoveTrust` found.
+    /// Asks the user whether an agent may start here with what `MoveTrust` found. The question goes away
+    /// when the task is cancelled.
     func mayRunHere(_ found: MoveTrust.Found) async -> Bool
     /// Ends the process in the pane, and returns once it is gone. For a cloud agent that is only
     /// the pane's connection: the agent stays on its box.
@@ -81,6 +82,7 @@ final class CloudMove {
     private let places: MovePlaces
     private let journal: MoveJournal
     var pause: @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
+    var now: () -> Date = Date.init
     /// How long the copy may take to report in.
     var patience = 150.0
     /// The mode the user's own new agents start in; nil for the CLI's own.
@@ -92,6 +94,8 @@ final class CloudMove {
     /// The box is held up for this move, and it isn't there yet: boat can make a start wait.
     private var isAtBox = false, isReaching = false
     private var heard = false
+    /// The user's answer about the box's files, once there is one.
+    private var mayRun: Bool?
     private var signIn: BoxSignIn?
     private(set) var wasInterrupted = false
     /// The branches that came home besides its own, for the user.
@@ -208,12 +212,34 @@ final class CloudMove {
     }
 
     private func waitForCopy() async throws {
-        var waited = 0.0
+        var waited = 0.0, asked: Date?
         while !heard {
             guard waited < patience else { throw MoveFailure("the agent didn't report in at its new place within \(Int(patience)) seconds") }
             await pause(0.5)
-            if !agent.needsUser { waited += 0.5 }
+            guard agent.needsUser else { (waited, asked) = (waited + 0.5, nil); continue }
+            let since = asked ?? now()
+            asked = since
+            // The box is paid for meanwhile. By the clock, so that a Mac that slept counts too.
+            guard now().timeIntervalSince(since) < MoveYes.lasts else {
+                throw MoveFailure("at its new place it waited 10 minutes for an answer in its pane. Move it again when you are back")
+            }
         }
+    }
+
+    /// Asks the user about the box's files. No answer is a no after a while: the box is paid for as long
+    /// as the question is open.
+    private func ask(_ found: MoveTrust.Found) async throws {
+        agent.show("Waiting for your answer: may it start here?", holdsKeys: true)
+        mayRun = nil
+        let question = Task { mayRun = await agent.mayRunHere(found) }, asked = now()
+        while mayRun == nil, !isCancelled, now().timeIntervalSince(asked) < MoveYes.lasts { await pause(0.5) }
+        guard let mayRun else {
+            question.cancel()
+            await question.value
+            if isCancelled { throw MoveFailure("you stopped the move", isCancel: true) }
+            throw MoveFailure("nobody answered within 10 minutes whether its files may run on this Mac. Move it again when you are back")
+        }
+        guard mayRun else { throw MoveFailure("you didn't want its files to run on this Mac", isCancel: true) }
     }
 
     /// Neither copy may have done anything since the conversation was packed: a background command
@@ -357,8 +383,7 @@ final class CloudMove {
         do {
             let foreign = try await Task.detached { try MoveTrust.found(in: new.workPath, known: known, project: project.root, account: history.root) }.value
             if !foreign.isEmpty {
-                agent.show("Waiting for your answer: may it start here?", holdsKeys: true)
-                guard await agent.mayRunHere(foreign) else { throw MoveFailure("you didn't want its files to run on this Mac", isCancel: true) }
+                try await ask(foreign)
                 agent.show("Bringing its conversation here", holdsKeys: true)
             }
             try await Task.detached {

@@ -366,7 +366,8 @@ final class FakeMovingAgent: MovingAgent {
     var saved: [String?] = []
     var reports = true
     var onLocalStart: () -> Void = {}
-    var needsUser = false
+    var needsUser: Bool { asksInItsPane && isAway() }
+    var asksInItsPane = false
     init(_ spec: LaunchSpec) { self.spec = spec }
     private var looks = 0
     /// Told how often it was asked whether it is at rest.
@@ -401,11 +402,15 @@ final class FakeMovingAgent: MovingAgent {
     var askedAbout: [[String]] = []
     var askedCommands: [[String]] = []
     var onAsk: () -> Void = {}
+    /// Nobody is there to answer.
+    var isAway: () -> Bool = { false }
     func mayRunHere(_ found: MoveTrust.Found) async -> Bool {
         onAsk()
         askedAbout.append(found.files)
         askedCommands.append(found.commands)
         did.append("ask")
+        while isAway(), !Task.isCancelled { await Task.yield() }
+        if Task.isCancelled { did.append("question gone") }
         return allows
     }
     func endPane() async { did.append("end") }
@@ -451,6 +456,8 @@ final class MoveScene {
     /// What came onto its card once a move was over.
     var told: [String] = []
     private var isMoving = false
+    /// Goes on with each pause of the move.
+    private(set) var clock = Date()
     var isListUnread = false
     var held = 0
     var onLocalStart: () -> Void = {}
@@ -566,7 +573,9 @@ final class MoveScene {
     func move(from spec: LaunchSpec? = nil, crashAt: MoveRecord.Step? = nil, time: Int = 1) async throws -> LaunchSpec {
         let spec = spec ?? agent.spec
         let move = CloudMove(agent, direction: spec.isCloud ? .toMac : .toBox, spec: spec, project: project, places: places(), journal: journal)
-        move.pause = { _ in await Task.yield() }
+        clock = Date()
+        move.pause = { [weak self] seconds in await MainActor.run { self?.clock += seconds } }
+        move.now = { [unowned self] in clock }
         move.patience = 5
         move.usualMode = usualMode
         move.limits = limits

@@ -298,7 +298,7 @@ final class SessionMover: MovingAgent {
     }
 
     func mayRunHere(_ found: MoveTrust.Found) async -> Bool {
-        await store.confirmed(CloudMoveQuestion.trustTitle(session.label), CloudMoveQuestion.trustText(found))
+        await store.confirmedUnlessCancelled(CloudMoveQuestion.trustTitle(session.label), CloudMoveQuestion.trustText(found))
     }
 
     func endPane() async {
