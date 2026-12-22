@@ -82,6 +82,8 @@ final class CloudMove {
     /// Tests stop here, as a crash would: nothing after a step's write happens.
     var crash: ((MoveRecord.Step) throws -> Void)?
     private var isCancelled = false
+    /// The box is held up for this move, and it isn't there yet: boat can make a start wait.
+    private var isAtBox = false, isReaching = false
     private var heard = false
     private var signIn: BoxSignIn?
     private(set) var wasInterrupted = false
@@ -97,7 +99,37 @@ final class CloudMove {
 
     /// Until the copy is started the user can still say no.
     var canCancel: Bool { record.step < .starting && !isCancelled }
-    func cancel() { if canCancel { isCancelled = true } }
+    func cancel() {
+        guard canCancel else { return }
+        isCancelled = true
+        // Nobody wants the box for this any more, so a start that waits its turn isn't made.
+        if isReaching {
+            agent.show("Stopping the move", holdsKeys: true)
+            leave()
+        }
+    }
+
+    /// What the box's start is waiting for, while this move waits for it.
+    func boxSays(_ text: String) {
+        if isReaching, !isCancelled { agent.show(BoxText.printable(text), holdsKeys: true) }
+    }
+
+    private func leave() {
+        guard isAtBox else { return }
+        isAtBox = false
+        places.leave(record.project)
+    }
+
+    /// The box, up and linked, with `step` on the card but for what `boxSays`. Pair with `leave`.
+    private func reach(_ step: String) async throws -> BoxShell {
+        (isAtBox, isReaching) = (true, true)
+        defer { isReaching = false }
+        do {
+            let shell = try await places.reach(record.project)
+            if !isCancelled { agent.show(step, holdsKeys: true) }
+            return shell
+        } catch where isCancelled { throw MoveFailure("you stopped the move", isCancel: true) }
+    }
 
     /// The copy at the new place reported in, through its own hooks.
     func reportedIn() { if record.step == .starting { heard = true } }
@@ -200,8 +232,8 @@ final class CloudMove {
         let parcel = try await Task.detached { try MoveParcel.pack(folder: folder, id: id, items: history.items, root: history.root) }.value
 
         try enter(.sending, "Reaching the cloud box")
-        defer { places.leave(project) }
-        let shell = try await places.reach(project)
+        defer { leave() }
+        let shell = try await reach("Reaching the cloud box")
         let taken = Set(try await command(MoveScripts.names, ["TAKO_REPO_NAME": project.name]).split(separator: "\n").map(String.init))
         let new = Self.onBox(old, project: project, branch: parcel.work.branch, taken: taken)
         let plan = try await places.plan(new)
@@ -249,8 +281,8 @@ final class CloudMove {
     private func toMac() async throws -> LaunchSpec {
         let old = record.old, project = record.project, id = try conversation()
         try enter(.packing, "Packing its work and conversation on the box")
-        defer { places.leave(project) }
-        let shell = try await places.reach(project)
+        defer { leave() }
+        let shell = try await reach("Packing its work and conversation on the box")
         var plan = try await places.plan(old)
         plan.worktreePath = CloudTransport.worktreeFolder(for: old)
         let env = MoveScripts.environment(plan, signIn, move: name, talk: id)

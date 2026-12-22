@@ -111,6 +111,11 @@ extension SessionStore {
         }
     }
 
+    /// A step in the start of the box with that key, for the cards of agents waiting for it.
+    func movesHear(_ text: String, on box: String) {
+        for move in cloudMoves.values where move.record.project.key == box { move.boxSays(text) }
+    }
+
     /// Closing waits for the move, which ends at its next step if it still can.
     func closeAfterMove(_ session: TerminalSession) {
         closingAfterMove.insert(session.id)

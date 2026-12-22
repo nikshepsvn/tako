@@ -412,6 +412,8 @@ final class CloudSessions {
     /// What concerns a box is said in the pane of every agent waiting for it.
     private func tellAll(_ project: String, _ progress: BoxProgress) {
         for feed in feeds.values where feed.project == project { tell(feed, progress) }
+        // An agent on its way there has no pane on the box yet, only its card.
+        if case .step(let text) = progress { TerminalSessionFactory.store?.movesHear(text, on: project) }
     }
 
     private func account(_ plan: CloudSessionPlan) -> AgentAccount? {

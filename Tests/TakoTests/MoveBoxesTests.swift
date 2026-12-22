@@ -42,6 +42,27 @@ final class MoveBoxesTests: XCTestCase {
         XCTAssertEqual(scene.log, [])
     }
 
+    /// boat takes only so many starts; the card said "Reaching the cloud box" for up to three minutes.
+    func testTheCardSaysThatBoatMakesTheStartWait() async throws {
+        let scene = try MoveScene()
+        scene.boat.failures["create"] = [.startRate(limit: 25, window: "hour", retryAfter: 40)]
+        _ = try await scene.move()
+        let shown = scene.agent.shown
+        let wait = try XCTUnwrap(shown.firstIndex(of: "boat allows 25 starts an hour; next try in 40 s"), "\(shown)")
+        XCTAssertTrue(shown[wait...].contains("Sending its work and conversation"), "and then goes on")
+        XCTAssertEqual(scene.boat.count("create"), 2)
+    }
+
+    func testAMoveStoppedWhileItWaitsStartsNoBox() async throws {
+        let scene = try MoveScene()
+        scene.boat.failures["create"] = [.startRate(limit: 25, window: "hour", retryAfter: 40)]
+        scene.card.whileWaiting = { [weak scene] in scene?.current?.cancel() }
+        await refused(scene, "you stopped the move")
+        XCTAssertEqual(scene.boat.count("create"), 1, "nothing is paid for")
+        XCTAssertEqual(scene.agent.shown.last, "Stopping the move")
+        XCTAssertEqual(scene.agent.did, ["save"])
+    }
+
     // MARK: - Who may reach Tako
 
     func testTheBoxsCopyReachesTakoOnlyWhileItCounts() async throws {

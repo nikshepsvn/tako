@@ -320,7 +320,8 @@ final class FakeMovingAgent: MovingAgent {
     init(_ spec: LaunchSpec) { self.spec = spec }
     func isResting() throws -> Bool { true }
     func interrupt() { did.append("interrupt") }
-    func show(_ text: String, holdsKeys: Bool) {}
+    var shown: [String] = []
+    func show(_ text: String, holdsKeys: Bool) { shown.append(text) }
     func currentSpec() -> LaunchSpec { spec }
     var mode: PermissionMode?
     /// The user's answer about the box's files, and the files they were asked about.
@@ -342,6 +343,14 @@ final class MoveScene {
     static let id = "11111111-2222-3333-4444-555555555555"
     static let talk = "{\"type\":\"user\",\"text\":\"a secret it read\"}\n"
 
+    /// What the boxes tell a move, as CloudSessions passes it on.
+    final class Card {
+        weak var scene: MoveScene?
+        /// Runs in each pause of the BoxManager's.
+        var whileWaiting: @MainActor () -> Void = {}
+    }
+
+    let card = Card()
     let scene: CarryScene
     let provider: MoveBoxProvider
     let boxes: BoxManager
@@ -379,8 +388,15 @@ final class MoveScene {
         scene = try CarryScene()
         provider = MoveBoxProvider(scene.box)
         project = CloudProject(root: scene.root, name: "repo")
-        boxes = BoxManager(provider: provider, directory: URL(fileURLWithPath: scene.mac.folder + "/boxes"), pause: { _ in }, limits: { BoxLimits() },
-                           publicKey: { "ssh-ed25519 AAAApub t@mac" }, macID: "mac1")
+        let card = card
+        boxes = BoxManager(provider: provider, directory: URL(fileURLWithPath: scene.mac.folder + "/boxes"),
+                           pause: { _ in await MainActor.run { card.whileWaiting() } }, limits: { BoxLimits() },
+                           publicKey: { "ssh-ed25519 AAAApub t@mac" }, macID: "mac1",
+                           isWanted: { key in await MainActor.run { card.scene?.moves?.isAtWork(on: key) ?? true } },
+                           tell: { _, progress in
+                               guard case .step(let text) = progress else { return }
+                               Task { @MainActor in card.scene?.current?.boxSays(text) }
+                           })
         carry = CloudCarry(provider: provider, directory: scene.directory)
         carry.home = scene.userHome
         carry.ask = { _ in XCTFail("nobody should be asked"); return nil }
@@ -414,6 +430,7 @@ final class MoveScene {
         """#
         try tmux.write(toFile: scene.box.root.path + "/bin/tmux", atomically: false, encoding: .utf8)
         signsIn(true)
+        card.scene = self
     }
 
     /// Whether the box's Claude says it is signed in. It notes for which account it was asked.
