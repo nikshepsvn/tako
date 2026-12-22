@@ -9,7 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let inspector = ProcessInspector.shared
     private let gitInspector = GitInspector()
     private var statusBar: StatusBarController?
-    private var pollCount = 0
+    private var diffPace = DiffPace()
     private var lastBrowserTidy = Date()
     /// When the steward last measured; it runs on the poll, but at most once a minute.
     private var lastStewardUpdate: Date?
@@ -299,7 +299,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let stewardInterval: TimeInterval = 60
 
     private func apply(_ snapshots: [String: ProcessSnapshot]) {
-        pollCount += 1
         if lastStewardUpdate.map({ Date().timeIntervalSince($0) >= Self.stewardInterval }) ?? true {
             lastStewardUpdate = Date()
             Steward.shared.update(snapshots)
@@ -308,9 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if Steward.shared.queuedLaunches > 0 { Steward.shared.drainLaunches() }
         }
         refreshGit()
-        // Working agents and the one on screen every ~10s; everything else once a minute (idle
-        // agents also refresh on their Stop hook).
-        if pollCount % 4 == 0 { refreshDiffStats(all: pollCount % 24 == 0) }
+        refreshDiffStats()
         if Date().timeIntervalSince(lastBrowserTidy) > 120 {
             lastBrowserTidy = Date()
             store.tidyBrowsers()
@@ -353,8 +350,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if lastRegistryStatus[session.id] == "idle" { session.apply(.processStarted, source: "claude registry", force: .idle) }
     }
 
-    private func refreshDiffStats(all: Bool) {
-        guard !diffStatsInFlight else { return }
+    private func refreshDiffStats() {
+        // In this order: a turn that can't be taken now stays due.
+        guard !diffStatsInFlight, let turn = diffPace.next(at: ProcessInfo.processInfo.systemUptime) else { return }
+        let all = turn == .everyAgent
         let agents = store.sessions.filter { session in
             session.kind.isAgent && (all || session.state == .working || session.id == store.selectedID)
         }
