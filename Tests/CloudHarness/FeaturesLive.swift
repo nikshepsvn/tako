@@ -671,6 +671,14 @@ final class Scenario {
         let held = try await onBox(box, Self.tokens)
         check("before the stop, the agents' hook tokens are in RAM", held.contains("/tako-hooks/\(a.id)/auth"))
         try await sendSignIn(a, box)
+        // Where Claude and Codex keep a sign-in made on the box; made up here.
+        let logins = "for f in .claude/.credentials.json .codex/auth.json; do echo \"$f $(sha256sum < \"$HOME/$f\" | cut -c1-64) $(stat -c %a \"$HOME/$f\")\"; done"
+        let kept = try await onBox(box, "umask 077; for f in .claude .codex; do mkdir -p \"$HOME/$f\"; done\n"
+            + "for f in .claude/.credentials.json .codex/auth.json; do [ -e \"$HOME/$f\" ] || echo '{\"live\":\"\(random())\"}' > \"$HOME/$f\"; done\n" + logins)
+        let lines = { (text: String) in text.split(separator: "\n").map(String.init) }
+        let programs = lines(try await onBox(box, StandIn.which))
+        say("     claude before: " + programs.joined(separator: "; "))
+        let standIns = programs.filter { $0.contains(": stand-in,") }.compactMap { $0.components(separatedBy: " -> ").first }
         let old = try await life(a, box), mark = a.pane.mark
         guard old["agent"]?.range(of: #"^\d+ since \d+$"#, options: .regularExpression) != nil else { throw Stop("A's process isn't found: \(old["agent"] ?? "none")") }
         try await sessions.stopBox(project.key)
@@ -700,6 +708,16 @@ final class Scenario {
         let gone = runsOn ? oldValues.suffix(1) : secrets[...]
         let hits = try await onBox(box, "grep -rlF -f - /dev/shm 2>/dev/null", stdin: gone.joined(separator: "\n"))
         check("and every value of them", hits.isEmpty, hits.split(separator: "\n").joined(separator: " "))
+
+        let there = try await onBox(box, logins)
+        check("a sign-in made on the box is still on its disk, for its user only", there == kept && there.components(separatedBy: " 600").count == 3, there)
+        let programsNow = lines(try await onBox(box, StandIn.which))
+        say("     claude after: " + programsNow.joined(separator: "; "))
+        if programsNow != programs, !standIns.isEmpty {
+            // The box has its own Claude again, which would wait for a real person to sign in.
+            _ = try await onBox(box, StandIn.restore(standIns))
+            say("     the stand-in was put back: " + lines(try await onBox(box, StandIn.which)).joined(separator: "; "))
+        }
 
         let pressed = Date(), again = a.pane.mark, how = runsOn ? "new" : "resume"
         a.pane.write("\r")

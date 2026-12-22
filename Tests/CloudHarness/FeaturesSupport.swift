@@ -379,6 +379,23 @@ enum StandIn {
     /// program goes in between, in front of the function.
     static func install(before command: String) -> String { "true\n}\n" + install + "agent() {\n" + command }
 
+    /// Every `claude` on the box and whether it is this one, for the report.
+    static let which = #"""
+    for dir in "$HOME/.tako/bin" "$HOME/.local/bin" /usr/local/bin /usr/bin /opt/*/bin $(printf '%s' "$PATH" | tr ':' ' '); do
+      at="$dir/claude"
+      [ -e "$at" ] || continue
+      grep -q "Stands in for Claude Code" "$at" 2>/dev/null && what=stand-in || what=other
+      echo "$at -> $(readlink -f "$at"): $what, $(stat -L -c '%s bytes, %y' "$at" 2>/dev/null | cut -c1-34)"
+    done | awk '!seen[$0]++'
+    """#
+
+    /// Puts it back at every path in `paths` that has another program now.
+    static func restore(_ paths: [String]) -> String {
+        paths.map { "[ -e \($0) ] && grep -q 'Stands in for Claude Code' \($0) || { as=; [ -w \"$(dirname \($0))\" ] || as='sudo -n'; "
+            + "printf '%s' '\(Data(program.utf8).base64EncodedString())' | $as sh -c 'base64 -d > \"$1.new\" && chmod 755 \"$1.new\" && mv -f \"$1.new\" \"$1\"' sh \($0); }" }
+            .joined(separator: "\n")
+    }
+
     private static var install: String {
         #"""
         at=""
