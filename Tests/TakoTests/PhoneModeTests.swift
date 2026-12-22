@@ -78,7 +78,7 @@ final class PhoneModeTests: XCTestCase {
     }
 
     func testRiskyRequestsWaitForTheUsersYesFromTheirPhone() {
-        let (store, api, _) = fixture()
+        let (store, api, sumi) = fixture()
         store.setPhoneMode(true)
         var answered: String?
         store.registerApproval(for: api, source: "claude", payload: request("rm -rf build")) { answered = $0.text }
@@ -88,9 +88,14 @@ final class PhoneModeTests: XCTestCase {
         guard case .failure(let refused) = store.answerForSumi(api, .approve, reason: nil) else {
             return XCTFail("approved a risky request without the user's yes")
         }
-        XCTAssertTrue(refused.description.contains("ask the user on their phone"))
+        XCTAssertTrue(refused.description.contains("Ask the user: \"@api wants to do a recursive delete"), refused.description)
         XCTAssertTrue(api.hasHookApproval, "still waiting, not escalated away")
 
+        guard case .failure(let early) = store.answerForSumi(api, .approve, reason: nil, userApproved: true) else {
+            return XCTFail("approved on a yes the user never gave")
+        }
+        XCTAssertTrue(early.description.contains("doesn't count yet"))
+        store.applyHook(source: "claude", session: sumi, json: ["hook_event_name": "UserPromptSubmit", "prompt": "yes, go ahead"], sentAt: nil)
         guard case .success = store.answerForSumi(api, .approve, reason: nil, userApproved: true) else {
             return XCTFail("the user's yes should approve it")
         }

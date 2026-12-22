@@ -129,28 +129,94 @@ final class UserRequestedTests: XCTestCase {
         XCTAssertEqual(response?.error, "only the user can close terminals")
     }
 
-    func testAUserRequestedCloseSkipsTheSheetButNotTheTurnCheck() {
-        let (store, sessions, sumi) = fixture(["api"])
-        var request = ControlRequest(cmd: .close)
-        request.target = "api"
-        request.userRequested = true
+    func testAUserRequestedCloseSkipsTheSheetButNotTheTurnCheck() throws {
+        let folder = try plainFolder()
+        let (store, sessions, sumi) = fixture(["api"], cwd: folder)
+        sessions[0].apply(.processStarted, source: "test", force: .idle)
         sumi.turnFromUser = false
-        var response: ControlResponse?
-        let handler = ControlHandler(store: store, caller: .session(sumi.id.uuidString))
-        handler.handle(request) { response = $0 }
-        XCTAssertTrue(response?.error?.contains("turn the user started") == true)
+        XCTAssertTrue(close(store, sumi, "api").error?.contains("turn the user started") == true)
 
         sumi.turnFromUser = true
-        handler.handle(request) { response = $0 }
-        XCTAssertEqual(response?.text, "closed @api")
+        XCTAssertEqual(close(store, sumi, "api").text, "closed @api")
         XCTAssertFalse(store.sessions.contains { $0.id == sessions[0].id })
+    }
+
+    func testABusyAgentStaysOpenUntilTheUserHearsWhyAndInsists() throws {
+        let (store, sessions, sumi) = fixture(["api"], cwd: try plainFolder())
+        let api = sessions[0]
+        api.runningSubagents = ["a": Subagent(type: "Explore", startedAt: Date())]
+        let refused = close(store, sumi, "api", force: true).error ?? ""
+        XCTAssertTrue(refused.contains("it has been working"), refused)
+        XCTAssertTrue(refused.contains("1 subagent is still running"), refused)
+        XCTAssertTrue(refused.contains("doesn't count yet"), "force before the user knew is no yes: \(refused)")
+
+        hook(store, sumi, "close it anyway")
+        XCTAssertEqual(close(store, sumi, "api", force: true).text, "closed @api")
+    }
+
+    func testARiskThatAppearsAfterTheYesIsAskedAboutAgain() throws {
+        let (store, sessions, sumi) = fixture(["api"], cwd: try plainFolder())
+        _ = close(store, sumi, "api")
+        hook(store, sumi, "close it anyway")
+        sessions[0].runningSubagents = ["a": Subagent(type: "Explore", startedAt: Date())]
+        XCTAssertNotNil(close(store, sumi, "api", force: true).error)
+        XCTAssertTrue(store.sessions.contains { $0.id == sessions[0].id })
+    }
+
+    func testWorkNobodyCanCheckIsNotSafe() throws {
+        var cloud = LaunchSpec(label: "api", kind: .claude, cwd: try plainFolder())
+        XCTAssertEqual(CloseRisk.Work.check(cloud), .safe, "no repository, nothing to commit")
+        cloud.cloud = true
+        guard case .unknown = CloseRisk.Work.check(cloud) else { return XCTFail("a cloud box's files were called safe") }
+        guard case .unknown = CloseRisk.Work.check(LaunchSpec(label: "api", kind: .claude, cwd: "/no/such/folder")) else { return XCTFail() }
+
+        let repo = try plainFolder()
+        XCTAssertNotNil(runGit(["-C", repo, "init"]))
+        try Data("x".utf8).write(to: URL(fileURLWithPath: repo + "/new.txt"))
+        guard case .atRisk(let why) = CloseRisk.Work.check(LaunchSpec(label: "api", kind: .claude, cwd: repo)) else {
+            return XCTFail("uncommitted files outside a worktree weren't noticed")
+        }
+        XCTAssertTrue(why.contains("1 file isn't committed"), why)
+    }
+
+    func testPhoneModeIsNoYesToAClose() throws {
+        let (store, sessions, sumi) = fixture(["api"], cwd: try plainFolder())
+        sessions[0].apply(.processStarted, source: "test", force: .idle)
+        store.setPhoneMode(true)
+        defer { store.setPhoneMode(false) }
+        XCTAssertTrue(close(store, sumi, "api", requested: false).error?.contains("the user's call") == true)
+        XCTAssertTrue(store.sessions.contains { $0.id == sessions[0].id })
     }
 
     // MARK: - Helpers
 
-    private func fixture(_ labels: [String]) -> (SessionStore, [TerminalSession], TerminalSession) {
+    private func close(_ store: SessionStore, _ sumi: TerminalSession, _ target: String, requested: Bool = true, force: Bool = false) -> ControlResponse {
+        var request = ControlRequest(cmd: .close)
+        request.target = target
+        request.userRequested = requested
+        request.force = force
+        let replied = expectation(description: "close")
+        var response: ControlResponse?
+        ControlHandler(store: store, caller: .session(sumi.id.uuidString)).handle(request) { response = $0; replied.fulfill() }
+        wait(for: [replied], timeout: 20)
+        return response ?? .failure("no reply")
+    }
+
+    private func hook(_ store: SessionStore, _ sumi: TerminalSession, _ prompt: String) {
+        store.applyHook(source: "claude", session: sumi, json: ["hook_event_name": "UserPromptSubmit", "prompt": prompt], sentAt: nil)
+    }
+
+    /// An empty folder outside any repository.
+    private func plainFolder() throws -> String {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("close-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return folder.path
+    }
+
+    private func fixture(_ labels: [String], cwd: String = "/workspace/atlas") -> (SessionStore, [TerminalSession], TerminalSession) {
         let agents = labels.map { label -> TerminalSession in
-            let session = TerminalSession(spec: LaunchSpec(label: label, kind: .claude, cwd: "/workspace/atlas"), resume: false)
+            let session = TerminalSession(spec: LaunchSpec(label: label, kind: .claude, cwd: cwd), resume: false)
             session.apply(.processStarted, source: "test", force: .working)
             return session
         }

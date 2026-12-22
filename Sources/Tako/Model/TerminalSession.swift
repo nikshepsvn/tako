@@ -967,6 +967,8 @@ extension TerminalSession: TerminalSurfaceEvents {
     }
 
     func surfaceUserSubmitted() {
+        // Typed while Sumi works, a prompt may join its turn without a hook reporting it.
+        if isSumi, userDraftInProgress { store?.sumiConsent.userTyped() }
         userDraftInProgress = false
         // Typed by the user, so the last prompt Tako sent doesn't describe this turn.
         lastPrompt = nil

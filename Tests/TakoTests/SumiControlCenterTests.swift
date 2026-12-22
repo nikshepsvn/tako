@@ -59,7 +59,7 @@ final class SumiControlCenterTests: XCTestCase {
 
         store.setPhoneMode(true)
         guard case .failure(let ask) = store.trustForSumi(api, userApproved: false) else { return XCTFail() }
-        XCTAssertTrue(ask.description.contains("ask the user"))
+        XCTAssertTrue(ask.description.contains("Ask the user: \"Trust "))
     }
 
     func testChooseOptionChecksTheQuestion() {
@@ -96,7 +96,7 @@ final class SumiControlCenterTests: XCTestCase {
         store.typeForSumi(api, text: "!rm -rf ~", submit: true, completion: collect)
         XCTAssertTrue(refused.last?.contains("shell command") == true)
         store.setModeForSumi(api, mode: .fullAccess, completion: collect)
-        XCTAssertTrue(refused.last?.contains("never asks again") == true)
+        XCTAssertTrue(refused.last?.contains("never ask before") == true)
     }
 
     func testDigestDropsRepeatsAndCaps() {
@@ -125,7 +125,7 @@ final class SumiControlCenterTests: XCTestCase {
         XCTAssertTrue(atMac.description.contains("needs the user's yes"))
         store.setPhoneMode(true)
         guard case .failure(let unasked) = store.answerForSumi(api, .always, reason: nil) else { return XCTFail() }
-        XCTAssertTrue(unasked.description.contains("needs the user's yes"))
+        XCTAssertTrue(unasked.description.contains("Always allow @api"))
     }
 
     func testInPhoneModeSumiHearsEveryAgentFinishWithoutAWatch() {

@@ -127,6 +127,8 @@ extension SessionStore {
             session.pendingQuestion = nil
         }
 
+        if session.isSumi, event == "Stop" || event == "StopFailure" { sumiConsent.turnEnded() }
+
         switch event {
         case "UserPromptSubmit":
             let prompt = json["prompt"] as? String
@@ -135,6 +137,7 @@ extension SessionStore {
             session.turnIsMessage = !(prompt.map(PromptOrigin.init) ?? .user).isUser
             session.turnFromUser = prompt.map(isUsersOwnPrompt) ?? false
             session.userPrompt = session.turnFromUser ? prompt : nil
+            if session.isSumi { sumiTurnStarted(prompt: prompt) }
             notifier.turnStarted(session)
             session.lastReply = nil
             // A turn already opened before the hooks could report it isn't opened twice.

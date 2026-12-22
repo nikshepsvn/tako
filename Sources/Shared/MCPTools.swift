@@ -241,7 +241,7 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
                 "worktree": ["type": "boolean", "description": "Own worktree and branch when the folder is a repo (default true)"],
                 "count": ["type": "integer", "description": "How many agents take this same task, 1–\(sumiStartCap) (default 1)"],
                 "wait": ["type": "integer", "description": "Seconds to wait for each agent to reach its prompt, 0–120 (default 25; 0 replies at once)"],
-                "user_approved": ["type": "boolean", "description": "The user said yes to trusting this folder, in this turn"],
+                "user_approved": ["type": "boolean", "description": "The user said yes to trusting this folder after you asked them"],
             ],
             "required": ["task", "folder"],
         ],
@@ -268,14 +268,14 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
     ],
     [
         "name": "close_terminal",
-        "description": "Close terminals by label: ends their processes. The user confirms each close in Tako, unless they asked you to close them (user_requested). Work that exists nowhere else (uncommitted, or commits not on the base, default branch or a pushed upstream) keeps a terminal open unless the user said to close it anyway (force). A refusal means keep it. \(userRequestedRule)",
+        "description": "Close terminals by label: ends their processes. The user confirms each close in Tako, unless they asked you to close them (user_requested). An agent that is working, waiting, has subagents, background commands or undelivered messages, or whose work isn't saved or can't be checked, stays open: tell the user what the refusal says and pass force only once they say to close it anyway. In Phone Mode a close always needs user_requested. A refusal means keep it. \(userRequestedRule)",
         "inputSchema": [
             "type": "object",
             "properties": [
                 "terminal": ["type": "string", "description": "Label, e.g. \"@web\""],
                 "terminals": terminalsSchema,
                 "user_requested": userRequestedSchema,
-                "force": ["type": "boolean", "description": "With user_requested: the user said to close it even though work would be left behind (it stays on its branch)"],
+                "force": ["type": "boolean", "description": "With user_requested: told what the refusal said, the user still wants it closed"],
             ],
         ],
     ],
@@ -379,7 +379,7 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
     ],
     [
         "name": "answer_prompt",
-        "description": "Approve or deny a permission request (or a plan) an agent is waiting on: any agent in Phone Mode, otherwise only sessions you handle (handle_waiting). For a multiple-choice question use choose_option; for a question in chat, send_message. Risky requests (deletes, pushes, deploys, secrets, sudo…) need the user's yes: in Phone Mode, ask them on their phone and pass user_approved true once they say yes.",
+        "description": "Approve or deny a permission request (or a plan) an agent is waiting on: any agent in Phone Mode, otherwise only sessions you handle (handle_waiting). For a multiple-choice question use choose_option; for a question in chat, send_message. Risky requests (deletes, pushes, deploys, secrets, sudo…) need the user's yes: in Phone Mode, ask them on their phone, end your turn, and pass user_approved true once they say yes. Tako checks that they wrote to you after you learned of that request.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -393,7 +393,7 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
     ],
     [
         "name": "phone_mode",
-        "description": "Turn Phone Mode on when the user says they're away or on their phone, and off when they're back. While it's on, Tako approves agents' ordinary requests itself, every agent's questions and risky requests come to you, and starting or closing terminals needs no confirmation on the Mac.",
+        "description": "Turn Phone Mode on when the user says they're away or on their phone, and off when they're back. While it's on, Tako approves agents' ordinary requests itself, every agent's questions and risky requests come to you, and starting terminals needs no confirmation on the Mac.",
         "inputSchema": [
             "type": "object",
             "properties": ["on": ["type": "boolean", "description": "true to turn on, false to turn off"]],
@@ -450,7 +450,7 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
             "properties": [
                 "terminal": ["type": "string", "description": "Label, e.g. \"@api\""],
                 "mode": ["type": "string", "enum": ["supervised", "acceptEdits", "plan", "fullAccess"]],
-                "user_approved": ["type": "boolean", "description": "Needed for fullAccess: the user asked for it"],
+                "user_approved": ["type": "boolean", "description": "Needed for fullAccess: the user said yes when you asked them"],
             ],
             "required": ["terminal", "mode"],
         ],

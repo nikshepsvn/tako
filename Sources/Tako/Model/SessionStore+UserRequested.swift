@@ -63,4 +63,9 @@ func isUsersOwnPrompt(_ prompt: String) -> Bool {
     // PromptOrigin covers every injected wrapper (task notifications, cross-session messages),
     // not just channels: any of them must not pass for the user asking.
     return PromptOrigin(text).isUser && !text.hasPrefix("Tako: ")
+        && !text.hasPrefix(takoNotePrefix + "I restored the workspace files") && text != takoResumePrompt
 }
+
+/// What Tako types into an agent in the user's voice. It mustn't pass for the user's own words.
+let takoNotePrefix = "Note: "
+let takoResumePrompt = "Your usage limit has reset. Continue where you left off."

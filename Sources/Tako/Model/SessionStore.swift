@@ -31,6 +31,7 @@ final class SessionStore: ObservableObject {
     /// Terminals Sumi waits on, each with the note it left for when that one finishes.
     var sumiWatches: [UUID: String] = [:]
     var sumiDigest = SumiDigest()
+    var sumiConsent = SumiConsent()
     /// Folder trust for Sumi's agents, asked once per folder (SessionStore+Startup).
     let startupGate = StartupGate()
     /// Sumi's plan, memory and learned approvals (SumiBrain), on disk beside the sessions.

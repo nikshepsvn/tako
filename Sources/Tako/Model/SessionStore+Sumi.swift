@@ -354,6 +354,7 @@ extension SessionStore {
     func reportToSumi(_ session: TerminalSession, from previous: AgentState) {
         // The plan moves with its owners even while Sumi is away; Sumi hears when it's back.
         planSawStateChange(session, from: previous)
+        forgetConsent(session, from: previous)
         guard let sumi else { return }
         if sumi.id == session.id {
             // In Phone Mode Sumi is the user's only way in: one that quits comes back, on the phone.
@@ -386,9 +387,10 @@ extension SessionStore {
 
     /// `urgent` (an agent waiting on the user) goes out almost at once; the rest gather for a
     /// moment so a burst of finishes is one message.
-    func addToSumiDigest(_ event: SumiEvent, urgent: Bool = false) {
+    func addToSumiDigest(_ event: SumiEvent, urgent: Bool = false, asks: [String] = []) {
         let first = sumiDigest.isEmpty
         sumiDigest.add(event, urgent: urgent)
+        sumiDigest.asks += asks
         if first || urgent {
             DispatchQueue.main.asyncAfter(deadline: .now() + (urgent ? SumiDigest.urgentWindow : SumiDigest.window)) { [weak self] in
                 self?.flushSumiDigest()
@@ -460,7 +462,7 @@ extension SessionStore {
             deliverDigestAfterClear(attempts: 10)
             return
         }
-        if let message = sumiDigest.take() { _ = sumi.deliver(message, from: nil) }
+        sendDigest(to: sumi)
     }
 
     /// A digest held back by Sumi's own screen (starting, waking, a dialog, a half-typed draft) is
@@ -485,8 +487,15 @@ extension SessionStore {
                 return
             }
             self.sumiDigest.clearing = false
-            if let message = self.sumiDigest.take(cleared: true) { _ = sumi.deliver(message, from: nil) }
+            self.sendDigest(to: sumi, cleared: true)
         }
+    }
+
+    private func sendDigest(to sumi: TerminalSession, cleared: Bool = false) {
+        let asks = sumiDigest.asks
+        guard let message = sumiDigest.take(cleared: cleared) else { return }
+        _ = sumi.deliver(message, from: nil)
+        sumiSaw(asks)
     }
 }
 
@@ -584,6 +593,8 @@ struct SumiDigest {
     private var urgent = false
     /// Sumi is starting a fresh conversation; the digest waits for it.
     var clearing = false
+    /// The requests these events tell Sumi of; a yes from the user counts only after they went out.
+    var asks: [String] = []
 
     var isEmpty: Bool { events.isEmpty }
 
@@ -607,7 +618,7 @@ struct SumiDigest {
     /// The message for everything gathered so far; the digest starts over empty.
     mutating func take(cleared: Bool = false) -> String? {
         guard !events.isEmpty else { return nil }
-        defer { events = []; since = nil; urgent = false; dropped = 0 }
+        defer { events = []; asks = []; since = nil; urgent = false; dropped = 0 }
         let older = dropped > 0 ? " (\(dropped) older updates left out; list_terminals for the current state)" : ""
         return Self.message(events, cleared: cleared) + older
     }

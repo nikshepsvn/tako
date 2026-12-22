@@ -68,7 +68,7 @@ extension SessionStore {
                     if case .success = result {
                         session.record(.note, "Files restored to \(label)")
                         if session.state == .idle {
-                            _ = session.deliver("Note: I restored the workspace files to \(label). Re-read any file before editing it.", from: nil)
+                            _ = session.deliver("\(takoNotePrefix)I restored the workspace files to \(label). Re-read any file before editing it.", from: nil)
                         }
                         self?.refreshReview(session)
                     }
@@ -348,7 +348,7 @@ extension SessionStore {
         DispatchQueue.main.asyncAfter(wallDeadline: .now() + delay) { [weak session] in
             guard let session, session.resumeAt == reset else { return }
             session.resumeAt = nil
-            _ = session.deliver("Your usage limit has reset. Continue where you left off.", from: nil)
+            _ = session.deliver(takoResumePrompt, from: nil)
         }
     }
 
