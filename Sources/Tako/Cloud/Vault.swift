@@ -59,7 +59,8 @@ enum Vault {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: gh)
         process.arguments = ["auth", "token"]
-        guard let result = try? ChildProcess.run(process), result.succeeded else { return nil }
+        // Long enough to answer the Keychain's question, should gh's token raise one.
+        guard let result = try? ChildProcess.run(process, timeout: 60), result.succeeded else { return nil }
         let token = String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return token.isEmpty ? nil : token
     }

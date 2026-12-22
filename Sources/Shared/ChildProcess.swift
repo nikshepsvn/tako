@@ -75,18 +75,19 @@ enum ChildProcess {
     /// Seconds that don't jump when the clock is set, and stand still while the Mac sleeps.
     fileprivate static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    /// The child's end, as a descriptor that reads end-of-file once it is over.
-    private final class Exit: @unchecked Sendable {
+    /// The child's end, as a descriptor that can be read once it is over.
+    final class Exit: @unchecked Sendable {
         let descriptor: Int32
         private let lock = NSLock()
-        private var writeEnd: Int32
+        private(set) var writeEnd: Int32
         private var isOver = false
         private var exitCode: Int32?
 
         init() throws {
             var ends: [Int32] = [-1, -1]
             guard pipe(&ends) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EMFILE) }
-            // Never handed to a program Tako starts meanwhile: it would hold the end open.
+            // Not for the programs Tako starts meanwhile. One forked just before this line still
+            // gets both, which is why `ended` writes instead of only closing.
             for end in ends { _ = fcntl(end, F_SETFD, FD_CLOEXEC) }
             (descriptor, writeEnd) = (ends[0], ends[1])
         }
@@ -104,6 +105,8 @@ enum ChildProcess {
             guard !isOver else { return }
             isOver = true
             exitCode = code
+            var over: UInt8 = 1
+            _ = write(writeEnd, &over, 1)
             close(writeEnd)
             writeEnd = -1
         }

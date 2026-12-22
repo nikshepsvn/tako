@@ -94,6 +94,18 @@ final class ChildProcessTests: XCTestCase {
         XCTAssertEqual(result.map { String(decoding: $0.output, as: UTF8.self) }, "done\n")
     }
 
+    /// A shell forked at the wrong moment keeps a copy of the pipe that tells of the exit.
+    func testTheExitIsSeenWhileAnotherProcessHoldsThePipe() throws {
+        let exit = try ChildProcess.Exit()
+        let held = dup(exit.writeEnd)
+        defer { close(held) }
+        var watched = pollfd(fd: exit.descriptor, events: Int16(POLLIN), revents: 0)
+        XCTAssertEqual(poll(&watched, 1, 0), 0)
+        exit.ended(with: 0)
+        XCTAssertEqual(poll(&watched, 1, 1000), 1)
+        XCTAssertEqual(exit.code, 0)
+    }
+
     // MARK: - Callers
 
     func testAStatusLineCommandGetsItsInputAndMayFail() {

@@ -55,7 +55,7 @@ enum Overlaps {
         environment["GIT_OPTIONAL_LOCKS"] = "0"
         environment.merge(extra) { _, new in new }
         process.environment = environment
-        guard let result = try? ChildProcess.run(process) else { return nil }
+        guard let result = try? ChildProcess.run(process, timeout: 30) else { return nil }
         switch result.exitCode {
         case 0?: return []
         case 1?:
