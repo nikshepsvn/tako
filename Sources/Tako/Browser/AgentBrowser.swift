@@ -72,6 +72,7 @@ final class AgentBrowser {
         Self.pruneComponentDownloads(in: Self.profileDirectory)
         do {
             try CefRuntime.shared.initialize(configuration: configuration)
+            FloodGuard.shared.start()
             CEFApplication.setTerminateHandler {
                 ObjCBool(MainActor.assumeIsolated { (NSApp.delegate as? AppDelegate)?.terminateWithBrowsers() ?? true })
             }
