@@ -165,6 +165,12 @@ final class BoxManagerTests: XCTestCase {
                           publicKey: { "ssh-ed25519 AAAApub me@mac" }, macID: mac)
     }
 
+    /// Not async, so these are the plain `setUp` and `tearDown`.
+    private func startOver() {
+        tearDown()
+        setUp()
+    }
+
     /// A heartbeat with the project's pane open and its agent at rest.
     private func idle(_ sign: Date? = nil) -> [String: BoxActivity] { [project.key: BoxActivity(lastSign: sign)] }
     /// An agent at work, seen to be so just now.
@@ -556,8 +562,7 @@ final class BoxManagerTests: XCTestCase {
             ("cancelled it", { $0.boxes["bx_newa2345"]?.state = .cancelled }),
         ]
         for (reason, breakIt) in gone {
-            tearDown()
-            setUp()
+            startOver()
             let manager = manager()
             _ = try await manager.ensureRunning(project, .start)
             await manager.markBootstrapped(project, version: 1)
@@ -608,8 +613,7 @@ final class BoxManagerTests: XCTestCase {
         let evil = "x\n  ProxyCommand touch /tmp/no"
         for (ip, endpoint, key) in [(evil, "203.0.113.9:22", "ssh-ed25519 AAAA"), ("2001:db8::1", "\(evil):22", "ssh-ed25519 AAAA"),
                                     ("2001:db8::1", "203.0.113.9:99999", "ssh-ed25519 AAAA"), ("2001:db8::1", "203.0.113.9:22", "ssh-ed25519 AAAA\nother ssh-rsa BBBB")] {
-            tearDown()
-            setUp()
+            startOver()
             _ = try await manager().ensureRunning(project, .start)
             provider.boxes["bx_newa2345"]?.ip = ip
             provider.boxes["bx_newa2345"]?.sshEndpoint = endpoint
