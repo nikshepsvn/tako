@@ -63,6 +63,33 @@ final class WorktreeFactoryTests: XCTestCase {
         XCTAssertEqual(WorktreeInclude.warm(worktree).copied, [])
     }
 
+    /// The other side of a branch, or a box an agent worked on, can have a link where the main checkout
+    /// has a folder. This Mac's .env went wherever that leads.
+    func testNothingIsWrittenThroughALink() throws {
+        try write(repo, "packages/app/src/a.txt", "a")
+        try write(repo, "packages/lib/a.txt", "a")
+        XCTAssertNotNil(Git.run(["add", "-A"], at: repo))
+        XCTAssertNotNil(Git.run(["commit", "-q", "-m", "packages"], at: repo, environment: Git.identity))
+        for folder in ["packages/app", "packages/app/src", "packages/lib", "deep/er"] { try write(repo, folder + "/.env", "SECRET=1") }
+        try write(repo, "packages/app/node_modules/a/index.js", "module")
+        try write(repo, ".worktreeinclude", "node_modules\n.env\n")
+        let worktree = addWorktree("alpha"), outside = base + "/outside"
+        try FileManager.default.createDirectory(atPath: outside + "/src", withIntermediateDirectories: true)
+        try FileManager.default.removeItem(atPath: worktree + "/packages/app")
+        try FileManager.default.createSymbolicLink(atPath: worktree + "/packages/app", withDestinationPath: outside)
+        // One that leads nowhere is there as well.
+        try FileManager.default.createSymbolicLink(atPath: worktree + "/deep", withDestinationPath: outside + "/gone")
+        try FileManager.default.createSymbolicLink(atPath: worktree + "/packages/lib/.env", withDestinationPath: outside + "/lib.env")
+        let result = WorktreeInclude.warm(worktree)
+        XCTAssertEqual(result.copied, [])
+        XCTAssertEqual(Set(result.failed), Set(["packages/app/.env", "packages/app/src/.env", "packages/app/node_modules", "deep/er/.env"].map { $0 + " (its folder here is a link or a file)" }))
+        XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: outside), ["src"])
+
+        try FileManager.default.removeItem(atPath: worktree + "/deep")
+        XCTAssertEqual(WorktreeInclude.warm(worktree).copied, ["deep/er/.env"])
+        XCTAssertEqual(try String(contentsOfFile: worktree + "/deep/er/.env", encoding: .utf8), "SECRET=1")
+    }
+
     // MARK: - Ports
 
     func testSlotsTakeTheLowestFreeAndKeepTheirOwn() {
