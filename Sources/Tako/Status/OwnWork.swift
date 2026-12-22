@@ -114,10 +114,9 @@ struct OwnWork: Equatable {
     /// Where the agent's own branch was pushed. Safe there, but still its work.
     let pushed: [Ref]
     /// Where the branch and its worktree were made together, so nothing before it is the agent's.
+    /// Only the diff goes by this. What the worktree started with can still be the last copy (its
+    /// remote branch was deleted, say), so `unlanded` leaves out only commits something else holds.
     let start: String?
-    /// The same, when the branch was made from something fetched: those commits are on a remote
-    /// even if no branch here holds them.
-    let fetchedStart: String?
     /// The commit the agent's changes are measured against. Nil before the first commit.
     let baseCommit: String?
 
@@ -139,7 +138,7 @@ struct OwnWork: Equatable {
         let pushed = refs.filter { ref in ref.name == ownUpstream || (branch != nil && remoteBranch(ref) == branch) }
         let made = branch.flatMap { BranchStart.read(branch: $0, place: place) }
         let start = made.flatMap { $0.withWorktree ? $0.commit : nil }
-        return OwnWork(targets: targets, pushed: pushed, start: start, fetchedStart: made.flatMap { $0.fetched ? $0.commit : nil },
+        return OwnWork(targets: targets, pushed: pushed, start: start,
                        baseCommit: baseCommit(at: path, head: head, base: base, targets: targets.map(\.commit), start: start, git: git))
     }
 
@@ -150,12 +149,8 @@ struct OwnWork: Equatable {
         guard let head else { return (0, false) }
         let places = targets + pushed
         if places.contains(where: { $0.commit == head }) { return (0, false) }
-        func list(without known: [String]) -> String? {
-            git(["-C", path, "rev-list", head, "--not", "--remotes"] + known)
-        }
         let commits = Array(Set(places.map(\.commit)))
-        // A start git has since thrown away (after a rebase) would fail the whole question.
-        guard let listed = fetchedStart.flatMap({ list(without: commits + [$0]) }) ?? list(without: commits) else { return nil }
+        guard let listed = git(["-C", path, "rev-list", head, "--not", "--remotes"] + commits) else { return nil }
         var onlyHere = Set(listed.split(separator: "\n"))
         guard !onlyHere.isEmpty else { return (0, false) }
         guard !places.isEmpty else {
@@ -248,24 +243,20 @@ struct BranchStart {
     /// The worktree was made at the same commit. If not, the branch may have been made from the
     /// agent's own earlier commits, or an old branch checked out again: its past is its work.
     let withWorktree: Bool
-    /// Made from something that came off a remote.
-    let fetched: Bool
 
     static func read(branch: String, place: GitPlace) -> BranchStart? {
         guard let made = creation("\(place.commonDir)/logs/refs/heads/\(branch)") else { return nil }
-        let source = made.message.hasPrefix("branch: Created from ") ? made.message.dropFirst("branch: Created from ".count) : ""
-        return BranchStart(commit: made.commit, withWorktree: creation("\(place.gitDir)/logs/HEAD")?.commit == made.commit,
-                           fetched: source == "FETCH_HEAD" || source.hasPrefix("origin/") || source.hasPrefix("refs/remotes/"))
+        return BranchStart(commit: made, withWorktree: creation("\(place.gitDir)/logs/HEAD") == made)
     }
 
-    /// "<old> <new> <who> <when>\t<message>", when <old> is all zeros.
-    private static func creation(_ log: String) -> (commit: String, message: String)? {
+    /// <new> from "<old> <new> <who> <when>\t<message>", when <old> is all zeros.
+    private static func creation(_ log: String) -> String? {
         guard let handle = FileHandle(forReadingAtPath: log) else { return nil }
         defer { try? handle.close() }
         guard let data = try? handle.read(upToCount: 4096),
               let line = String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false).first else { return nil }
         let fields = line.split(separator: " ", maxSplits: 2)
         guard fields.count == 3, fields[0].allSatisfy({ $0 == "0" }), fields[1].count >= 40 else { return nil }
-        return (String(fields[1]), line.split(separator: "\t", maxSplits: 1).dropFirst().first.map(String.init) ?? "")
+        return String(fields[1])
     }
 }
