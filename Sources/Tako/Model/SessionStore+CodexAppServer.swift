@@ -24,9 +24,10 @@ extension SessionStore {
             // Answered in the terminal: Tako's copy of the dialog goes.
             self.dropApproval(for: session)
         }
-        server.onLimits = { [weak self, weak session] limits in
+        server.onLimits = { [weak self, weak session] limits, isUpdate in
             guard let self, let session else { return }
-            self.recordLimits(limits.filling(from: self.limits(for: session)).read(at: Date()), for: session)
+            let whole = isUpdate ? limits.filling(from: self.limits(for: session)) : limits
+            self.recordLimits(whole.read(at: Date()), for: session)
         }
         server.onTurnFailed = { [weak self, weak session] kind, message in
             guard let self, let session else { return }

@@ -154,8 +154,9 @@ extension SessionStore {
             session.readyForReview = false
             session.agentStatus = nil
         case "PreToolUse":
-            // Claude's own wait for the reset can go on without a new prompt.
-            session.forgetFailure()
+            // Claude's own wait for the reset can go on without a new prompt. A subagent still
+            // running in the background says nothing about the turn that stopped.
+            if json["agent_id"] as? String == nil { session.forgetFailure() }
             if let tool = json["tool_name"] as? String {
                 let input = json["tool_input"] as? [String: Any] ?? [:]
                 let text = AgentText.describeTool(name: tool, input: input, cwd: cwd)

@@ -120,6 +120,8 @@ final class LimitStopTests: XCTestCase {
         XCTAssertNotNil(session.resumeAt)
         session.apply(.registryStatus("busy"), source: "claude registry")
         XCTAssertNotNil(session.resumeAt, "Claude starting up again isn't a turn")
+        store.applyHook(source: "claude", session: session, json: ["hook_event_name": "PreToolUse", "tool_name": "Read", "agent_id": "a1"], sentAt: nil)
+        XCTAssertNotNil(session.resumeAt, "a background subagent isn't the turn that stopped")
         store.applyHook(source: "claude", session: session, json: ["hook_event_name": "UserPromptSubmit", "prompt": "try this instead"], sentAt: nil)
         XCTAssertNil(session.resumeAt)
         XCTAssertNil(session.limitStop)
@@ -141,12 +143,12 @@ final class LimitStopTests: XCTestCase {
 
     func testCodexSnapshotsBecomeTheAccountsLimits() throws {
         let read = #"{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1800003600},"secondary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":1800400000}}}}"#
-        guard case .limits(let limits) = CodexAppServer.parse(Data(read.utf8)) else { return XCTFail("not limits") }
+        guard case .limits(let limits, isUpdate: false) = CodexAppServer.parse(Data(read.utf8)) else { return XCTFail("not limits") }
         XCTAssertEqual(limits.fiveHourPercent, 12)
         XCTAssertEqual(limits.sevenDayResets, Date(timeIntervalSince1970: 1_800_400_000))
         XCTAssertEqual(LimitStop.reached(limits, now: now)?.scope, .weekly)
         let update = #"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":15,"windowDurationMins":300},"secondary":null}}}"#
-        guard case .limits(let changed) = CodexAppServer.parse(Data(update.utf8)) else { return XCTFail("not limits") }
+        guard case .limits(let changed, isUpdate: true) = CodexAppServer.parse(Data(update.utf8)) else { return XCTFail("not limits") }
         XCTAssertEqual(changed.filling(from: limits).sevenDayPercent, 100, "an update names only what changed")
         let other = #"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex_other","primary":{"usedPercent":99,"windowDurationMins":300}}}}"#
         guard case .other = CodexAppServer.parse(Data(other.utf8)) else { return XCTFail("one model's limit isn't the account's") }

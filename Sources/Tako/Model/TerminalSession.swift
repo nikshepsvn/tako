@@ -1322,7 +1322,7 @@ enum PromptScreen {
     /// Keys that choose `answer` in the dialog on screen, or nil when there is no dialog.
     static func keys(for answer: PromptAnswer, screen: String, kind: SessionKind) -> [String]? {
         // Its options are exit, sign in or continue in a copy: neither "allow" nor "deny" names one.
-        if hasAccountDialog(screen) { return nil }
+        if kind == .claude, hasAccountDialog(screen) { return nil }
         // Only the block under the cursor: a "1. …" line in the agent's reply above the dialog must
         // never be what "deny" presses. Codex menus drawn without a cursor fall back to every line.
         let underCursor = menu(screen, kind: kind)
