@@ -253,7 +253,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startControlServer() {
         let store = self.store
         let inspector = self.inspector
-        let server = ControlServer(path: ControlPaths.socketPath, identify: { inspector.identify(pid: $0) }) { request, caller, peer, reply in
+        let server = ControlServer(path: ControlPaths.socketPath, identify: { inspector.identify(pid: $0) }, advisor: { sessionID, payload in
+            store.adviseEditHook(sessionID: sessionID, payload: payload)
+        }) { request, caller, peer, reply in
             if request.cmd == .heavy { Steward.shared.handleHeavy(request, caller: caller, peer: peer, reply: reply); return }
             ControlHandler(store: store, caller: caller).handle(request, reply: reply)
         }
@@ -312,7 +314,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastBrowserTidy = Date()
             store.tidyBrowsers()
         }
-        CloudSessions.active?.tick(store.sessions)
+        CloudSessions.tickIfNeeded(store.sessions)
         for session in store.sessions {
             correctStaleWorking(session)
             // Before the queue, so a message is never typed into the trust prompt.
@@ -356,7 +358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !diffStatsInFlight, let turn = diffPace.next(at: ProcessInfo.processInfo.systemUptime) else { return }
         let all = turn == .everyAgent
         let agents = store.sessions.filter { session in
-            session.kind.isAgent && (all || session.state == .working || session.id == store.selectedID)
+            session.kind.isAgent && !session.spec.isCloud && (all || session.state == .working || session.id == store.selectedID)
         }
         guard !agents.isEmpty else { return }
         diffStatsInFlight = true
@@ -385,7 +387,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshGit() {
         guard !gitInFlight, !store.sessions.isEmpty else { return }
         gitInFlight = true
-        let dirs = Dictionary(uniqueKeysWithValues: store.sessions.map { ($0.id, $0.spec.workPath) })
+        // A cloud agent's repository is on its box: this Mac's is read once, to group it by project.
+        let dirs = Dictionary(uniqueKeysWithValues: store.sessions.filter { !$0.spec.isCloud || $0.git == nil }
+            .map { ($0.id, $0.spec.isCloud ? expandTilde($0.spec.cwd) : $0.spec.workPath) })
         let uniqueDirs = Set(dirs.values)
         let git = gitInspector
         DispatchQueue.global(qos: .utility).async {
@@ -394,8 +398,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated {
                     self.gitInFlight = false
                     for session in self.store.sessions {
-                        guard dirs[session.id] == session.spec.workPath else { continue }
-                        let info = infos[session.spec.workPath] ?? nil
+                        guard let dir = dirs[session.id], session.spec.isCloud || dir == session.spec.workPath else { continue }
+                        let info = (infos[dir] ?? nil).map { session.spec.isCloud ? $0.onBox(session.spec) : $0 }
                         if session.git != info { session.git = info }
                     }
                 }

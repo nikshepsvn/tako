@@ -59,6 +59,7 @@ final class SumiBrainTests: XCTestCase {
         XCTAssertEqual(web.pendingMessages.count, 1)
         XCTAssertTrue(web.pendingMessages[0].contains("plan task web"), web.pendingMessages[0])
         XCTAssertTrue(web.pendingMessages[0].contains("wire the page"), web.pendingMessages[0])
+        XCTAssertEqual(web.queue[0].sender, "sumi", "Sumi hears if the brief can't be delivered")
 
         store.flushSumiDigest(now: Date().addingTimeInterval(SumiDigest.window))
         let report = sumi.pendingMessages.joined()
@@ -124,6 +125,22 @@ final class SumiBrainTests: XCTestCase {
         XCTAssertNil(PlanResult("TASK t12: done", id: "t1"))
         XCTAssertNil(PlanResult("The task is done.", id: "t1"))
         XCTAssertNil(PlanResult(nil, id: "t1"))
+    }
+
+    func testATaskResultMovesTheOneTaskItCanMean() throws {
+        let api = agent("api", state: .working), sumi = agent("sumi", sumi: true, state: .needsInput("busy"))
+        let store = SessionStore(previewSessions: [api, sumi], previewLayout: .grid)
+        _ = try store.planCommand(["action": "add", "tasks": [["id": "a", "title": "A", "owner": "api"], ["id": "b", "title": "B", "owner": "api"]]]).get()
+        api.turnLog.report = TaskReport(status: .done, summary: "A is in.", tests: nil)
+        set(api, .idle, from: .working, store)
+        XCTAssertEqual(store.sumiBrain.plan.tasks.filter { $0.status == .done }.count, 0, "it could be either")
+
+        _ = try store.planCommand(["action": "remove", "id": "b"]).get()
+        set(api, .working, from: .idle, store)
+        api.turnLog.report = TaskReport(status: .blocked, summary: "no access to staging", tests: nil)
+        set(api, .idle, from: .working, store)
+        XCTAssertEqual(store.sumiBrain.plan.task("a")?.status, .blocked)
+        api.turnLog.report = nil
     }
 
     func testTheUsersOwnPromptToAnOwnerNeitherEndsItsTaskNorAsksSumi() throws {

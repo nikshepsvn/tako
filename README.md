@@ -99,7 +99,7 @@ When an agent asks to run something, the **exact command** appears on its card w
 <td valign="top">
 
 ### Agents that work as a team
-Every agent gets a name (`@api`, `@landing`) and tools to `send_message` to another agent, read a dev server's logs, start servers, and **delegate subtasks** to new agents in their own worktrees. Messages wait for an empty prompt, so they never land on top of something you're typing.
+Every agent gets a name (`@api`, `@landing`) and tools to `send_message` to another agent, read a dev server's logs, start servers, and **delegate subtasks** to new agents in their own worktrees. Messages wait for an empty prompt, so they never land on top of something you're typing. If a permission prompt opens or you start typing while one goes in, Tako doesn't press Return: the message waits and its sender is told. Messages still waiting are kept through a restart (`~/.tako/messages.json`), and a delegated task's result comes back to the agent that gave it by itself.
 
 </td>
 <td valign="top">
@@ -270,7 +270,7 @@ Message a friend's Tako on the same Wi-Fi, Sumi to Sumi. Off by default: until y
 #### The steward
 Keeps the Mac responsive while agents run, without a model. On every inspector tick it measures each session's process tree: footprint (what Activity Monitor calls Memory) and CPU, shown as *Resources* in the inspector.
 - **Priority.** A session is *focused* (on screen, selected, pinned, or Sumi), *working*, *waiting* on you, or *idle*. Hidden waiting and idle sessions run at macOS background priority (`PRIO_DARWIN_BG`), and so do hidden working ones when the Mac's thermal state is serious or worse. Bring one on screen and its whole process tree is restored at once. Chromium's helpers are left alone so browser panes don't stutter.
-- **Admission.** When macOS reports memory pressure, a new agent from Sumi waits until there's room for a typical agent (the 75th percentile of the agents you're running, plus 20%), then starts in order. Sumi hears *"queued: memory is short"* right away. Ask Sumi to cap how many agents work at once.
+- **Admission.** When macOS reports memory pressure, a new agent from Sumi or another agent waits until there's room for a typical agent (the 75th percentile of the agents you're running, plus 20%), then starts in order. Whoever asked hears *"queued: memory is short"* right away. Ask Sumi to cap how many agents work at once.
 - **Sleep.** With *Put idle agents to sleep* on (Settings › General; on for new installs, off if you upgraded), an agent that has been idle for 10 minutes, with its own work quiet, quits its CLI to free its memory, even in a tile that's on screen. The tile keeps its last screen and the card shows a moon. The next message or keystroke, or *Wake* from its menu, resumes the same conversation in the same tile. Agents that are selected, pinned, mid-dialog, have text typed, queued messages, or subagents and background shells running stay awake. *Sleep* in an agent's menu does it by hand.
 - **Heavy jobs.** `ht heavy -- <command>` waits for one of a few slots, then runs the command: half your performance cores, halved again under memory pressure or heat, one when critical. A slot frees when the command exits. While it waits it says every 20 s that the command hasn't started, how many are ahead and what is running, so run it in the background where a shell limits how long a command may take. If Tako isn't reachable the command runs right away, so it's safe in scripts, Makefiles and your agents' instructions.
 - **Warnings.** Memory reaches Sumi only when it matters: a session over 3 GB while macOS reports memory pressure, one that grows to 1.5× its own usual size (and at least 2 GB), or one over 12 GB. An agent idle for 5 minutes while its child processes keep burning CPU is a runaway. Otherwise the numbers just update in the inspector. A disk with under 10 GB free, and again under 3 GB, shows in the sidebar's footer with what Tako itself could free: worktrees with nothing left to lose and closed agents' checkpoints. The steward never acts on a warning alone: it goes to Sumi, which checks the agent and tells you, and restarts or closes it only with your go-ahead. Tako watches its own footprint too, and logs it hourly.
@@ -332,17 +332,18 @@ Every agent started in Tako gets a `tako` MCP server (tools `mcp__tako__*`; answ
 | Tool | What it does |
 |---|---|
 | `list_terminals` | Who's doing what: state, summary, ports, branch |
-| `send_message` | Message another agent by `@label` |
+| `send_message` | Message another agent by `@label` (at most 8000 characters; send a file's path for more) |
 | `read_terminal` | Read an agent's or server's output, e.g. dev-server logs |
 | `set_status` | Post a one-line status to its card |
 | `rename_terminal` | Rename itself as the work changes (`@auth-refactor` → `@fix-login`); old names keep working |
 | `start_server` / `restart_server` / `stop_server` | Run dev servers in their own labeled terminals, and hear whether they came up. Starting one asks you first; an agent stops only servers it started |
-| `start_agent` | Delegate a self-contained subtask to a new Claude or Codex agent in its own worktree. Asks you first; the new agent inherits the parent's account and permission choices and messages it back when done |
+| `start_agent` | Delegate a self-contained subtask to a new Claude or Codex agent in its own worktree. Asks you first; the new agent inherits the parent's account and permission choices, and its result (status, final reply, branch, changed files) goes back by itself |
 | `wait_for` | Block until another agent finishes its turn, waits on you or exits, or until a server prints a matching line, instead of polling |
 | `agent_changes` | Another agent's branch, commits since its base, changed files and optionally the patch, to review or build on its work |
 | `team_board` | A per-repository board shared across worktrees: signed notes for decisions and API contracts (kept in `.git/tako-board.json`), and file claims. A claim on a path someone else holds is refused and the holder is asked to release it; claims show in `list_terminals` and end when the agent exits |
 | `server_logs` | A server's output filtered by regex or to errors (with stack traces), and from a cursor so each read returns only new lines |
 | `notify_user` | A macOS notification mid-turn, for something you should see now (rate-limited per agent) |
+| `task_result` | How an agent's task ended (done, blocked, or a question), a summary and the tests it ran, when its brief asks for it. It goes back with the task's result |
 
 Sumi gets these plus its own: `standup`, `plan`, `remember` / `recall`, `arrange_view`, `save_layout` / `restore_layout`, `detach_terminals`, `watch_terminal`, `session_history`, `reopen_session`, `handle_waiting` / `stop_handling` / `answer_prompt`, `choose_option`, `trust_folder`, `sign_in`, `interrupt_agent`, `phone_mode`, `machine_status`, `set_policy`, and `close_terminal` (you confirm each close, and an agent that is busy or has unsaved work closes only on your word).
 

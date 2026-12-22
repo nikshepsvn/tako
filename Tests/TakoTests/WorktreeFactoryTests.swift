@@ -146,6 +146,7 @@ final class WorktreeFactoryTests: XCTestCase {
         // One note for the workspace pair, naming the agent that finished; not repeated.
         XCTAssertTrue(one.pendingMessages.isEmpty)
         XCTAssertEqual(two.pendingMessages.count, 1)
+        XCTAssertNil(two.queue.first?.from, "Tako's own note: nobody waits for a receipt")
         XCTAssertTrue(two.pendingMessages.first?.hasPrefix("@worker just finished changes to shared.txt") == true, two.pendingMessages.first ?? "")
         XCTAssertTrue(worker.pendingMessages.isEmpty)
     }

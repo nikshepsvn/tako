@@ -126,16 +126,16 @@ final class InterfaceSnapshotTests: XCTestCase {
         store.sumiBrain.approvals.learn(project: "/workspace/atlas", key: "Bash(pnpm test)", answer: .always)
         store.sumiBrain.approvals.learn(project: "/workspace/atlas", key: "Bash(git status)", answer: .approve)
         let framed = "Rebase on main before running the suite"
-        let reply = waiting.deliver(framed, from: builder.label)
-        store.noteSent(reply, text: framed, preview: framed, from: builder, to: waiting)
+        waiting.store = store
+        waiting.post(framed, from: MessageSender(builder))
         let navigation = sessions[2], now = Date()
         store.sentMessages.record(.init(messageID: "c3", target: navigation.label, preview: "Navigation tokens moved to Space.s; pull before editing",
                                         sentAt: now.addingTimeInterval(-540), outcome: .delivered, updatedAt: now.addingTimeInterval(-530)),
-                                  from: builder.label)
+                                  from: builder.id)
         store.sentMessages.record(.init(messageID: "m2", target: "release-notes", preview: "Hold the notes until the API lands",
                                         sentAt: now.addingTimeInterval(-1500), outcome: .dropped("@release-notes was closed"),
                                         updatedAt: now.addingTimeInterval(-1200)),
-                                  from: builder.label)
+                                  from: builder.id)
     }
 
     /// Agents in their first moments: starting, waiting on folder trust, exited before their

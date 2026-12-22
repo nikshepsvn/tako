@@ -9,6 +9,7 @@ final class PromptOriginTests: XCTestCase {
         XCTAssertEqual(PromptOrigin("<task-notification>\n<task-id>b1</task-id>\n<summary>Build finished</summary></task-notification>"), .harness("task-notification"))
         XCTAssertEqual(PromptOrigin(#"  <cross-session-message from="uds:/tmp/cc">hi</cross-session-message>"#), .harness("cross-session-message"))
         XCTAssertEqual(PromptOrigin("\(agentMessagePrefix)web (Claude Code, via Tako): ready"), .agent)
+        XCTAssertEqual(PromptOrigin("Tako: your message m3 reached @api"), .agent, "Tako's own note")
         XCTAssertEqual(PromptOrigin("Fix the <channel> parser"), .user)
         XCTAssertEqual(PromptOrigin(#"<pasted_content id="6396">…</pasted_content>"#), .user)
         XCTAssertEqual(PromptOrigin("<channelfoo>"), .user)

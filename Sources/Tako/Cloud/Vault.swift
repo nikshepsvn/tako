@@ -40,10 +40,12 @@ enum Vault {
 
     /// Whether a boat key is stored, without reading it: asking for attributes alone never raises
     /// the "allow access" dialog. Still a Keychain call, so off the main thread.
-    static func hasBoatKey() -> Bool {
+    static func hasBoatKey() -> Bool { has(boatService) }
+
+    static func has(_ service: String) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: boatService,
+            kSecAttrService as String: service,
             kSecAttrAccount as String: NSUserName(),
             kSecReturnAttributes as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,

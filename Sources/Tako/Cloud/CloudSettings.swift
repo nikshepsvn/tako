@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 
 /// Per-project Local/Cloud choice and the cloud knobs. Default Local: nothing changes until a
@@ -6,6 +8,8 @@ enum CloudSettings {
     static let projectsKey = "cloudProjects"
     static let idleKey = "cloudIdleMinutes"
     static let githubKey = "cloudGitHubSignIn"
+    static let dailyKey = "cloudDailyDollars"
+    static let silentKey = "cloudSilentMinutes"
     static let githubTitle = "Let Cloud Agents Use My GitHub Sign-In"
 
     static var forced: Bool { ProcessInfo.processInfo.environment["TAKO_CLOUD"] == "1" }
@@ -49,4 +53,42 @@ enum CloudSettings {
         let value = UserDefaults.standard.integer(forKey: idleKey)
         return value > 0 ? value : 20
     }
+
+    /// Minutes an agent may claim to work while nothing on its box moves, before Tako stops it.
+    static var silentMinutes: Int {
+        let value = UserDefaults.standard.integer(forKey: silentKey)
+        return value > 0 ? value : 60
+    }
+
+    /// Most dollars Tako's boxes may cost in one day on this Mac: about 27 hours of one box.
+    static var dailyDollars: Double {
+        let value = UserDefaults.standard.double(forKey: dailyKey)
+        return value > 0 ? value : 1
+    }
+
+    static var raiseLimitHint: String {
+        "To raise it, run in a terminal: defaults write \(Bundle.main.bundleIdentifier ?? "dev.hyperterm.app") \(dailyKey) 2"
+    }
+
+    /// Names this Mac and Tako home in box labels: two Macs, or a dev build beside the app, never
+    /// touch each other's boxes. A hash, so boat learns nothing about the machine from it.
+    static let macID: String = {
+        var uuid = [UInt8](repeating: 0, count: 16)
+        var wait = timespec(tv_sec: 5, tv_nsec: 0)
+        // Fails only on a machine without one; the home folder then tells Macs apart on its own.
+        _ = gethostuuid(&uuid, &wait)
+        let digest = SHA256.hash(data: Data(uuid) + Data(ControlPaths.supportDirectory.path.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }()
+
+    /// `cloud/` holds task text and box addresses: for this user only.
+    static func makePrivateFolder(_ url: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if (try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int) != 0o700 {
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        }
+    }
+
+    static func dollars(_ value: Double) -> String { String(format: "$%.2f", value) }
 }

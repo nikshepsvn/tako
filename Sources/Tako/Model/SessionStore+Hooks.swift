@@ -117,6 +117,9 @@ extension SessionStore {
         let event = json["hook_event_name"] as? String ?? ""
         let cwd = json["cwd"] as? String
         var question: PendingQuestion?
+        /// Tako never saw this turn working, so no state change will close it.
+        var stoppedUnseen = false
+        noteTurnEnding(session, event: event, error: json["error"] as? String)
         // Only conversations with at least one prompt can be resumed.
         if ["UserPromptSubmit", "Stop", "PostToolUse"].contains(event) {
             session.recordAgentSessionId(json["session_id"] as? String)
@@ -167,11 +170,13 @@ extension SessionStore {
             session.readyForReview = false
             session.editedThisTurn = false
             session.agentStatus = nil
+            if let prompt { messagesSeen(in: prompt, by: session) }
         case "PreToolUse":
             // Claude's own wait for the reset can go on without a new prompt. A subagent still
             // running in the background says nothing about the turn that stopped.
             if json["agent_id"] as? String == nil { session.forgetFailure() }
             if let tool = json["tool_name"] as? String {
+                session.delegatedReport.usedTool(tool)
                 let input = json["tool_input"] as? [String: Any] ?? [:]
                 let call = PendingToolCall(tool: tool, input: input, cwd: cwd, workspace: session.spec.workPath)
                 let text = call.summary
@@ -191,6 +196,7 @@ extension SessionStore {
             noteBackgroundJob(session, json)
         case "Stop":
             session.activity = nil
+            stoppedUnseen = !session.turnLog.running
             if !session.turnIsMessage { checkpoint(session, phase: .end, prompt: "") }
             if let last = json["last_assistant_message"] as? String {
                 session.lastReply = last
@@ -213,7 +219,11 @@ extension SessionStore {
             }
             session.signInNeeded = ["authentication_failed", "oauth_org_not_allowed"].contains(failure ?? "")
             session.record(.failure, reason)
+            // With a turn running or owed, the change to failed closes it; failing twice the same way
+            // is no change, and leaves the second one owed.
+            stoppedUnseen = !session.turnLog.running && session.turnLog.owed.isEmpty
             session.apply(.claudeHook(event: event, notificationType: nil, message: reason), source: source)
+            if stoppedUnseen || !session.turnLog.owed.isEmpty { turnStoppedUnseen(session) }
             return
         case "SessionStart":
             // A cleared conversation has nothing left to continue.
@@ -245,6 +255,7 @@ extension SessionStore {
             if session.runningSubagents.isEmpty, session.state == .idle {
                 reportToSumi(session, from: .working)
                 markFinished(session)
+                delegatedTurnSettled(session)
                 agentToolsStateChanged(session)
                 onStatusChange?()
             }
@@ -266,6 +277,7 @@ extension SessionStore {
         let keepRequest = session.pendingRequest
         session.apply(.claudeHook(event: event, notificationType: notificationType, message: detail), source: source)
         if session.state.needsAttention { session.pendingRequest = keepRequest }
+        if stoppedUnseen { turnStoppedUnseen(session) }
         // A state change away from the wait clears the question; this one is still being asked.
         if let question { session.pendingQuestion = question }
     }
@@ -402,6 +414,7 @@ extension SessionStore {
                 let stop = LimitStop.reached(limits) ?? LimitStop(scope: .unknown)
                 session.limitStop = stop
                 session.record(.failure, stop.text())
+                session.turnLog.markLimited(stop.text())
             }
         }
         if session.usage != usage { session.usage = usage }

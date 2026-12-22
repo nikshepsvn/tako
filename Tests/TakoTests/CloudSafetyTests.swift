@@ -94,6 +94,7 @@ final class CloudSafetyTests: XCTestCase {
         XCTAssertEqual(terminal?.acceptsTyping(), false)
         XCTAssertTrue(api.deliver("rm -rf x", from: "web").contains("NOT delivered yet"))
         XCTAssertEqual(api.queue.count, 1)
+        XCTAssertEqual(api.queue.first?.sender, "web")
         XCTAssertFalse(api.atRest)
         try write("pid", getpid())
         XCTAssertFalse(api.reachable, "the loop runs, but no link holds the pane")
@@ -246,8 +247,11 @@ final class CloudSafetyTests: XCTestCase {
     // MARK: - 5. Only an explicit request starts a box
 
     func testOnlyAnExplicitRequestMayStartABox() {
-        XCTAssertTrue(CloudSessions.attachRequest("12-1 0 start\n").mayStart)
-        for line in ["12-1 0 attach\n", "12-1 0\n", "12-1 start\n", ""] { XCTAssertFalse(CloudSessions.attachRequest(line).mayStart, line) }
+        XCTAssertEqual(CloudSessions.attachRequest("12-1 0 start\n").ask, .start)
+        XCTAssertEqual(CloudSessions.attachRequest("12-1 0 replace\n").ask, .replace)
+        for line in ["12-1 0 attach\n", "12-1 0\n", "12-1 start\n", "12-1 0 other\n", ""] {
+            XCTAssertEqual(CloudSessions.attachRequest(line).ask, .attach, line)
+        }
         XCTAssertEqual(CloudSessions.attachRequest("12-1 0 attach\n").nonce, "12-1")
         XCTAssertFalse(CloudSessions.restoring)
     }

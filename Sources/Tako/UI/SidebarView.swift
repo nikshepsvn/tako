@@ -829,6 +829,7 @@ private struct Composer: View {
     @State private var text = ""
     @State private var agents = ComposerAgents()
     @State private var mode: PermissionMode? = AppSettings.defaultMode
+    @StateObject private var models = ModelPicker()
     @State private var folder: String?
     @FocusState private var focused: Bool
 
@@ -884,6 +885,7 @@ private struct Composer: View {
                 .fixedSize()
                 .help(mode.map { "\($0.title): \($0.detail)" } ?? "Permissions: as configured in the agent")
                 .accessibilityLabel("Permissions: " + (mode?.title ?? "as configured"))
+                if !kinds.isEmpty { ModelMenu(picker: models, kinds: modelKinds) }
                 Menu {
                     ForEach(folders, id: \.self) { dir in Button(abbreviateHome(dir)) { folder = dir } }
                     if !folders.isEmpty { Divider() }
@@ -921,14 +923,22 @@ private struct Composer: View {
             .strokeBorder(focused ? Tone.focus : Color.clear))
         .acceptsAttachments($text)
         .help("Drop files or images to attach them")
+        .task(id: ModelPicker.Place(folder: targetFolder, kinds: modelKinds)) {
+            await models.load(ModelPicker.Place(folder: targetFolder, kinds: modelKinds))
+        }
     }
+
+    /// Each CLI once, however many agents of it take the task.
+    private var modelKinds: [SessionKind] { SessionKind.allCases.filter(kinds.contains) }
 
     private func submit() {
         let task = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty, !kinds.isEmpty else { return }
         let sent = text
         text = ""
-        actions.dispatch(task, kinds, targetFolder, mode.map { AgentOptions(mode: $0) }) { started in
+        let chosen = Dictionary(uniqueKeysWithValues: modelKinds.map { ($0, models.choice($0)) })
+        models.used(for: modelKinds, in: targetFolder)
+        actions.dispatch(task, kinds, targetFolder, mode.map { AgentOptions(mode: $0) }, chosen) { started in
             // Nothing took the task, so it goes back, in front of anything typed since.
             if !started { text = text.isEmpty ? sent : sent + "\n" + text }
         }
@@ -1346,8 +1356,10 @@ struct SessionActions {
     var showPlan: (TerminalSession) -> Void = { _ in }
     /// Keeps one racing agent's work and closes the others, after confirming.
     var pickWinner: (TerminalSession) -> Void = { _ in }
-    /// Starts agents on a task from the sidebar composer: (task, kinds, folder, options, whether any started).
-    var dispatch: (String, [SessionKind], String, AgentOptions?, @escaping @MainActor (Bool) -> Void) -> Void = { _, _, _, _, _ in }
+    /// Starts agents on a task from the sidebar composer: (task, kinds, folder, options,
+    /// each CLI's model, whether any started).
+    var dispatch: (String, [SessionKind], String, AgentOptions?, [SessionKind: ModelChoice],
+                   @escaping @MainActor (Bool) -> Void) -> Void = { _, _, _, _, _, _ in }
     /// The sidebar footer's and top bar's window controls.
     var toggleSidebar: () -> Void = {}
     var toggleInspector: () -> Void = {}

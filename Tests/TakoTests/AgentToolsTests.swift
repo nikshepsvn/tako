@@ -9,7 +9,7 @@ final class AgentToolsTests: XCTestCase {
 
     func testDefinitionsMapToTheirRequests() throws {
         let names = agentToolDefinitions.compactMap { $0["name"] as? String }
-        XCTAssertEqual(names, ["wait_for", "agent_changes", "team_board", "server_logs", "notify_user"])
+        XCTAssertEqual(names, ["wait_for", "agent_changes", "team_board", "server_logs", "notify_user", "task_result"])
         for name in names { XCTAssertNotNil(agentToolRequest(name, [:]), name) }
         XCTAssertNil(agentToolRequest("list_terminals", [:]), "other tools stay with the server's own switch")
 
@@ -37,7 +37,7 @@ final class AgentToolsTests: XCTestCase {
     /// Every agent pays for these definitions on every turn.
     func testDefinitionsStayWithinTheirTokenBudget() throws {
         let bytes = try JSONSerialization.data(withJSONObject: agentToolDefinitions).count
-        XCTAssertLessThan(bytes, 2900, "about 700 tokens for all five tools")
+        XCTAssertLessThan(bytes, 3400, "about 820 tokens for all six tools")
     }
 
     // MARK: - wait_for
@@ -168,6 +168,16 @@ final class AgentToolsTests: XCTestCase {
             "@sh is a shell; agents can't read shells",
             "until must be done, needs-input or exited (or pass a pattern)",
         ])
+    }
+
+    func testATaskOverTheLimitIsRefusedNotCut() {
+        let (store, me, _) = fixture()
+        var request = ControlRequest(cmd: .new)
+        request.kind = "claude"
+        request.text = String(repeating: "a", count: MessageLimit.characters + 1)
+        let answer = response(store, me, request)
+        XCTAssertEqual(answer.error, "not sent: the task is 8001 characters and the limit is 8000. Write it to a file and send the path instead")
+        XCTAssertEqual(store.sessions.count, 2)
     }
 
     // MARK: - wait_for on several
@@ -353,6 +363,28 @@ final class AgentToolsTests: XCTestCase {
         XCTAssertTrue(text.hasSuffix("(pass as since for newer lines) ──"), text)
     }
 
+    // MARK: - task_result
+
+    func testTaskResultMapsItsArgumentsAndRefusesWhatItCantUse() throws {
+        let request = try XCTUnwrap(agentToolRequest("task_result", ["status": "blocked", "summary": "No API key", "tests": "none"]))
+        XCTAssertEqual(request.cmd, .result)
+        XCTAssertEqual([request.text, request.label, request.note], ["blocked", "No API key", "none"])
+
+        let (store, me, _) = fixture()
+        XCTAssertEqual(response(store, me, request).text, "recorded: blocked. End your turn now; it counts from then")
+        XCTAssertEqual(me.turnLog.taskReport, TaskReport(status: .blocked, summary: "No API key", tests: "none"))
+
+        var bad = request
+        bad.text = "finished"
+        XCTAssertEqual(response(store, me, bad).error, "status must be done, blocked or question")
+        bad.text = "done"
+        bad.label = " "
+        XCTAssertTrue(response(store, me, bad).error?.hasPrefix("summary is empty") == true)
+        bad.label = String(repeating: "a", count: TaskReport.summaryLimit + 1)
+        XCTAssertTrue(response(store, me, bad).error?.contains("2001 characters and the limit is 2000") == true)
+        XCTAssertEqual(me.turnLog.taskReport?.status, .blocked, "a refused call changes nothing")
+    }
+
     // MARK: - notify_user
 
     func testNotifyIsRateLimitedPerAgent() {
@@ -402,6 +434,18 @@ final class AgentToolsTests: XCTestCase {
         let replies = Replies()
         handler(store, me).handle(request, reply: replies.add)
         XCTAssertEqual(replies.errors, ["@web is a server, not an agent with a workspace"])
+    }
+
+    /// The Mac's checkout isn't what a cloud agent changed, so it isn't shown as if it were.
+    func testChangesOfACloudAgentAreRefusedWithTheReason() {
+        var spec = LaunchSpec(label: "remote", kind: .claude, cwd: "/workspace/atlas")
+        spec.cloud = true
+        let (store, me, _) = fixture(extra: [TerminalSession(spec: spec, resume: false)])
+        var request = ControlRequest(cmd: .changes)
+        request.target = "remote"
+        let replies = Replies()
+        handler(store, me).handle(request, reply: replies.add)
+        XCTAssertEqual(replies.errors, ["@remote works on a cloud box, so its files aren't on this Mac. Ask it with send_message what it changed"])
     }
 
     // MARK: - Helpers

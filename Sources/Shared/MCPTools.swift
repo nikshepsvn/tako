@@ -132,7 +132,7 @@ private let toolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "send_message",
-        "description": "Send a message to another agent terminal (Claude Code, Codex or agy) by label. It is typed into that agent's prompt and submitted. If the agent is waiting on a permission prompt the message is queued until it unblocks. Keep it short and self-contained.",
+        "description": "Send a message to another agent terminal (Claude Code, Codex or agy) by label. It is typed into that agent's prompt and submitted. If it can't take it yet the message is queued, and you're told when it lands or that it can't. At most 8000 characters: for more, write a file and send its path. Keep it short and self-contained.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -193,7 +193,7 @@ private let toolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "start_agent",
-        "description": "Delegate a self-contained subtask to a new Claude Code, Codex or Antigravity (agy) agent in its own Tako terminal and git worktree, so it works in parallel without touching your files. The user is asked to approve it first. The new agent messages you (send_message) when it's done. Use for independent work: a separate module, a migration, an investigation. Check on it with list_terminals or read_terminal.",
+        "description": "Delegate a self-contained subtask to a new Claude Code, Codex or Antigravity (agy) agent in its own Tako terminal and git worktree, so it works in parallel without touching your files. The user is asked to approve it first. Its result (status, final reply, branch, changed files) comes to you by itself when it's done. Use for independent work: a separate module, a migration, an investigation. Check on it with list_terminals or read_terminal, or wait_for it.",
         "inputSchema": [
             "type": "object",
             "properties": [

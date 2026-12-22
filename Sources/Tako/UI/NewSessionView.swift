@@ -45,6 +45,7 @@ struct NewSessionView: View {
     @State private var projectInCloud = false
     /// The accounts set for the folder's project.
     @State private var projectAccounts: [SessionKind: String] = [:]
+    @StateObject private var models = ModelPicker()
     @FocusState private var focus: Field?
 
     private enum Field { case label, command }
@@ -134,7 +135,7 @@ struct NewSessionView: View {
                 Button("Cancel", role: .cancel, action: onCancel)
                     .keyboardShortcut(.cancelAction)
                     .buttonStyle(.secondaryAction)
-                Button("Create") { onCreate(draft) }
+                Button("Create", action: create)
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.primaryAction)
                     .disabled(!canCreate)
@@ -150,12 +151,28 @@ struct NewSessionView: View {
             if installedKinds == nil { installed.refresh() }
         }
         .task { await cloud.refresh() }
+        .task(id: modelPlace) { await models.load(modelPlace) }
         .task(id: draft.cwd) {
             let folder = draft.cwd
             let set = await Task.detached { CloudSettings.isCloud(folder: folder) }.value
             let accounts = await Task.detached { ProjectAccounts.accounts(folder: folder) }.value
             if !Task.isCancelled { projectInCloud = set; projectAccounts = accounts }
         }
+    }
+
+    private var modelPlace: ModelPicker.Place {
+        ModelPicker.Place(folder: draft.cwd, kinds: [draft.kind], accounts: draft.account.map { [draft.kind: $0] } ?? [:], cloud: draft.cloud)
+    }
+
+    /// Each CLI keeps its own choice, so a model picked for one never reaches another.
+    private func create() {
+        var draft = draft
+        if draft.kind.isAgent {
+            let choice = models.choice(draft.kind)
+            (draft.options.model, draft.options.effort) = (choice.model, choice.effort)
+            models.used(for: [draft.kind], in: draft.cwd)
+        }
+        onCreate(draft)
     }
 
     @ViewBuilder private var agentFields: some View {
@@ -201,39 +218,8 @@ struct NewSessionView: View {
             .accessibilityLabel("Permissions")
         }
         FieldRow(title: "Model") {
-            HStack(spacing: Space.s) {
-                TextField("", text: Binding(get: { draft.options.model ?? "" },
-                                            set: { draft.options.model = $0.isEmpty ? nil : $0 }),
-                          prompt: Text("Default"))
-                    .textFieldStyle(.roundedBorder)
-                    .font(Typeface.code)
-                    .accessibilityLabel("Model")
-                if draft.kind == .claude {
-                    Menu {
-                        ForEach(AgentOptions.claudeModels, id: \.self) { model in
-                            Button(model.capitalized) { draft.options.model = model }
-                        }
-                        Divider()
-                        Button("Default") { draft.options.model = nil }
-                    } label: {
-                        Image(systemName: "chevron.down")
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("Choose a model")
-                    .accessibilityLabel("Choose a model")
-                }
-                if draft.kind == .codex || draft.kind == .agy {
-                    Picker("Reasoning effort", selection: $draft.options.effort) {
-                        Text("Default Effort").tag(ReasoningEffort?.none)
-                        ForEach(ReasoningEffort.allCases) { Text("\($0.title) Effort").tag(ReasoningEffort?.some($0)) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    .accessibilityLabel("Reasoning effort")
-                }
-            }
+            ModelField(picker: models, kind: draft.kind)
+                .frame(width: Size.picker, alignment: .leading)
         }
         FieldRow(title: "") {
             Toggle("Work in its own worktree, on its own branch", isOn: $draft.worktree)

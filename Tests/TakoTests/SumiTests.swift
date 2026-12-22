@@ -91,6 +91,17 @@ final class SumiTests: XCTestCase {
         XCTAssertNil(store.sumiWatches[api.id])
     }
 
+    func testSumiHearsInItsDigestThatItsMessageNeverArrived() {
+        let api = agent("api", state: .needsInput("Allow Bash?")), sumi = agent("sumi", sumi: true, state: .needsInput("busy"))
+        let store = SessionStore(previewSessions: [api, sumi], previewLayout: .grid)
+        api.store = store
+        _ = api.post("rebase", from: MessageSender(sumi))
+        api.apply(.childExited(0), source: "process")
+        store.flushSumiDigest(now: Date().addingTimeInterval(SumiDigest.window))
+        let report = sumi.pendingMessages.joined()
+        XCTAssertTrue(report.contains("NOT delivered (@api exited)"), report)
+    }
+
     func testWatchWaitsThroughStatesThatAreNotAFinish() {
         let api = agent("api", state: .working), sumi = agent("sumi", sumi: true, state: .needsInput("busy"))
         let store = SessionStore(previewSessions: [api, sumi], previewLayout: .grid)

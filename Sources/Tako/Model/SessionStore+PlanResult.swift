@@ -11,6 +11,15 @@ enum PlanResult: Equatable {
         " When this task is finished, end your reply with the line \"TASK \(id): done\"; if you can't finish it, with \"TASK \(id): blocked: <why>\"."
     }
 
+    /// What the agent said with task_result, which names no task.
+    init(_ report: TaskReport) {
+        switch report.status {
+        case .done: self = .done
+        case .blocked: self = .blocked(report.summary)
+        case .question: self = .blocked("it asks: " + report.summary)
+        }
+    }
+
     /// The last such line for `id` in the agent's reply, with or without Markdown around it.
     init?(_ reply: String?, id: String) {
         guard let reply else { return nil }
@@ -57,7 +66,7 @@ extension SessionStore {
             if plan != sumiBrain.plan { sumiBrain.plan = plan }
             return
         case .idle where previous == .working && session.runningSubagents.isEmpty:
-            guard let index = running.first(where: { PlanResult(session.lastReply, id: plan.tasks[$0].id) != nil })
+            guard let index = running.first(where: { planResult(of: plan.tasks[$0], session) != nil })
                     ?? running.first(where: { turnWasFor(plan.tasks[$0], session) }) else { return }
             moved = index
             news = endTurn(&plan.tasks[index], session)
@@ -90,7 +99,7 @@ extension SessionStore {
     /// The owner's turn on `task` ended: what it said of it, as news for Sumi.
     private func endTurn(_ task: inout PlanTask, _ session: TerminalSession) -> String {
         let said = session.lastReply.map { Self.clip($0, 160) }
-        switch PlanResult(session.lastReply, id: task.id) {
+        switch planResult(of: task, session) {
         case .done:
             task.status = .done
             task.note = said.map { "finished: " + $0 }
@@ -103,6 +112,15 @@ extension SessionStore {
             return "\(task.id) still runs: @\(session.label) ended its turn without saying whether it is done"
                 + (said.map { " (\($0))" } ?? "") + ". If it is, plan update \(task.id) status done; if not, send_message it what is missing"
         }
+    }
+
+    /// Its owner's word on `task` in the turn that just ended: the line the brief asks for, or a
+    /// task_result when this is the one task it can mean.
+    private func planResult(of task: PlanTask, _ session: TerminalSession) -> PlanResult? {
+        if let line = PlanResult(session.lastReply, id: task.id) { return line }
+        let running = sumiBrain.plan.tasks.filter { owns($0, session) && $0.status == .running }
+        guard running.count == 1, turnWasFor(task, session) else { return nil }
+        return session.turnLog.taskReport.map { PlanResult($0) }
     }
 
     /// The turn that just ended was about this task: not one that was running when the brief was

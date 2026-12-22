@@ -41,7 +41,7 @@ extension SessionStore {
 
     /// Reads a session's recorded turns (after a restart, or when the inspector opens).
     func loadTurns(_ session: TerminalSession) {
-        guard session.kind.isAgent else { return }
+        guard session.kind.isAgent, !session.spec.isCloud else { return }
         let path = session.spec.workPath, id = session.id.uuidString
         checkpointQueue(for: session).async { [weak session] in
             let turns = Checkpoints.turns(at: path, session: id)
@@ -69,7 +69,7 @@ extension SessionStore {
                         let left = Checkpoints.describe(restored.left).map { " " + $0 } ?? ""
                         session.record(.note, "Files restored to \(label).\(left)")
                         if session.state == .idle {
-                            _ = session.deliver("\(takoNotePrefix)I restored the workspace files to \(label). Re-read any file before editing it.\(left)", from: nil)
+                            _ = session.deliver("\(takoRestorePrefix) to \(label). Re-read any file before editing it.\(left)", from: nil)
                         }
                         self?.refreshReview(session)
                     }
@@ -110,8 +110,9 @@ extension SessionStore {
     /// results can be compared side by side and the best one merged. `completion` hears whether
     /// any started, so the task's text can be kept when none did.
     func dispatch(_ task: String, kinds: [SessionKind], cwd: String, options: AgentOptions?,
+                  models: [SessionKind: ModelChoice] = [:],
                   completion: @escaping @MainActor (Bool) -> Void = { _ in }) {
-        let specs = dispatchSpecs(task, kinds: kinds, cwd: cwd, options: options)
+        let specs = dispatchSpecs(task, kinds: kinds, cwd: cwd, options: options, models: models)
         guard specs.count > 1 else {
             Task { @MainActor [weak self] in
                 guard let self, let spec = specs.first else { return completion(false) }
@@ -146,7 +147,8 @@ extension SessionStore {
     }
 
     /// The agents `dispatch` starts: named from the task, and sharing one race when there are several.
-    func dispatchSpecs(_ task: String, kinds: [SessionKind], cwd: String, options: AgentOptions?) -> [LaunchSpec] {
+    func dispatchSpecs(_ task: String, kinds: [SessionKind], cwd: String, options: AgentOptions?,
+                       models: [SessionKind: ModelChoice] = [:]) -> [LaunchSpec] {
         let base = labelFromTask(task)
         let mixed = Set(kinds).count > 1
         let race = kinds.count > 1 ? UUID() : nil
@@ -155,7 +157,7 @@ extension SessionStore {
             if mixed { label += "-" + kind.rawValue } else if kinds.count > 1 { label += "-\(index + 1)" }
             var spec = LaunchSpec(label: label, kind: kind, cwd: cwd)
             spec.labelSource = .auto
-            spec.options = options
+            spec.options = AgentOptions.adding(models[kind], to: options)
             spec.race = race
             return spec
         }

@@ -61,9 +61,17 @@ extension SessionStore {
         var id: String { name ?? "" }
     }
 
-    /// The CLI's default first. Codex's names come from its model catalog (`codex debug models`),
-    /// agy's from `agy models`.
+    /// The CLI's default first, each titled as the CLI's own list has it once that has been read.
     static func sumiModels(for kind: SessionKind) -> [SumiModel] {
+        offeredSumiModels(for: kind).map { model in
+            var model = model
+            if let title = model.name.flatMap({ ModelCatalogStore.shared.title($0, kind: kind) }) { model.title = title }
+            return model
+        }
+    }
+
+    /// Codex's names come from its model catalog (`codex debug models`), agy's from `agy models`.
+    private static func offeredSumiModels(for kind: SessionKind) -> [SumiModel] {
         switch kind {
         case .claude: return [
             SumiModel(name: nil, title: "Claude Code's default", detail: "Usually Opus: the strongest at running many agents."),

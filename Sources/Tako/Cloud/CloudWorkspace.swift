@@ -1,0 +1,89 @@
+import Foundation
+
+/// A cloud agent's workspace, decided on this Mac and made on the box: names only, so launching
+/// one costs this Mac no checkout and no disk.
+extension CloudTransport {
+    /// The names `Workspaces.prepare` would give a local agent. Each carries the session's id:
+    /// this Mac can't see which branches the box has, and an agent must never be handed the
+    /// worktree of an earlier one with the same name.
+    static func workspace(for spec: LaunchSpec) -> Result<LaunchSpec, WorktreeError> {
+        guard let info = GitInspector.query(expandTilde(spec.cwd)) else { return .failure(.notARepo(spec.cwd)) }
+        var spec = spec
+        spec.cwd = info.mainRoot
+        spec.baseBranch = info.branch == "HEAD" ? nil : info.branch
+        let name = "\(spec.label)-\(spec.id.uuidString.lowercased().prefix(4))"
+        if spec.kind == .claude {
+            spec.worktreeName = name
+            spec.worktreeBranch = "worktree-\(name)"
+        } else {
+            spec.worktreeBranch = "ht/\(name)"
+        }
+        return .success(spec)
+    }
+
+    /// The agent's own worktree relative to the clone, or nil when it works in the clone itself.
+    static func worktreeFolder(for spec: LaunchSpec) -> String? {
+        if let name = spec.worktreeName { return ".claude/worktrees/\(name)" }
+        // An agent from before cloud agents stopped getting a local worktree: its folder is that one.
+        guard let branch = spec.worktreeBranch, !isTakoWorktree(expandTilde(spec.cwd)) else { return nil }
+        return ".tako/worktrees/" + (branch as NSString).lastPathComponent
+    }
+
+    static func isTakoWorktree(_ path: String) -> Bool {
+        path.hasPrefix(ControlPaths.supportDirectory.appendingPathComponent("worktrees").path + "/")
+    }
+}
+
+extension GitInfo {
+    /// The project as a cloud agent sees it: grouped with this Mac's checkout, on its own branch.
+    func onBox(_ spec: LaunchSpec) -> GitInfo {
+        var info = self
+        if let branch = spec.worktreeBranch { info.branch = branch }
+        return info
+    }
+}
+
+/// What this Mac's checkout has that GitHub doesn't, and so a box doesn't either.
+struct LocalState: Equatable, Sendable {
+    var branch: String?
+    /// The branch exists on origin, as of the last fetch.
+    var branchPushed: Bool
+    var defaultBranch: String?
+    var unpushed: Int
+    var changed: Int
+    var untracked: Int
+
+    /// Blocking: several git commands. Nil when git can't say, which is said too.
+    static func read(_ root: String) -> LocalState? {
+        guard let status = Git.run(["status", "--porcelain"], at: root),
+              let head = Git.run(["rev-parse", "--abbrev-ref", "HEAD"], at: root) else { return nil }
+        let files = status.split(separator: "\n")
+        let untracked = files.filter { $0.hasPrefix("??") }.count
+        let unpushed = Git.run(["rev-list", "--count", "HEAD", "--not", "--remotes=origin"], at: root)
+            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+        let name = head.trimmingCharacters(in: .whitespacesAndNewlines)
+        let origin = Git.run(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], at: root)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let branch = name == "HEAD" ? nil : name
+        return LocalState(branch: branch, branchPushed: branch.map { Git.run(["rev-parse", "--verify", "--quiet", "refs/remotes/origin/\($0)"], at: root) != nil } ?? false,
+                          defaultBranch: origin.flatMap { $0.hasPrefix("origin/") ? String($0.dropFirst("origin/".count)) : nil },
+                          unpushed: unpushed, changed: files.count - untracked, untracked: untracked)
+    }
+
+    /// What the agent starts without, for its pane; nil when that is nothing. `base` is the branch
+    /// its worktree starts from; without one it starts from GitHub's default branch.
+    func note(base: String?) -> String? {
+        func count(_ number: Int, _ one: String, _ many: String) -> String? { number > 0 ? "\(number) \(number == 1 ? one : many)" : nil }
+        let left = [count(unpushed, "unpushed commit", "unpushed commits"), count(changed, "changed file", "changed files"),
+                    count(untracked, "new file", "new files")].compactMap { $0 }
+        var lines: [String] = []
+        if !left.isEmpty {
+            lines.append("Not on the box, only on this Mac: " + left.joined(separator: ", ") + (branch.map { " (branch \($0))" } ?? "") + ".")
+        }
+        let start = base.flatMap { $0 == branch && branchPushed ? $0 : nil }
+        if let branch, start == nil, branch != defaultBranch {
+            lines.append("The agent starts from GitHub's \(defaultBranch ?? "default branch"), not from \(branch).")
+        }
+        guard !lines.isEmpty else { return nil }
+        return lines.joined(separator: " ") + (left.isEmpty ? "" : " Commit and push to use it there.")
+    }
+}

@@ -184,7 +184,7 @@ private struct ChangesView: View {
     private var path: String { session.spec.workPath }
     /// Reverting while the agent writes would race it.
     private var agentBusy: Bool { session.state == .working || session.state == .starting || session.state.needsAttention }
-    private var isWorktree: Bool { session.spec.worktreeBranch != nil || session.git?.isWorktree == true }
+    private var isWorktree: Bool { session.spec.isWorktree || session.git?.isWorktree == true }
     private var totals: DiffStat {
         DiffStat(added: files.reduce(0) { $0 + $1.added }, removed: files.reduce(0) { $0 + $1.removed }, files: files.count)
     }
@@ -520,7 +520,13 @@ private struct ChangesView: View {
         }
         let message = "Review comments on your changes:\n" + body.map { "- " + $0 }.joined(separator: "\n") + "\nPlease address them."
         failure = nil
-        result = session.send(message, now: false) == "queued" ? "Queued for when \(session.label) finishes this turn" : "Sent to \(session.label)"
+        // Not taken, the comments stay here to send again.
+        guard let delivery = session.sendFollowUp(message, now: false), delivery.accepted else {
+            result = nil
+            failure = ("The comments weren't sent: @\(session.label) has exited. Restart it, then try again.", sendComments)
+            return
+        }
+        result = delivery.outcome == .queued ? "Queued for when \(session.label) is free" : "Sent to \(session.label)"
         session.record(.message, "Sent \(comments.count) review comments")
         comments = []
     }
@@ -823,7 +829,7 @@ private struct ActivityView: View {
     @ObservedObject var sent: SentMessageLog
 
     var body: some View {
-        let sentByThis = sent.entries(for: session.label)
+        let sentByThis = sent.entries(for: session.id)
         VStack(spacing: 0) {
             if session.timeline.isEmpty && session.turns.isEmpty && sentByThis.isEmpty {
                 EmptyMessage(symbol: "clock", title: "No activity yet",
@@ -997,8 +1003,11 @@ private struct FollowUp: View {
     private func send(now: Bool) {
         let message = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else { return }
-        let outcome = session.send(message, now: now)
-        status = outcome == "queued" ? "Queued; goes out when this turn ends." : nil
+        guard let delivery = session.sendFollowUp(message, now: now), delivery.accepted else {
+            status = "Not sent: \(session.label) has exited. Restart it and send again."
+            return
+        }
+        status = delivery.outcome == .queued ? "Queued; goes out when \(session.label) is free." : nil
         text = ""
     }
 }

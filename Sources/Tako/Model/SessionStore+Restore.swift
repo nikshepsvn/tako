@@ -81,6 +81,7 @@ extension SessionStore {
     /// come back later, in `restoreSessions`. Only small files are read: no Git, no processes.
     func loadSavedState() {
         guard persists, !restoration.isLoaded else { return }
+        messagesFrozen = true
         let saved = SavedListFile.read(stateFile, as: LaunchSpec.self)
         let closed = SavedListFile.read(recentlyClosedFile, as: LaunchSpec.self)
         recentlyClosed = closed.entries
@@ -169,7 +170,7 @@ extension SessionStore {
     /// `copies` is what the last run started and is still running. A session never starts while
     /// one of its own is: it is held, and comes back when the last of them has gone.
     func restoreSessions(oldCopies copies: OldCopies = OldCopies(), patience: TimeInterval = 10) async {
-        guard restoration.isUnderWay else { return }
+        guard restoration.isUnderWay else { return restoreMessages() }
         let sequence = restoration.sequence(first: restoration.firstOnScreen)
         // Asked for together, so the lookups for the rest run while the first is being made.
         let lookups = sequence.compactMap { id in
@@ -182,6 +183,7 @@ extension SessionStore {
             bringBack(prepared)
             await Self.betweenTerminals()
         }
+        restoreMessages()
         restoration.isUnderWay = false
         if selectedID == nil { select(sessions.first { !$0.isSumi }) }
         onStatusChange?()
@@ -222,6 +224,7 @@ extension SessionStore {
                 guard let spec = restoration.waiting[id] else { continue }
                 bringBack(await prepareRestore(spec))
                 if let session = sessions.first(where: { $0.id == id }) { rearmContinue(session) }
+                releaseHeldMessages(for: id)
                 onStatusChange?()
             }
             guard !told, !held.isEmpty, Date().timeIntervalSince(started) >= patience else { continue }

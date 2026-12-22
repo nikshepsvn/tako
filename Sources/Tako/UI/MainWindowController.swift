@@ -99,8 +99,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             review: { [weak self] in self?.showInspector(for: $0) },
             showPlan: { [weak self] in self?.showInspector(for: $0, tab: .plan) },
             pickWinner: { [weak self] in self?.confirmPickWinner($0) },
-            dispatch: { [weak self] task, kinds, cwd, options, started in
-                self?.store.dispatch(task, kinds: kinds, cwd: cwd, options: options, completion: started)
+            dispatch: { [weak self] task, kinds, cwd, options, models, started in
+                self?.store.dispatch(task, kinds: kinds, cwd: cwd, options: options, models: models, completion: started)
             },
             toggleSidebar: { [weak self] in self?.toggleSidebar() },
             toggleInspector: { [weak self] in self?.toggleInspector() },
