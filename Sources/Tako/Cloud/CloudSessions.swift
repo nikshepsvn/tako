@@ -124,7 +124,7 @@ final class CloudSessions {
             await CloudSessions.active?.mayPay(project, offer)
         }, tell: { key, progress in
             Task { @MainActor in CloudSessions.active?.tellAll(key, progress) }
-        }, beforeStop: { await CloudSignIns.shared.beforeStop($0) })
+        }, beforeStop: { await CloudSignIns.shared.beforeStop($0) }, search: { await BoxSnapshot.searched($0, by: provider) })
         signIns.send = { box, script, env in
             do { return try await provider.run(box, command: script, env: env, stdin: nil, timeoutSeconds: 60).succeeded } catch {
                 // A box that is gone has no sign-in to take off, and no agent to renew one for.
@@ -500,7 +500,7 @@ final class CloudSessions {
     private func mayPay(_ project: CloudProject, _ offer: ExtraStartOffer) async -> Bool? {
         guard !isPhoneModeOn, let store = TerminalSessionFactory.store, store.confirmHandler != nil,
               attended.contains(where: { plan($0)?.project.key == project.key }) else { return nil }
-        guard await store.confirmed(offer.title(project.name), offer.question) else { return false }
+        guard await store.confirmedUnlessCancelled(offer.title(project.name), offer.question) else { return false }
         return isPhoneModeOn ? nil : true
     }
 

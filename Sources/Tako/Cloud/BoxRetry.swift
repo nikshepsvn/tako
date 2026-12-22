@@ -10,6 +10,9 @@ struct BoxRetry: Sendable {
     var limit: Double = 90
     var pause: @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
 
+    /// Told before each wait, in words for the pane.
+    var onWait: @Sendable (String) -> Void = { _ in }
+
     func callAsFunction<T>(_ work: () async throws -> T) async throws -> T {
         var waited = 0.0
         var step = 1.0
@@ -27,10 +30,20 @@ struct BoxRetry: Sendable {
                 default: guard error.isTemporary else { throw error }
                 }
                 guard waited + wait <= limit, !Task.isCancelled else { throw error }
+                onWait(Self.words(for: error))
                 await pause(wait)
                 waited += wait
                 step = min(step * 2, 15)
             }
+        }
+    }
+
+    static func words(for error: BoxError) -> String {
+        switch error {
+        case .transport: return "Couldn't reach boat, trying again"
+        case .temporary("sandbox_starting", _, _), .temporary("sandbox_restoring", _, _), .temporary("sandbox_securing", _, _), .conflict:
+            return "The box is still starting, trying again"
+        default: return "boat is busy, trying again"
         }
     }
 }

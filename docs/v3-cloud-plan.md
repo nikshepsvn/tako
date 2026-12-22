@@ -373,12 +373,21 @@ boat doesn't refuse at 12: it takes $0.03 or more per extra start from the accou
   spend, then boat is asked, so today's limit and the numbers shown cover it. A start by an agent or Sumi, or
   in Phone Mode, is refused in words, and the base box is never paid for this way.
 - Starts of Tako's own that boat may not have counted yet are waited for when they could use up what is left.
-- When the numbers can't be read (a key for boxes only, or an error) boxes start as before and the log says so.
-  The price is then not counted. `boat billing extra-starts fail` makes boat refuse extra starts instead.
-- A slow answer holds a start up for 10 s at most, counted from the question, and the start then goes ahead without
-  it. It is 2 s when an answer from the last 10 minutes showed clear room: no price, and more starts left in every
-  window than Tako has made since. The base box isn't started without an answer.
-- A price that comes after its start is added to today's spend and noted in the pane. Nobody was asked about that one.
+- A slow answer holds a start up for 10 s at most, counted from when Tako asked. An error is asked about once more in that time.
+  It is 2 s when nobody has to be asked: an answer from the last 10 minutes showed clear room (no price, and more
+  starts left in every window than Tako has made since), or the user has already said yes. With clear room the start goes ahead.
+- Without an answer or clear room the user is asked: "boat hasn't said whether this start costs extra. It can be up to
+  $0.07. Start anyway?" The price is the highest in boat's last answer, or $0.07. A yes covers all starts on this Mac, by
+  agents too, until boat answers, for 10 minutes at most. A no, nobody to ask (a start by an agent or Sumi, or Phone
+  Mode) or no answer in 9 minutes starts nothing, and the pane says why. Agents that start together share the question.
+- Tako asks boat again every 15 s while the question is open. When boat answers, the question goes away: an included start
+  goes ahead, and one with a price is asked about with that price.
+- Until boat has said the price of a start agreed to this way, today's limit keeps room for the highest one. The real price
+  then goes on that day's spend, with a note in the pane. If boat's answer to the first request never comes, Tako reads the price
+  from boat's counts, for up to an hour, and otherwise says in the pane that it isn't counted. Tako forgets such a price when it quits.
+- A boat key for boxes only can't read the numbers. The user is asked once a day, and the yes covers that day's starts, also after a
+  restart. Their price isn't counted, and the question says so. `boat billing extra-starts fail` makes boat refuse extra starts instead.
+- The base box is never started without a price, so a key that can't read the numbers gets none.
 - Between Tako's look and its start, a start made elsewhere can take the last included one. Tako doesn't see that price.
 
 **A pane closed while its agent starts.** Tako looks before the box, the files, the link and each setup
@@ -420,6 +429,24 @@ a twelfth of a box's memory is free, its cards say so with the numbers. Tako nev
 **The daily limit** (`DailyLimit`). Tako warns when about 60 and about 10 minutes are left at the current
 number of boxes. "Raise for Today" on the notification, or the Run menu, adds one more daily limit until
 midnight. When the limit stops boxes, one notification says so for all of them, with the same button. No tool, `ht` command or agent can do it.
+
+**A slow setup says why.** Things that used to be waited for in silence are now shown in the pane:
+
+- A clone that fails is tried 4 times: "The clone failed, trying again (2 of 4)". A try that has heard nothing from
+  the server after 10 s is ended, with git's helper processes. One that has had its first answer is left to
+  git's own limit, a minute without data. The fetch on a box that has its clone works the same, with 2 tries.
+- Without an answer to the fetch the agent starts from the box's copy, and a note says how old that is and how to update it
+  (`git pull --rebase origin main`). Agents that start within the next minute don't wait for GitHub again. The agent isn't started,
+  and the pane says why, when it was asked to start from a branch or commit that the box doesn't have, or when
+  its carried work builds on a commit that the box can't get.
+- When boat asks Tako to come back later the panes say "boat is busy, trying again", or that the box is still starting,
+  or that boat can't be reached. Sending carried files is retried without words.
+- A box that is set up gets its script in one request, which has no output until it is over. After 3 s Tako looks
+  beside it, every 3 s, at the step the script wrote down in RAM. A faster setup costs no extra request.
+- The firewall rule and sshd's new settings get 10 s each. If they don't make it, the agent starts and a note says so.
+- The script prints how long each part took and how often the clone was tried. `timings.json` keeps both, and
+  `ht doctor` shows them for the last start: "In its setup: clone 19.0 s in 3 tries, boat and waiting 3.8 s". "boat and waiting" is
+  what the script didn't see: boat's own time and another agent's setup.
 
 **Times** (`StartTimes`). `cloud/timings.json` keeps the last 50 starts: step names, milliseconds, and
 whether the box was running, stopped, copied or new. `ht doctor` shows the last start with its slowest
@@ -504,7 +531,16 @@ each box with its project, state, agents, dollars today and what isn't pushed. I
 records, so opening it asks boat nothing. **Stop** asks first only when an agent is at work. **Delete** is
 for a stopped box whose agents are closed; it always asks, says what Tako last saw there that exists
 nowhere else, and does nothing if that has changed since, if boat says the box runs, or if it belongs to
-another Mac. Project names are kept in `cloud/projects.json`, since a box's record holds only a key.
+another Mac. This button is the only thing in Tako that deletes a box.
+
+Tako looks for work twice (`BoxSnapshot`). The poll every five minutes counts commits, files, stashes, submodules and
+repositories inside the project, but passes over folders of installed packages (`node_modules`, `.venv`, `target`, `Pods`,
+`.next` and others). The full search goes in there too. It runs right before Tako stops a box, because a stopped one
+can't be looked at. It has 40 s on the box, and the stop goes ahead after 45 s. Where it didn't run (boat stopped the box
+by itself, or gave no answer) and the poll had passed something over, the list says "Not fully known" and the question names
+those folders. "Unread" counts as work in both.
+
+Project names are kept in `cloud/projects.json`, since a box's record holds only a key.
 
 ## What travels to the box as built
 
@@ -634,7 +670,9 @@ the box's number in `CloudProject`. Tests: `ProjectBoxesTests`.
   both cases. `LIVE_COLD=1` runs only that part, with one agent and another box size after the stop, so that
   the agent has to resume. `LIVE_TEN=1` starts ten agents at once instead, and checks the boxes they went to,
   one env upload for each box, a folder for each agent and the questions asked, and prints the time until all
-  were ready and each box's free memory (with small programs in Claude's place). `LIVE_LINK=1` checks one agent's link instead. It refuses any box it isn't about, deletes
+  were ready and each box's free memory (with small programs in Claude's place). `LIVE_LINK=1` checks one agent's link instead.
+  `LIVE_SEARCH=1`, alone or with `LIVE_COLD=1`, also prints how long the poll's look for unpushed work and the full search take
+  on the box, cold and warm, without and with a real `node_modules`. Every run prints the setup's own parts, ssh's reload among them. It refuses any box it isn't about, deletes
   the ones it made, also after a failure or Ctrl-C, and asks boat about each. Not covered: Claude,
   Codex and agy themselves, their sign-ins, and Tako's real terminal. CI builds the driver (`cloud-harness` in app.yml); nothing runs it by itself.
 

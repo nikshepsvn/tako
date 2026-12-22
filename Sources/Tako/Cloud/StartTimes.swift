@@ -26,6 +26,7 @@ final class StartClock: @unchecked Sendable {
     private let now: @Sendable () -> Date
     private let lock = NSLock()
     private var spent: [Step: TimeInterval] = [:]
+    private var output = ""
 
     init(now: @escaping @Sendable () -> Date = { Date() }) {
         self.now = now
@@ -40,15 +41,21 @@ final class StartClock: @unchecked Sendable {
 
     private func add(_ step: Step, _ seconds: TimeInterval) { lock.withLock { spent[step, default: 0] += seconds } }
 
+    /// What the setup script printed: it times its own parts.
+    func setUp(_ output: String) { lock.withLock { self.output = output } }
+
     /// Attaching ends when mosh or ssh holds the pane, and the start with the agent's first hook.
     /// Without one (Codex says nothing until its first turn) it ends at the attach.
     func finished(_ kind: StartKind, ready: Date, attached: Date, prompt: Date?) -> StartTimes.Entry {
         add(.attach, max(0, attached.timeIntervalSince(ready)))
         if let prompt { add(.prompt, max(0, prompt.timeIntervalSince(attached))) }
-        let steps = lock.withLock { spent }
+        let (steps, printed) = lock.withLock { (spent, self.output) }
+        let parts = Dictionary(uniqueKeysWithValues: BoxBootstrap.times(in: printed).map { ($0.key.rawValue, $0.value) })
         return StartTimes.Entry(at: begun, kind: kind, total: Self.milliseconds(max(attached, prompt ?? attached).timeIntervalSince(begun)),
                                 steps: Dictionary(uniqueKeysWithValues: steps.map { ($0.key.rawValue, Self.milliseconds($0.value)) }),
-                                sawPrompt: prompt != nil)
+                                sawPrompt: prompt != nil,
+                                setup: parts.isEmpty ? nil : parts,
+                                cloneTries: BoxBootstrap.cloneTries(in: printed))
     }
 
     private static func milliseconds(_ seconds: TimeInterval) -> Int { Int((seconds * 1000).rounded()) }
@@ -67,8 +74,23 @@ struct StartTimes: Codable, Equatable {
         var steps: [String: Int]
         /// Whether `total` runs to the agent's first hook, or only to the attach.
         var sawPrompt: Bool
+        /// The step `setup`, by `BoxBootstrap.Part`. Nil in entries from before these were kept.
+        var setup: [String: Int]?
+        var cloneTries: Int?
 
         var slowest: (step: String, ms: Int)? { steps.max { ($0.value, $1.key) < ($1.value, $0.key) }.map { ($0.key, $0.value) } }
+
+        /// "clone 19.0 s in 3 tries, worktree 1.2 s, boat and waiting 0.9 s", longest first. The
+        /// last one is what the script didn't see: boat's answers, and another agent's setup.
+        var setupLine: String? {
+            guard let setup else { return nil }
+            var parts = setup
+            parts["boat and waiting"] = max(0, (steps["setup"] ?? 0) - setup.values.reduce(0, +))
+            let said = parts.filter { $0.value >= 100 }.sorted { ($1.value, $0.key) < ($0.value, $1.key) }.map { name, ms in
+                "\(name) \(StartTimes.seconds(ms))" + (name == BoxBootstrap.Part.clone.rawValue ? cloneTries.map { $0 > 1 ? " in \($0) tries" : "" } ?? "" : "")
+            }
+            return said.isEmpty ? nil : said.joined(separator: ", ")
+        }
     }
 
     var starts: [Entry] = []
@@ -94,6 +116,7 @@ struct StartTimes: Codable, Equatable {
             return totals.count > 1 ? "\(Self.seconds(totals[totals.count / 2])) \(kind.name) (\(totals.count))" : nil
         }
         return "last start took \(Self.seconds(last.total)) to the \(last.sawPrompt ? "prompt" : "attached pane") \(last.kind.name)\(slowest)"
+            + (last.setupLine.map { ". In its setup: " + $0 } ?? "")
             + (usual.isEmpty ? "" : ". Median: " + usual.joined(separator: ", "))
     }
 }

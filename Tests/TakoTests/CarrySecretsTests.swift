@@ -43,9 +43,10 @@ final class CarrySecretsTests: XCTestCase {
     }
 
     private static let run = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0"
+    private static func key(_ kind: String, _ body: String) -> String { "-----BEGIN " + kind + "-----\n\(body)\n-----END " + kind + "-----" }
     /// Put together here, so that no scanner takes this file for a leak.
     private static let secrets: [(what: String, text: String)] = [
-        ("a private key", "-----BEGIN " + "RSA PRIVATE KEY-----"), ("a private key", "-----BEGIN " + "PRIVATE KEY-----"),
+        ("a private key", key("RSA PRIVATE KEY", run)), ("a private key", key("PRIVATE KEY", run)),
         ("an API key", "sk" + "-ant-" + run), ("an API key", "sk_" + "live_" + run), ("an API key", "rk_" + "live_" + run), ("an API key", "whsec" + "_" + run),
         ("an API key", "hf" + "_" + run), ("an API key", "SG" + ".\(run).\(run)"),
         ("a GitHub or GitLab token", "ghp" + "_" + run), ("a GitHub or GitLab token", "github" + "_pat_" + run), ("a GitHub or GitLab token", "glpat" + "-" + run),
@@ -67,6 +68,12 @@ final class CarrySecretsTests: XCTestCase {
         // Beside another value, and with what comes before it part of a longer word.
         XCTAssertNotNil(CarrySecrets.added(Data("id=\(Self.run)my_token=\(Self.run)".utf8)))
         XCTAssertNotNil(CarrySecrets.added(Data(("token=" + Self.run).utf8), since: Data(("token=" + Self.run.dropLast()).utf8)), "another one")
+    }
+
+    func testAnotherPrivateKeyInPlaceOfTheOldOneIsNew() {
+        let old = Data(Self.key("PRIVATE KEY", "MIIE" + Self.run).utf8), new = Data(Self.key("PRIVATE KEY", "MIIE" + Self.run.reversed()).utf8)
+        XCTAssertEqual(CarrySecrets.added(new, since: old), "a private key")
+        XCTAssertNil(CarrySecrets.added(old + Data("\n# a comment".utf8), since: old))
     }
 
     /// The matcher gives up on a run this long, and with it on the rest of the file.
