@@ -289,6 +289,7 @@ final class BoxBootstrapTests: XCTestCase {
         let servers = merged?["mcpServers"] as? [String: Any]
         XCTAssertNotNil(servers?["mine"], "the user's servers stay")
         XCTAssertEqual((servers?["tako"] as? [String: Any])?["command"] as? String, config.htPath)
+        XCTAssertEqual((servers?["browser"] as? [String: Any])?["args"] as? [String], ["mcp", "browser"])
     }
 
     func testAnUnexpectedHomeFails() throws {

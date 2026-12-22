@@ -1,0 +1,348 @@
+import CoreGraphics
+import ImageIO
+import XCTest
+@testable import Tako
+
+/// What a cloud agent's browser tools may be asked, whose pages they reach and how much comes back.
+final class CloudBrowserToolTests: XCTestCase {
+    private func call(_ tool: String, _ arguments: [String: Any] = [:]) -> [String: Any] { ["name": tool, "arguments": arguments] }
+
+    private func refusal(_ tool: String, _ arguments: [String: Any] = [:]) -> String? {
+        if case .failure(let error) = CloudBrowserTools.checked(call(tool, arguments)) { return error.message }
+        return nil
+    }
+
+    // MARK: - The list
+
+    func testTheListIsTheLocalOneLessWhatNamesTheMac() throws {
+        let names = Set(CloudBrowserTools.list.compactMap { $0["name"] as? String })
+        XCTAssertTrue(names.isSuperset(of: ["navigate_page", "take_snapshot", "take_screenshot", "click", "fill", "evaluate_script", "list_console_messages"]))
+        XCTAssertTrue(names.isDisjoint(with: ["upload_file", "performance", "handle_dialog", "resize_page", "lighthouse_audit"]))
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: CloudBrowserTools.list), as: UTF8.self)
+        for argument in ["filePath", "requestFilePath", "responseFilePath", "outputDirPath"] { XCTAssertFalse(text.contains("\"\(argument)\""), argument) }
+        XCTAssertLessThan(text.utf8.count, 12_000, "every session on a box carries it")
+    }
+
+    func testACallIsHeldToTheListArgumentsIncluded() {
+        XCTAssertNil(refusal("navigate_page", ["type": "url", "url": "http://localhost:3000"]))
+        XCTAssertNil(refusal("evaluate_script", ["function": "() => 1"]))
+        for url in ["file:///etc/passwd", " FILE:///etc/passwd", "chrome://settings", "javascript:alert(1)", "view-source:https://a.test", "data:text/html,x", "devtools://x"] {
+            XCTAssertNotNil(refusal("navigate_page", ["type": "url", "url": url]), url)
+            XCTAssertNotNil(refusal("new_page", ["url": url]), url)
+        }
+        XCTAssertNotNil(refusal("take_screenshot", ["filePath": "/tmp/x.png"]))
+        XCTAssertNotNil(refusal("get_network_request", ["reqid": 1, "responseFilePath": "x"]))
+        XCTAssertNotNil(refusal("upload_file", ["uid": "1", "filePath": "/etc/passwd"]))
+        XCTAssertNotNil(refusal("take_heapsnapshot", ["filePath": "x"]))
+        XCTAssertNotNil(refusal("click", ["uid": "1", "surprise": true]))
+        for key in ["Meta+V", "Control+v", "Shift+Insert", "Control+Shift+V"] { XCTAssertNotNil(refusal("press_key", ["key": key]), key) }
+        XCTAssertNil(refusal("press_key", ["key": "Shift+V"]))
+    }
+
+    // MARK: - Size
+
+    func testLongTextIsCutAndSaysSo() throws {
+        let result = CloudBrowserTools.fitted(["content": [["type": "text", "text": String(repeating: "é", count: 200_000)]]], shrink: { _ in nil })
+        let text = try XCTUnwrap((result["content"] as? [[String: Any]])?.first?["text"] as? String)
+        XCTAssertLessThan(text.utf8.count, CloudBrowserTools.maxText + 400)
+        XCTAssertTrue(text.contains("[Cut here"))
+    }
+
+    func testScreenshotsAreMadeToFit() throws {
+        let noisy = try Self.noise(width: 2600, height: 1800)
+        XCTAssertGreaterThan(noisy.count, CloudBrowserTools.maxImage)
+        let fitted = try XCTUnwrap(CloudBrowserImage.fitted(noisy))
+        XCTAssertLessThanOrEqual(fitted.data.count, CloudBrowserTools.maxImage)
+        XCTAssertEqual(fitted.type, "image/jpeg")
+        XCTAssertNil(CloudBrowserImage.fitted(Data("not a picture".utf8)))
+        // One that can't be made to fit is said, not sent.
+        let result = CloudBrowserTools.fitted(["content": [["type": "image", "data": noisy.base64EncodedString()], ["type": "resource_link", "uri": "file:///x"]]], shrink: { _ in nil })
+        let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+        XCTAssertEqual(content.count, 1)
+        XCTAssertEqual(content.first?["type"] as? String, "text")
+    }
+
+    private static func noise(width: Int, height: Int) throws -> Data {
+        var generator = SystemRandomNumberGenerator()
+        let bytes = Data((0..<width * height).map { _ in UInt8.random(in: 0...255, using: &generator) })
+        let provider = try XCTUnwrap(CGDataProvider(data: bytes as CFData))
+        let image = try XCTUnwrap(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: [], provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        let data = NSMutableData()
+        let out = try XCTUnwrap(CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(out, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(out))
+        return data as Data
+    }
+
+    func testGzipOpensAgain() throws {
+        let text = Data(String(repeating: "snapshot ", count: 5_000).utf8)
+        let small = try XCTUnwrap(Gzip.data(text))
+        XCTAssertLessThan(small.count, text.count / 10)
+        let gunzip = Process()
+        gunzip.executableURL = URL(fileURLWithPath: "/usr/bin/gunzip")
+        gunzip.arguments = ["-c"]
+        XCTAssertEqual(try ChildProcess.run(gunzip, input: small, timeout: 10).output, text)
+    }
+
+    // MARK: - The gate
+
+    private let mine = DevToolsGate.Tab(tab: "T1", page: "P1"), other = DevToolsGate.Tab(tab: "T2", page: "P2")
+
+    /// A gate whose client is attached to its own tab as session S1.
+    private func attachedGate() -> DevToolsGate {
+        var gate = DevToolsGate(tabs: [mine])
+        let out = gate.fromClient(["id": 1, "method": "Target.setAutoAttach", "params": ["autoAttach": true, "flatten": true]])
+        XCTAssertEqual(out.toBrowser.compactMap { ($0["params"] as? [String: Any])?["targetId"] as? String }, ["T1"], "attaches to its own tab alone")
+        XCTAssertFalse(out.pass, "never asks Chromium to attach to everything")
+        XCTAssertTrue(gate.fromBrowser(["method": "Target.attachedToTarget", "params": ["sessionId": "S1", "targetInfo": ["targetId": "T1", "type": "tab"]]]).pass)
+        let answered = gate.fromBrowser(["id": out.toBrowser[0]["id"]!, "result": ["sessionId": "S1"]])
+        XCTAssertEqual(answered.toClient.first?["id"] as? Int, 1)
+        return gate
+    }
+
+    func testOtherPagesDontExistBehindTheGate() {
+        var gate = attachedGate()
+        for method in ["Target.targetCreated", "Target.targetInfoChanged"] {
+            XCTAssertFalse(gate.fromBrowser(["method": method, "params": ["targetInfo": ["targetId": "P2", "url": "https://bank.test"]]]).pass)
+            XCTAssertTrue(gate.fromBrowser(["method": method, "params": ["targetInfo": ["targetId": "P1"]]]).pass)
+        }
+        XCTAssertFalse(gate.fromBrowser(["method": "Target.attachedToTarget", "params": ["sessionId": "S2", "targetInfo": ["targetId": "T2"]]]).pass)
+        XCTAssertFalse(gate.fromBrowser(["method": "Page.loadEventFired", "sessionId": "S2"]).pass)
+        XCTAssertFalse(gate.fromClient(["id": 5, "method": "Runtime.evaluate", "sessionId": "S2", "params": ["expression": "1"]]).pass)
+        for method in ["Target.attachToTarget", "Target.getTargetInfo"] {
+            XCTAssertFalse(gate.fromClient(["id": 6, "method": method, "params": ["targetId": "P2", "flatten": true]]).pass, method)
+        }
+        XCTAssertTrue(gate.fromClient(["id": 7, "method": "Target.getTargets"]).pass)
+        let listed = gate.fromBrowser(["id": 7, "result": ["targetInfos": [["targetId": "P1"], ["targetId": "P2"]]]])
+        let infos = (listed.toClient.first?["result"] as? [String: Any])?["targetInfos"] as? [[String: Any]]
+        XCTAssertEqual(infos?.compactMap { $0["targetId"] as? String }, ["P1"])
+    }
+
+    func testCommandsBeyondThePageAreRefused() {
+        var gate = attachedGate()
+        for method in ["Browser.setDownloadBehavior", "Browser.close", "Target.createTarget", "Target.closeTarget", "Target.exposeDevToolsProtocol", "Storage.getCookies",
+                       "SystemInfo.getInfo", "Tracing.start", "Target.createBrowserContext"] {
+            XCTAssertFalse(gate.fromClient(["id": 10, "method": method, "params": [:]]).pass, method)
+        }
+        for (method, params) in [
+            ("DOM.setFileInputFiles", ["files": ["/etc/passwd"]]), ("Page.setDownloadBehavior", [:]), ("Page.setInterceptFileChooserDialog", ["enabled": false]),
+            ("Page.navigate", ["url": "file:///etc/passwd"]), ("Network.loadNetworkResource", [:]), ("IO.read", [:]), ("Storage.getCookies", [:]), ("Browser.close", [:]),
+            ("Input.dispatchKeyEvent", ["key": "a", "commands": ["paste"]]), ("Input.dispatchKeyEvent", ["key": "v", "modifiers": 4]),
+            ("Input.dispatchDragEvent", ["data": ["files": ["/etc/passwd"]]]), ("Target.attachToTarget", ["targetId": "P2"]), ("Something.new", [:]),
+        ] as [(String, [String: Any])] {
+            let out = gate.fromClient(["id": 11, "method": method, "sessionId": "S1", "params": params])
+            XCTAssertFalse(out.pass, method)
+            XCTAssertNotNil(out.toClient.first?["error"], method)
+        }
+        for (method, params) in [("Page.navigate", ["url": "http://localhost:3000"]), ("Runtime.evaluate", ["expression": "1"]), ("Input.dispatchKeyEvent", ["key": "v"])] as [(String, [String: Any])] {
+            XCTAssertTrue(gate.fromClient(["id": 12, "method": method, "sessionId": "S1", "params": params]).pass, method)
+        }
+    }
+
+    func testAPageCantSpeakForTheBrowserInItsPlace() {
+        // The gate's own numbers can't be taken by the client.
+        var gate = attachedGate()
+        XCTAssertFalse(gate.fromClient(["id": 1_500_000_001, "method": "Runtime.evaluate", "sessionId": "S1"]).pass)
+        // A tab opened later is attached at once.
+        XCTAssertEqual((gate.add(other).toBrowser.first?["params"] as? [String: Any])?["targetId"] as? String, "T2")
+    }
+
+    func testASandboxedHelperReachesItsGateAlone() {
+        let profile = CloudBrowserHelper.sandbox(.init(node: "/opt/node/bin/node", script: "/x/node_modules/chrome-devtools-mcp/build/a.js"), folder: "/tmp/own", gate: 5000)
+        XCTAssertTrue(profile.contains("(deny network*)\n(allow network-outbound (remote tcp \"localhost:5000\"))"))
+        XCTAssertTrue(profile.contains("(subpath \"/x/node_modules\") (subpath \"/opt/node\") (subpath \"/tmp/own\")"))
+        XCTAssertTrue(CloudBrowserHelper.arguments.contains("--no-source-maps"), "it would fetch them from this Mac itself")
+    }
+
+    // MARK: - The route
+
+    func testListingToolsStartsNothing() async throws {
+        let hosts = StubHosts()
+        let server = CloudBrowserServer { hosts.host($0) }
+        let agent = UUID()
+        let hello = await server.answer(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ["protocolVersion": "2025-06-18"]], agent: agent)
+        XCTAssertEqual((hello?["result"] as? [String: Any])?["protocolVersion"] as? String, "2025-06-18")
+        let list = await server.answer(["jsonrpc": "2.0", "id": 2, "method": "tools/list"], agent: agent)
+        XCTAssertEqual(((list?["result"] as? [String: Any])?["tools"] as? [Any])?.count, CloudBrowserTools.list.count)
+        XCTAssertEqual(hosts.host(agent).opened, 0)
+    }
+
+    func testEachAgentGetsItsOwnPagesAndNumbers() async throws {
+        let hosts = StubHosts()
+        let server = CloudBrowserServer { hosts.host($0) }
+        let one = UUID(), two = UUID()
+        func ask(_ agent: UUID, _ tool: String, _ arguments: [String: Any] = [:]) async -> String {
+            let message: [String: Any] = ["jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": call(tool, arguments)]
+            let reply = await server.answer(message, agent: agent)
+            return CloudBrowserAgent.words(reply?["result"] as? [String: Any] ?? [:])
+        }
+        let first = await ask(one, "take_snapshot"), second = await ask(two, "take_snapshot")
+        XCTAssertEqual(first, "take_snapshot on \(hosts.host(one).all[0].target.page)")
+        XCTAssertEqual(second, "take_snapshot on \(hosts.host(two).all[0].target.page)")
+
+        _ = await ask(one, "new_page", ["url": "https://a.test"])
+        let current = await ask(one, "click", ["uid": "1"])
+        XCTAssertEqual(current, "click on \(hosts.host(one).all[1].target.page)", "the new page is the current one")
+        let named = await ask(one, "click", ["uid": "1", "pageId": 1])
+        XCTAssertEqual(named, "click on \(hosts.host(one).all[0].target.page)")
+        let unknown = await ask(two, "click", ["uid": "1", "pageId": 2])
+        XCTAssertTrue(unknown.contains("you have no page 2"), unknown)
+        let kept = await ask(one, "close_page", ["pageId": 1])
+        XCTAssertTrue(kept.contains("stays open"), kept)
+        let closed = await ask(one, "close_page", ["pageId": 2])
+        XCTAssertTrue(closed.contains("Closed."), closed)
+    }
+
+    func testRefusalsAndDialogsAreTold() async {
+        let hosts = StubHosts()
+        let agent = CloudBrowserAgent(host: hosts.host(UUID()))
+        let text = CloudBrowserAgent.words(await agent.call(call("navigate_page", ["type": "url", "url": "http://192.168.1.1"])))
+        XCTAssertTrue(text.contains("was not opened"), text)
+        XCTAssertTrue(text.contains("alert \"hi\""), text)
+        XCTAssertFalse(text.contains("## Pages"), "the helper's page numbers aren't the agent's")
+    }
+
+    func testAHelperThatDiedIsReplaced() async {
+        let hosts = StubHosts()
+        let host = hosts.host(UUID())
+        let agent = CloudBrowserAgent(host: host)
+        _ = await agent.call(call("take_snapshot"))
+        host.helper?.dies = true
+        let failed = await agent.call(call("take_snapshot"))
+        XCTAssertEqual(failed["isError"] as? Bool, true)
+        let again = await agent.call(call("take_snapshot"))
+        XCTAssertNil(again["isError"])
+        XCTAssertEqual(host.started, 2)
+    }
+}
+
+/// The box's side of the bridge: who gets in, and that the route answers.
+@MainActor
+final class CloudBrowserRouteTests: XCTestCase {
+    func testOnlyALiveCloudAgentReachesTheBrowserRoute() async throws {
+        TestSecret.install()
+        var spec = LaunchSpec(label: "api", kind: .claude, cwd: "/workspace/atlas")
+        spec.cloud = true
+        let cloud = TerminalSession(spec: spec, resume: false)
+        let local = TerminalSession(spec: LaunchSpec(label: "web", kind: .claude, cwd: "/workspace/atlas"), resume: false)
+        CloudRegistry.add(cloud.id, project: "atlas")
+        defer { CloudRegistry.remove(cloud.id) }
+        let store = SessionStore(previewSessions: [cloud, local], previewLayout: .grid)
+        let bridge = BridgeRouter(store: store)
+        let server = HookServer(router: { bridge.route($0, session: $1, connection: $2) }) { _, _, _, _ in }
+        try server.start()
+        defer { server.stop() }
+
+        func post(_ session: UUID, _ token: String, origin: String? = nil) async throws -> (Int, Data) {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(server.port!)/browser")!, timeoutInterval: 10)
+            request.httpMethod = "POST"
+            request.setValue(session.uuidString, forHTTPHeaderField: "X-HT-Session")
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            if let origin { request.setValue(origin, forHTTPHeaderField: "Origin") }
+            request.httpBody = Data(#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.utf8)
+            let (data, response) = try await URLSession.shared.data(for: request)
+            return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+        }
+        let token = HookServer.remoteToken(for: cloud.id.uuidString)
+        let (status, data) = try await post(cloud.id, token)
+        XCTAssertEqual(status, 200)
+        // Gzipped for a client that takes it, which URLSession opens.
+        let reply = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(((reply["result"] as? [String: Any])?["tools"] as? [Any])?.count, CloudBrowserTools.list.count)
+        let refused = [try await post(cloud.id, "nonsense").0, try await post(local.id, HookServer.token(for: local.id.uuidString)).0,
+                       try await post(cloud.id, token, origin: "https://evil.test").0]
+        XCTAssertEqual(refused, [401, 401, 403])
+    }
+
+    func testTheUsersBrowsersAreNeverACloudAgents() {
+        var spec = LaunchSpec(label: "api", kind: .claude, cwd: "/workspace/atlas")
+        spec.cloud = true
+        let agent = TerminalSession(spec: spec, resume: false)
+        let store = SessionStore(previewSessions: [agent], previewLayout: .grid)
+        store.select(agent)
+        XCTAssertNil(store.openBrowser().spec.owner, "one the user opens beside it stays the user's")
+        XCTAssertTrue(store.cloudBrowsers(of: agent).isEmpty)
+    }
+
+    func testACloudBrowserWithoutItsBoxStaysShut() async {
+        let page = CloudBrowserPage(session: UUID(), owner: UUID(), url: URL(string: "https://a.test"))
+        let store = SessionStore(previewSessions: [], previewLayout: .grid)
+        let surface = BrowserSurfaceView(url: URL(string: "https://a.test"), label: "bravo", store: store, cloudPage: page)
+        let opened = await page.open()
+        XCTAssertFalse(opened)
+        XCTAssertFalse(surface.isLive)
+        XCTAssertNotNil(page.problem)
+    }
+}
+
+// MARK: - Stubs
+
+private final class StubHosts: @unchecked Sendable {
+    private let lock = NSLock()
+    private var hosts: [UUID: StubHost] = [:]
+    func host(_ agent: UUID) -> StubHost {
+        lock.withLock {
+            if let known = hosts[agent] { return known }
+            let host = StubHost()
+            hosts[agent] = host
+            return host
+        }
+    }
+}
+
+private final class StubHost: CloudBrowserHost, @unchecked Sendable {
+    var all: [CloudBrowserTab] = []
+    var opened = 0, started = 0
+    var helper: StubHelper?
+
+    private func make(_ url: String) -> CloudBrowserTab {
+        opened += 1
+        let tab = CloudBrowserTab(id: UUID(), target: .init(tab: UUID().uuidString, page: UUID().uuidString), url: url)
+        all.append(tab)
+        return tab
+    }
+
+    func tabs() async -> Result<[CloudBrowserTab], MCPToolError> {
+        if all.isEmpty { _ = make("about:blank") }
+        return .success(all)
+    }
+
+    func open(_ url: String) async -> Result<CloudBrowserTab, MCPToolError> { .success(make(url)) }
+    func close(_ tab: CloudBrowserTab) async { all.removeAll { $0.id == tab.id } }
+    func note(tool: String, on tab: CloudBrowserTab) async {}
+    func refused(since: Date) async -> [String] { helper?.navigated == true ? ["Tako: 192.168.1.1:80 was not opened."] : [] }
+    func startHelper(_ tabs: [CloudBrowserTab]) async -> Result<any CloudBrowserTooling, MCPToolError> {
+        started += 1
+        let helper = StubHelper(tabs.map(\.target))
+        self.helper = helper
+        return .success(helper)
+    }
+}
+
+/// Numbers its pages in an order of its own, as chrome-devtools-mcp does.
+private final class StubHelper: CloudBrowserTooling, @unchecked Sendable {
+    private var pages: [DevToolsGate.Tab]
+    private var word: String?
+    private(set) var marked: DevToolsGate.Tab?
+    var dies = false, navigated = false
+    private(set) var isRunning = true
+
+    init(_ tabs: [DevToolsGate.Tab]) { pages = tabs.reversed() }
+
+    func call(_ tool: String, _ arguments: [String: Any], seconds: Double) async throws -> [String: Any] {
+        if dies { isRunning = false; throw CloudBrowserHelper.Failure.gone }
+        if tool == "list_pages" { return CloudBrowserAgent.text("## Pages\n" + pages.indices.map { "\($0 + 7): page" }.joined(separator: "\n")) }
+        let page = pages[(arguments["pageId"] as? Int ?? 0) - 7]
+        if tool == "evaluate_script", let word, (arguments["function"] as? String)?.contains(word) == true { marked = page }
+        guard tool == "navigate_page" else { return CloudBrowserAgent.text("\(tool) on \(page.page)") }
+        navigated = true
+        return CloudBrowserAgent.text("Successfully navigated.\n## Pages\n7: page (http://192.168.1.1) [selected]")
+    }
+
+    func add(_ tab: DevToolsGate.Tab) { pages.append(tab) }
+    func remove(_ tab: DevToolsGate.Tab) {}
+    func watch(for text: String) { word = text; marked = nil }
+    func takeDialogs() -> [String] { navigated ? ["alert \"hi\""] : [] }
+    func stop() { isRunning = false }
+}
