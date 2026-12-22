@@ -324,7 +324,8 @@ final class CloudSignInsTests: XCTestCase {
         mac.has(try access(token("a", hours: 240)), codex)
         let signIns = make()
         await signIns.beforeStop("box-1")
-        XCTAssertEqual(sent, [], "nothing of the user's is on it")
+        XCTAssertEqual(sent, [Sent(box: "box-1", token: nil, clears: true)], "also one Tako knows of no sign-in on")
+        sent = []
         for box in ["box-1", "box-2"] { signIns.started(UUID(), await signIn(signIns, codex, answer(true)), account: codex, box: box) }
         await signIns.beforeStop("box-1")
         XCTAssertEqual(sent, [Sent(box: "box-1", token: nil, clears: true)])
