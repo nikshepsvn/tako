@@ -42,6 +42,12 @@ final class CloudMoveCardTests: XCTestCase {
         let codex = MessagingFixture([("bravo", .idle)], kind: .codex)["bravo"]
         codex.spec.agentSessionId = "11111111-2222-3333-4444-555555555555"
         XCTAssertFalse(SessionStore.canMoveBetweenMachines(codex))
+        var spec = alpha.spec
+        spec.id = UUID()
+        spec.chromeHelperFor = alpha.id
+        TerminalSessionFactory.surfaceOverride = { _ in FakeSurface() }
+        defer { TerminalSessionFactory.surfaceOverride = nil }
+        XCTAssertFalse(SessionStore.canMoveBetweenMachines(TerminalSession(spec: spec, resume: false)), "it is there for this Mac's Chrome")
     }
 
     /// Tako stopped before or after the move counted: the agent comes back in one place.
@@ -53,7 +59,7 @@ final class CloudMoveCardTests: XCTestCase {
             var old = LaunchSpec(label: "alpha", kind: .claude, cwd: folder.path)
             old.agentSessionId = "11111111-2222-3333-4444-555555555555"
             try SavedListFile.encode([old], unreadable: [], pretty: true).write(to: folder.appendingPathComponent("sessions.json"))
-            let new = CloudMove.onBox(old, root: folder.path, branch: "main", taken: [])
+            let new = CloudMove.onBox(old, project: CloudProject(root: folder.path, name: "p"), branch: "main", taken: [])
             let journal = MoveJournal(directory: folder.appendingPathComponent("cloud"))
             try journal.write(MoveRecord(session: old.id, direction: .toBox, step: step, old: old, new: new, projectRoot: folder.path, projectName: "p", notice: "Tako moved you"))
 
@@ -78,7 +84,7 @@ final class CloudMoveCardTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var old = LaunchSpec(label: "alpha", kind: .claude, cwd: folder.path)
         old.agentSessionId = "11111111-2222-3333-4444-555555555555"
-        let new = CloudMove.onBox(old, root: folder.path, branch: "main", taken: [])
+        let new = CloudMove.onBox(old, project: CloudProject(root: folder.path, name: "p"), branch: "main", taken: [])
         let journal = MoveJournal(directory: folder.appendingPathComponent("cloud"))
         let record = MoveRecord(session: old.id, direction: .toBox, step: .switched, old: old, new: new, projectRoot: folder.path, projectName: "p", notice: "Tako moved you")
         try journal.write(record)

@@ -4,6 +4,10 @@ import Foundation
 /// as variables, and answers in lines of "<word> <values>" that this Mac compares with its own.
 /// The commits and changes going to a box are put in place by BoxCarry, as for a new agent.
 enum MoveScripts {
+    /// The folder the agent's account has its sign-in and history in (`BoxSignIn.claudeHome`). The
+    /// conversations in it are the box's own, whatever the account.
+    private static let claude = #"claude="$HOME/${TAKO_CLAUDE_HOME:-.claude}"; [ -d "$claude" ] || claude="$HOME/.claude""#
+
     /// Shared: where things are, and the id git gives the folder as it is on the disk right now.
     /// That id is worked out in an index and an object folder of its own, so the agent's stay as
     /// they are.
@@ -17,6 +21,7 @@ enum MoveScripts {
     cd "$top" 2>/dev/null || fail "the agent's folder isn't on the box"
     [ "$(git rev-parse --show-toplevel)" = "$(pwd -P)" ] || fail "the agent's folder on the box isn't a checkout of its own"
     sum() { sha256sum < "$1" | cut -c1-64; }
+    \#(claude)
     scratch=$(mktemp -d) || fail "the box has no room for a temporary folder"
     trap 'rm -rf "$scratch"' EXIT
     mkdir "$scratch/objects"
@@ -43,7 +48,7 @@ enum MoveScripts {
     /// Only the folder's ids: nothing may have changed between packing and the switch.
     static let look = common + #"""
     look
-    talk=$(ls -t "$HOME"/.claude/projects/*/"$TAKO_TALK.jsonl" 2>/dev/null | head -n 1)
+    talk=$(ls -t "$claude"/projects/*/"$TAKO_TALK.jsonl" 2>/dev/null | head -n 1)
     echo "talk $(sum "$talk")"
     """#
 
@@ -61,13 +66,13 @@ enum MoveScripts {
     fi
     echo "staged $(git write-tree)"
     id="$TAKO_TALK"
-    place="$HOME/.claude/projects/$(pwd -P | sed 's/[^a-zA-Z0-9]/-/g' | cut -c1-200)"
+    place="$claude/projects/$(pwd -P | sed 's/[^a-zA-Z0-9]/-/g' | cut -c1-200)"
     mkdir -p "$place" || fail "the box couldn't store the conversation"
-    for old in "$HOME"/.claude/projects/*/"$id.jsonl"; do
+    for old in "$claude"/projects/*/"$id.jsonl"; do
       [ -f "$old" ] && { mv "$old" "$old.replaced-$(date +%s)-$$" || fail "an earlier copy of the conversation is in the way"; }
     done
     for part in file-history tasks; do
-      if [ -d "$scratch/x/$part" ]; then mkdir -p "$HOME/.claude/$part" && cp -R "$scratch/x/$part/." "$HOME/.claude/$part/" || fail "the box couldn't store the conversation"; fi
+      if [ -d "$scratch/x/$part" ]; then mkdir -p "$claude/$part" && cp -R "$scratch/x/$part/." "$claude/$part/" || fail "the box couldn't store the conversation"; fi
     done
     if [ -d "$scratch/x/talk/$id" ]; then mkdir -p "$place/$id" && cp -R "$scratch/x/talk/$id/." "$place/$id/" || fail "the box couldn't store the conversation"; fi
     cp "$scratch/x/talk/$id.jsonl" "$place/$id.tako-tmp" && mv -f "$place/$id.tako-tmp" "$place/$id.jsonl" || fail "the box couldn't store the conversation"
@@ -91,12 +96,12 @@ enum MoveScripts {
       git rev-list --boundary "$commit" --not --remotes=origin | sed -n 's/^-//p' > "$move/x/needs"
     fi
     id="$TAKO_TALK"
-    talk=$(ls -t "$HOME"/.claude/projects/*/"$id.jsonl" 2>/dev/null | head -n 1)
+    talk=$(ls -t "$claude"/projects/*/"$id.jsonl" 2>/dev/null | head -n 1)
     [ -n "$talk" ] || fail "its conversation isn't on the box"
     cp "$talk" "$move/x/talk/$id.jsonl" || fail "the box has no room to pack the conversation"
     [ -d "${talk%.jsonl}" ] && cp -R "${talk%.jsonl}" "$move/x/talk/$id"
     for part in file-history tasks; do
-      [ -d "$HOME/.claude/$part/$id" ] && mkdir -p "$move/x/$part" && cp -R "$HOME/.claude/$part/$id" "$move/x/$part/$id"
+      [ -d "$claude/$part/$id" ] && mkdir -p "$move/x/$part" && cp -R "$claude/$part/$id" "$move/x/$part/$id"
     done
     echo "talk $(sum "$move/x/talk/$id.jsonl")"
     tar -czf "$move/parcel" -C "$move/x" . && rm -rf "$move/x" || fail "the box has no room to pack the agent"
@@ -108,10 +113,11 @@ enum MoveScripts {
     /// and the copy of the conversation. Only while that agent never ran a turn.
     static let undo = #"""
     #!/bin/sh
+    \#(claude)
     tmux kill-session -t "=$TAKO_SESSION" 2>/dev/null
     rm -rf "$HOME/.tako/moves/$TAKO_MOVE" "$HOME/.tako/sessions/$TAKO_SESSION.sh" "${TAKO_SHM_DIR:-/dev/shm}/tako-carry/$TAKO_SESSION"
     cd "$HOME/work/$TAKO_REPO_NAME" 2>/dev/null || exit 0
-    place="$HOME/.claude/projects/$(printf '%s' "$(pwd -P)/$TAKO_WT_PATH" | sed 's/[^a-zA-Z0-9]/-/g' | cut -c1-200)"
+    place="$claude/projects/$(printf '%s' "$(pwd -P)/$TAKO_WT_PATH" | sed 's/[^a-zA-Z0-9]/-/g' | cut -c1-200)"
     [ -d "$TAKO_WT_PATH" ] && [ "$(git -C "$TAKO_WT_PATH" symbolic-ref -q --short HEAD)" = "$TAKO_WT_BRANCH" ] || exit 0
     rm -rf "$place/$TAKO_TALK.jsonl" "$place/$TAKO_TALK"
     git worktree remove --force "$TAKO_WT_PATH" 2>/dev/null
@@ -119,11 +125,21 @@ enum MoveScripts {
     exit 0
     """#
 
-    static func environment(_ plan: CloudSessionPlan, move: String, talk: String, sum: String? = nil) -> [String: String] {
+    /// Whether the agent's account is signed in on the box: "signed 0", or 1 when it isn't, as
+    /// `BoxSignIn.launch` reads it.
+    static let signedIn = #"""
+    #!/bin/sh
+    if [ -n "${TAKO_CLAUDE_HOME:-}" ]; then CLAUDE_CONFIG_DIR="$HOME/$TAKO_CLAUDE_HOME"; export CLAUDE_CONFIG_DIR; fi
+    "$HOME/.tako/bin/claude" auth status >/dev/null 2>&1 </dev/null
+    echo "signed $?"
+    """#
+
+    static func environment(_ plan: CloudSessionPlan, _ signIn: BoxSignIn?, move: String, talk: String, sum: String? = nil) -> [String: String] {
         var env = ["TAKO_REPO_NAME": plan.projectName, "TAKO_SESSION": plan.tmuxSession, "TAKO_MOVE": move, "TAKO_TALK": talk]
         env["TAKO_WT_PATH"] = plan.worktreePath
         env["TAKO_WT_BRANCH"] = plan.worktreeBranch
         env["TAKO_SUM"] = sum
+        env["TAKO_CLAUDE_HOME"] = signIn?.claudeHome
         return env
     }
 

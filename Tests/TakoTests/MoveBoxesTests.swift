@@ -1,0 +1,175 @@
+import Foundation
+import XCTest
+@testable import Tako
+
+/// The box's end of a move as the app runs it: boxes that are started, stopped and counted by the
+/// real BoxManager, each with a disk of its own.
+@MainActor
+final class MoveBoxesTests: XCTestCase {
+    private func refused(_ scene: MoveScene, _ why: String, from: LaunchSpec? = nil, file: StaticString = #filePath, line: UInt = #line) async {
+        do {
+            _ = try await scene.move(from: from)
+            XCTFail("it moved", file: file, line: line)
+        } catch { XCTAssertTrue("\(error)".contains(why), "\(error)", file: file, line: line) }
+        XCTAssertEqual(scene.held, 0, "the box may stop again", file: file, line: line)
+        XCTAssertEqual(scene.journal.unfinished().records, [], file: file, line: line)
+    }
+
+    // MARK: - Money
+
+    func testNoBoxStartsForAMoveThatWasntToldThePrice() async throws {
+        let scene = try MoveScene()
+        scene.mayStart = false
+        await refused(scene, "haven't agreed to what starting it costs")
+        XCTAssertEqual(scene.boat.count("create") + scene.boat.count("resume"), 0)
+        XCTAssertEqual(scene.agent.did, ["save"])
+    }
+
+    func testABoxThatStopsMidwayIsntStartedAgain() async throws {
+        let scene = try MoveScene()
+        scene.afterFill = { _ in for id in scene.boat.boxes.keys { scene.boat.boxes[id]?.state = .archived } }
+        do { _ = try await scene.move(); XCTFail("it moved") } catch {}
+        XCTAssertEqual(scene.boat.count("resume"), 0)
+        XCTAssertEqual(scene.agent.did, ["save"], "the one here was never touched")
+        XCTAssertEqual(scene.held, 0)
+    }
+
+    func testABoxThatCantBeReachedIsLetGoOf() async throws {
+        let scene = try MoveScene()
+        scene.linkFails = true
+        await refused(scene, "no link")
+        XCTAssertEqual(scene.agent.did, ["save"])
+        XCTAssertEqual(scene.log, [])
+    }
+
+    // MARK: - Who may reach Tako
+
+    func testTheBoxsCopyReachesTakoOnlyWhileItCounts() async throws {
+        let scene = try MoveScene()
+        let cloud = try await scene.move()
+        XCTAssertEqual(scene.log, ["admit \(scene.project.projectKey)", "signed in"])
+        scene.log = []
+        _ = try await scene.move(from: cloud)
+        XCTAssertEqual(scene.log, ["forget"])
+        XCTAssertFalse(scene.box.isRunning(scene.tmux))
+        XCTAssertEqual(scene.held, 0)
+
+        let failing = try MoveScene()
+        failing.onStart = { false }
+        await refused(failing, "didn't report in")
+        XCTAssertEqual(failing.log.last, "forget")
+        XCTAssertFalse(failing.box.isRunning(failing.tmux))
+    }
+
+    // MARK: - Signing in
+
+    func testAnAccountThatIsntSignedInThereStaysHere() async throws {
+        let scene = try MoveScene()
+        scene.signsIn(false)
+        await refused(scene, "Claude isn't signed in on its cloud box yet")
+        XCTAssertEqual(scene.agent.did, ["save"], "before anything here ends")
+        XCTAssertEqual(scene.boxTalks(), [], "and before the conversation goes")
+        XCTAssertFalse(scene.log.contains { $0.hasPrefix("admit") })
+    }
+
+    func testAnotherAccountsHistoryGoesToItsOwnFolder() async throws {
+        let scene = try MoveScene()
+        scene.agent.spec.account = "work"
+        let kept = "file-history/\(MoveScene.id)/one"
+        scene.mac.write(scene.home.path, kept, "before\n")
+        let cloud = try await scene.move()
+        let own = scene.box.home.path + "/.tako/accounts/claude-box/work"
+        XCTAssertEqual(scene.askedToSignIn(), [own])
+        XCTAssertEqual(try String(contentsOfFile: own + "/" + kept, encoding: .utf8), "before\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scene.box.home.path + "/.claude/" + kept))
+        XCTAssertEqual(scene.boxTalks(), [scene.boxTalk(cloud)], "conversations are the box's, whatever the account")
+
+        scene.mac.write(own, kept, "on the box\n")
+        _ = try await scene.move(from: cloud)
+        XCTAssertEqual(try String(contentsOfFile: scene.home.path + "/" + kept, encoding: .utf8), "on the box\n")
+    }
+
+    // MARK: - Several boxes
+
+    func testItGoesToTheBoxItWasGivenAndComesBackFromThere() async throws {
+        let scene = try MoveScene()
+        // The project's first box runs too, and has nothing to do with this.
+        _ = try await scene.boxes.ensureRunning(scene.project, .start)
+        scene.project.box = 2
+        let cloud = try await scene.move(crashAt: .switched, allowsCrash: true)
+        XCTAssertNil(cloud)
+        let record = try XCTUnwrap(scene.journal.unfinished().records.first)
+        XCTAssertEqual(record.project.key, scene.project.key, "a crash finds the right box")
+        XCTAssertEqual(record.home.cloudBox, scene.project.key)
+        XCTAssertTrue(record.home.isCloud)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scene.box.home(of: "bx").path + "/work"), "nothing went to the first")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scene.box.home(of: "bx2").path + "/work/repo/" + (CloudTransport.worktreeFolder(for: record.home) ?? "?")))
+
+        // As the next launch does.
+        scene.agent.spec = record.home
+        let home = try await scene.move(from: record.home)
+        XCTAssertNil(home.cloudBox)
+        XCTAssertFalse(scene.box.isRunning(scene.tmux))
+        let ended = await scene.boxes.record(for: scene.project)?.ended
+        XCTAssertNil(ended)
+    }
+
+    // MARK: - What still has to end
+
+    func testOnlyASetupThatWorkedCountsAsHavingEndedAnything() async throws {
+        let scene = try MoveScene()
+        _ = try await scene.boxes.ensureRunning(scene.project, .start)
+        await scene.boxes.endLater("tako-other", project: scene.project)
+        scene.box.refuses = "TAKO_TMUX"
+        do { _ = try await scene.move(); XCTFail("it moved") } catch {}
+        var ended = await scene.boxes.record(for: scene.project)?.ended
+        XCTAssertEqual(ended, ["tako-other"], "its own copy was ended, the other wasn't")
+        scene.box.refuses = nil
+        _ = try await scene.move()
+        ended = await scene.boxes.record(for: scene.project)?.ended
+        XCTAssertNil(ended)
+    }
+
+    func testACopyThatCantBeEndedNowIsEndedLater() async throws {
+        let scene = try MoveScene()
+        let cloud = try await scene.move()
+        scene.onLocalStart = { scene.box.refuses = "kill-session" }
+        _ = try await scene.move(from: cloud)
+        let ended = await scene.boxes.record(for: scene.project)?.ended
+        XCTAssertEqual(ended, [scene.tmux])
+    }
+}
+
+/// boat played by FakeBoxProvider, and what runs on its boxes by LocalBox: the first box made has
+/// the disk "bx", the next "bx2".
+final class MoveBoxProvider: BoxProvider, @unchecked Sendable {
+    let box: LocalBox
+    let boat = FakeBoxProvider()
+    private let lock = NSLock()
+    private var done: BoxCommandResult?
+
+    init(_ box: LocalBox) { self.box = box }
+
+    static func disk(_ id: String) -> String { id.contains("newa") ? "bx" : "bx2" }
+
+    func run(_ id: String, command: String, env: [String: String], stdin: String?, timeoutSeconds: Int) async throws -> BoxCommandResult {
+        try await box.run(Self.disk(id), command: command, env: env, stdin: stdin, timeoutSeconds: timeoutSeconds)
+    }
+    func start(_ id: String, command: String, env: [String: String], stdin: String?) async throws -> Int {
+        let result = try await run(id, command: command, env: env, stdin: stdin, timeoutSeconds: 600)
+        lock.withLock { done = result }
+        return 1
+    }
+    func result(_ id: String, process: Int) async throws -> BoxCommandResult? { lock.withLock { done } }
+    func cancel(_ id: String, process: Int) async throws {}
+
+    func create(_ request: BoxCreateRequest) async throws -> BoxInfo { try await boat.create(request) }
+    func info(_ id: String) async throws -> BoxInfo { try await boat.info(id) }
+    func resume(_ id: String, ttlSeconds: Int) async throws { try await boat.resume(id, ttlSeconds: ttlSeconds) }
+    func stop(_ id: String) async throws { try await boat.stop(id) }
+    func fork(_ id: String) async throws -> BoxInfo { try await boat.fork(id) }
+    func extend(_ id: String, ttlSeconds: Int) async throws { try await boat.extend(id, ttlSeconds: ttlSeconds) }
+    func delete(_ id: String) async throws { try await boat.delete(id) }
+    func list(label: String, value: String) async throws -> [BoxInfo] { try await boat.list(label: label, value: value) }
+    func authorizeSSH(_ id: String, publicKey: String) async throws -> BoxAccess { try await boat.authorizeSSH(id, publicKey: publicKey) }
+}

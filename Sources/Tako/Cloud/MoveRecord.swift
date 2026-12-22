@@ -29,10 +29,12 @@ struct MoveRecord: Codable, Equatable {
     var new: LaunchSpec?
     var projectRoot: String
     var projectName: String
+    /// Which of the project's boxes it goes to or comes from; nil is the first.
+    var box: Int?
     /// What the agent is told once it is at its new place.
     var notice: String?
 
-    var project: CloudProject { CloudProject(root: projectRoot, name: projectName) }
+    var project: CloudProject { CloudProject(root: projectRoot, name: projectName, box: box ?? 1) }
     var hasSwitched: Bool { step == .switched && new != nil }
     /// Where the agent lives by this record.
     var home: LaunchSpec { hasSwitched ? new ?? old : old }
@@ -44,7 +46,7 @@ extension LaunchSpec {
     /// This session where `place` is. Everything else about it, such as a new name, stays its own.
     func living(at place: LaunchSpec) -> LaunchSpec {
         var spec = self
-        (spec.cloud, spec.cwd, spec.forkOf) = (place.cloud, place.cwd, place.forkOf)
+        (spec.cloud, spec.cloudBox, spec.cwd, spec.forkOf) = (place.cloud, place.cloudBox, place.cwd, place.forkOf)
         (spec.worktreeName, spec.worktreeBranch, spec.baseBranch) = (place.worktreeName, place.worktreeBranch, place.baseBranch)
         (spec.port, spec.portSlot, spec.options, spec.agentSessionId) = (place.port, place.portSlot, place.options, place.agentSessionId)
         return spec

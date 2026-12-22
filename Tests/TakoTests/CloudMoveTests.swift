@@ -298,11 +298,12 @@ final class CloudMoveTests: XCTestCase {
         old.agentSessionId = "id"
         var now = old
         now.label = "renamed"
-        let place = CloudMove.onBox(old, root: "/r", branch: "main", taken: [])
+        let place = CloudMove.onBox(old, project: CloudProject(root: "/r", name: "r", box: 2), branch: "main", taken: [])
         let moved = now.living(at: place)
         XCTAssertEqual(moved.label, "renamed")
         XCTAssertTrue(moved.isCloud)
         XCTAssertEqual(moved.worktreeName, place.worktreeName)
+        XCTAssertEqual(moved.cloudBox, CloudProject(root: "/r", name: "r", box: 2).key)
         XCTAssertEqual(moved.living(at: old), now)
     }
 }
@@ -342,7 +343,17 @@ final class MoveScene {
     static let talk = "{\"type\":\"user\",\"text\":\"a secret it read\"}\n"
 
     let scene: CarryScene
+    let provider: MoveBoxProvider
+    let boxes: BoxManager
     let agent: FakeMovingAgent
+    var project: CloudProject
+    var mayStart = true
+    var linkFails = false
+    /// What CloudSessions was asked for, and how often the box is still held up.
+    var log: [String] = []
+    var held = 0
+    var onLocalStart: () -> Void = {}
+    private let carry: CloudCarry
     let journal: MoveJournal
     let home: URL
     var afterFill: (String) -> Void = { _ in }
@@ -354,6 +365,7 @@ final class MoveScene {
 
     var mac: GitFixture { scene.mac }
     var box: LocalBox { scene.box }
+    var boat: FakeBoxProvider { provider.boat }
     var root: String { scene.root }
     let folder: String
     let macTalk: String
@@ -361,6 +373,13 @@ final class MoveScene {
 
     init(ownWorktree: Bool = true) throws {
         scene = try CarryScene()
+        provider = MoveBoxProvider(scene.box)
+        project = CloudProject(root: scene.root, name: "repo")
+        boxes = BoxManager(provider: provider, directory: URL(fileURLWithPath: scene.mac.folder + "/boxes"), pause: { _ in }, limits: { BoxLimits() },
+                           publicKey: { "ssh-ed25519 AAAApub t@mac" }, macID: "mac1")
+        carry = CloudCarry(provider: provider, directory: scene.directory)
+        carry.home = scene.userHome
+        carry.ask = { _ in XCTFail("nobody should be asked"); return nil }
         var spec = LaunchSpec(label: "alpha", kind: .claude, cwd: scene.root)
         spec.agentSessionId = Self.id
         if ownWorktree {
@@ -390,6 +409,17 @@ final class MoveScene {
         esac
         """#
         try tmux.write(toFile: scene.box.root.path + "/bin/tmux", atomically: false, encoding: .utf8)
+        signsIn(true)
+    }
+
+    /// Whether the box's Claude says it is signed in. It notes for which account it was asked.
+    func signsIn(_ yes: Bool) {
+        let path = box.root.path + "/bin/claude"
+        try? "#!/bin/sh\necho \"${CLAUDE_CONFIG_DIR:-default}\" >> \"$ROOT/asked\"\nexit \(yes ? 0 : 1)\n".write(toFile: path, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+    }
+    func askedToSignIn() -> [String] {
+        ((try? String(contentsOfFile: box.root.path + "/asked", encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
     }
 
     /// Plays ssh: runs the command in the box's home.
@@ -421,39 +451,52 @@ final class MoveScene {
 
     func move(from spec: LaunchSpec? = nil, crashAt: MoveRecord.Step? = nil) async throws -> LaunchSpec {
         let spec = spec ?? agent.spec
-        let project = CloudProject(root: root, name: "repo")
         let move = CloudMove(agent, direction: spec.isCloud ? .toMac : .toBox, spec: spec, project: project, places: places(), journal: journal)
         move.pause = { _ in await Task.yield() }
         move.patience = 5
         move.usualMode = usualMode
         if let crashAt { move.crash = { if $0 == crashAt { throw CloudMove.Crash() } } }
-        agent.onLocalStart = { [weak move] in move?.reportedIn() }
+        agent.onLocalStart = { [weak move, weak self] in
+            self?.onLocalStart()
+            move?.reportedIn()
+        }
         current = move
         return try await move.run(interrupting: false)
     }
 
+    /// A move that Tako doesn't live to finish.
+    func move(crashAt: MoveRecord.Step, allowsCrash: Bool) async throws -> LaunchSpec? {
+        do { return try await move(crashAt: crashAt) } catch is CloudMove.Crash where allowsCrash { return nil }
+    }
+
+    /// As in the app, but for what only the running app has.
     private func places() -> MovePlaces {
-        let shell = BoxShell(configPath: "/dev/null", socketPath: "/dev/null", aliases: ["box"], ssh: sshPath), box = box, home = home
-        return MovePlaces(
-            reach: { _ in shell }, leave: { _ in },
-            run: { try await box.run("bx", command: $1, env: $2, stdin: nil, timeoutSeconds: 60) },
-            fill: { [self] plan, work in
-                let parcel = try await CarryUpload(provider: box, boxID: "bx").send(work.parcel, session: plan.tmuxSession)
-                let result = try await setUp(plan, BoxCarry.environment([parcel]).merging(["TAKO_HOLD": "1", "TAKO_END": plan.tmuxSession]) { $1 })
-                afterFill(box.home.path + "/work/repo/" + (plan.worktreePath ?? ""))
-                return result
+        let box = box, home = home, ssh = sshPath
+        let moves = MoveBoxes(provider: provider, boxes: boxes, carry: carry, host: MoveBoxes.Host(
+            hold: { [self] _ in held += 1 },
+            release: { [self] _ in held -= 1 },
+            link: { [self] endpoint, _ in
+                if linkFails { throw MoveFailure("no link") }
+                // ssh ends up on the disk of the box it was made for.
+                let own = ssh + "-" + MoveBoxProvider.disk(endpoint.boxID)
+                let text = try String(contentsOfFile: ssh, encoding: .utf8).replacingOccurrences(of: box.home.path, with: box.home(of: MoveBoxProvider.disk(endpoint.boxID)).path)
+                try text.write(toFile: own, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: own)
+                return BoxShell(configPath: "/dev/null", socketPath: "/dev/null", aliases: ["box"], ssh: own)
             },
-            start: { [self] plan in
-                _ = try await setUp(plan, [:])
-                if onStart() { current?.reportedIn() }
-            },
-            end: { plan in
-                _ = try? await box.run("bx", command: "tmux kill-session -t =\(plan.tmuxSession)", env: [:], stdin: nil, timeoutSeconds: 20)
-            },
-            letGo: { _ in },
+            admit: { [self] in log.append("admit \($1.projectKey)") },
+            forget: { [self] _ in log.append("forget") },
+            note: { _, _ in },
+            signIn: { BoxSignIn(kind: .claude, account: $0.account ?? AgentAccount.defaultID, way: .box) },
+            signedIn: { [self] _, _, _ in log.append("signed in") },
+            isAttended: { true },
+            token: { _ in "token" },
+            secrets: { [:] },
             plan: { [self] spec in
                 var plan = scene.plan(spec.id.uuidString)
                 plan.tmuxSession = CloudTransport.tmuxSession(for: spec.id)
+                plan.firstStart = false
+                plan.box = spec.cloudBox.map(CloudProject.number(of:))
                 plan.worktreePath = CloudTransport.worktreeFolder(for: spec)
                 plan.worktreeBranch = spec.worktreeBranch
                 plan.worktreeBase = spec.baseBranch
@@ -462,14 +505,22 @@ final class MoveScene {
             history: { spec in
                 let transcript = "projects/\(AgentTranscript.projectFolder(spec.workPath))/\(Self.id).jsonl"
                 guard FileManager.default.fileExists(atPath: home.appendingPathComponent(transcript).path) else { return MoveHistory(root: home, items: []) }
-                let beside = (transcript as NSString).deletingPathExtension
-                return MoveHistory(root: home, items: [beside, transcript].filter { FileManager.default.fileExists(atPath: home.appendingPathComponent($0).path) })
-            })
-    }
-
-    private func setUp(_ plan: CloudSessionPlan, _ extra: [String: String]) async throws -> BoxCommandResult {
-        try await box.run("bx", command: BoxBootstrap.script, env: BoxBootstrap.environment(for: plan, secrets: [:]).merging(extra) { $1 },
-                          stdin: BoxBootstrap.launcher(for: plan), timeoutSeconds: 600)
+                let beside = [(transcript as NSString).deletingPathExtension, "file-history/\(Self.id)", "tasks/\(Self.id)"]
+                return MoveHistory(root: home, items: beside.filter { FileManager.default.fileExists(atPath: home.appendingPathComponent($0).path) } + [transcript])
+            },
+            home: { box.home(of: MoveBoxProvider.disk($0.boxID)).path }))
+        var places = moves.places(mayStart: mayStart)
+        let (fill, start) = (places.fill, places.start)
+        places.fill = { [self] plan, work, signIn in
+            let result = try await fill(plan, work, signIn)
+            afterFill(box.home(of: project.box == 1 ? "bx" : "bx2").path + "/work/repo/" + (plan.worktreePath ?? ""))
+            return result
+        }
+        places.start = { [self] plan, signIn in
+            try await start(plan, signIn)
+            if onStart() { current?.reportedIn() }
+        }
+        return places
     }
 
     func onBox(_ spec: LaunchSpec) -> String { scene.clone + "/" + (CloudTransport.worktreeFolder(for: spec) ?? "") }

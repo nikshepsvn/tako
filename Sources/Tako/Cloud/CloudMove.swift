@@ -31,15 +31,18 @@ protocol MovingAgent: AnyObject {
 /// Where a move reaches the box. The app's is CloudSessions; tests give a stand-in.
 @MainActor
 struct MovePlaces {
+    /// How the agent signs in on its box, asked before one starts.
+    var signIn: (LaunchSpec) async -> BoxSignIn?
     /// The box, up and linked. It stays up until `leave`.
     var reach: (CloudProject) async throws -> BoxShell
     var leave: (CloudProject) -> Void
     /// One command through the provider's API.
     var run: (CloudProject, String, [String: String]) async throws -> BoxCommandResult
-    /// The clone, the agent's folder, env files and `work` on the box, and no agent started.
-    var fill: (CloudSessionPlan, LocalWork) async throws -> BoxCommandResult
+    /// The clone, the agent's folder, env files and `work` on the box, and no agent started. Throws
+    /// when it isn't signed in there.
+    var fill: (CloudSessionPlan, LocalWork, BoxSignIn?) async throws -> BoxCommandResult
     /// Starts the agent on the box, which may reach Tako from then on.
-    var start: (CloudSessionPlan) async throws -> Void
+    var start: (CloudSessionPlan, BoxSignIn?) async throws -> Void
     /// Ends the box's copy, now or as soon as the box can be reached.
     var end: (CloudSessionPlan) async -> Void
     /// The box's copy of this session may not reach Tako any more.
@@ -80,6 +83,7 @@ final class CloudMove {
     var crash: ((MoveRecord.Step) throws -> Void)?
     private var isCancelled = false
     private var heard = false
+    private var signIn: BoxSignIn?
     private(set) var wasInterrupted = false
 
     struct Crash: Error {}
@@ -88,7 +92,7 @@ final class CloudMove {
         self.agent = agent
         self.places = places
         self.journal = journal
-        record = MoveRecord(session: spec.id, direction: direction, step: .waiting, old: spec, projectRoot: project.root, projectName: project.name)
+        record = MoveRecord(session: spec.id, direction: direction, step: .waiting, old: spec, projectRoot: project.root, projectName: project.name, box: project.box)
     }
 
     /// Until the copy is started the user can still say no.
@@ -101,6 +105,7 @@ final class CloudMove {
     /// Returns the agent's new spec; throws why it stayed. Either way exactly one agent is left.
     func run(interrupting: Bool) async throws -> LaunchSpec {
         do {
+            signIn = await places.signIn(record.old)
             try await rest(interrupting: interrupting)
             record.old = agent.currentSpec()
             let new = record.direction == .toBox ? try await toBox() : try await toMac()
@@ -198,14 +203,14 @@ final class CloudMove {
         defer { places.leave(project) }
         let shell = try await places.reach(project)
         let taken = Set(try await command(MoveScripts.names, ["TAKO_REPO_NAME": project.name]).split(separator: "\n").map(String.init))
-        let new = Self.onBox(old, root: project.root, branch: parcel.work.branch, taken: taken)
+        let new = Self.onBox(old, project: project, branch: parcel.work.branch, taken: taken)
         let plan = try await places.plan(new)
         record.new = new
         record.notice = Self.notice(toBox: parcel, from: folder, plan: plan, continues: wasInterrupted)
         do {
             try enter(.sending, "Sending its work and conversation")
-            let env = MoveScripts.environment(plan, move: name, talk: id, sum: CarryParcel.hex(parcel.data))
-            let filled = try await places.fill(plan, parcel.work)
+            let env = MoveScripts.environment(plan, signIn, move: name, talk: id, sum: CarryParcel.hex(parcel.data))
+            let filled = try await places.fill(plan, parcel.work, signIn)
             guard filled.succeeded, BoxBootstrap.said("carried-work", in: filled.stdout), BoxBootstrap.said("held", in: filled.stdout) else {
                 let why = BoxBootstrap.notes(in: filled.stdout).first { $0.contains("work isn't on the box") } ?? filled.stderr.split(separator: "\n").last.map(String.init)
                 throw MoveFailure(BoxText.printable(why ?? "its work didn't arrive on the box"))
@@ -220,7 +225,7 @@ final class CloudMove {
             try await stillAsPacked(folder, parcel, history)
             try journal.remember(MoveLeft(commit: parcel.work.commit, mode: agent.mode ?? old.options?.mode), of: record.session)
             try enter(.starting, "Starting it on the box")
-            try await places.start(plan)
+            try await places.start(plan, signIn)
             try await waitForCopy()
             try await stillAsPacked(folder, parcel, history)
             try enter(.switched, "Ending it on this Mac")
@@ -229,7 +234,7 @@ final class CloudMove {
         } catch {
             places.letGo(record.session)
             await places.end(plan)
-            _ = try? await places.run(project, MoveScripts.undo, MoveScripts.environment(plan, move: name, talk: id))
+            _ = try? await places.run(project, MoveScripts.undo, MoveScripts.environment(plan, signIn, move: name, talk: id))
             throw error
         }
         // From here on the agent is on the box, whatever happens.
@@ -248,7 +253,7 @@ final class CloudMove {
         let shell = try await places.reach(project)
         var plan = try await places.plan(old)
         plan.worktreePath = CloudTransport.worktreeFolder(for: old)
-        let env = MoveScripts.environment(plan, move: name, talk: id)
+        let env = MoveScripts.environment(plan, signIn, move: name, talk: id)
         let packed = try await command(MoveScripts.pack, env)
         guard let at = MoveScripts.answer("at", in: packed), at.count == 2, let staged = MoveScripts.answer("staged", in: packed)?.first,
               let talk = MoveScripts.answer("talk", in: packed)?.first, let sum = MoveScripts.answer("parcel", in: packed)?.first else {
@@ -315,11 +320,12 @@ final class CloudMove {
     // MARK: - Names and words
 
     /// The agent as it is on the box: in a worktree of its own, on its own branch if it had one.
-    nonisolated static func onBox(_ old: LaunchSpec, root: String, branch: String?, taken: Set<String>) -> LaunchSpec {
+    nonisolated static func onBox(_ old: LaunchSpec, project: CloudProject, branch: String?, taken: Set<String>) -> LaunchSpec {
         var new = old
         new.cloud = true
+        new.cloudBox = project.key
         new.asleep = nil
-        new.cwd = root
+        new.cwd = project.root
         new.forkOf = nil
         let name = MoveGit.fresh(folderName(old), taken: taken)
         new.worktreeName = name
@@ -344,6 +350,7 @@ final class CloudMove {
     nonisolated static func onMac(_ old: LaunchSpec, root: String, mode: PermissionMode) -> LaunchSpec {
         var new = old
         new.cloud = false
+        new.cloudBox = nil
         new.options = old.options ?? AgentOptions()
         new.options?.mode = mode
         new.cwd = root

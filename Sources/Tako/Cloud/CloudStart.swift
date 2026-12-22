@@ -20,15 +20,15 @@ struct CloudStart: Equatable, Sendable {
     var left: Double?
 
     /// Nil when the folder's agents run on this Mac and nobody asked for the cloud (`asked`).
-    /// Blocking: asks Git.
-    static func read(folder: String, asked: Bool = false, directory: URL = CloudSessions.directory, limit: Double = CloudSettings.dailyDollars,
+    /// `box`: the key of the one meant, where that isn't the project's first. Blocking: asks Git.
+    static func read(folder: String, asked: Bool = false, box: String? = nil, directory: URL = CloudSessions.directory, limit: Double = CloudSettings.dailyDollars,
                      now: Date = Date()) -> CloudStart? {
         let isSetting = CloudSettings.isCloud(folder: folder)
         guard isSetting || asked else { return nil }
         let isSetUp = isSetting || hasKey()
         let path = expandTilde(folder)
         let root = GitInspector.query(path)?.mainRoot ?? path
-        let key = CloudProject(root: root, name: (root as NSString).lastPathComponent).key
+        let key = box ?? CloudProject(root: root, name: (root as NSString).lastPathComponent).key
         guard let ledger = try? CloudFile.read(directory.appendingPathComponent(CloudFile.usage), empty: BoxLedger()) else {
             return CloudStart(project: key, root: root, isSetting: isSetting, isSetUp: isSetUp, boxRuns: false, dollarsPerHour: BoxLedger.dollarsPerHour, limit: limit, left: nil)
         }

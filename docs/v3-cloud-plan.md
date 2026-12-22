@@ -466,6 +466,21 @@ The way back is the same in reverse, always into a new worktree on a new branch.
 left here is locked in git with the reason, so nothing cleans it up. An earlier copy of the conversation
 is renamed, not deleted: with two under one id, Claude resumes neither.
 
+**The box's end** (`MoveBoxes`) decides what is started, filled, checked and ended there; `CloudSessions`
+only lends it connections, so the tests run it as it is, on the real `BoxManager`.
+
+- *Which box.* The one a new agent would get, with the same question when all are full. It is in the
+  session (`cloudBox`) and in the record of the move, so a crash ends the copy on the right one.
+- *Money.* Only the click on a question that names the price may start a box. If it stops during the
+  move, that is a failure; nothing starts it again, and neither does the pane that opens after the move.
+- *Sign-in.* An agent keeps its account; its file history goes to that account's folder on the box
+  (`BoxSignIn.claudeHome`). The box is asked whether the account is signed in there before the
+  conversation is sent. If not, the move ends and says where to sign in: nobody would see a sign-in
+  page during a move.
+- *Ending copies.* A copy to be ended is written down first. It is off the list only after a run that
+  was asked to end it and worked.
+- *Chrome.* A helper in the user's Chrome never moves, and one an agent has closes when it comes home.
+
 **What may run on this Mac** (`MoveTrust`). On the way back, before anything starts, all of `.claude`,
 `.mcp.json` and the files that hooks and helper commands name are compared by content with GitHub's default
 branch as this Mac had it before the move, and with the commit the agent left with. Anything else is named
