@@ -400,6 +400,9 @@ final class Steward: ObservableObject {
         }
     }
 
+    /// The heavy-job queue alone: `status()` also lists processes, too much for every list_terminals.
+    var heavyJobs: (running: Int, slots: Int, waiting: Int) { (heavy.holders.count, heavy.capacity, heavy.waiting) }
+
     func status() -> MachineStatus {
         let sessions = (store?.sessions ?? []).compactMap { session -> MachineStatus.Session? in
             guard let sample = samples[session.id] else { return nil }

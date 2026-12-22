@@ -68,11 +68,10 @@ struct ControlHandler {
         }
         var page: URL?
         if let raw = request.url {
-            guard let url = resolveAddress(raw), BrowserTarget.isAllowed(url) else {
-                reply(.failure("can't open \(raw): give an http(s) address or a path to a local file"))
-                return
+            switch openable(raw) {
+            case .success(let url): page = url
+            case .failure(let error): return reply(.failure(error.message))
             }
-            page = url
             store.select(target)
         }
         if let tool = request.text, tool != "mark", let agent = callerAgent {
@@ -95,7 +94,14 @@ struct ControlHandler {
         }
         AgentBrowser.waitUntilReady({ store.isBrowserReady(target) }) { ready in
             guard ready else { reply(.failure("browser unavailable: Chromium didn't come up")); return }
-            if let page, let surface = target.surface as? BrowserSurfaceView { surface.model.load(page) }
+            if let page, let surface = target.surface as? BrowserSurfaceView {
+                surface.open(page) { load in
+                    var response = load.report(in: target.label)
+                    response.endpoint = AgentBrowser.endpoint
+                    reply(response)
+                }
+                return
+            }
             if request.text == "mark" { store.markBrowsers() } else { (target.surface as? BrowserSurfaceView)?.mark() }
             // Tags land asynchronously in each page's renderer.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
@@ -127,19 +133,17 @@ struct ControlHandler {
         // The same allow-list as `browser`: no javascript:, data: or custom schemes.
         if let raw = request.command, !raw.isEmpty {
             // A local file (relative to the agent's folder), about:blank, or a web address.
-            let address = BrowserTarget.fileURL(raw, cwd: agent.spec.workPath)
-                ?? (raw.lowercased().hasPrefix("about:") ? URL(string: raw) : nil)
-                ?? resolveAddress(raw)
-            guard let url = address, BrowserTarget.isAllowed(url) else {
-                reply(.failure("can't open \(raw): give an http(s) address or a path to a local file"))
-                return
+            switch openable(raw) {
+            case .success(let url): spec.url = url.absoluteString
+            case .failure(let error): return reply(.failure(error.message))
             }
-            spec.url = url.absoluteString
         }
+        var note: String?
         // Each tab is a Chromium renderer: past the cap, the oldest extra tab the agent opened goes.
         let extras = store.browsers(ownedBy: agent).filter { $0.id != primary.id }
         if extras.count >= Self.agentTabCap - 1, let oldest = extras.min(by: { $0.createdAt < $1.createdAt }) {
             store.close(oldest)
+            note = "Closed your oldest tab @\(oldest.label): an agent keeps at most \(Self.agentTabCap) browsers."
             agent.record(.note, "Closed browser @\(oldest.label) (tab limit \(Self.agentTabCap))")
         }
         let tab = store.create(spec, select: false)
@@ -151,10 +155,28 @@ struct ControlHandler {
             (tab.surface as? BrowserSurfaceView)?.mark()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 var response = ControlResponse.success(text: tab.label)
+                response.note = note
                 response.endpoint = AgentBrowser.endpoint
                 reply(response)
             }
         }
+    }
+
+    /// The page behind what was asked for. An agent gets that page or an error; only the user's own
+    /// `ht browser` may fall back to a search, as the address bar does.
+    private func openable(_ raw: String) -> Result<URL, MCPToolError> {
+        var address = raw
+        if let agent = callerAgent {
+            switch BrowserTarget.resolve(raw, cwd: agent.spec.workPath) {
+            case .success(let found): address = found
+            case .failure(let error): return .failure(error)
+            }
+        }
+        let url = address.lowercased().hasPrefix("about:") ? URL(string: address) : resolveAddress(address)
+        guard let url, BrowserTarget.isAllowed(url) else {
+            return .failure(MCPToolError(message: "can't open \(raw): pass an http(s) address or a path to a file"))
+        }
+        return .success(url)
     }
 
     func handle(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
@@ -170,6 +192,10 @@ struct ControlHandler {
             startAgentForSumi(request, reply: reply)
         case .close where callerSumi != nil:
             closeForSumi(request, reply: reply)
+        case .close where callerAgent != nil && request.kind == SessionKind.server.rawValue:
+            reply(stopServerForAgent(request))
+        case .restart where callerAgent != nil:
+            restartServerForAgent(request, reply: reply)
         case .new where callerAgent != nil && request.kind == SessionKind.server.rawValue:
             startServerForAgent(request, reply: reply)
         case .new where callerAgent != nil && Self.isAgentKind(request.kind):
@@ -194,6 +220,8 @@ struct ControlHandler {
             waitFor(request, reply: reply)
         case .changes:
             changes(request, reply: reply)
+        case .logs:
+            logs(request, reply: reply)
         case .doctor:
             // Read-only, but it names every agent and reads Claude's config: the user's and Sumi's.
             guard isUser || callerSumi != nil else { reply(.failure("ht doctor is for the user or Sumi")); return }
@@ -208,6 +236,7 @@ struct ControlHandler {
         case .list:
             var response = ControlResponse.success()
             response.sessions = store.orderedSessions.map(listedInfo)
+            if let agent = callerAgent, !agent.spec.isCloud { response.text = Self.machineLine(Steward.shared) }
             return response
         case .hook:
             // Hook events only count when the kernel traces them to the session they describe.
@@ -238,8 +267,10 @@ struct ControlHandler {
             let target = callerAgent ?? (isUser ? resolve(request.target) : nil)
             guard let me = target else { return .failure("set_status works from inside an agent terminal") }
             let text = sanitizeMessage(request.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            me.agentStatus = text.isEmpty ? nil : String(text.prefix(140))
-            return .success(text: "status set on @\(me.label)")
+            let kept = String(text.prefix(140))
+            me.agentStatus = text.isEmpty ? nil : kept
+            if text.isEmpty { return .success(text: "status cleared on @\(me.label)") }
+            return .success(text: kept == text ? "status set on @\(me.label)" : "status set on @\(me.label), cut to 140 characters: \(kept)")
         case .approve where callerSumi != nil:
             return answerForSumi(request)
         case .approve:
@@ -302,8 +333,6 @@ struct ControlHandler {
             return notifyUser(request)
         case .board:
             return board(request)
-        case .logs:
-            return logs(request)
         case .notify:
             guard let target = callerSession ?? (isUser ? resolve(request.target) : nil) else { return notFound(request.target) }
             store.sessionWantsAttention(target, title: "@\(target.label)", body: sanitizeMessage(request.text ?? ""))
@@ -311,7 +340,7 @@ struct ControlHandler {
         case .link:
             guard isUser else { return .failure("only the user controls Tako Link") }
             return link(request)
-        case .permission, .subscribe, .browser, .heavy, .act, .sumi, .wait, .changes, .orphans, .doctor:
+        case .permission, .subscribe, .browser, .heavy, .act, .sumi, .wait, .changes, .logs, .orphans, .doctor:
             return .success()
         }
     }
@@ -374,38 +403,6 @@ struct ControlHandler {
             return
         }
         respond(store.create(spec, select: isUser, worktree: request.worktree ?? false, task: request.text))
-    }
-
-    /// A command an agent wants run as a server runs outside its own permission checks, so the
-    /// user confirms it in the app first.
-    private func startServerForAgent(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
-        guard let agent = callerAgent, let command = request.command, !command.isEmpty else {
-            reply(.failure("a server needs a command"))
-            return
-        }
-        // An agent CLI run as a server gets none of Tako's hooks: no state, no messages, no sleep.
-        let program = (command.split(separator: " ").first.map(String.init) ?? "") as NSString
-        if SessionKind.agentAdapters.contains(where: { $0.command == program.lastPathComponent }) {
-            reply(.failure("that's an agent, not a server: resume a conversation with reopen_session (conversation, folder), or start one with start_agent"))
-            return
-        }
-        let label = normalizeLabel(request.label ?? "")
-        let cwd = request.cwd ?? agent.spec.cwd
-        store.confirmUnlessPhoneMode(
-            "@\(agent.label) wants to start a server",
-            "\(label.isEmpty ? "" : "@\(label) · ")\(abbreviateHome(cwd))\n\n\(command)"
-        ) { approved in
-            guard approved else {
-                reply(.failure("the user declined to start that server"))
-                return
-            }
-            var spec = LaunchSpec(label: label, kind: .server, cwd: cwd, command: command)
-            if spec.labelSource == .user { spec.labelSource = .agent }
-            let session = store.create(spec, select: false)
-            var response = ControlResponse.success(text: "started @\(session.label)")
-            response.session = session.info()
-            reply(response)
-        }
     }
 
     /// An agent delegating a subtask. Each new agent costs usage and works outside its parent's
@@ -1027,6 +1024,7 @@ struct ControlHandler {
         if !isUser && target.kind == .shell && target.id != callerSession?.id {
             return .failure("@\(target.label) is a shell; agents can't read shells")
         }
+        if !isUser { return readForAgent(target, request) }
         let lines = max(1, min(request.lines ?? 60, 2000))
         // Asleep, the terminal holds a bare shell; the agent's last screen is what was asked for.
         if let kept = target.asleepScreen {
@@ -1039,14 +1037,18 @@ struct ControlHandler {
     /// Fullscreen agents hold one screenful; a read asking for more gets the conversation's
     /// tail from the transcript above the screen.
     private func withConversation(of target: TerminalSession, screen: String, lines: Int) -> String {
+        AgentTranscript.compose(conversation: conversation(of: target, screen: screen, lines: lines), screen: screen, lines: lines)
+    }
+
+    /// The end of an agent's conversation, when `screen` leaves room for it; empty otherwise.
+    func conversation(of target: TerminalSession, screen: String, lines: Int) -> [String] {
         let shown = screen.split(separator: "\n", omittingEmptySubsequences: false).count
         guard !target.spec.isCloud, lines > shown + 1, target.kind.adapter != nil,
-              let id = target.spec.agentSessionId else { return screen }
+              let id = target.spec.agentSessionId else { return [] }
         let root = (AccountStore.shared.account(target.spec.account, kind: target.kind)
             ?? AgentAccount(id: AgentAccount.defaultID, kind: target.kind, name: "Default")).homeDirectory
-        let conversation = AgentTranscript.conversation(
+        return AgentTranscript.conversation(
             kind: target.kind, id: id, cwds: [target.spec.workPath, expandTilde(target.spec.cwd)], root: root)
-        return AgentTranscript.compose(conversation: conversation, screen: screen, lines: lines)
     }
 
     /// Agents rename only themselves, never over a name the user chose, and never onto a label
@@ -1076,9 +1078,7 @@ struct ControlHandler {
 
     private func restart(_ request: ControlRequest) -> ControlResponse {
         guard let target = resolve(request.target) else { return notFound(request.target) }
-        if !isUser {
-            guard callerAgent != nil, target.kind == .server else { return .failure("agents can only restart servers") }
-        }
+        guard isUser else { return .failure("agents can only restart servers") }
         target.restart()
         return .success(text: "restarted @\(target.label)")
     }

@@ -885,7 +885,8 @@ final class TerminalSession: ObservableObject, Identifiable {
         SessionInfo(
             id: id.uuidString, label: label, kind: kind.rawValue, state: isAsleep ? "asleep" : state.key,
             stateDetail: state.detail, summary: agentStatus ?? summary, title: title.isEmpty ? nil : title,
-            cwd: abbreviateHome(spec.cwd), command: spec.command, ports: ports, unread: unread,
+            // Where its files are: for an agent in a worktree of its own, not the main checkout.
+            cwd: abbreviateHome(spec.workPath), command: spec.command, ports: ports, unread: unread,
             agentSessionId: spec.agentSessionId, labelSource: (spec.labelSource ?? .user).rawValue,
             activity: activity, project: git?.project, branch: git?.branch,
             sumi: isSumi ? true : nil, conflicts: conflictsByLabel, asleep: isAsleep ? true : nil,

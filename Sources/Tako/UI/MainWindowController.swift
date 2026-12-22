@@ -293,6 +293,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             alert.addButton(withTitle: "Don't Allow")
             NSApp.activate(ignoringOtherApps: true)
             alert.beginSheetModal(for: window) { completion($0 == .alertFirstButtonReturn) }
+            // Taken back when the agent that asked gives up (SessionStore+HeldQuestion).
+            self?.store.agentTools.dismissQuestion = { [weak window] in
+                window?.endSheet(alert.window, returnCode: .alertSecondButtonReturn)
+            }
         }
         terminalArea.onSelectTile = { [weak self] id in
             guard let self, let session = self.store.sessions.first(where: { $0.id == id }) else { return }
