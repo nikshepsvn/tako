@@ -24,7 +24,7 @@ final class ChildProcessTests: XCTestCase {
         let times = try (0..<20).map { _ in
             try seconds { XCTAssertTrue(try ChildProcess.run(child("/usr/bin/true")).succeeded) }
         }.sorted()
-        print("ChildProcess /usr/bin/true on main: median \(Int(times[10] * 1000)) ms, slowest \(Int(times[19] * 1000)) ms")
+        print("Executed /usr/bin/true 20 times on main: median \(Int(times[10] * 1000)) ms, slowest \(Int(times[19] * 1000)) ms")
         XCTAssertLessThan(times[10], 0.04)
     }
 
@@ -92,6 +92,26 @@ final class ChildProcessTests: XCTestCase {
         XCTAssertLessThan(took, 5)
         XCTAssertEqual(result?.succeeded, true)
         XCTAssertEqual(result.map { String(decoding: $0.output, as: UTF8.self) }, "done\n")
+    }
+
+    // MARK: - Callers
+
+    func testAStatusLineCommandGetsItsInputAndMayFail() {
+        let input = Data("{\"a\": 1}".utf8)
+        XCTAssertEqual(StatusLineRunner.runCommand(executable: "/bin/sh", arguments: ["-c", "cat; exit 1"], input: input), input)
+        XCTAssertEqual(StatusLineRunner.runCommand(executable: "/nonexistent", arguments: [], input: input), Data())
+    }
+
+    /// merge-tree answers "conflicts" with exit code 1, which is not a failure.
+    func testOverlapsTellConflictsFromFailures() throws {
+        let fixture = try GitFixture()
+        let one = fixture.worktree("one"), two = fixture.worktree("two")
+        fixture.commit(one, "a.txt", "one\n")
+        fixture.commit(two, "b.txt")
+        XCTAssertEqual(Overlaps.conflicts("tako/one", "tako/two", at: fixture.root, environment: [:]), [])
+        fixture.commit(two, "a.txt", "two\n")
+        XCTAssertEqual(Overlaps.conflicts("tako/one", "tako/two", at: fixture.root, environment: [:]), ["a.txt"])
+        XCTAssertNil(Overlaps.conflicts("tako/one", "gone", at: fixture.root, environment: [:]))
     }
 
     // MARK: - Which git

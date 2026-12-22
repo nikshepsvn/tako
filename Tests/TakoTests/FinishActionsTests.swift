@@ -89,7 +89,8 @@ final class FinishActionsTests: XCTestCase {
     }
 
     func testPushWithoutARemoteGivesGitsReason() {
-        XCTAssertTrue(failure(Review.push(at: root)).contains("'origin' does not appear to be a git repository"))
+        XCTAssertEqual(failure(Review.push(at: root)), "Couldn't push main: fatal: 'origin' does not appear to be a git repository\n"
+            + "fatal: Could not read from remote repository.")
     }
 
     func testReasonsAreShortAndHoldNoCredentials() {
