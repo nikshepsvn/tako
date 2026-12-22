@@ -6,7 +6,7 @@ Status, 2026-12-22: **phases 1 and 2 are built, with limits on cost and loss (se
 |---|---|---|
 | 1 | Boxes, panes, reconnect, idle stop | Built |
 | 2 | Bridge: hooks, status, approvals, messages, Tako's tools | Built |
-| 3 | Signing agents in, golden box, syncing skills and `.env` | Not built |
+| 3 | Signing agents in, golden box, syncing skills and `.env` | Golden box built ("Fast starts as built"), the rest not |
 | 4 | Dev ports in the browser, machine popover, `ht doctor` | `ht doctor` built, the rest not (agy's hooks and wrapper came with phase 2) |
 | 5 | Local composer, cost in the sidebar | Not built |
 | 6 | Move an agent to the cloud and back | Not built; design under "Moving an agent" |
@@ -55,7 +55,7 @@ Mac (Tako.app)                                   boat box (one per project)
 ### 1. Boxes (`Cloud/BoatClient.swift`, `Cloud/BoxManager.swift`)
 - `BoxProvider` protocol: create, fork, resume, stop, delete, info, extend. `BoatProvider` implements it over `https://boat.dev/api/v1` with the API key from the Keychain (`tako-boat-api-key`). The protocol keeps a second provider possible (Hetzner/Fly in Asia) if latency demands it.
 - One box per project (repo). Agents in that project share it: one clone, a git worktree per agent, a tmux session per agent. This is today's model (a worktree per agent) moved onto the box, and it lets dev servers and caches be shared.
-- Golden box: one stopped box with logins, dotfiles, mosh, tmux.conf and Tako's wrappers. New projects `fork` it, so they start signed in.
+- Golden box: one stopped box with mosh, tmux.conf and Tako's wrappers, which new projects `fork`. (As built it holds no sign-ins or dotfiles.)
 - Lifecycle: opening a project resumes its box. Tako extends the box while any agent is working and stops it after N idle minutes (setting, default 20). Stopped boxes cost nothing; disk is kept 14 days, longer with a named snapshot.
 
 ### 2. Bootstrap (`Cloud/BoxBootstrap.swift`)
@@ -111,7 +111,7 @@ Unchanged: UI layout, design system, libghostty, sidebar, status reducer, approv
 0. Spikes, half a day: mosh over IPv6 to a boat box; HTTP MCP and hooks from the box through `-R`; `setup-token` login on the box; `boat fork` time from a golden box.
 1. (Built) Boxes and panes: open a project, its box resumes, panes attach through mosh/tmux, reconnect after sleep, idle stop. Agents run but Tako tools are not wired yet.
 2. (Built) Bridge: hooks, status, approvals, `send_message`, Tako MCP tools for Claude and Codex on the box.
-3. (Not built) Signed in and synced: vault, golden box, skills/CLAUDE.md sync, `GH_TOKEN`, project `.env`.
+3. (Golden box built, the rest not) Signed in and synced: vault, golden box, skills/CLAUDE.md sync, `GH_TOKEN`, project `.env`.
 4. (`ht doctor` built, the rest not) agy on cloud (merge `feat/agy`), dev ports into the browser, machine popover, `ht doctor` checks.
 5. (Not built) Polish: local composer if still needed, cost in the sidebar, tests for token auth and remote launch, README.
 
@@ -199,7 +199,7 @@ is down. If that file or `boxes.json` can't be read, or can't be written, no box
 
 | Limit | Default | Setting (`defaults write`) |
 |---|---|---|
-| All boxes of this Mac together, per day | $1, about 27 hours of one box | `cloudDailyDollars` |
+| All boxes of this Mac together, per day | $1, about 27 hours of one default box. The Run menu can raise it until midnight | `cloudDailyDollars` |
 | No agent working | 20 min | `cloudIdleMinutes` |
 | An agent marked as working, but nothing on the box moves (no output, hook or CPU time) | 60 min | `cloudSilentMinutes` |
 | No pane of the project open | 2 min | none |
@@ -236,6 +236,52 @@ have, since it clones from GitHub. A cloud agent makes no worktree on the Mac, a
 **`ht doctor`** reports, without asking boat or opening the Keychain's items: what is missing for a box
 to start, which sign-ins boxes get, today's cost against the limit, and stopped boxes with work on
 them that boat may delete within five days.
+
+## Fast starts as built
+
+Targets: click to prompt in about 5 s on a running box and 20 s or less from a prepared one. Neither
+has been measured on a real box yet.
+
+**Order** (`BoxStart`). A start begins at the click, not when the pane's shell is ready; what it has to
+say is kept until the pane asks (`PaneFeed`). Steps that don't need each other overlap:
+
+    sign-ins (Keychain, gh) ---------------+
+    box up --+-- files to carry -----------+-- setup --+
+             +-- ssh key -- config -- link ------------+-- attach
+
+- `files to carry` is a hook that does nothing on this branch.
+- Waits poll quickly at first, then back off. A box that answered in the last 30 s isn't asked for again.
+- The pane shows the step it is on, with seconds. It opens over ssh as soon as ssh answers. Mosh is
+  installed by its own job on the box, and the pane uses it from its next connect.
+- A box with the current setup (`BoxBootstrap.stamp`) runs a short script: only the agent's worktree and
+  tmux session.
+
+**Many agents** (`SetupGate`, `BoxBootstrap`). Agents that start together on a box share one full setup;
+the others wait, then run the short script. `git worktree add` holds the lock only while it registers
+the worktree, and files are checked out side by side. There is one ssh link and one poll per box. The
+box's sshd takes 40 sessions per connection instead of 10.
+
+**The prepared box** (`GoldenBox`) is a stopped box with mosh, the firewall rule and Tako's wrappers.
+
+- It is made as a visible step of a start the user asked for, and only once another project already has a
+  box. That one start takes about a minute longer. Its time counts against the daily limit.
+- Before it is stopped, a script looks for sign-in files, tokens, keys, project files and conversations,
+  and prints paths and names only. A box with any of them is never copied.
+- It is made anew when what Tako installs changes, or after 12 days (boat deletes disks after 14).
+- It saves the setup, not the clone. boat installs `claude` and `codex` itself, so Tako doesn't.
+- If a copy fails, a normal box is created and the pane says so.
+
+**Box size** (`BoxSize`). "Cloud Box Size" in the Run menu, per project, with the price. It counts from the
+box's next start, because boat resizes stopped boxes only, and goes through the same limit. When less than
+a twelfth of a box's memory is free, its cards say so with the numbers. Tako never picks a bigger box.
+
+**The daily limit** (`DailyLimit`). Tako warns when about 60 and about 10 minutes are left at the current
+number of boxes. "Raise for Today" on the notification, or the Run menu, adds one more daily limit until
+midnight. No tool, `ht` command or agent can do it.
+
+**Times** (`StartTimes`). `cloud/timings.json` keeps the last 50 starts: step names, milliseconds, and
+whether the box was running, stopped, copied or new. `ht doctor` shows the last start with its slowest
+step, and the median of each kind.
 
 ## Moving an agent (design, not built)
 
