@@ -15,7 +15,9 @@ import Foundation
 ///   that has none, by a job of its own that nobody waits for. Without either ssh still works, so
 ///   they are noted, not fatal;
 /// - once per project: the clone at ~/work/<repo>, made beside it and moved into place whole;
-///   later starts fetch, unless another did within the minute;
+///   later starts fetch, unless another did within the minute. Without an answer from GitHub an
+///   agent starts from what the box has and is told how old that is, but never from other code
+///   than the commit it was asked for or the one its carried work builds on;
 /// - once per agent: its git worktree, what travels from the Mac (BoxCarry) and its tmux
 ///   session, whose launcher reads the secrets and the bridge variables from a RAM file it
 ///   deletes.
@@ -42,7 +44,7 @@ enum BoxBootstrap {
     /// How long one agent waits for another's setup.
     static let lockSeconds = 2400
     static let moshPorts = "60000:60100"
-    /// A clone that has heard nothing from the server by then is ended and tried again.
+    /// A clone or fetch that has heard nothing from the server by then is ended and tried again.
     static let connectSeconds = 10
     static let cloneTries = 4
     /// For what the script does as root beside its real work: the firewall, and sshd's settings.
@@ -164,6 +166,10 @@ enum BoxBootstrap {
         fetched="$shm/tako-fetched-$TAKO_REPO_NAME"
         # A stalled transfer ends after a minute instead of holding the lock.
         export GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60
+        \(server)
+        \(fetch)
+        failed="$shm/tako-fetch-failed-$TAKO_REPO_NAME"
+        stale=""; made=""; base=HEAD
         if [ -d "$repo/.git" ] && [ ! -f "$whole" ] && git -C "$repo" rev-parse -q --verify 'HEAD^{tree}' >/dev/null 2>&1 \
           && git -C "$repo" fsck --connectivity-only >/dev/null 2>&1; then
           touch "$whole"
@@ -180,15 +186,14 @@ enum BoxBootstrap {
             auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\\n')
             export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
           fi
-          \(cloneOnce)
           # A box that has just started can fail its first connections.
           tries=0
           for wait in 1 2 5 0; do
             tries=$((tries + 1))
             rm -rf "$new"
-            clone_once && break
+            ask_server clone -q "$TAKO_REPO_URL" "$new" && break
             rm -rf "$new"
-            case "$said" in *"not found"*|*"could not read Username"*|*"uthentication failed"*|*"ermission"*|*"No space"*) break ;; esac
+            refused && break
             [ $wait -gt 0 ] || break
             step "The clone failed, trying again ($((tries + 1)) of \(cloneTries))"
             sleep $wait
@@ -197,23 +202,17 @@ enum BoxBootstrap {
           unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           if [ ! -d "$new/.git" ]; then
             wait "$firewall"
-            said=$(printf '%s' "$said" | tail -n 1)
             [ -n "${GH_TOKEN:-}" ] && fail "git clone $TAKO_REPO_URL failed with this Mac's GitHub sign-in: $said"
             fail "git clone $TAKO_REPO_URL failed: $said. If it is private, turn on '\(CloudSettings.githubTitle)' in the Run menu (it uses gh's sign-in on this Mac)"
           fi
           mkdir -p "$new/.git/info"
           printf '.tako/\\n.claude/worktrees/\\n' >> "$new/.git/info/exclude"
           touch "$new/.git/tako-complete" && mv "$new" "$repo" || fail "can't put the clone at $repo"
-          date +%s > "$fetched"
+          have_latest
           echo cloned
           \(took(.clone))
-        elif [ $(($(date +%s) - $(cat "$fetched" 2>/dev/null || echo 0))) -ge \(fetchedSeconds) ]; then
-          step "Getting the latest code"
-          if git -C "$repo" fetch -q origin >/dev/null 2>&1; then
-            date +%s > "$fetched"
-          else
-            echo "note: the box couldn't fetch from GitHub, so the agent starts from the code it had before."
-          fi
+        elif [ "$(age "$fetched")" -ge \(fetchedSeconds) ] || { [ ! -d "$repo/${TAKO_WT_PATH:-}" ] && ! carries_work && ! find_base; }; then
+          get_latest
           \(took(.fetch))
         fi
         wait "$firewall"
@@ -229,14 +228,13 @@ enum BoxBootstrap {
             step "Making the agent's worktree"
             cd "$repo" || fail "no clone at $repo"
             if [ ! -d "$TAKO_WT_PATH" ]; then
-              base=HEAD
-              if [ -n "${TAKO_WT_BASE:-}" ]; then
-                if git rev-parse -q --verify "origin/$TAKO_WT_BASE" >/dev/null 2>&1; then
-                  base="origin/$TAKO_WT_BASE"
-                elif case " ${TAKO_CARRY:-}" in *" work:"*) false ;; esac; then
-                  echo "note: branch $TAKO_WT_BASE isn't on GitHub, so the agent starts from $(git rev-parse --abbrev-ref HEAD 2>/dev/null)."
-                fi
+              # Carried work brings its own start, or says what it lacks.
+              if ! find_base && ! carries_work; then
+                [ -z "$stale" ] || fail "the agent wasn't started: it was asked to start from $TAKO_WT_BASE, which the box doesn't have and couldn't get from GitHub: $stale. Try again"
+                names_commit && fail "the agent wasn't started: it was asked to start from commit $TAKO_WT_BASE, which isn't on GitHub. Push it and try again"
+                echo "note: branch $TAKO_WT_BASE isn't on GitHub, so the agent starts from $(git rev-parse --abbrev-ref HEAD 2>/dev/null)."
               fi
+              made=1
               exec 9>"$shm/tako-worktree.lock"
               flock -w 120 9 || fail "another agent's git worktree add has been running for two minutes. Try again"
               touch "$pending"
@@ -258,6 +256,9 @@ enum BoxBootstrap {
         flock -w \(lockSeconds) 9 || fail "another agent has been setting this box up for \(lockSeconds / 60) minutes. Try again once it is done"
         \(BoxCarry.step)
         exec 9>&-
+        lacks=$(cat "$shm/tako-carry/$s.lacks" 2>/dev/null); rm -f "$shm/tako-carry/$s.lacks"
+        [ -z "$lacks" ] || fail "the agent wasn't started, as it would have older code than this Mac: $lacks"
+        say_stale
         \(took(.carry))
         mosh_or_ssh
 
@@ -278,31 +279,84 @@ enum BoxBootstrap {
     /// What a script that still runs is busy with, as its last `step: ` line.
     static func look(session: String) -> String { "cat \"${TAKO_SHM_DIR:-/dev/shm}\"/\(shellQuote("tako-step-" + session)) 2>/dev/null; true" }
 
-    /// One try at the clone; `$said` is what went wrong. git waits minutes for a connection that never
-    /// comes, and has no setting for it. Its packet trace (branch names, no sign-in) begins with the
-    /// server's first answer: from there on only the limits above count.
-    private static let cloneOnce = """
+    /// One git command that needs the server; `$said` is what went wrong. git waits minutes for a
+    /// connection that never comes, and has no setting for it. Its packet trace (branch names, no
+    /// sign-in) begins with the server's first answer: from there on only the limits above count.
+    /// Whoever calls it holds the setup's lock.
+    private static let server = """
     # With all it started: git's network helper outlives it otherwise, and would keep the lock.
     end_all() {
       for child in $(ps -eo pid=,ppid= | awk -v of="$1" '$2 == of { print $1 }'); do end_all "$child"; done
       kill "$1" 2>/dev/null
     }
-    clone_once() {
-      heard="$shm/tako-clone-heard"; words="$shm/tako-clone-words"; stalled=""
+    ask_server() {
+      heard="$shm/tako-git-heard"; words="$shm/tako-git-words"; stalled=""
       rm -f "$heard" "$words"
       ends=$(($(date +%s) + \(connectSeconds)))
-      GIT_TRACE_PACKET="$heard" git clone -q "$TAKO_REPO_URL" "$new" >/dev/null 2>"$words" &
-      cloning=$!
-      while [ ! -s "$heard" ] && kill -0 "$cloning" 2>/dev/null; do
-        if [ "$(date +%s)" -ge "$ends" ]; then stalled=1; end_all "$cloning"; break; fi
+      GIT_TRACE_PACKET="$heard" git "$@" >/dev/null 2>"$words" &
+      asking=$!
+      while [ ! -s "$heard" ] && kill -0 "$asking" 2>/dev/null; do
+        if [ "$(date +%s)" -ge "$ends" ]; then stalled=1; end_all "$asking"; break; fi
         sleep 0.1
       done
-      wait "$cloning" 2>/dev/null
-      cloned=$?
-      said=$(cat "$words" 2>/dev/null)
-      [ -z "$stalled" ] || said="the server didn't answer within \(connectSeconds) seconds"
+      wait "$asking" 2>/dev/null
+      answered=$?
+      said=$(tail -n 1 "$words" 2>/dev/null); said=${said#fatal: }
+      # git's own last line only says that it gave up.
+      why=$(grep -e "epository not found" -e "not our ref" "$words" 2>/dev/null | tail -n 1); said=${why:-$said}
+      [ -z "$stalled" ] || said="no answer within \(connectSeconds) seconds"
       rm -f "$heard" "$words"
-      return $cloned
+      return $answered
+    }
+    # Asking again would get the same answer.
+    refused() { case "$said" in *"not found"*|*"could not read Username"*|*"uthentication failed"*|*"ermission"*|*"No space"*|*"not our ref"*) return 0 ;; esac; return 1; }
+    """
+
+    /// The latest code, and what is there without it. `$stale` is why there is none.
+    private static let fetch = """
+    age() { echo $(($(date +%s) - $(head -n 1 "$1" 2>/dev/null || echo 0))); }
+    ago() {
+      past=$(($(date +%s) - $1))
+      if [ $past -lt 120 ]; then echo "a minute"; elif [ $past -lt 7200 ]; then echo "$((past / 60)) minutes"
+      elif [ $past -lt 172800 ]; then echo "$((past / 3600)) hours"; else echo "$((past / 86400)) days"; fi
+    }
+    carries_work() { case " ${TAKO_CARRY:-}" in *" work:"*) return 0 ;; esac; return 1; }
+    names_commit() { printf '%s\\n' "${TAKO_WT_BASE:-}" | grep -qE '^[0-9a-f]{7,40}$'; }
+    # What a new worktree starts from; fails, with the clone's own HEAD, when the box doesn't have it.
+    find_base() {
+      base=HEAD
+      [ -n "${TAKO_WT_BASE:-}" ] || return 0
+      if (cd "$repo" && git rev-parse -q --verify "origin/$TAKO_WT_BASE") >/dev/null 2>&1; then base="origin/$TAKO_WT_BASE"
+      elif names_commit && (cd "$repo" && git rev-parse -q --verify "$TAKO_WT_BASE^{commit}") >/dev/null 2>&1; then base="$TAKO_WT_BASE"
+      else return 1; fi
+    }
+    # Also on disk: a box that comes back has lost its RAM, not its clone.
+    have_latest() { date +%s > "$fetched"; cp "$fetched" "$repo/.git/tako-fetched"; rm -f "$failed"; stale=""; }
+    get_latest() {
+      # Agents that start together don't each wait for a server that doesn't answer.
+      if [ "$(age "$failed")" -lt \(fetchedSeconds) ] && { carries_work || find_base; }; then stale=$(tail -n 1 "$failed"); return; fi
+      step "Getting the latest code"
+      for try in 1 2; do
+        ask_server -C "$repo" fetch -q origin && { have_latest; return; }
+        # Short: the note must keep its end, how to update, on the agent's timeline.
+        stale=$(printf '%s' "${said:-git gave no reason}" | cut -c1-90)
+        refused && break
+        [ $try = 2 ] || step "The fetch failed, trying again (2 of 2)"
+      done
+      { date +%s; printf '%s\\n' "$stale"; } > "$failed"
+    }
+    # Said last: work carried from the Mac, and a commit asked for by name, are what they are.
+    say_stale() {
+      [ -n "$stale" ] || return 0
+      [ -f "$(git -C "$repo${TAKO_WT_PATH:+/$TAKO_WT_PATH}" rev-parse --absolute-git-dir 2>/dev/null)/tako-carried-$s" ] && return 0
+      if [ -z "$made" ]; then echo "note: the box couldn't get the latest code from GitHub ($stale). The agent goes on with the code in its folder."; return 0; fi
+      case "$base" in
+        HEAD) branch=$(cd "$repo" && git rev-parse --abbrev-ref HEAD 2>/dev/null); at="" ;;
+        origin/*) branch=${base#origin/}; at=$(cat "$repo/.git/tako-fetched" 2>/dev/null) ;;
+        *) return 0 ;;
+      esac
+      if [ -n "$at" ]; then old="from $(ago "$at") ago"; else old="whose newest commit is from $(cd "$repo" && git log -1 --format=%cs "$base" 2>/dev/null)"; fi
+      echo "note: the box couldn't get the latest code from GitHub ($stale), so the agent starts from the box's older copy of $branch, $old. To update it, ask the agent to run: git pull --rebase origin $branch"
     }
     """
 
