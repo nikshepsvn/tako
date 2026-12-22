@@ -14,12 +14,22 @@ final class GitFixture {
         setenv("GIT_CONFIG_SYSTEM", "/dev/null", 1)
     }()
 
+    /// A scene whose closures hold it is never let go of, and its folder would stay on this Mac.
+    nonisolated(unsafe) private static var folders: Set<String> = []
+    private static let lock = NSLock()
+    private static let cleansUpAtTheEnd: Void = {
+        atexit { GitFixture.folders.forEach { try? FileManager.default.removeItem(atPath: $0) } }
+    }()
+
     init() throws {
         Self.shutsOutOtherSettings
+        Self.cleansUpAtTheEnd
         let made = NSTemporaryDirectory() + "git-fixture-" + UUID().uuidString
         try FileManager.default.createDirectory(atPath: made + "/repo", withIntermediateDirectories: true)
         // Git reports real paths (/private/var for /var).
-        folder = WorktreeJanitor.canonical(made)
+        let folder = WorktreeJanitor.canonical(made)
+        self.folder = folder
+        Self.lock.withLock { _ = Self.folders.insert(folder) }
         git(root, "init", "-q", "-b", "main")
         git(root, "config", "user.name", "t")
         git(root, "config", "user.email", "t@example.invalid")
@@ -27,7 +37,10 @@ final class GitFixture {
         commit(root, "a.txt")
     }
 
-    deinit { try? FileManager.default.removeItem(atPath: folder) }
+    deinit {
+        try? FileManager.default.removeItem(atPath: folder)
+        Self.lock.withLock { _ = Self.folders.remove(folder) }
+    }
 
     @discardableResult
     func git(_ directory: String, _ arguments: String..., file: StaticString = #filePath, line: UInt = #line) -> String {
