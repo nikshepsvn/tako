@@ -68,7 +68,7 @@ enum AgentIntegration {
         // account is a shell carrying the same variables.
         if let id = spec.account {
             let kind = spec.kind.isAgent ? spec.kind : (spec.accountKind ?? .claude)
-            environment.merge(MainActor.assumeIsolated { AccountStore.shared.account(id, kind: kind)?.environment ?? [:] }) { _, new in new }
+            environment.merge(MainActor.assumeIsolated { AccountStore.shared.launchEnvironment(id, kind: kind) }) { _, new in new }
         }
         return SurfaceLaunch(workingDirectory: expandTilde(spec.cwd), command: nil, environment: environment)
     }

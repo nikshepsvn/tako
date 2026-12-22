@@ -194,13 +194,15 @@ struct CodexAdapter: AgentAdapter {
     let historyFolder = "sessions"
     let signInCommand = "codex login"
 
+    let sharedItems = ["AGENTS.md", "prompts", "skills", "rules"]
+
     func seed(_ directory: URL, from home: URL) {
         // Copied rather than linked: Codex rewrites config.toml (trust, notices).
         let config = home.appendingPathComponent("config.toml")
         var text = (try? String(contentsOf: config, encoding: .utf8)) ?? ""
         if !text.contains("cli_auth_credentials_store") { text = "cli_auth_credentials_store = \"file\"\n" + text }
         try? text.write(to: directory.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
-        for shared in ["AGENTS.md", "prompts", "skills", "rules"] { AccountStore.link(shared, from: home, into: directory) }
+        for shared in sharedItems { AccountStore.link(shared, from: home, into: directory) }
     }
 
     func signedInEmail(home: URL, isDefault: Bool) -> String? {

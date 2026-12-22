@@ -101,6 +101,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stepsBeforeRestore -= 1
         guard stepsBeforeRestore == 0 else { return }
         _ = store.restore()
+        store.rearmContinues()
+        // Once restoring has settled: it runs the CLI once per account.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [store] in store.watchSignIns() }
         LaunchTiming.watchRestore(store.sessions)
         store.collectLeftoverWork()
     }

@@ -79,8 +79,25 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published var turns: [Checkpoints.Turn] = []
     /// The plan an agent in plan mode is waiting to have approved.
     @Published var pendingPlan: String?
-    /// Set while a "continue at reset" is scheduled after a rate limit.
-    @Published var resumeAt: Date?
+    /// Set while a "continue at reset" is scheduled after a usage limit. Saved with the session,
+    /// since most resets are days away and Tako may restart before then.
+    var resumeAt: Date? {
+        get { spec.resumeAt }
+        set { spec.resumeAt = newValue }
+    }
+    /// The usage limit its last turn stopped on, until it works again.
+    @Published var limitStop: LimitStop?
+    /// Its last turn failed because its account isn't signed in any more.
+    @Published var signInNeeded = false
+    /// Being taken to another account: its CLI is ending and nothing may be typed or reported.
+    private(set) var isMoving = false
+
+    /// It is at work again, or somewhere else: what stopped it, and a scheduled continue, are past.
+    func forgetFailure() {
+        if limitStop != nil { limitStop = nil }
+        if signInNeeded { signInNeeded = false }
+        if resumeAt != nil { resumeAt = nil; store?.persist() }
+    }
     /// Review comments drafted in the Changes tab and not yet sent.
     @Published var reviewComments: [ReviewComment] = []
     /// Files that would conflict with each other live agent's workspace, by session.
@@ -226,8 +243,29 @@ final class TerminalSession: ObservableObject, Identifiable {
         }
     }
 
+    /// Before the agent is taken to another account: ends everything it runs and hands `body` the
+    /// word once that is gone, off the main thread, so nothing still writes to its conversation.
+    /// `restart()` follows, whatever came of the move.
+    func endForMove(_ body: @escaping @Sendable () -> Void) {
+        endSleep()
+        // A launch line not typed yet has no terminal to go to any more.
+        inputGeneration += 1
+        pendingInput = nil
+        apply(.processStarted, source: "move", force: .starting)
+        isMoving = true
+        // The terminal is about to lose its shell; that must not close the session.
+        surface.events = nil
+        ProcessInspector.shared.takeProcesses(ofSession: id.uuidString) { processes in
+            DispatchQueue.global(qos: .userInitiated).async {
+                SessionReaper.stopAndWait(processes, grace: 4)
+                body()
+            }
+        }
+    }
+
     /// Kills the current process and starts the same spec again. Queued messages survive.
     func restart() {
+        isMoving = false
         store?.dropAllApprovals(for: self)
         // Typed once the relaunched agent is ready, instead of lost with the old channel.
         (store?.dropChannel(for: self) ?? []).forEach { enqueue($0, from: nil) }
@@ -251,6 +289,8 @@ final class TerminalSession: ObservableObject, Identifiable {
         agentProcessSeen = false
         createdAt = Date()
         lastHookSentAt = 0
+        // The new CLI hasn't reported yet: until it does, its trust and sign-in screens are looked for.
+        lastHookAt = .distantPast
         apply(.processStarted, source: "restart", force: kind.isAgent ? .starting : .running)
         store?.recordAgentStart(self, restarted: true)
         store?.sessionSurfaceReplaced(self)
@@ -405,10 +445,12 @@ final class TerminalSession: ObservableObject, Identifiable {
     // MARK: - Status
 
     func apply(_ event: StatusEvent, source: String, force: AgentState? = nil) {
-        // Asleep, the agent's process is gone on purpose; its exit is not news.
-        guard !isAsleep else { return }
+        // Asleep or being moved, the agent's process is gone on purpose; its exit is not news.
+        guard !isAsleep, !isMoving else { return }
         let next = force ?? reduceState(state, kind: kind, event: event)
         guard next != state else { return }
+        // Codex's hook, notify and OSC 9 all say a failed turn merely ended; its app-server said why.
+        if force == nil, next == .idle, stateSource == Self.codexFailure, case .failed = state, !event.startsConversation { return }
         if !next.needsAttention { pendingRequest = nil; pendingQuestion = nil }
         expiredRequest = ExpiredRequest.reduce(expiredRequest, .stateChanged(needsAttention: next.needsAttention))
         if next == .idle || next == .exited(0) { activity = nil }
@@ -420,6 +462,9 @@ final class TerminalSession: ObservableObject, Identifiable {
         state = next
         stateSource = source
         stateChangedAt = Date()
+        // Only a message or a prompt is a new turn (hooks report theirs themselves): Return in
+        // Claude's own limit menu isn't, nor is the registry's "busy" while it starts.
+        if next == .working, source == "message" || (source == "keyboard" && kind.adapter?.reportsPrompts == false) { forgetFailure() }
         if isWaking, next != .starting { finishWaking() } else if !isWaking, !wakeDraft.isEmpty { deliverWakeDraft() }
         // Without a prompt hook a turn starts when work starts from rest. Claude's turns come
         // from its UserPromptSubmit and Stop hooks instead.
@@ -463,7 +508,9 @@ final class TerminalSession: ObservableObject, Identifiable {
         let screen = surface.readViewport()
         // Trust and sign-in screens too: a queued message's Return there would answer them.
         return PromptScreen.hasDialog(screen, kind: kind) || PromptScreen.hasTrustDialog(screen) || PromptScreen.hasSignIn(screen, kind: kind)
-            || PromptScreen.autoModeOfferKeys(screen) != nil
+            || PromptScreen.autoModeOfferKeys(screen) != nil || accountDialogIsUp(screen)
+            // Claude's own menu of what to do about a limit has no wording to go by.
+            || (limitStop != nil && !PromptScreen.menu(screen, kind: kind).isEmpty)
     }
 
     /// Claude Code and Codex ask to trust a new folder, and Codex to sign in, before any hook
@@ -473,6 +520,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         guard kind.isAgent, !isAsleep else { return }
         if kind == .claude, Date().timeIntervalSince(startupScreensSince) < 120, answerStartupScreen() { return }
         let mayShow = lastHookAt == .distantPast && (state == .starting || Date().timeIntervalSince(createdAt) < 120)
+        if kind == .claude, checkAccountDialog() { return }
         guard showingTrustPrompt || mayShow else { return }
         let screen = surface.readViewport()
         if PromptScreen.hasSignIn(screen, kind: kind) {
@@ -495,6 +543,27 @@ final class TerminalSession: ObservableObject, Identifiable {
             trustPromptSeen(trust)
             if trust, showingTrustPrompt { store?.trustPromptShown(self) }
         }
+    }
+
+    /// Since 2.1.339 Claude asks before a conversation goes on under another account than it began
+    /// on, with "Exit" selected. That is the user's to answer, so it shows on the card; nothing is
+    /// typed at it. Looked for while startup screens may come, whatever the hooks said. True while
+    /// it is up.
+    private func checkAccountDialog() -> Bool {
+        guard showingTrustPrompt || Date().timeIntervalSince(startupScreensSince) < 120 else { return false }
+        let screen = surface.readViewport()
+        guard accountDialogIsUp(screen) else { return false }
+        trustPromptSeen(true, reason: Self.accountReason)
+        if state == .needsInput(Self.accountReason), pendingQuestion == nil, !PromptScreen.menu(screen).isEmpty {
+            pendingQuestion = PendingQuestion.fromScreen(screen, question: Self.accountReason)
+        }
+        return true
+    }
+
+    /// Only near a start, or while it is known to be up: later the words are just conversation.
+    private func accountDialogIsUp(_ screen: String) -> Bool {
+        guard kind == .claude, PromptScreen.hasAccountDialog(screen) else { return false }
+        return state == .needsInput(Self.accountReason) || Date().timeIntervalSince(startupScreensSince) < 120
     }
 
     /// Claude reports SessionStart as soon as it's up. Running for a while without it, and not
@@ -540,12 +609,16 @@ final class TerminalSession: ObservableObject, Identifiable {
         return true
     }
 
+    /// The state source of a turn Codex's app-server reported failed.
+    nonisolated static let codexFailure = "codex app-server failure"
     nonisolated static let trustReason = "Trust this folder?"
     nonisolated static let startupScreenReason = "Claude is showing a startup screen"
+    nonisolated static let accountReason = "This conversation began on another account. Continue it here?"
 
-    /// Waits only the user can answer: trusting a folder, signing in, a screen Tako doesn't know.
+    /// Waits only the user can answer: trusting a folder, signing in, carrying a conversation to
+    /// another account, a screen Tako doesn't know.
     static func isUsersOwn(_ reason: String) -> Bool {
-        reason == trustReason || reason.hasPrefix("Sign in to ") || reason == startupScreenReason
+        reason == trustReason || reason.hasPrefix("Sign in to ") || reason == startupScreenReason || reason == accountReason
     }
 
     func trustPromptSeen(_ onScreen: Bool, reason: String = TerminalSession.trustReason) {
@@ -588,7 +661,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// agent CLI is running (they'd run as shell commands), not after it exited. Codex stays
     /// "starting" until its first turn, so a running CLI counts as ready.
     var atRest: Bool {
-        if isAsleep || !reachable { return false }
+        if isAsleep || isMoving || !reachable { return false }
         switch state {
         case .idle, .failed: return true
         // Claude reports SessionStart once up; before that, a running CLI may still be on a
@@ -713,6 +786,13 @@ final class TerminalSession: ObservableObject, Identifiable {
             enqueue("/remote-control", from: nil)
             if isAsleep { store?.wake(self) }
         }
+    }
+
+    /// Opens the CLI's own model picker, at an empty prompt; false when it isn't at one.
+    func openModelPicker() -> Bool {
+        guard atRest, showsAgentPrompt, inputIsEmpty else { return false }
+        type("/model", submit: true, countsAsWork: false)
+        return true
     }
 
     /// Starts a fresh conversation in the same agent (Claude's /clear, Codex's /new). Typed only
@@ -1191,6 +1271,11 @@ enum PromptScreen {
         return SessionKind.agentAdapters.contains { $0.trustMarkers.contains(where: lower.contains) }
     }
 
+    /// Claude's "This session belongs to another account" question.
+    static func hasAccountDialog(_ screen: String) -> Bool {
+        screen.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ").contains("belongs to another account")
+    }
+
     /// The CLI's signed-out screen.
     static func hasSignIn(_ screen: String, kind: SessionKind) -> Bool {
         let lower = screen.lowercased()
@@ -1236,6 +1321,8 @@ enum PromptScreen {
 
     /// Keys that choose `answer` in the dialog on screen, or nil when there is no dialog.
     static func keys(for answer: PromptAnswer, screen: String, kind: SessionKind) -> [String]? {
+        // Its options are exit, sign in or continue in a copy: neither "allow" nor "deny" names one.
+        if hasAccountDialog(screen) { return nil }
         // Only the block under the cursor: a "1. …" line in the agent's reply above the dialog must
         // never be what "deny" presses. Codex menus drawn without a cursor fall back to every line.
         let underCursor = menu(screen, kind: kind)
