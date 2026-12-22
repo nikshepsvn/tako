@@ -51,6 +51,8 @@ public final class CefBrowser: Identifiable {
     /// Owned +1 reference to the underlying cef_browser_t; nil after close.
     private var raw: UnsafeMutablePointer<cef_browser_t>?
     let client: BrowserClient?
+    /// Tako patch: an offscreen browser takes nothing before this. Called once.
+    public var onCreated: (() -> Void)?
 
     init(raw: UnsafeMutablePointer<cef_browser_t>?, client: BrowserClient?, delegate: CefBrowserDelegate?) {
         self.raw = raw
@@ -199,6 +201,8 @@ public final class CefBrowser: Identifiable {
         raw = newRaw
         id = newRaw.pointee.get_identifier?(newRaw) ?? -1
         CefRuntime.shared.registerBrowser(self)
+        onCreated?()
+        onCreated = nil
     }
 
     /// Whether a live raw cef_browser_t is attached.

@@ -77,6 +77,7 @@ process to the other over a Mach port and says which process each came from.
 - As with windowed ones, no browser is created when the profile asked for gives no context, and a
   fenced profile's rules hold (`isFenced`).
 - A page changes the cursor only while the mouse is over it, and a closed dropdown leaves no picture.
+- `CefBrowser.onCreated`: what is asked of an offscreen browser before is lost.
 - `CefMenuModel.isEnabled(at:)`; menu entries that can't be chosen are grey.
 
 ## An executable outside its app (`CefConfiguration.swift`, `CefRuntime.swift`)

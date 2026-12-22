@@ -55,9 +55,6 @@ final class BrowserHost {
         switch message.command {
         case .areYouThere: tell(0, .alive)
         case .open(let address, let proxyPort, let frame): open(message.page, address, proxyPort, frame)
-        case .close:
-            guard let page = pages[message.page] else { return }
-            page.close()
         case .forget(let proxyPort): profiles[proxyPort] = nil
         default: pages[message.page]?.perform(message.command)
         }

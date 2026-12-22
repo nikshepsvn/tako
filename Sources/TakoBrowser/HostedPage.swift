@@ -17,6 +17,9 @@ final class HostedPage: CefOSRHost, CefBrowserDelegate {
     private let tell: (BrowserWire.Event) -> Void
     private let closed: () -> Void
     private var browser: CefBrowser?
+    /// What Tako asked for before Chromium had made the page, which until then takes nothing: that it is
+    /// seen, has the focus, or is closed again.
+    private var waiting: [BrowserWire.Command]? = []
     private var frame: BrowserWire.Frame
     private var isShown = false, isUsed = true
     private var state = CefPageState()
@@ -38,18 +41,29 @@ final class HostedPage: CefOSRHost, CefBrowserDelegate {
         options.hostDrivesFrames = false
         browser = CefBrowser.createOSRBrowser(initialSize: CGSize(width: frame.width, height: frame.height), scale: frame.scale,
                                               url: address, options: options, host: self, delegate: self)
+        // Not in the middle of Chromium's own call.
+        browser?.onCreated = { [weak self] in DispatchQueue.main.async { MainActor.assumeIsolated { self?.created() } } }
+    }
+
+    private func created() {
+        let commands = waiting ?? []
+        waiting = nil
+        commands.forEach(perform)
     }
 
     var isRunning: Bool { isShown || isUsed }
 
-    func close() { browser?.close(force: true) }
-
     // MARK: - Tako's commands
 
     func perform(_ command: BrowserWire.Command) {
+        guard waiting == nil else {
+            waiting?.append(command)
+            return
+        }
         guard let browser else { return }
         switch command {
-        case .open, .close, .forget, .areYouThere: break
+        case .open, .forget, .areYouThere: break
+        case .close: browser.close(force: true)
         case .load(let address): URL(string: address).map { browser.load($0) }
         case .back: browser.goBack()
         case .forward: browser.goForward()
