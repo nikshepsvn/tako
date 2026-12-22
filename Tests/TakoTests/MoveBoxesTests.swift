@@ -63,6 +63,26 @@ final class MoveBoxesTests: XCTestCase {
         XCTAssertEqual(scene.agent.did, ["save"])
     }
 
+    /// Others on that box are open and idle, and on the way home so is the moving agent itself: none
+    /// of them asked for this start.
+    func testOpenPanesDontKeepTheStartOfAStoppedMove() async throws {
+        let scene = try MoveScene()
+        scene.card.panes = [UUID(), scene.agent.spec.id]
+        scene.boat.failures["create"] = [.startRate(limit: 25, window: "hour", retryAfter: 40)]
+        scene.card.whileWaiting = { [weak scene] in scene?.current?.cancel() }
+        await refused(scene, "you stopped the move")
+        XCTAssertEqual(scene.boat.count("create"), 1)
+
+        scene.card.whileWaiting = {}
+        let cloud = try await scene.move()
+        try await scene.boxes.stop(scene.project)
+        let starts = scene.boat.count("resume")
+        scene.boat.failures["resume"] = [.startRate(limit: 25, window: "hour", retryAfter: 40)]
+        scene.card.whileWaiting = { [weak scene] in scene?.current?.cancel() }
+        do { _ = try await scene.move(from: cloud); XCTFail("it moved") } catch { XCTAssertTrue("\(error)".contains("you stopped the move"), "\(error)") }
+        XCTAssertEqual(scene.boat.count("resume"), starts + 1, "the one boat put off, and none after it")
+    }
+
     func testAMoveAsksBeforeAStartThatCostsExtra() async throws {
         let full = BoxAccountLimits(hour: .init(limit: 25, remaining: 0), nextStartDollars: 0.05)
         for (answer, why) in [(false, "You can try again later"), (nil, "Move it again when you are at this Mac")] as [(Bool?, String)] {

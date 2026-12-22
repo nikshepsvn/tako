@@ -395,6 +395,8 @@ final class MoveScene {
         weak var scene: MoveScene?
         /// Runs in each pause of the BoxManager's.
         var whileWaiting: @MainActor () -> Void = {}
+        /// Cloud agents with a pane, as CloudSessions counts them.
+        var panes: Set<UUID> = []
         /// The answer to what a start costs extra; nil when nobody is there to give one.
         var pays: Bool?
     }
@@ -442,7 +444,7 @@ final class MoveScene {
         boxes = BoxManager(provider: provider, directory: URL(fileURLWithPath: scene.mac.folder + "/boxes"),
                            pause: { _ in await MainActor.run { card.whileWaiting() } }, limits: { BoxLimits() },
                            publicKey: { "ssh-ed25519 AAAApub t@mac" }, macID: "mac1",
-                           isWanted: { key in await MainActor.run { card.scene?.moves?.isAtWork(on: key) ?? true } },
+                           isWanted: { id in await MainActor.run { card.panes.contains(id) || card.scene?.moves?.isAsking(id) == true } },
                            mayPay: { project, _ in
                                await MainActor.run { card.scene?.moves?.mayAsk(on: project.key) == true ? card.pays : nil }
                            },

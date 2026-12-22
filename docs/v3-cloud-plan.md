@@ -367,12 +367,19 @@ boat doesn't refuse at 12: it takes $0.03 or more per extra start from the accou
 - Starts of Tako's own that boat may not have counted yet are waited for when they could use up what is left.
 - When the numbers can't be read (a key for boxes only, or an error) boxes start as before and the log says so.
   The price is then not counted. `boat billing extra-starts fail` makes boat refuse extra starts instead.
+- A slow answer holds a start up for 10 s at most, counted from the question, and the start then goes ahead without
+  it. It is 2 s when an answer from the last 10 minutes showed clear room: no price, and more starts left in every
+  window than Tako has made since. The base box isn't started without an answer.
+- A price that comes after its start is added to today's spend and noted in the pane. Nobody was asked about that one.
 - Between Tako's look and its start, a start made elsewhere can take the last included one. Tako doesn't see that price.
 
 **A pane closed while its agent starts.** Tako looks before the box, the files, the link and each setup
 script, and starts or sends nothing more for it. A setup that is already on its way runs to its end, and its agent is
 ended then. Until that is certain the box's record keeps the note (`ended`), and a poll that sees such an
 agent ends it. A box others wait for goes on.
+
+A box that isn't running is started only while an agent that asked for that start is still there. Another open pane of
+the same box asked for nothing and doesn't count (`BoxManager.checkWanted`).
 
 **Questions don't keep a box on.** A start counts as work only once its questions are answered.
 

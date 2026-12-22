@@ -115,8 +115,8 @@ final class CloudSessions {
         self.provider = provider
         // Dollars allowed before a restart still hold, from the first box on.
         _ = SwarmBook.shared
-        self.boxes = BoxManager(provider: provider, directory: Self.directory, isWanted: { key in
-            await MainActor.run { CloudSessions.active?.hasAgents(on: key) ?? true }
+        self.boxes = BoxManager(provider: provider, directory: Self.directory, isWanted: { id in
+            await MainActor.run { CloudSessions.active.map { $0.cloudIDs.contains(id) || $0.moves.isAsking(id) } ?? true }
         }, mayPay: { project, offer in
             await CloudSessions.active?.mayPay(project, offer)
         }, tell: { key, progress in
@@ -376,9 +376,6 @@ final class CloudSessions {
     /// From the click on, also while a question is open.
     private func isStartUnderWay(on key: String) -> Bool { starting.keys.contains { plan($0)?.project.key == key } || moves.isAtWork(on: key) }
 
-    /// An agent on its way there (CloudMove) has no pane on the box yet.
-    private func hasAgents(on key: String) -> Bool { cloudIDs.contains { plan($0)?.project.key == key } || moves.isAtWork(on: key) }
-
     private func request(_ plan: CloudSessionPlan, _ ask: BoxManager.Ask, fresh: Bool, feed: PaneFeed, clock: StartClock,
                          signingIn: Task<BoxSignIn?, Never>) -> BoxStart.Request {
         let id = plan.sessionID, project = plan.project
@@ -417,9 +414,15 @@ final class CloudSessions {
 
     /// What concerns a box is said in the pane of every agent waiting for it.
     private func tellAll(_ project: String, _ progress: BoxProgress) {
-        for feed in feeds.values where feed.project == project { tell(feed, progress) }
+        let open = feeds.values.filter { $0.project == project }
+        open.forEach { tell($0, progress) }
         // An agent on its way there has no pane on the box yet, only its card.
         if case .step(let text) = progress { TerminalSessionFactory.store?.movesHear(text, on: project) }
+        // A note that comes once the starts are over goes to the agents' timelines.
+        guard open.isEmpty, case .note(let text) = progress else { return }
+        for id in cloudIDs where plan(id)?.project.key == project {
+            note(text, PaneFeed(sessionID: id.uuidString, project: project, directory: sessionsDir))
+        }
     }
 
     private func account(_ plan: CloudSessionPlan) -> AgentAccount? {

@@ -49,7 +49,7 @@ final class BoxPlaces {
         var isTaken = false
     }
 
-    static let claimLasts: TimeInterval = 600
+    nonisolated static let claimLasts: TimeInterval = 600
 
     private let machines: @MainActor () async -> [String: BoxMachine]
     private let agents: @MainActor (String) -> [String: Int]

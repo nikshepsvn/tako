@@ -41,6 +41,9 @@ final class MoveBoxes {
     private var atWork: [String: Int] = [:]
     /// Moves the user just clicked that wait for a box, by its key: they can be asked what more it costs.
     private var clicked: [String: Int] = [:]
+    /// Moves that want a box, each by an id of its own (`BoxManager.up`): that some agent has a pane
+    /// on the box, or on the way home the moving one, is no reason to start it.
+    private var asking: Set<UUID> = []
     /// Agents whose start on a box was sent and never answered: they may still appear there.
     private var unanswered: Set<String> = []
 
@@ -50,10 +53,14 @@ final class MoveBoxes {
 
     /// `mayStart`: the user saw the price and clicked. Without it a box that is stopped stays so.
     func places(mayStart: Bool) -> MovePlaces {
-        MovePlaces(
+        let move = UUID()
+        return MovePlaces(
             signIn: host.signIn,
-            reach: { try await self.reach($0, mayStart: mayStart) },
-            leave: { self.leave($0) },
+            reach: { try await self.reach($0, mayStart: mayStart, by: move) },
+            leave: { project in
+                self.asking.remove(move)
+                self.leave(project)
+            },
             run: { try await self.provider.run(try self.box($0), command: $1, env: $2, stdin: nil, timeoutSeconds: 600) },
             fill: { try await self.fill($0, with: $1, signIn: $2) },
             start: { try await self.start($0, signIn: $1) },
@@ -65,6 +72,9 @@ final class MoveBoxes {
     }
 
     func isAtWork(on key: String) -> Bool { atWork[key] != nil }
+
+    /// Whether the move that asks for a box under that id still wants it.
+    func isAsking(_ id: UUID) -> Bool { asking.contains(id) }
 
     /// Whether a move that may start the box with that key still waits for it.
     func mayAsk(on key: String) -> Bool { clicked[key] != nil && isAtWork(on: key) }
@@ -80,14 +90,15 @@ final class MoveBoxes {
     }
 
     /// The box up and linked. Pair with `leave`, also after a failure.
-    private func reach(_ project: CloudProject, mayStart: Bool) async throws -> BoxShell {
+    private func reach(_ project: CloudProject, mayStart: Bool, by move: UUID) async throws -> BoxShell {
         host.hold(project)
         atWork[project.key, default: 0] += 1
         reached[project.key] = nil
+        asking.insert(move)
         if mayStart { clicked[project.key, default: 0] += 1 }
         defer { if mayStart { clicked[project.key] = clicked[project.key].flatMap { $0 > 1 ? $0 - 1 : nil } } }
         let endpoint: BoxEndpoint
-        do { endpoint = try await boxes.ensureRunning(project, mayStart ? .start : .attach) } catch BoxError.stopped {
+        do { endpoint = try await boxes.ensureRunning(project, mayStart ? .start : .attach, by: move) } catch BoxError.stopped {
             throw MoveFailure("its cloud box is stopped, and you haven't agreed to what starting it costs")
         } catch BoxError.extraStart(let dollars, let reason, false) {
             // Its own words send the user to a pane, which a move doesn't have.

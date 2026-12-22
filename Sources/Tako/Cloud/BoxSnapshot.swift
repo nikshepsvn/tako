@@ -68,9 +68,13 @@ struct BoxSnapshot: Equatable, Sendable {
     /// the clone's status, which would list them as new files. "unread" stands for whatever git
     /// can't look at, which is never taken for nothing. A worktree whose folder was deleted has no
     /// files left to lose, and its commits still count.
+    /// Then the repositories inside the clone and its worktrees, which their parent's git says little
+    /// about: a submodule's commits stay behind when only the parent's are pushed, and a repository in
+    /// an ignored folder is never mentioned. Not found: a bare one, and one in a folder this user can't open.
     /// Nothing here may wait for ever: the Mac gives up on a poll, but what it started would stay on
     /// the box, one more every five minutes. So git gets no input, asks nothing, runs no program the
-    /// repository names, and ends after ten seconds where the box has `timeout` (Linux does).
+    /// repository names, and ends after ten seconds where the box has `timeout` (Linux does). The
+    /// repositories inside get five seconds together, so that the poll still ends in time.
     private static let workScript = #"""
         export GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0
         limit=$(command -v timeout) && limit="$limit -k 2 10"
@@ -86,7 +90,7 @@ struct BoxSnapshot: Equatable, Sendable {
             u=$(of "$r" rev-list --count $heads --branches --not --remotes) || exit 1
             c=$(printf '%s\n' "$list" | sed -n 's/^worktree //p' | while IFS= read -r w; do
               [ -d "$w" ] || continue
-              of "$w" status --porcelain -- . ':(exclude).tako' ':(exclude).claude/worktrees' && continue
+              of "$w" status --porcelain --ignore-submodules=none -- . ':(exclude).tako' ':(exclude).claude/worktrees' && continue
               late=$?
               echo unread
               # One that had to be ended is enough: the rest would take as long.
@@ -94,6 +98,49 @@ struct BoxSnapshot: Equatable, Sendable {
             done)
             echo "work $u $(printf '%s\n' "$c" | grep -vx unread | grep -c .)"
             echo "stashes $(printf '%s\n' "$stashes" | grep -c .)"
+
+            [ -z "$limit" ] || limit="${limit% *} 5"
+            ends=$(($(date +%s) + 5))
+            in_time() { [ "$(date +%s)" -le "$ends" ]; }
+            # What the repository with git folder $1 and files in $2 has; without files for a submodule.
+            holds() (
+              at() { $limit git -c core.fsmonitor=false -C "${2:-$1}" --git-dir="$1" --work-tree="${2:-$1}" $ask; }
+              ask="rev-parse -q --verify HEAD"; head=$(at "$1" "$2")
+              # 1: no commit yet.
+              [ $? -le 1 ] || exit 1
+              ask="rev-list --count $head --branches --not --remotes"; n=$(at "$1" "$2") || exit 1
+              ask="stash list"; kept=$(at "$1" "$2") || exit 1
+              files=""
+              if [ -n "$2" ]; then ask="status --porcelain --ignore-submodules=none"; files=$(at "$1" "$2") || exit 1; fi
+              echo "work $n $(printf '%s\n' "$files" | grep -c .)"
+              echo "stashes $(printf '%s\n' "$kept" | grep -c .)"
+            )
+            # Submodules, checked out or not, of the clone and of its worktrees.
+            found=$($limit find "$r/.git" -type d -name objects -prune -print)
+            [ $? -lt 124 ] || echo unread
+            printf '%s\n' "$found" | while IFS= read -r g; do
+              g="${g%/objects}"
+              [ -d "$g/refs" ] && [ "$g" != "$r/.git" ] || continue
+              in_time || { echo unread; break; }
+              holds "$g" "" || echo unread
+            done
+            { printf '%s\n' "$r"; printf '%s\n' "$list" | sed -n 's/^worktree //p'; } | while IFS= read -r top; do
+              case "$top" in "$r"/*) continue ;; esac
+              [ -d "$top" ] || continue
+              $limit find "$top" -name .git -prune -print
+              [ $? -lt 124 ] || echo unread
+            done | sort -u | while IFS= read -r p; do
+              [ "$p" != unread ] || { echo unread; continue; }
+              d="${p%/.git}"
+              printf '%s\n' "$list" | grep -qxF "worktree $d" && continue
+              # An empty folder of that name, as in test data.
+              [ -d "$p" ] && [ ! -e "$p/HEAD" ] && [ ! -d "$p/objects" ] && continue
+              in_time || { echo unread; break; }
+              g=$(of "$d" rev-parse --absolute-git-dir) || { echo unread; continue; }
+              case "$g" in "$r/.git"/*) continue ;; esac
+              holds "$g" "$d" || echo unread
+            done
+
             printf '%s\n' "$c" | grep -qx unread && exit 1
             for w in "$r"/.tako/worktrees/*/ "$r"/.claude/worktrees/*/; do
               [ -n "$(ls -A "$w")" ] || continue
