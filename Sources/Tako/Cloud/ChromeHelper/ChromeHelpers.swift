@@ -171,7 +171,8 @@ final class ChromeHelpers: ObservableObject {
     /// Gives `task` to the agent's helper. `done` is called once, with its closing message or why
     /// there is none.
     func ask(_ agent: TerminalSession, _ raw: String, now: Date = Date(), done: @escaping (Outcome) -> Void) {
-        let task = singleLine(sanitizeMessage(raw)).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Trimmed first: singleLine makes a line break something to see.
+        let task = singleLine(sanitizeMessage(raw).trimmingCharacters(in: .whitespacesAndNewlines))
         if let refusal = refusal(agent, task, now: now) { return done(.failed(refusal)) }
         guard let helper = helpers[agent.id].flatMap(session) else { return done(.failed("the Chrome helper isn't running")) }
         let job = Job(done: done)

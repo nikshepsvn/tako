@@ -85,7 +85,7 @@ final class ProjectActionsMenu: NSObject, NSMenuDelegate {
         item.isEnabled = !CloudSettings.forced
         item.toolTip = CloudSettings.forced
             ? "TAKO_CLOUD=1 runs every project in the cloud"
-            : "Agents started from now on run on this project's box; running agents stay where they are"
+            : "Agents started from now on run on this project's cloud boxes; running agents stay where they are"
         let github = NSMenuItem(title: CloudSettings.githubTitle, action: #selector(toggleGitHub(_:)), keyEquivalent: "")
         github.target = self
         github.state = CloudSettings.sharesGitHub ? .on : .off
