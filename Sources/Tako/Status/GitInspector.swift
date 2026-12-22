@@ -191,15 +191,27 @@ struct GitResult {
         return Self.lastLines(errors) ?? Self.lastLines(output) ?? "git failed without saying why"
     }
 
-    /// The last few lines a command printed, without git's hints, overwritten progress, or a
-    /// password or token that is part of a remote's address.
+    /// The last few lines a command printed, without advice, overwritten progress, or a password
+    /// or token that is part of a remote's address. Git sometimes follows the reason with a
+    /// paragraph of help, so its first "fatal:" or "error:" line is always among them.
     static func lastLines(_ text: String, limit: Int = 4) -> String? {
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n")
             .compactMap { $0.split(separator: "\r").last.map { $0.trimmingCharacters(in: .whitespaces) } }
-            .filter { !$0.isEmpty && !$0.hasPrefix("hint:") }
+            .filter { !isPadding($0) }
         guard !lines.isEmpty else { return nil }
-        return lines.suffix(limit).joined(separator: "\n")
+        var kept = Array(lines.suffix(limit))
+        if let reason = lines.first(where: { $0.hasPrefix("fatal:") || $0.hasPrefix("error:") }), !kept.contains(reason) {
+            kept = [reason] + kept.dropFirst()
+        }
+        return kept.joined(separator: "\n")
             .replacingOccurrences(of: "://[^/@\\s]+@", with: "://", options: .regularExpression)
+    }
+
+    /// Lines that only take room from the reason: hints, the address a push went to ("To <url>"),
+    /// and the two lines git adds under every connection error.
+    private static func isPadding(_ line: String) -> Bool {
+        line.isEmpty || line.hasPrefix("hint:") || (line.hasPrefix("To ") && line.split(separator: " ").count == 2)
+            || line.hasPrefix("Please make sure you have the correct access rights") || line == "and the repository exists."
     }
 }
 

@@ -281,6 +281,10 @@ final class SafetyAndReviewTests: XCTestCase {
         try Data(repeating: 0x0A, count: 300 * 1024).write(to: dir.appendingPathComponent("big.txt"))
         try "one\n".write(to: dir.appendingPathComponent("small.txt"), atomically: true, encoding: .utf8)
         XCTAssertEqual(Review.diffStat(at: dir.path, base: nil), DiffStat(added: 1, removed: 0, files: 2))
+        // The whole checkout, also for an agent working in a folder of it.
+        let sub = dir.appendingPathComponent("sub")
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        XCTAssertEqual(Review.diffStat(at: sub.path, base: nil), DiffStat(added: 1, removed: 0, files: 2))
     }
 
     func testSplitPatchKeysEachFile() {

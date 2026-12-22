@@ -174,6 +174,7 @@ final class WorktreeJanitorTests: XCTestCase {
         XCTAssertTrue(lines.contains { $0.hasPrefix("unlocked") && $0.contains("stale-lock") })
         XCTAssertTrue(lines.contains { $0.hasPrefix("kept") && $0.contains("dirty") && $0.contains("uncommitted") })
         XCTAssertTrue(lines.contains { $0.hasPrefix("kept") && $0.contains("held") && $0.contains("holds its lock") })
+        XCTAssertTrue(lines.contains { $0.hasPrefix("kept") && $0.contains("recent") }, "says why unmerged work stays: \(lines)")
         XCTAssertFalse(lines.contains { $0.contains("unrecorded") })
     }
 

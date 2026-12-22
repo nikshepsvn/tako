@@ -135,6 +135,14 @@ final class WorkAtRiskTests: XCTestCase {
         XCTAssertEqual(risk?.isEmpty, false)
     }
 
+    /// A detached worktree has no branch to ask about; its commits still count.
+    func testDetachedWorkIsAtRisk() {
+        git(tree, "checkout", "-q", "--detach")
+        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main"), WorkAtRisk(uncommitted: 0, unmerged: 0))
+        commitInTree("b.txt")
+        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main")?.unmerged, 1)
+    }
+
     // MARK: - helpers
 
     private func commitInTree(_ name: String) {

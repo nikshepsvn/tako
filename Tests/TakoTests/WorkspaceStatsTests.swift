@@ -55,7 +55,7 @@ final class WorkspaceStatsTests: XCTestCase {
         fixture.commit(tree, "mine.txt")
         fixture.write(tree, "new.txt", "one\n")
         let first = stats.reading(target)
-        print("WorkspaceStats first pass: \(calls.count) git (\(calls.joined(separator: ", ")))")
+        print("Executed \(calls.count) git commands on the first reading (\(calls.joined(separator: ", ")))")
         XCTAssertLessThanOrEqual(calls.count, 8)
         settle(stats, target)
         for tick in 1...20 {
