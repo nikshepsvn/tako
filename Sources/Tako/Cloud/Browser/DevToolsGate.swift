@@ -16,7 +16,16 @@ struct DevToolsGate {
         var page: String
     }
 
-    typealias Output = DevToolsOutput
+    /// What to send where after a message.
+    struct Output {
+        var toBrowser: [[String: Any]] = []
+        var toClient: [[String: Any]] = []
+        /// The message itself goes on unchanged.
+        var pass = false
+
+        static let passed = Output(pass: true)
+        static let dropped = Output()
+    }
 
     private(set) var tabs: [Tab]
     /// Targets the client may hear of: the tabs, their pages and what those contain.

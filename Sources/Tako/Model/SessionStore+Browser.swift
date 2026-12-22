@@ -57,7 +57,6 @@ extension SessionStore {
         guard AgentBrowser.shared.isRunning else { return }
         var live: Set<String> = []
         var addresses: Set<String> = []
-        var openCloud: Set<String> = []
         for session in sessions where session.kind == .browser {
             guard let surface = session.surface as? BrowserSurfaceView, surface.isLive else { continue }
             let owner = session.spec.owner.flatMap { id in sessions.first { $0.id == id } }
@@ -66,15 +65,13 @@ extension SessionStore {
             if surface.isOffScreen, ownerIdle || now.timeIntervalSince(surface.lastUsedAt) > Self.browserIdleLimit {
                 surface.goDormant()
                 session.record(.note, "Page closed to save memory; it reopens when shown or used")
-            } else if let cloudPage = surface.cloudPage {
-                if let page = cloudPage.tab?.page { openCloud.insert(page) }
             } else {
                 live.insert(surface.pageTag)
                 if let url = surface.model.url?.absoluteString { addresses.insert(url) }
             }
         }
         CloudBrowsers.shared.tidy()
-        BrowserJanitor.shared.sweep(keeping: live, addresses: addresses, openCloud: openCloud)
+        BrowserJanitor.shared.sweep(keeping: live, addresses: addresses)
     }
 
     func isBrowserReady(_ session: TerminalSession) -> Bool {

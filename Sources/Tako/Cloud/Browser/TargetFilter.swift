@@ -1,6 +1,6 @@
 import Foundation
 
-/// Which of Chromium's targets a gate asks to be told of. Never workers: a page chooses their
+/// Which of Chromium's targets the gate asks to be told of. Never workers: a page chooses their
 /// name, and one longer than a message may be would end the connection of every agent, whoever
 /// the page belongs to. A page's own workers are found through its session.
 enum TargetFilter {

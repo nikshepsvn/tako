@@ -1,7 +1,7 @@
 import Foundation
 import Network
 
-/// A WebSocket to Chromium's DevTools port, or a gate's side of one from chrome-devtools-mcp. Texts are
+/// A WebSocket to Chromium's DevTools port, or the gate's side of one from a helper. Texts are
 /// handed on in order on `queue`.
 final class DevToolsSocket: @unchecked Sendable {
     /// A page's text or a screenshot in one message.
@@ -75,16 +75,15 @@ final class DevToolsSocket: @unchecked Sendable {
     }
 
     /// Listens on a free loopback port for connections that aren't a page's: those can open sockets to
-    /// loopback too, but always say so with an Origin. With a `secret`, only for those that name it.
-    static func listen(on queue: DispatchQueue, secret: (header: String, value: String)? = nil,
+    /// loopback too, but always say so with an Origin. Only for those that name the `secret`.
+    static func listen(on queue: DispatchQueue, secret: (header: String, value: String),
                        accept: @escaping @Sendable (NWConnection) -> Void) async -> NWListener? {
         let parameters = parameters { options in
             options.setClientRequestHandler(queue) { _, headers in
                 func has(_ name: String, _ value: String? = nil) -> Bool {
                     headers.contains { $0.name.caseInsensitiveCompare(name) == .orderedSame && (value == nil || $0.value == value) }
                 }
-                let isKnown = secret.map { has($0.header, $0.value) } ?? true
-                return NWProtocolWebSocket.Response(status: isKnown && !has("Origin") ? .accept : .reject, subprotocol: nil)
+                return NWProtocolWebSocket.Response(status: has(secret.header, secret.value) && !has("Origin") ? .accept : .reject, subprotocol: nil)
             }
         }
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
