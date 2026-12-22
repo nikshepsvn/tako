@@ -5,6 +5,8 @@ struct ShellCommand: Equatable {
     var words: [String] = []
     /// Files its output goes to (`> file`, `>> file`).
     var outputs: [String] = []
+    /// Files it reads as its input (`< file`).
+    var inputs: [String] = []
     /// Text handed to it inline: a heredoc's body, or a here-string.
     var input: String?
     /// It reads another command's output through a pipe.
@@ -29,14 +31,19 @@ struct ShellCommands {
     private var target = Target.word
     private var wordWasQuoted = false
     private var heredocs: [(end: String, strip: Bool, quoted: Bool, command: Int)] = []
+    /// A quote, bracket or heredoc never closed, or nesting too deep: the split can't be trusted.
+    private var isBroken = false
 
     static let depthLimit = 6
 
-    static func parse(_ line: String, depth: Int = 0) -> [ShellCommand] {
-        guard depth < depthLimit else { return [] }
+    static func parse(_ line: String) -> [ShellCommand] { read(line).commands }
+
+    /// The commands, and whether the whole line was understood.
+    static func read(_ line: String, depth: Int = 0) -> (commands: [ShellCommand], isWhole: Bool) {
+        guard depth < depthLimit else { return ([], false) }
         var parser = ShellCommands(line)
         parser.run(depth: depth)
-        return parser.found + parser.nested
+        return (parser.found + parser.nested, !parser.isBroken)
     }
 
     private init(_ line: String) { text = Array(line.replacingOccurrences(of: "\r\n", with: "\n")) }
@@ -83,64 +90,160 @@ struct ShellCommands {
         inWord = true
         wordWasQuoted = true
         while let next = peek(), next != "'" { word.append(next); index += 1 }
+        close()
+    }
+
+    /// Past the closing quote, which has to be there.
+    private mutating func close() {
+        if peek() == nil { isBroken = true }
         index += 1
+    }
+
+    /// `$'it\'s'`: here a backslash can hide the quote.
+    private mutating func escapedQuoted() {
+        inWord = true
+        wordWasQuoted = true
+        while let next = peek(), next != "'" {
+            index += 1
+            if next == "\\", let after = peek() { word.append(after == "n" ? "\n" : after); index += 1 } else { word.append(next) }
+        }
+        close()
     }
 
     private mutating func doubleQuoted(depth: Int) {
         inWord = true
         wordWasQuoted = true
         while let next = peek(), next != "\"" {
-            if next == "\\" { escaped() } else if next == "$" || next == "`" { substitution(depth: depth) } else { word.append(next); index += 1 }
+            if next == "\\", let after = peek(1), "$`\"\\\n".contains(after) {
+                escaped()
+            } else if next == "$" || next == "`" {
+                substitution(depth: depth, inQuotes: true)
+            } else {
+                word.append(next)
+                index += 1
+            }
         }
-        index += 1
+        close()
     }
 
     /// `$(…)` and backticks are commands of their own; any other `$` is just text.
-    private mutating func substitution(depth: Int) {
+    private mutating func substitution(depth: Int, inQuotes: Bool = false) {
         if peek() == "`" {
             index += 1
             var inner = ""
             while let next = peek(), next != "`" {
                 if next == "\\", let after = peek(1) { inner.append(after); index += 2 } else { inner.append(next); index += 1 }
             }
-            index += 1
+            close()
             nest(inner, depth: depth)
         } else if peek(1) == "(" {
             index += 2
-            nest(untilClosingParen(), depth: depth)
+            let inner = untilClosingParen(isArithmetic: peek() == "(")
+            // `$((n + 1))` only counts.
+            if inner.hasPrefix("("), inner.hasSuffix(")"), !inner.contains(where: { "$`;\n".contains($0) }) { word += "$(…)"; inWord = true; return }
+            nest(inner, depth: depth)
         } else {
-            append("$")
             index += 1
             // `$'…'` is a quoted string whose dollar isn't part of it.
-            if peek() == "'" || peek() == "\"" { word.removeLast() }
+            if !inQuotes, peek() == "'" { index += 1; escapedQuoted() } else if inQuotes || peek() != "\"" { append("$") }
         }
     }
 
     private mutating func nest(_ inner: String, depth: Int) {
-        nested += Self.parse(inner, depth: depth + 1)
+        let read = Self.read(inner, depth: depth + 1)
+        nested += read.commands
+        if !read.isWhole { isBroken = true }
         inWord = true
         word += "$(…)"
     }
 
-    private mutating func untilClosingParen() -> String {
-        var inner = "", depth = 1
-        var quote: Character?
+    // MARK: - Finding the end of `$(…)`
+
+    /// What is between the brackets. A quote, a comment or a heredoc in there can hold a `)` or a
+    /// lone apostrophe of its own: `git commit -m "$(cat <<'EOF' … don't :) … EOF )"`.
+    private mutating func untilClosingParen(isArithmetic: Bool = false) -> String {
+        let start = index
+        if skipToClosingParen(isArithmetic: isArithmetic) { return String(text[start..<(index - 1)]) }
+        isBroken = true
+        index = text.count
+        return String(text[min(start, index)...])
+    }
+
+    private mutating func skipToClosingParen(isArithmetic: Bool = false) -> Bool {
+        var depth = 1, startsWord = true
+        var ends: [(end: String, strip: Bool)] = []
+        while let next = peek() {
+            let isStart = startsWord
+            startsWord = next.isWhitespace || ";&|(".contains(next)
+            index += 1
+            switch next {
+            case "\\": index += 1
+            case "'", "`": if !skip(to: next) { return false }
+            case "\"": if !skipDoubleQuoted() { return false }
+            case "#" where isStart: while let after = peek(), after != "\n" { index += 1 }
+            case "<" where !isArithmetic && peek() == "<":
+                index += 1
+                if peek() == "<" { index += 1 } else { ends.append(heredocEnd()) }
+            case "\n":
+                for heredoc in ends where readLines(until: heredoc.end, strip: heredoc.strip) == nil { return false }
+                ends = []
+            case "(": depth += 1
+            case ")":
+                depth -= 1
+                if depth == 0 { return true }
+            default: break
+            }
+        }
+        return false
+    }
+
+    private mutating func skip(to quote: Character) -> Bool {
         while let next = peek() {
             index += 1
-            if next == "\\", let after = peek(), quote != "'" { inner.append(next); inner.append(after); index += 1; continue }
-            if let open = quote {
-                if next == open { quote = nil }
-            } else if next == "'" || next == "\"" {
-                quote = next
-            } else if next == "(" {
-                depth += 1
-            } else if next == ")" {
-                depth -= 1
-                if depth == 0 { return inner }
-            }
-            inner.append(next)
+            if next == quote { return true }
+            if next == "\\", quote == "`" { index += 1 }
         }
-        return inner
+        return false
+    }
+
+    private mutating func skipDoubleQuoted() -> Bool {
+        while let next = peek() {
+            index += 1
+            if next == "\"" { return true }
+            if next == "\\" { index += 1 }
+            if next == "`", !skip(to: next) { return false }
+            if next == "$", peek() == "(" {
+                index += 1
+                if !skipToClosingParen(isArithmetic: peek() == "(") { return false }
+            }
+        }
+        return false
+    }
+
+    /// The word after `<<`, without its quotes.
+    private mutating func heredocEnd() -> (end: String, strip: Bool) {
+        let strip = peek() == "-"
+        if strip { index += 1 }
+        while peek() == " " || peek() == "\t" { index += 1 }
+        var end = ""
+        while let next = peek(), !next.isWhitespace, !";&|()<>".contains(next) {
+            if !"'\"\\".contains(next) { end.append(next) }
+            index += 1
+        }
+        return (end, strip)
+    }
+
+    /// The lines up to the one that is only `end`, or nil when it never comes.
+    private mutating func readLines(until end: String, strip: Bool) -> [String]? {
+        var body: [String] = []
+        while index < text.count {
+            var line = ""
+            while let next = peek(), next != "\n" { line.append(next); index += 1 }
+            index += 1
+            if (strip ? String(line.drop { $0 == "\t" }) : line) == end { return body }
+            body.append(line)
+        }
+        return nil
     }
 
     private mutating func redirect(depth: Int) {
@@ -179,7 +282,7 @@ struct ShellCommands {
         case .word: current.words.append(word)
         // `>&2` points at a stream, not a file.
         case .output: if !word.allSatisfy(\.isNumber), word != "-" { current.outputs.append(word) }
-        case .input: break
+        case .input: if !word.allSatisfy(\.isNumber), word != "-", word != "/dev/null" { current.inputs.append(word) }
         case .hereString: current.input = word
         case .heredoc(let strip): heredocs.append((word, strip, wordWasQuoted, found.count))
         }
@@ -196,28 +299,30 @@ struct ShellCommands {
     /// The lines after a heredoc's command are its input, not commands.
     private mutating func readHeredocs(depth: Int) {
         for heredoc in heredocs {
-            var body: [String] = []
-            while index < text.count {
-                var line = ""
-                while let next = peek(), next != "\n" { line.append(next); index += 1 }
-                index += 1
-                if (heredoc.strip ? String(line.drop { $0 == "\t" }) : line) == heredoc.end { break }
-                body.append(line)
-            }
-            let input = body.joined(separator: "\n")
+            let start = index
+            let body = readLines(until: heredoc.end, strip: heredoc.strip)
+            if body == nil { isBroken = true }
+            let input = body?.joined(separator: "\n") ?? String(text[min(start, text.count)...])
             if found.indices.contains(heredoc.command) { found[heredoc.command].input = input }
             // Unquoted, its `$(…)` still run.
-            if !heredoc.quoted { nested += Self.substitutions(in: input, depth: depth + 1) }
+            if !heredoc.quoted { readSubstitutions(in: input, depth: depth + 1) }
         }
         heredocs = []
     }
 
-    private static func substitutions(in body: String, depth: Int) -> [ShellCommand] {
-        guard depth < depthLimit else { return [] }
+    private mutating func readSubstitutions(in body: String, depth: Int) {
+        guard depth < Self.depthLimit else { isBroken = true; return }
         var parser = ShellCommands(body)
         while let next = parser.peek() {
-            if next == "\\" { parser.index += 2 } else if next == "$" || next == "`" { parser.substitution(depth: depth) } else { parser.index += 1 }
+            if next == "\\" {
+                parser.index += 2
+            } else if next == "$" || next == "`" {
+                parser.substitution(depth: depth, inQuotes: true)
+            } else {
+                parser.index += 1
+            }
         }
-        return parser.nested
+        nested += parser.nested
+        if parser.isBroken { isBroken = true }
     }
 }
