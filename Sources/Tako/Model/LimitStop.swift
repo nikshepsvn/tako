@@ -124,11 +124,8 @@ struct LimitStop: Equatable {
     }
 
     static func timestamp(_ text: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: text) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: text)
+        // Fractions come in any length, which the formatter doesn't take; none matter here.
+        ISO8601DateFormatter().date(from: text.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression))
     }
 
     /// The limit record behind a StopFailure payload. Only the conversation's own transcript is
@@ -148,7 +145,8 @@ extension RateLimits {
         switch scope {
         case .session: date = fiveHourResets
         case .weekly: date = sevenDayResets
-        case .model, .spend, .unknown: date = nil
+        case .model(let name): date = scoped?.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.resets
+        case .spend, .unknown: date = nil
         }
         return date.flatMap { $0 > now ? $0 : nil }
     }

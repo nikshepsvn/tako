@@ -31,18 +31,14 @@ enum SignInCheck {
     }
 
     /// Runs the CLI for one account. Blocks; call off the main thread. Nil when it couldn't say.
-    static func run(_ account: AgentAccount, executable: String) -> Status? {
-        var environment = ProcessInfo.processInfo.environment
-        // The account's own folder, or none at all: naming the default one would be another sign-in.
-        environment["CLAUDE_CONFIG_DIR"] = nil
-        environment.merge(account.environment) { _, new in new }
+    static func run(_ account: AgentAccount, executable: String, path: String) -> Status? {
+        let environment = AccountProbe.environment(account, path: path)
         // Signed out it exits 1, which reads as nil here: there is no end date to warn about.
         return runProcess(executable, ["auth", "status"], timeout: 15, environment: environment).flatMap { status(from: Data($0.utf8)) }
     }
 
-    /// The real `command` on the login shell's PATH, not Tako's wrapper.
-    static func executable(_ command: String) -> String? {
-        let path = InstalledAgents.loginPATH() ?? ProcessInfo.processInfo.environment["PATH"] ?? ""
+    /// The real `command` on `path` (the login shell's), not Tako's wrapper.
+    static func executable(_ command: String, path: String) -> String? {
         let skipped = Set([AgentIntegration.binDirectory.path, ControlPaths.legacySupportDirectory.appendingPathComponent("bin").path]
             .map { ($0 as NSString).standardizingPath })
         return path.split(separator: ":").map { (String($0) as NSString).standardizingPath }
@@ -64,8 +60,9 @@ extension SessionStore {
     private func checkSignIns() {
         let accounts = AccountStore.shared.accounts(for: .claude)
         DispatchQueue.global(qos: .utility).async {
-            guard let claude = SignInCheck.executable("claude") else { return }
-            let ends = accounts.map { ($0, SignInCheck.run($0, executable: claude)?.endsAt) }
+            let path = InstalledAgents.loginPATH() ?? ProcessInfo.processInfo.environment["PATH"] ?? ""
+            guard let claude = SignInCheck.executable("claude", path: path) else { return }
+            let ends = accounts.map { ($0, SignInCheck.run($0, executable: claude, path: path)?.endsAt) }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
                     guard let self else { return }

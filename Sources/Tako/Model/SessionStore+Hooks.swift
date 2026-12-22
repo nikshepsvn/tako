@@ -340,10 +340,17 @@ extension SessionStore {
 
     /// The word of the account `session` runs on, kept under that account and no other.
     func recordLimits(_ limits: RateLimits, for session: TerminalSession) {
-        let key = limitsKey(for: session)
+        record(limits, kind: session.kind, key: limitsKey(for: session))
+    }
+
+    /// `key` is the account's (`AgentAccount.key`).
+    func record(_ reading: RateLimits, kind: SessionKind, key: String) {
+        var limits = reading
+        // Each keeps the time it was read itself.
+        if limits.scoped == nil { limits.scoped = accountLimits[key]?.scoped }
         guard limits.isNews(over: accountLimits[key]) else { return }
         accountLimits[key] = limits
-        switch session.kind {
+        switch kind {
         case .claude: rateLimits = limits
         case .codex: codexRateLimits = limits
         case .agy: agyRateLimits = limits
