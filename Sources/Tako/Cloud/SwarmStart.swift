@@ -78,7 +78,9 @@ extension SessionStore {
                               start: @escaping @MainActor (StartPermit, @escaping (ControlResponse) -> Void) -> Void) {
         let book = SwarmBook.shared, me = ask.parent.id
         let respond: (ControlResponse) -> Void = { response in MainActor.assumeIsolated { reply(response) } }
-        let go: @MainActor (UUID) -> Void = { [self] id in place(cloud, under: id, reply: reply) { start($0, respond) } }
+        let go: @MainActor (UUID) -> Void = { [self] id in
+            place(cloud, under: id, for: "@\(ask.parent.label)", isFromBox: ask.isFromBox, call: ask.call, reply: reply) { start($0, respond) }
+        }
         if let id = book.take(for: me, project: cloud.project) { return go(id) }
         let earlier = book.swarm(for: me, project: cloud.project)
         if isPhoneModeOn {
@@ -129,10 +131,12 @@ extension SessionStore {
             guard let me = sumi?.id else { return completion(.failure(DelegationError("Sumi isn't running"))) }
             let book = SwarmBook.shared
             let go: @MainActor (UUID) -> Void = { [self] id in
-                place(cloud, under: id, count: count, reply: { completion(.failure(DelegationError($0.error ?? "no box"))) }) { completion(.success($0)) }
+                place(cloud, under: id, count: count, for: "Sumi", call: request.call, reply: { completion(.failure(DelegationError($0.error ?? "no box"))) }) { completion(.success($0)) }
             }
-            if let id = book.take(count, for: me, project: cloud.project) { return go(id) }
             let earlier = book.swarm(for: me, project: cloud.project)
+            // Naming more boxes than were allowed asks for a new yes: from the phone there is no other way to one.
+            let wantsBoxes = earlier.map { min(request.boxes ?? 0, Self.boxPlacing.mostBoxes) > $0.terms.boxes } ?? false
+            if !wantsBoxes, let id = book.take(count, for: me, project: cloud.project) { return go(id) }
             guard request.helpers != nil || earlier != nil || !cloud.isSetting else {
                 return permitSumiStart(in: folder, userApproved: request.userApproved == true, call: request.call, completion: completion)
             }
@@ -142,7 +146,7 @@ extension SessionStore {
                                    dollars: request.dollars ?? SwarmTerms.usualDollars)
                 .within(boxes: Self.boxPlacing.mostBoxes, dollars: cloud.limit)
             if isPhoneModeOn {
-                let ask = swarmAsk(terms, cloud, folder: folder)
+                let ask = swarmAsk(terms, cloud, earlier, folder: folder)
                 if let refusal = consentRefusal(ask, userApproved: request.userApproved == true) {
                     return completion(.failure(DelegationError("nothing was started: cloud helpers cost money. " + refusal.description)))
                 }
@@ -185,12 +189,13 @@ extension SessionStore {
         }
     }
 
-    private func swarmAsk(_ terms: SwarmTerms, _ cloud: CloudStart, folder: String) -> SumiAsk {
+    private func swarmAsk(_ terms: SwarmTerms, _ cloud: CloudStart, _ earlier: Swarm?, folder: String) -> SumiAsk {
         let cents = Int((terms.dollars * 100).rounded())
         let sent = cloud.isSetting ? "" : " \(CloudStart.sent)"
+        let before = earlier.map { " You allowed \($0.terms.words) before; this adds to it." } ?? ""
         return SumiAsk(key: "swarm|\(cloud.project)|\(terms.helpers)|\(terms.boxes)|\(cents)|", what: "\(terms.words) for \(abbreviateHome(folder))",
                        question: "Start \(terms.words) in the cloud for \(abbreviateHome(folder))? A box costs about \(cloud.price), and "
-                           + "\(cloud.left.map(CloudSettings.dollars) ?? "an unknown amount") of today's \(CloudSettings.dollars(cloud.limit)) limit is left.\(sent)",
+                           + "\(cloud.left.map(CloudSettings.dollars) ?? "an unknown amount") of today's \(CloudSettings.dollars(cloud.limit)) limit is left.\(before)\(sent)",
                        then: "start_agent again with helpers \(terms.helpers), boxes \(terms.boxes), dollars \(String(format: "%.2f", terms.dollars)) and user_approved true")
     }
 
@@ -237,22 +242,50 @@ extension SessionStore {
         agentTools.swarmBeingAsked = nil
     }
 
-    /// The box the helper goes to, just before it starts.
-    private func place(_ cloud: CloudStart, under id: UUID, count: Int = 1, reply: @escaping @MainActor (ControlResponse) -> Void,
-                       then: @escaping @MainActor (StartPermit) -> Void) {
-        let project = CloudProject(root: cloud.root, name: (cloud.root as NSString).lastPathComponent)
-        let boxes = SwarmBook.shared.swarms.first { $0.id == id }?.terms.boxes ?? 1
+    /// The box the helper goes to, just before it starts. When those the user allowed are full, they
+    /// are asked for one more.
+    private func place(_ cloud: CloudStart, under id: UUID, count: Int = 1, for who: String, isFromBox: Bool = false, call: String?,
+                       reply: @escaping @MainActor (ControlResponse) -> Void, then: @escaping @MainActor (StartPermit) -> Void) {
+        let project = CloudProject(root: cloud.root, name: (cloud.root as NSString).lastPathComponent), book = SwarmBook.shared
+        // The yes may have ended while a question was up: nothing starts under one that is over.
+        guard let boxes = book.swarms.first(where: { $0.id == id && !$0.isClosed })?.terms.boxes else {
+            return reply(.failure("the user's yes for these helpers is over. start_agent again asks them anew"))
+        }
         // One call that starts several has one permit: each finds its box as it starts.
         guard count == 1 else { return then(StartPermit(cloud: true, mayStartBox: true, swarm: id, boxes: boxes)) }
+        let refuse: @MainActor (String) -> Void = { why in
+            book.giveBack(id)
+            reply(.failure(why))
+        }
         Task { @MainActor in
             switch await Self.boxPlacing.place(project, wanting: 1, atMost: boxes) {
-            case .refused(let why):
-                SwarmBook.shared.giveBack(id)
-                reply(.failure(why))
-            case .box(let slot):
-                then(StartPermit(cloud: true, mayStartBox: true, swarm: id, box: slot.key))
+            case .refused(let why): refuse(why)
+            case .box(let slot): then(StartPermit(cloud: true, mayStartBox: true, swarm: id, box: slot.key))
+            case .full(let count, let why):
+                guard !isPhoneModeOn, !(isFromBox && book.isRefused(cloud.project)) else { return refuse(why) }
+                askForBox(cloud, beside: count, under: id, for: who, call: call) { [self] refusal in
+                    if let refusal {
+                        if refusal.description == Self.noOtherBox, isFromBox { book.refuse(cloud.project) }
+                        return refuse(refusal.description)
+                    }
+                    book.allow(boxes: count + 1, id)
+                    place(cloud, under: id, for: who, isFromBox: isFromBox, call: call, reply: reply, then: then)
+                }
             }
         }
+    }
+
+    private static let noOtherBox = "the boxes the user allowed are full, and they didn't want another. Close a helper that is done, then start the next"
+
+    /// Helpers waiting for the same box share one question.
+    private func askForBox(_ cloud: CloudStart, beside count: Int, under id: UUID, for who: String, call: String?,
+                           then: @escaping @MainActor (DelegationError?) -> Void) {
+        let full = count == 1 ? "The box you allowed is full." : "The \(count) boxes you allowed are full."
+        let left = cloud.left.map { "\(CloudSettings.dollars($0)) of today's \(CloudSettings.dollars(cloud.limit)) limit is left." }
+            ?? "Tako can't read what boxes have cost today, so no box can start until that is fixed."
+        askUserForEach("Another cloud box for \(who)'s helpers?",
+                       "\(full) Another costs about \(cloud.price). \(left) The helpers and dollars you allowed for this task stay as they are.",
+                       key: "swarm-box|\(id)|\(count)", call: call, declined: Self.noOtherBox, then: then)
     }
 
     /// Ends the yeses whose task is over. Called with every process poll; without one it does nothing.

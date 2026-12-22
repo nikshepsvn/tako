@@ -342,6 +342,9 @@ takes `where`: `mac`, `cloud`, or nothing for the project's setting.
   question with numbers the user sets: helpers in all, boxes, dollars today. Later helpers of the same
   agent in the same project, and helpers of those, start under it unasked. One past the numbers asks
   again. Closing a helper makes no room. At most 50 per yes.
+- **Boxes full, helpers left.** One question allows one more box; the helpers and dollars stay as they were.
+  In Phone Mode the start is refused, and Sumi can bring a new yes that names more boxes, which adds to the
+  earlier one.
 - **It ends** when everyone in it has rested for two minutes, when the agent that got it is closed (its
   helpers finish, and start no more), at midnight, or when the dollars are spent. After a restart of Tako
   the next helper asks again, while the dollars still hold (`cloud/swarms.json`).
@@ -381,6 +384,9 @@ entries Tako names itself), sent as base64 in standard input in parts of 2.25 MB
 a command and keeps neither standard input nor variables in its history. Parts wait in the box's RAM
 until the setup script checks the parcel's hash and puts it in place, under its lock, before the agent
 starts. Every failure is a line in the pane, and the agent starts without that parcel.
+Agents that start together share one question, one reading of the Mac and one upload per box; the box
+keeps shared commits in RAM for an hour. What the user agreed to counts for the project, on all its boxes.
+A box prepared for reuse by other projects must not contain `~/.tako/carry` or the files put from it.
 
 **Env files** (`EnvFiles`). Files such as `.env`, `.env.local` or `apps/web/.env.development` that git
 doesn't track; not samples, not in `node_modules` or build output, not over 256 KB.

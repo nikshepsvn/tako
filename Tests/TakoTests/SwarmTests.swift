@@ -164,6 +164,58 @@ final class SwarmTests: XCTestCase {
         SwarmBook.shared.spent(project)
     }
 
+    /// Boxes with room for one helper each.
+    private final class SmallBoxes: BoxPlacing, @unchecked Sendable {
+        let mostBoxes = 3
+        private let lock = NSLock()
+        private var used = 0
+
+        func place(_ project: CloudProject, wanting: Int, atMost boxes: Int) async -> BoxPlacement {
+            lock.withLock {
+                guard used < boxes else { return used < mostBoxes ? .full(used, "full") : .refused("no more") }
+                used += 1
+                return .box(BoxSlot(key: "box\(used)", isRunning: false))
+            }
+        }
+    }
+
+    func testAFullBoxAsksForAnother() async throws {
+        SessionStore.boxPlacing = SmallBoxes()
+        let lead = agent("lead"), store = store([lead])
+        var titles: [String] = [], answer = true
+        store.confirmHandler = { title, _, done in titles.append(title); done(answer) }
+        // Asked for as a small batch, so the yes has one box and helpers to spare.
+        let first = try await ask(store, lead, 1, helpers: 4).get()
+        XCTAssertEqual(first.box, "box1")
+        let second = try await ask(store, lead, 2).get()
+        XCTAssertEqual(second.box, "box2")
+        XCTAssertEqual(second.swarm, first.swarm, "the same yes")
+        XCTAssertEqual(titles.count, 2)
+        XCTAssertTrue(titles[1].contains("Another cloud box"), titles[1])
+        let swarm = try XCTUnwrap(SwarmBook.shared.swarm(for: lead.id, project: project))
+        XCTAssertEqual([swarm.terms.boxes, swarm.terms.helpers, swarm.started], [2, 4, 2])
+
+        answer = false
+        let third = await ask(store, lead, 3)
+        XCTAssertTrue(refusal(third)?.contains("didn't want another") == true, refusal(third) ?? "started")
+        XCTAssertEqual(SwarmBook.shared.swarm(for: lead.id, project: project)?.started, 2, "its place is free again")
+        SwarmBook.shared.spent(project)
+    }
+
+    func testAFullBoxAsksNobodyInPhoneMode() async throws {
+        SessionStore.boxPlacing = SmallBoxes()
+        let lead = agent("lead"), store = store([lead])
+        var questions = 0
+        store.confirmHandler = { _, _, done in questions += 1; done(true) }
+        _ = try await ask(store, lead, 1, helpers: 4).get()
+        store.setPhoneMode(true)
+        defer { store.setPhoneMode(false) }
+        let next = await ask(store, lead, 2)
+        XCTAssertEqual(refusal(next), "full")
+        XCTAssertEqual(questions, 1)
+        SwarmBook.shared.spent(project)
+    }
+
     func testPhoneModeStartsNoneWithoutAYesGivenBefore() async throws {
         let lead = agent("lead"), boxed = agent("api", onBox: true), store = store([lead, boxed, agent("sumi", sumi: true)])
         store.confirmHandler = { _, _, done in done(true) }

@@ -71,6 +71,22 @@ final class CarryEnvTests: XCTestCase {
         for agent in [nil, "one", "two", "three"] { XCTAssertEqual(scene.onBox(".env", in: agent), "A=2\n") }
     }
 
+    func testOneAnswerHoldsForAllOfTheProjectsBoxes() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        var asked = 0, notes: [String] = []
+        scene.carry.ask = { asked += 1; return $0.ticked }
+        for number in 1...3 {
+            var plan = scene.plan("agent\(number)")
+            plan.box = number
+            let load = await scene.carry.gather(plan, attended: number == 1) { notes.append($0) }
+            let sent = await scene.carry.send(load, plan: plan, to: "bx_\(number)") { notes.append($0) }
+            scene.carry.finish(plan, sent: nil, output: nil) { notes.append($0) }
+            XCTAssertNotNil(sent.digests[.env], "box \(number) has none yet: \(notes)")
+        }
+        XCTAssertEqual(asked, 1)
+    }
+
     func testWithNobodyThereTheAgentStartsWithoutAndSaysSo() async throws {
         let scene = try CarryScene()
         scene.mac.write(scene.root, ".env", "A=1\n")
@@ -101,6 +117,43 @@ final class CarryEnvTests: XCTestCase {
         try await scene.start(scene.plan("two"))
         XCTAssertEqual(asked, 1)
         XCTAssertNil(scene.onBox(".env", in: "two"))
+    }
+
+    /// A project can have several boxes: one answer, and every box gets the files once.
+    func testAnotherBoxOfTheProjectGetsTheFilesWithoutAsking() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        var asked = 0
+        scene.carry.ask = { asked += 1; return $0.ticked }
+        try await scene.start(scene.plan("one"))
+        try await scene.start(scene.plan("two"), attended: false, on: "bx2")
+        XCTAssertEqual(asked, 1)
+        let there = scene.box.home(of: "bx2").path + "/work/repo/.tako/worktrees/two/.env"
+        XCTAssertEqual(try String(contentsOfFile: there, encoding: .utf8), "A=1\n")
+        XCTAssertEqual(Set(try CarryRecord.read(scene.directory).sent.keys), ["bx env", "bx2 env"])
+    }
+
+    /// Agents started together: one question, one reading and one upload of each kind for all.
+    func testAgentsStartedTogetherShareOneQuestionAndOneUpload() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        scene.mac.write(scene.userHome, ".claude/CLAUDE.md", "mine\n")
+        scene.mac.commit(scene.root, "mine.txt")
+        var asked = 0
+        scene.carry.ask = { asked += 1; return $0.ticked }
+        let names = ["one", "two", "three", "four"]
+        let starts = names.map { name in Task { try await scene.startBesides(scene.plan(name)) } }
+        for start in starts { _ = try await start.value }
+        XCTAssertEqual(asked, 1)
+        for name in names {
+            XCTAssertEqual(scene.onBox(".env", in: name), "A=1\n", name)
+            XCTAssertNotNil(scene.onBox("mine.txt", in: name), name)
+        }
+        XCTAssertEqual(scene.box.calls.filter { $0.command.contains("base64 -d") }.count, 3, "work, setup and env files, once each")
+        XCTAssertEqual(scene.notes.filter { $0.contains("Your own agent setup goes") }.count, 1)
+        XCTAssertFalse(scene.notes.contains { $0.contains("incomplete") }, "\(scene.notes)")
+        let left = try FileManager.default.contentsOfDirectory(atPath: scene.box.shm.path + "/tako-carry")
+        XCTAssertEqual(left.count, 1, "only the commits stay in RAM, for agents still to come: \(left)")
     }
 
     /// The question stays open: the start doesn't.
