@@ -36,6 +36,40 @@ final class SumiConsentTests: XCTestCase {
         XCTAssertNotNil(consent.userAnswered("push"))
     }
 
+    func testAPromptBehindAnotherQueuedOneIsNoYesToWhatCameAfterBoth() {
+        var consent = SumiConsent()
+        consent.turnStarted(byUser: true, at: at(0))
+        // Two prompts typed at 2 and 3 wait in the queue; Sumi hears of the push after them.
+        consent.tell("push", at: at(5))
+        consent.turnEnded(at: at(10))
+        consent.turnStarted(byUser: true, at: at(10.2))
+        consent.turnEnded(at: at(20))
+        consent.turnStarted(byUser: true, at: at(20.2))
+        XCTAssertNil(consent.userAnswered("push"), "the second may be as old as the first")
+        consent.turnEnded(at: at(30))
+        consent.turnStarted(byUser: false, at: at(30.5))
+        consent.turnEnded(at: at(40))
+        consent.turnStarted(byUser: true, at: at(40.2))
+        XCTAssertNil(consent.userAnswered("push"), "nor does a digest in between make it newer")
+
+        // Asked again, Sumi stops, and the user answers.
+        consent.turnEnded(at: at(50))
+        consent.turnStarted(byUser: true, at: at(55))
+        XCTAssertEqual(consent.userAnswered("push"), at(55))
+    }
+
+    func testAnInterruptedTurnIsNoDeadEnd() {
+        var consent = SumiConsent()
+        consent.turnStarted(byUser: true, at: at(0))
+        consent.tell("push", at: at(5))
+        // Esc: Claude reports no end of the turn.
+        consent.turnStarted(byUser: true, at: at(60))
+        XCTAssertNil(consent.userAnswered("push"))
+        consent.turnEnded(at: at(65))
+        consent.turnStarted(byUser: true, at: at(90))
+        XCTAssertNotNil(consent.userAnswered("push"))
+    }
+
     func testTypingInSumisTerminalMidTurnCounts() {
         var consent = SumiConsent()
         consent.turnStarted(byUser: false, at: at(0))
