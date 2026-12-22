@@ -76,7 +76,10 @@ final class PaneSurface: NSView, SessionSurface {
     func sendReturn() { pty.write("\r") }
     func pressKey(named raw: String) -> Bool { false }
     func readViewport() -> String { readText(lastLines: 40) }
-    func readText(lastLines lines: Int) -> String { pty.text().split(separator: "\n", omittingEmptySubsequences: false).suffix(lines).joined(separator: "\n") }
+    /// Without empty lines: what tmux draws ends with all the rows below the prompt.
+    func readText(lastLines lines: Int) -> String {
+        pty.text().split(separator: "\n").filter { $0.contains { !$0.isWhitespace } }.suffix(lines).joined(separator: "\n")
+    }
     func performBinding(_ action: String) {}
     func setOccluded(_ occluded: Bool) {}
 }
@@ -230,7 +233,7 @@ final class Scenario {
 
     @discardableResult
     func git(_ arguments: [String], at folder: URL? = nil, _ environment: [String: String] = [:]) throws -> String {
-        guard let output = Git.run(arguments, at: (folder ?? clone).path, environment: environment, trim: false, timeout: 180) else {
+        guard let output = Git.run(arguments, at: (folder ?? clone).path, environment: environment, trim: false, timeout: arguments.first == "clone" ? 180 : 30) else {
             throw Stop("git \(arguments.first ?? "") failed on this Mac")
         }
         return output
@@ -290,7 +293,7 @@ final class Scenario {
         for _ in 0..<3 {
             try Task.checkCancellation()
             do {
-                let result = try await sessions.provider.run(box, command: script + "\ntrue\n", env: env, stdin: stdin, timeoutSeconds: 60)
+                let result = try await sessions.provider.run(box, command: script + "\ntrue\n", env: env, stdin: stdin, timeoutSeconds: mode == .move ? 20 : 60)
                 guard result.succeeded else { throw Stop("exit \(result.exitCode ?? -1) \(result.stderr.suffix(200))") }
                 return result.stdout
             } catch { last = error }

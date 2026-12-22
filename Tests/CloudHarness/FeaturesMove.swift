@@ -133,10 +133,24 @@ extension Scenario {
             if let text = agent.session.cloudMove?.text, shown.last != text { shown.append(text) }
             return store.cloudMoves[agent.session.id] == nil
         }
-        guard isOver else { throw Stop("the move didn't end: \(shown)") }
+        guard isOver else {
+            // The parts after it would meet this one still running.
+            move.cancel()
+            let isGone = try await wait(30) { store.cloudMoves[agent.session.id] == nil }
+            throw Stop("the move didn't end: \(shown)\(isGone ? "" : ", not even when it was stopped")")
+        }
         say("     \(seconds(clicked, Date())): \(shown.joined(separator: " > "))")
         if !wasCloud { check("the one on this Mac never ran on beside one that counts in the cloud", !both) }
         return Date().timeIntervalSince(clicked)
+    }
+
+    /// `body` with the box changed for it, and as it was after, also when that fails: the parts after it need that.
+    private func with(_ box: String, _ change: String, undo: String, _ body: () async throws -> Void) async throws {
+        _ = try await onBox(box, change)
+        var problem: Error?
+        do { try await body() } catch { problem = error }
+        _ = try await onBox(box, undo)
+        if let problem { throw problem }
     }
 
     // MARK: - The scenario
@@ -160,16 +174,14 @@ extension Scenario {
 
         try await part("to a box where Claude is signed out") {
             let logins = "\"$HOME/\(StandIn.folder)/logins\""
-            _ = try await self.onBox(box, "mv \(logins) \(logins).off")
-            _ = try await self.move(agent, patience: 20)
-            _ = try await self.onBox(box, "mv \(logins).off \(logins)")
+            try await self.with(box, "mv \(logins) \(logins).off", undo: "[ ! -f \(logins).off ] || mv \(logins).off \(logins)") {
+                _ = try await self.move(agent, patience: 20)
+            }
             try await self.stayed(agent, left, box, why: "isn't signed in")
         }
         try await part("to a box where it doesn't come up") {
             let mute = "\"$HOME/\(StandIn.folder)/\(agent.talk).mute\""
-            _ = try await self.onBox(box, ": > \(mute)")
-            _ = try await self.move(agent, patience: 15)
-            _ = try await self.onBox(box, "rm -f \(mute)")
+            try await self.with(box, ": > \(mute)", undo: "rm -f \(mute)") { _ = try await self.move(agent, patience: 15) }
             try await self.stayed(agent, left, box, why: "didn't report in")
         }
 
@@ -273,9 +285,10 @@ extension Scenario {
     private func refusedHere(_ agent: Agent, _ box: String) async throws {
         let ran = try await life(agent, box)["agent"], here = try git(["worktree", "list", "--porcelain"]), branches = try git(["branch", "--list"])
         let kept = "\"$HOME/\(StandIn.folder)/mcp.kept\""
-        _ = try await onBox(box, "cd \"\(folder(agent))\" && { [ ! -f .mcp.json ] || cp .mcp.json \(kept); } && echo '{\"mcpServers\":{\"live\":{\"command\":\"true\"}}}' > .mcp.json")
-        _ = try await move(agent, patience: 20)
-        _ = try await onBox(box, "cd \"\(folder(agent))\" && rm -f .mcp.json && { [ ! -f \(kept) ] || mv \(kept) .mcp.json; }")
+        try await with(box, "cd \"\(folder(agent))\" && { [ ! -f .mcp.json ] || cp .mcp.json \(kept); } && echo '{\"mcpServers\":{\"live\":{\"command\":\"true\"}}}' > .mcp.json",
+                       undo: "cd \"\(folder(agent))\" && rm -f .mcp.json && { [ ! -f \(kept) ] || mv \(kept) .mcp.json; }") {
+            _ = try await move(agent, patience: 20)
+        }
         check("Tako asks before the file is on this Mac for Claude to load", questions.last == CloudMoveQuestion.trustTitle(agent.name), "\(questions)")
         let now = try await life(agent, box)["agent"]
         check("after a no it goes on in the cloud, as the same process", agent.session.spec.isCloud && ran != nil && now == ran, "\(now ?? "none"), not \(ran ?? "none")")
