@@ -83,9 +83,24 @@ final class BoatProviderTests: XCTestCase {
         BoatStubProtocol.handler = { _ in (200, Self.sandboxJSON) }
         _ = try await provider.create(BoxCreateRequest(name: "x", ttlSeconds: 600, labels: [:]))
         try await provider.resume("bx_abcd2345", ttlSeconds: 600)
-        _ = try await provider.fork("bx_abcd2345")
+        let copy = BoxCreateRequest(name: "x", ttlSeconds: 600, labels: ["tako-project": "abc"], forkOf: "bx_abcd2345")
+        _ = try await provider.fork("bx_abcd2345", copy)
         XCTAssertEqual(BoatStubProtocol.seen.count, 3)
         for seen in BoatStubProtocol.seen { XCTAssertEqual(seen.body?["noEnv"] as? Bool, true, seen.url.path) }
+        let fork = try XCTUnwrap(BoatStubProtocol.seen.last)
+        XCTAssertEqual(fork.url.path, "/api/v1/sandboxes/bx_abcd2345/fork")
+        XCTAssertEqual(fork.body?["labels"] as? [String: String], ["tako-project": "abc"], "a copy never gets its source's labels")
+        XCTAssertEqual(fork.body?["ttlSeconds"] as? Int, 600)
+        XCTAssertEqual(fork.headers["Idempotency-Key"], copy.idempotencyKey)
+    }
+
+    func testTheSizeGoesAlongOnlyWhenOneWasChosen() async throws {
+        BoatStubProtocol.handler = { _ in (200, Self.sandboxJSON.replacingOccurrences(of: "\"name\"", with: "\"type\":\"large\",\"name\"")) }
+        let box = try await provider.create(BoxCreateRequest(name: "x", ttlSeconds: 600, labels: [:], size: .large))
+        XCTAssertEqual(box.size, .large)
+        try await provider.resume("bx_abcd2345", ttlSeconds: 600, size: .standard)
+        _ = try await provider.create(BoxCreateRequest(name: "x", ttlSeconds: 600, labels: [:]))
+        XCTAssertEqual(BoatStubProtocol.seen.map { $0.body?["type"] as? String }, ["large", "default", nil])
     }
 
     func testTheSameRequestKeepsItsKey() async throws {

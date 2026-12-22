@@ -22,6 +22,7 @@ struct BoatProvider: BoxProvider {
         // Without `noEnv` boat puts the account's variables, secret files and sign-ins in the box.
         var body: [String: Any] = ["name": request.name, "ttlSeconds": request.ttlSeconds, "labels": request.labels, "noEnv": true]
         if !request.env.isEmpty { body["env"] = request.env }
+        if let size = request.size { body["type"] = size.rawValue }
         // A lost answer must not bill a second box: a retry with the same key returns the first.
         let object = try await send("POST", "sandboxes", body: body, headers: ["Idempotency-Key": request.idempotencyKey])
         return try Self.sandbox(in: object)
@@ -31,17 +32,22 @@ struct BoatProvider: BoxProvider {
         try Self.sandbox(in: try await send("GET", try Self.path(id, "")))
     }
 
-    func resume(_ id: String, ttlSeconds: Int) async throws {
-        _ = try await send("POST", try Self.path(id, "/resume"), body: ["ttlSeconds": ttlSeconds, "noEnv": true])
+    func resume(_ id: String, ttlSeconds: Int, size: BoxSize?) async throws {
+        var body: [String: Any] = ["ttlSeconds": ttlSeconds, "noEnv": true]
+        if let size { body["type"] = size.rawValue }
+        _ = try await send("POST", try Self.path(id, "/resume"), body: body)
     }
 
     func stop(_ id: String) async throws {
         _ = try await send("POST", try Self.path(id, "/stop"), body: [:])
     }
 
-    func fork(_ id: String) async throws -> BoxInfo {
-        let object = try await send("POST", try Self.path(id, "/fork"), body: ["noEnv": true],
-                                    headers: ["Idempotency-Key": UUID().uuidString])
+    /// boat names a fork itself, and never gives it the source's labels: without the request's own
+    /// Tako couldn't find the box again.
+    func fork(_ id: String, _ request: BoxCreateRequest) async throws -> BoxInfo {
+        var body: [String: Any] = ["ttlSeconds": request.ttlSeconds, "labels": request.labels, "noEnv": true]
+        if let size = request.size { body["type"] = size.rawValue }
+        let object = try await send("POST", try Self.path(id, "/fork"), body: body, headers: ["Idempotency-Key": request.idempotencyKey])
         return try Self.sandbox(in: object)
     }
 
@@ -92,13 +98,13 @@ struct BoatProvider: BoxProvider {
         return process
     }
 
-    func result(_ id: String, process: Int) async throws -> BoxCommandResult? {
+    func status(_ id: String, process: Int) async throws -> BoxCommandStatus {
         let object = try await send("GET", try Self.path(id, "/commands/\(process)"))
         switch object["status"] as? String {
-        case "running": return nil
+        case "running": return .running(stdout: object["stdout"] as? String ?? "")
         case "exited":
-            return BoxCommandResult(exitCode: object["exitCode"] as? Int, stdout: object["stdout"] as? String ?? "",
-                                    stderr: object["stderr"] as? String ?? "", timedOut: false)
+            return .done(BoxCommandResult(exitCode: object["exitCode"] as? Int, stdout: object["stdout"] as? String ?? "",
+                                          stderr: object["stderr"] as? String ?? "", timedOut: false))
         case "lost": throw BoxError.command("the box lost track of the command, most likely because it restarted")
         case let other: throw BoxError.badResponse("command status \(other ?? "missing")")
         }
@@ -198,7 +204,8 @@ struct BoatProvider: BoxProvider {
                        labels: sandbox["labels"] as? [String: String] ?? [:],
                        dataExpiredAt: (sandbox["dataExpiredAt"] as? String).flatMap(parseDate),
                        billingMultiplier: sandbox["billingMultiplier"] as? Double, failure: failure,
-                       stoppedAt: (sandbox["stoppedAt"] as? String).flatMap(parseDate))
+                       stoppedAt: (sandbox["stoppedAt"] as? String).flatMap(parseDate),
+                       size: (sandbox["type"] as? String).flatMap(BoxSize.init(rawValue:)))
     }
 
     private static func parseDate(_ text: String) -> Date? {
