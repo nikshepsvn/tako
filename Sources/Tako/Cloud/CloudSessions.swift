@@ -58,6 +58,7 @@ final class CloudSessions {
     let boxes: BoxManager
     let signIns = CloudSignIns.shared
     let carry: CloudCarry
+    private let github = GitHubConsent()
     /// By clone address, for one that has been asked for: nil until GitHub answers, or when it doesn't.
     private var projectSizes: [String: Int?] = [:]
     /// Session ids launched on Cloud this run, so local sessions never touch the file checks.
@@ -312,6 +313,7 @@ final class CloudSessions {
             if !cloudIDs.contains(id) { endOnBox(plan, mayStillStart: parcels.isSetUpSent && !isOver) }
             if feeds[sessionID] === feed { feeds[sessionID] = nil }
         }
+        try await settleGitHub(plan, again: fresh, ask, feed)
         let signingIn = await startSignIn(plan, again: fresh, ask, feed)
         // The question may have been open for a while.
         guard cloudIDs.contains(id) else { throw StartAbandoned() }
@@ -477,6 +479,25 @@ final class CloudSessions {
 
     private func account(_ plan: CloudSessionPlan) -> AgentAccount? {
         plan.kind.map { AccountStore.shared.given(plan.account, kind: $0) }
+    }
+
+    /// A project the box can't read is found out about before there is a box, and the user asked then.
+    /// One whose box has its clone needs no look.
+    private func settleGitHub(_ plan: CloudSessionPlan, again: Bool, _ ask: BoxManager.Ask, _ feed: PaneFeed) async throws {
+        guard ask.mayStart, !CloudSettings.sharesGitHub, await boxes.record(for: plan.project)?.bootstrapVersion == nil else { return }
+        tell(feed, .step("Checking whether a box can read this project"))
+        let store = TerminalSessionFactory.store
+        let question: GitHubConsent.Ask = { [weak self] title, text in
+            let isYes = await store?.confirmedUnlessCancelled(title, text, buttons: (GitHubConsent.allow, GitHubConsent.deny)) ?? false
+            return isYes && self?.isPhoneModeOn == false
+        }
+        let isThere = isAttended(plan, again: again, ask) && store?.confirmHandler != nil
+        do {
+            try await github.settle(plan.projectName, url: plan.repoURL, agent: plan.sessionID, ask: isThere ? question : nil) { note($0, feed) }
+        } catch {
+            guard UUID(uuidString: plan.sessionID).map(cloudIDs.contains) == true else { throw StartAbandoned() }
+            throw error
+        }
     }
 
     /// The agent's sign-in, read beside the box's start; a question comes before it.
@@ -964,6 +985,7 @@ final class CloudSessions {
         early[spec.id] = nil
         ports.closed(spec.id)
         signIns.ended(spec.id)
+        github.closed(spec.id.uuidString)
         unrecorded[spec.id] = nil
         if let key = plan?.project.key, !cloudIDs.contains(where: { self.plan($0)?.project.key == key }) { stopLink(project: key) }
         for suffix in [".json", ".stopped"] {

@@ -28,7 +28,7 @@ cp "$H/XCTestShim.swift" "$W/Sources/XCTest/XCTest.swift"
 cp "$H/FeaturesLive.swift" "$W/Sources/FeaturesLive/main.swift"
 cp "$H/FeaturesSupport.swift" "$H/FeaturesLink.swift" "$W/Sources/FeaturesLive/"
 rm -f "$W"/Sources/Runner/*Tests.swift
-for t in BoatProviderTests BoxManagerTests CloudTransportTests BoxBootstrapTests CloudBridgeTests CloudSafetyTests CloudFastTests CloudSetupTests BridgeTests BoxPortsTests SwarmTests BoxListTests BoxWorkTests ProjectBoxesTests BoxSignInTests CloudSignInsTests CarrySupport CarryEnvTests CarryWorkTests CarryLimitsTests CarrySecretsTests CarrySetupTests GitFixture ChromeHelperTests MessagingTestSupport; do
+for t in BoatProviderTests BoxManagerTests CloudTransportTests BoxBootstrapTests CloudBridgeTests CloudSafetyTests CloudFastTests CloudSetupTests BridgeTests BoxPortsTests SwarmTests BoxListTests BoxWorkTests ProjectBoxesTests BoxSignInTests CloudSignInsTests CarrySupport CarryEnvTests CarryWorkTests CarryLimitsTests CarrySecretsTests CarrySetupTests GitHubAccessTests GitFixture ChromeHelperTests MessagingTestSupport; do
   ln -sfn "$ROOT/Tests/TakoTests/$t.swift" "$W/Sources/Runner/$t.swift"
 done
 cat > "$W/Package.swift" <<PKG

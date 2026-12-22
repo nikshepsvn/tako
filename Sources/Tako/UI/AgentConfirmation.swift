@@ -22,7 +22,8 @@ final class AgentConfirmation: NSObject {
     private static let rows = 12, columns = 44
     private static let scrollSize = NSSize(width: 320, height: 200)
 
-    init(title: String, message: String, offer: SwarmOffer? = nil, completion: @escaping (Bool) -> Void) {
+    init(title: String, message: String, offer: SwarmOffer? = nil, buttons names: (allow: String, deny: String)? = nil,
+         completion: @escaping (Bool) -> Void) {
         self.title = title
         self.message = message
         self.completion = completion
@@ -37,7 +38,7 @@ final class AgentConfirmation: NSObject {
         }
         alert.accessoryView = extras.count > 1 ? Self.stacked(extras) : extras.first
         // NSAlert gives its first button Return; its own actions end a modal session there isn't.
-        let allow = alert.addButton(withTitle: "Allow"), deny = alert.addButton(withTitle: "Don't Allow")
+        let allow = alert.addButton(withTitle: names?.allow ?? "Allow"), deny = alert.addButton(withTitle: names?.deny ?? "Don't Allow")
         alert.layout()
         for button in [allow, deny] {
             button.keyEquivalent = ""
@@ -139,9 +140,10 @@ final class AgentConfirmations {
 
     /// Returns what takes the question down again, unanswered, wherever it is in line.
     @discardableResult
-    func ask(_ title: String, _ message: String, offer: SwarmOffer? = nil, completion: @escaping (Bool) -> Void) -> () -> Void {
+    func ask(_ title: String, _ message: String, offer: SwarmOffer? = nil, buttons: (allow: String, deny: String)? = nil,
+             completion: @escaping (Bool) -> Void) -> () -> Void {
         var id: UUID?
-        let confirmation = AgentConfirmation(title: title, message: message, offer: offer) { [weak self] answer in
+        let confirmation = AgentConfirmation(title: title, message: message, offer: offer, buttons: buttons) { [weak self] answer in
             if let id { self?.answered(id) }
             completion(answer)
         }
