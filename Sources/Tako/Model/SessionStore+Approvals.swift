@@ -224,6 +224,20 @@ extension SessionStore {
         return nil
     }
 
+    /// What "always" sends back with the yes. Claude persists the rules it suggested, and Codex's
+    /// app-server takes the decision it offered for "always"; Codex's hook rejects permission updates.
+    private func lastingUpdates(_ approval: PendingApproval) -> [[String: Any]] {
+        guard approval.source == "claude" || approval.source == CodexAppServer.source else { return [] }
+        return approval.suggestions as? [[String: Any]] ?? []
+    }
+
+    /// Everything answering `session` with "always" goes on allowing: what the reply to its hook
+    /// carries or, once that is let go, the option its own dialog would get.
+    func alwaysAllows(_ session: TerminalSession) -> [String] {
+        if let approval = approvals[session.id] { return LastingGrant.describe(lastingUpdates(approval)) }
+        return PromptScreen.alwaysOption(session.surface.readViewport(), kind: session.kind).map { [$0] } ?? []
+    }
+
     private func decisionJSON(_ approval: PendingApproval, _ answer: PromptAnswer, reason: String?) -> String {
         var decision: [String: Any]
         switch answer {
@@ -231,11 +245,8 @@ extension SessionStore {
             decision = ["behavior": "allow"]
         case .always:
             decision = ["behavior": "allow"]
-            // Claude persists the rule it suggested, and Codex's app-server takes the decision it
-            // offered for "always"; Codex's hook rejects permission updates.
-            if approval.source == "claude" || approval.source == CodexAppServer.source, let suggestions = approval.suggestions as? [[String: Any]], !suggestions.isEmpty {
-                decision["updatedPermissions"] = suggestions
-            }
+            let updates = lastingUpdates(approval)
+            if !updates.isEmpty { decision["updatedPermissions"] = updates }
         case .deny:
             decision = ["behavior": "deny", "message": reason.map(sanitizeMessage) ?? "The user denied this in Tako."]
         }

@@ -239,10 +239,13 @@ extension SessionStore {
                 return .failure(DelegationError("left for the user: \(why), and nobody approves what they haven't read"))
             }
         }
-        // "Always" outlives this request, so it takes a yes of its own.
+        // "Always" outlives this request, so it takes a yes of its own, to the rules it really sets:
+        // they can allow far more than what was asked.
         if answer == .always {
-            let ask = SumiAsk(key: "\(session.id)|always|\(request)", what: "always allowing \(summary)",
-                              question: "Always allow @\(session.label) to do this without asking: \(summary)?",
+            let rules = alwaysAllows(session).joined(separator: "; ")
+            let ask = SumiAsk(key: "\(session.id)|always|\(request)|\(rules)", what: "always allowing \(rules.isEmpty ? summary : rules)",
+                              question: rules.isEmpty ? "Always allow @\(session.label) to do this without asking: \(summary)?"
+                                  : "Let @\(session.label) do all of this without asking from now on: \(rules)? It asked for \(summary).",
                               then: "answer_prompt again with always and user_approved true, otherwise approve or deny this one")
             if let refusal = consentRefusal(ask, userApproved: userApproved, session: session) { return .failure(refusal) }
         }
