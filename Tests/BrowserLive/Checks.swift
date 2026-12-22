@@ -1,0 +1,204 @@
+import AppKit
+import CefSwiftUI
+@testable import Tako
+
+@MainActor
+final class Checks {
+    /// The port the pages are served on, and one of this machine's no page may reach.
+    let site: Int, secret: Int
+    let out: URL
+    let store = SessionStore(previewSessions: [])
+    /// The port the site has on the agents' box, as far as their pages know.
+    static let onBox = 3000
+    private let started = Date()
+
+    init(site: Int, secret: Int, out: URL) {
+        (self.site, self.secret, self.out) = (site, secret, out)
+        CloudBrowsers.shared.stubBox = "live"
+        ForwardedPorts.set([site: .init(remote: Self.onBox, host: "live-box.localhost")], box: "live")
+    }
+
+    func run(_ arguments: [String]) async {
+        switch arguments.first {
+        case "page": await page()
+        case "death": await death()
+        case "cost": await cost(arguments.dropFirst().first ?? "none", arguments.dropFirst(2).first ?? "still")
+        case "input": await input()
+        case "fence": await fence()
+        case "stay": await stay(quits: arguments.last == "quit")
+        default: print("FAIL unknown check")
+        }
+    }
+
+    // MARK: Saying
+
+    func check(_ passed: Bool, _ what: String, _ seen: String = "") { print("\(passed ? "PASS" : "FAIL") \(what)" + (seen.isEmpty ? "" : ": \(seen)")) }
+    func note(_ text: String) { print("NOTE \(text)") }
+    func ms(_ seconds: Double?) -> String { seconds.map { String(format: "%.0f ms", $0 * 1000) } ?? "never" }
+
+    // MARK: Tiles
+
+    /// A browser as a cloud agent's is made (TerminalSession.makeSurface), or as the user's own.
+    func browser(_ page: String, cloud: Bool = true, in frame: CGRect, on stage: Stage) -> BrowserSurfaceView {
+        let url = URL(string: cloud ? "http://localhost:\(Self.onBox)/\(page)" : "http://127.0.0.1:\(site)/\(page)")
+        let view = BrowserSurfaceView(url: url, label: cloud ? "cloud" : "own", store: store,
+                                      cloudPage: cloud ? CloudBrowserPage(session: UUID(), owner: UUID(), url: url) : nil)
+        view.frame = frame
+        stage.window.contentView?.addSubview(view)
+        return view
+    }
+
+    func isUp(_ browser: BrowserSurfaceView, _ title: String, within limit: Double = 40) async -> Double? {
+        await until(limit) { browser.model.title == title || browser.cloudPage?.problem != nil && browser.cloudPage?.tile == nil }.flatMap { browser.model.title == title ? $0 : nil }
+    }
+
+    func wire(_ browser: BrowserSurfaceView) async -> Wire? {
+        if let page = browser.cloudPage {
+            guard let port = await CloudChromium.shared.devToolsPort(), let tab = page.tab else { return nil }
+            return await Wire(port: port) { $0["targetId"] as? String == tab.page }
+        }
+        return await Wire(port: AgentBrowser.port) { ($0["url"] as? String)?.hasPrefix("http://127.0.0.1") == true }
+    }
+
+    func half(_ index: Int) -> CGRect { CGRect(x: CGFloat(index) * 500, y: 0, width: 500, height: 742) }
+    let whole = CGRect(x: 0, y: 0, width: 1000, height: 742)
+
+    // MARK: 1. A page in a tile
+
+    func page() async {
+        let stage = Stage(out: out), tile = browser("hello.html", in: whole, on: stage)
+        let took = await isUp(tile, "hello")
+        await rest(1)
+        stage.shoot("1-page")
+        check(took != nil, "a cloud page shows in a tile", took.map { ms($0) + " from nothing" } ?? "title \(tile.model.title), problem \(tile.cloudPage?.problem ?? "none")")
+        guard took != nil, let pid = CloudChromium.shared.pid else { return }
+        check(ProcessUsage.path(pid)?.hasSuffix("Tako.app/Contents/Frameworks/Tako Browser.app/Contents/MacOS/Tako Browser") == true, "it is painted by the Tako Browser.app inside Tako.app")
+        check(!AgentBrowser.shared.isRunning, "Tako's own Chromium didn't start for it")
+        guard let view = tile.first(CefMetalHostView.self) else { return check(false, "the tile has its view") }
+        // hello.html is one green from edge to edge below its words.
+        let pixel = view.pixel(CGPoint(x: 500, y: 600))
+        let isGreen = pixel.map { abs(Int($0 >> 16)) < 40 && abs(Int($0 >> 8 & 255) - 0xaa) < 40 && abs(Int($0 & 255) - 0x55) < 40 } ?? false
+        check(isGreen, "the picture in the tile is the page's", pixel.map { String($0, radix: 16) } ?? "no picture")
+        let wire = await wire(tile)
+        check(wire != nil, "an agent's tools reach the page")
+        let size = await wire?.run("innerWidth+' '+innerHeight") ?? ""
+        check(size == "1000 700", "the page has the tile's size", size)
+        let second = Date(), another = browser("input.html", in: CGRect(x: 500, y: 0, width: 500, height: 742), on: stage)
+        check(await isUp(another, "input") != nil, "a second one opens beside it", ms(Date().timeIntervalSince(second)))
+        stage.window.setContentSize(CGSize(width: 800, height: 600))
+        tile.frame = CGRect(x: 0, y: 0, width: 400, height: 600)
+        await rest(1)
+        let resized = await wire?.run("innerWidth+' '+innerHeight") ?? ""
+        check(resized == "400 558", "the page follows its tile's size", resized)
+    }
+
+    // MARK: 2. Killed, stuck, flooded
+
+    func death() async {
+        let stage = Stage(out: out), first = browser("hello.html", in: half(0), on: stage), second = browser("input.html", in: half(1), on: stage)
+        // One of the user's own, in Tako's own Chromium, which must not notice any of this.
+        let ownStage = Stage(out: out, size: CGSize(width: 500, height: 400)), own = browser("hello.html", cloud: false, in: CGRect(x: 0, y: 0, width: 500, height: 400), on: ownStage)
+        stage.window.makeKeyAndOrderFront(nil)
+        let isReady = [await isUp(first, "hello"), await isUp(second, "input"), await isUp(own, "hello")].allSatisfy { $0 != nil }
+        check(isReady, "two cloud pages and one of the user's own are open")
+        guard isReady, let ownWire = await wire(own), let pid = CloudChromium.shared.pid else { return }
+
+        kill(pid, SIGKILL)
+        let told = await until(5) { first.cloudPage?.problem != nil && second.cloudPage?.problem != nil }
+        check(told != nil, "killed: both tiles say so", "\(ms(told)), \(first.cloudPage?.problem ?? "nothing")")
+        await rest(0.5)
+        stage.shoot("2-killed")
+        check(await ownWire.run("1+1") == "2", "killed: the user's own page goes on")
+        first.isHidden = true
+        first.isHidden = false
+        await rest(1)
+        check(first.cloudPage?.tile == nil, "killed: showing the tile again doesn't open it")
+        first.cloudPage?.reload()
+        check(await until(20) { first.cloudPage?.tab != nil } != nil, "killed: Reload brings it back", first.cloudPage?.problem ?? "")
+
+        guard let next = CloudChromium.shared.pid else { return check(false, "stuck: there is a process to stop") }
+        await rest(2)
+        kill(next, SIGSTOP)
+        let ended = await until(40) { first.cloudPage?.problem != nil }
+        check(ended != nil, "stuck: it is ended", String(format: "%.0f s, ", ended ?? -1) + (first.cloudPage?.problem ?? "nothing"))
+        check(await until(3) { ProcessUsage.children(of: getpid()).contains(next) == false } != nil, "stuck: the process is gone")
+        check(await ownWire.run("1+1") == "2", "stuck: the user's own page goes on")
+
+        for flood in ["console", "title", "frames"] { await floodIt(flood, first, second, stage, ownWire) }
+    }
+
+    private func floodIt(_ kind: String, _ first: BrowserSurfaceView, _ second: BrowserSurfaceView, _ stage: Stage, _ ownWire: Wire) async {
+        for tile in [first, second] where tile.cloudPage?.tab == nil { tile.cloudPage?.reload() }
+        guard await until(30, { first.cloudPage?.tab != nil && second.cloudPage?.tab != nil }) != nil else { return check(false, "flood of \(kind): two pages open") }
+        first.model.load(URL(string: "http://localhost:\(Self.onBox)/flood.html?\(kind)")!)
+        // How long Tako's main thread is ever held up, and how large anything gets.
+        var longest = 0.0, last = Date(), mine: UInt64 = 0, theirs: UInt64 = 0
+        let ticker = Timer(timeInterval: 0.01, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                longest = max(longest, Date().timeIntervalSince(last))
+                last = Date()
+            }
+        }
+        RunLoop.main.add(ticker, forMode: .common)
+        var stopped: Double?
+        let start = Date()
+        while Date().timeIntervalSince(start) < 25 {
+            await rest(0.25)
+            mine = max(mine, ProcessUsage.read(getpid())?.footprint ?? 0)
+            if let pid = CloudChromium.shared.pid { theirs = max(theirs, ProcessUsage.read(pid)?.footprint ?? 0) }
+            if stopped == nil, first.cloudPage?.problem != nil || first.model.terminated != nil {
+                stopped = Date().timeIntervalSince(start)
+                await rest(0.3)
+                stage.shoot("2-flood-\(kind)")
+            }
+        }
+        ticker.invalidate()
+        let what = first.cloudPage?.problem ?? (first.model.terminated != nil ? "the page was stopped: \(first.cloudPage?.stop.detail ?? "")" : "the page still runs")
+        note("flood of \(kind): " + (stopped.map { String(format: "after %.1f s ", $0) } ?? "") + what)
+        note(String(format: "flood of %@: Tako at most %.0f MB, the browser process %.0f MB", kind, Double(mine) / 1_048_576, Double(theirs) / 1_048_576))
+        check(longest < 0.5, "flood of \(kind): Tako's main thread goes on", "held up for \(ms(longest)) at most")
+        let asked = Date(), answer = await ownWire.run("1+1")
+        check(answer == "2" && Date().timeIntervalSince(asked) < 1, "flood of \(kind): the user's own page goes on", ms(Date().timeIntervalSince(asked)))
+        // Ends the flood where nothing else did.
+        first.model.load(URL(string: "http://localhost:\(Self.onBox)/hello.html")!)
+        await rest(2)
+    }
+
+    // MARK: 3. What it costs
+
+    /// One page in a program of its own, so that two ways can be told apart. `own` is the way of the
+    /// user's browsers today.
+    func cost(_ kind: String, _ page: String) async {
+        let stage = Stage(out: out)
+        var tile: BrowserSurfaceView?
+        if kind != "none" {
+            let made = browser("\(page).html", cloud: kind != "own", in: whole, on: stage)
+            tile = made
+            guard await isUp(made, "ready", within: 60) != nil else { return check(false, "cost of \(page), \(kind): the page opens", made.cloudPage?.problem ?? made.model.title) }
+        }
+        if kind == "hidden" {
+            // Unseen, and an agent's last call longer ago than its page is kept running for.
+            tile?.isHidden = true
+            await rest(CloudTile.usedFor + 5)
+        } else {
+            await rest(5)
+        }
+        let wire = tile == nil ? nil : await wire(tile!)
+        let framesBefore = Int(await wire?.run("window.frames_||0") ?? "") ?? 0, before = Load.now()
+        await rest(12)
+        let load = Load.now().since(before), frames = (Int(await wire?.run("window.frames_||0") ?? "") ?? 0) - framesBefore
+        print("COST \(page.padding(toLength: 7, withPad: " ", startingAt: 0)) \(kind.padding(toLength: 7, withPad: " ", startingAt: 0)) \(load)" + (frames > 0 ? " \(frames / 12) frames a second" : ""))
+    }
+
+    // MARK: 6. Ending
+
+    /// Two pages; run.sh then ends this program and looks for what is left.
+    func stay(quits: Bool) async {
+        let stage = Stage(out: out), first = browser("hello.html", in: half(0), on: stage), second = browser("anim.html", in: half(1), on: stage)
+        guard await isUp(first, "hello") != nil, await isUp(second, "ready") != nil else { return check(false, "two pages to leave behind") }
+        await rest(1)
+        print("STAY " + Load.tree().map(String.init).joined(separator: " "))
+        fflush(stdout)
+        if !quits { await rest(600) }
+    }
+}

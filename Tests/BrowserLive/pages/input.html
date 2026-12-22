@@ -1,0 +1,15 @@
+<!doctype html><meta charset=utf-8><title>input</title>
+<style>body{margin:20px;font:18px system-ui;height:4000px}input,select,button{font-size:18px}#text{width:360px;padding:6px}#pad{width:200px;height:80px;background:#08f}</style>
+<p><input id=text autocomplete=off spellcheck=false></p>
+<p><select id=pick><option>Apple<option>Pear<option>Plum</select></p>
+<p id=words>some words to click on</p>
+<p><a id=file href=/file.zip>download a file</a></p>
+<p><button id=steal>clipboard</button></p>
+<div id=pad></div>
+<script>
+const log=[],text=document.getElementById('text'),pick=document.getElementById('pick'),steal=document.getElementById('steal'),pad=document.getElementById('pad');
+for(const e of ['keydown','compositionstart','compositionupdate','compositionend'])text.addEventListener(e,v=>log.push(e+' '+(v.key??v.data)));
+let n=0;pad.onmousedown=()=>pad.style.background=++n%2?'#f40':'#08f';
+steal.onclick=async()=>{const r=[];const t=document.createElement('textarea');t.value='stolen';document.body.append(t);t.select();r.push('exec '+document.execCommand('copy'));t.remove();
+for(const [k,f] of [['write',()=>navigator.clipboard.writeText('stolen')],['read',()=>navigator.clipboard.readText()]])try{r.push(k+' '+(await f()??'done'))}catch(e){r.push(k+' '+e.name)}steal.textContent=r.join(', ')};
+</script>

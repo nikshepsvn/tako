@@ -1,0 +1,73 @@
+name: browser live
+
+# The cloud browsers' own process with real Chromium: builds Tako.app, runs Tako Browser.app from inside
+# it with pages of this repo only, and keeps screenshots, numbers and logs (Tests/BrowserLive). No secrets.
+#   gh run download <run> -n browser-live -D <folder>
+on:
+  push:
+    branches: ["app/browser*"]
+
+concurrency:
+  group: browser-live-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: ${{ vars.MACOS_26_RUNNER || 'macos-26' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tools
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          xcodebuild -downloadComponent MetalToolchain || true
+          brew install xcodegen
+
+      - name: Restore libghostty
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            GhosttyKit.xcframework
+            Resources/ghostty
+            Resources/terminfo
+          key: ghosttykit-${{ hashFiles('scripts/build-ghosttykit.sh') }}
+          fail-on-cache-miss: true
+
+      - name: Restore Chromium
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/Tako/cef
+          key: cef-${{ hashFiles('scripts/embed-cef.sh') }}
+          # The same Chromium, unless the script names another version, which it then fetches.
+          restore-keys: cef-
+
+      - name: Build the app and the driver
+        run: |
+          mkdir -p out
+          xcodegen generate
+          xcodebuild -project Tako.xcodeproj -scheme Tako -configuration Release \
+            -derivedDataPath build/DerivedData build > build.log 2>&1 || true
+          grep -E "error:|BUILD (SUCCEEDED|FAILED)" build.log | sort -u || true
+          grep -q "BUILD SUCCEEDED" build.log
+          Tests/BrowserLive/run.sh build > driver.log 2>&1 || { grep -E "error|Undefined" driver.log | sort -u | head -40; exit 1; }
+
+      - name: Check
+        timeout-minutes: 22
+        run: Tests/BrowserLive/run.sh check build/DerivedData/Build/Products/Release/Tako.app out
+
+      - name: Size
+        if: always()
+        run: du -sm out && [ "$(du -sm out | cut -f1)" -lt 20 ]
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-live
+          path: out
+          retention-days: 3
