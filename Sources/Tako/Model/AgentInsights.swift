@@ -14,6 +14,8 @@ struct TimelineEvent: Identifiable, Equatable {
 struct UsageSnapshot: Equatable {
     var costUSD: Double?
     var contextPercent: Double?
+    /// How much of the window that is, in tokens.
+    var contextTokens: Int?
     var model: String?
     var limits: RateLimits?
 }

@@ -124,6 +124,8 @@ final class SumiControlCenterTests: XCTestCase {
         guard case .failure(let atMac) = store.answerForSumi(api, .always, reason: nil, userApproved: true) else { return XCTFail() }
         XCTAssertTrue(atMac.description.contains("needs the user's yes"))
         store.setPhoneMode(true)
+        api.pendingRequest = "Bash: pnpm deploy"
+        api.apply(.processStarted, source: "test", force: .needsInput("Bash: pnpm deploy"))
         guard case .failure(let unasked) = store.answerForSumi(api, .always, reason: nil) else { return XCTFail() }
         XCTAssertTrue(unasked.description.contains("Always allow @api"))
     }
@@ -184,8 +186,8 @@ final class SumiControlCenterTests: XCTestCase {
     func testDigestWindows() {
         var digest = SumiDigest()
         let start = Date()
-        digest.add(SumiEvent(label: "api", kind: .finished("done")), at: start)
-        XCTAssertFalse(digest.isDue(at: start.addingTimeInterval(SumiDigest.urgentWindow)))
+        digest.add(SumiEvent(label: "api", kind: .finished("done")), pace: .gather, at: start)
+        XCTAssertFalse(digest.isDue(at: start.addingTimeInterval(SumiDigest.window - 1)), "nobody waits for it")
         XCTAssertTrue(digest.isDue(at: start.addingTimeInterval(SumiDigest.window + 0.01)))
         digest.add(SumiEvent(label: "web", kind: .needsYou("Bash: ls", note: nil)), urgent: true, at: start)
         XCTAssertTrue(digest.isDue(at: start.addingTimeInterval(SumiDigest.urgentWindow + 0.01)))

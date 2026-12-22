@@ -75,7 +75,7 @@ final class SumiTests: XCTestCase {
     func testWatchedAgentFinishingTellsTheSumiOnce() {
         let api = agent("api", state: .idle), sumi = agent("sumi", sumi: true, state: .needsInput("busy"))
         let store = SessionStore(previewSessions: [api, sumi], previewLayout: .grid)
-        api.summary = "Added /orders.\nTests pass."
+        api.lastReply = "Added /orders.\nTests pass."
         store.sumiWatches[api.id] = "tell @web the endpoint is ready"
 
         store.reportToSumi(api, from: .working)
@@ -85,7 +85,7 @@ final class SumiTests: XCTestCase {
         // Queued because Sumi is at a prompt; one line, so it can't submit early.
         XCTAssertEqual(sumi.pendingMessages.count, 1)
         let report = sumi.pendingMessages.first ?? ""
-        XCTAssertTrue(report.contains("@api finished: Added /orders. Tests pass."), report)
+        XCTAssertTrue(report.contains("@api finished: Added /orders. / Tests pass."), report)
         XCTAssertTrue(report.contains("tell @web the endpoint is ready"), report)
         XCTAssertFalse(report.contains("\n"))
         XCTAssertNil(store.sumiWatches[api.id])
@@ -102,16 +102,16 @@ final class SumiTests: XCTestCase {
         XCTAssertEqual(store.sumiWatches[api.id], "next")
     }
 
-    func testWatchKeepsWhileTheSumiHasExited() {
+    func testWhatHappensWhileSumiIsGoneIsKeptForTheNextOne() {
         let api = agent("api", state: .idle), sumi = agent("sumi", sumi: true)
         let store = SessionStore(previewSessions: [api, sumi], previewLayout: .grid)
         sumi.apply(.childExited(0), source: "test")
         store.sumiWatches[api.id] = "next"
 
         store.reportToSumi(api, from: .working)
+        store.flushSumiDigest(now: Date().addingTimeInterval(SumiDigest.window))
 
-        XCTAssertTrue(store.sumiDigest.isEmpty)
-        XCTAssertEqual(store.sumiWatches[api.id], "next")
+        XCTAssertEqual(store.sumiDigest.events.map(\.label), ["api"], "not thrown away because nobody could hear it")
     }
 
     func testAFinishedTurnIsMarkedDoneUntilLookedAtOrWorkResumes() {
@@ -194,19 +194,20 @@ final class SumiTests: XCTestCase {
         let api = agent("api", state: .idle), db = agent("db", state: .failed("API error"))
         let sumi = agent("sumi", sumi: true, state: .needsInput("busy"))
         let store = SessionStore(previewSessions: [api, db, sumi], previewLayout: .grid)
-        api.summary = "Added /orders."
+        api.lastReply = "Added /orders."
+        store.readFinishDiff = { _ in DiffStat(added: 4, removed: 0, files: 1) }
         store.sumiWatches[api.id] = "tell @web"
         store.sumiWatches[db.id] = ""
         let start = Date()
 
         store.reportToSumi(api, from: .working)
         store.reportToSumi(db, from: .working)
-        store.flushSumiDigest(now: start.addingTimeInterval(1))
+        store.flushSumiDigest(now: start)
         XCTAssertTrue(sumi.pendingMessages.isEmpty)
 
         store.flushSumiDigest(now: start.addingTimeInterval(SumiDigest.window + 1))
         XCTAssertEqual(sumi.pendingMessages,
-                       ["Tako: 2 updates: [1] @api finished: Added /orders. (your note: tell @web) [2] @db failed: API error"])
+                       ["Tako: 2 updates: [1] @api finished: Added /orders. [diff not read (git was slow)] (your note: tell @web) [2] @db failed: API error"])
         XCTAssertTrue(store.sumiDigest.isEmpty)
     }
 
@@ -240,7 +241,7 @@ final class SumiTests: XCTestCase {
         store.flushSumiDigest(now: Date().addingTimeInterval(SumiDigest.window + 1))
         XCTAssertFalse(store.sumiDigest.isEmpty)
         sumi.apply(.processStarted, source: "test", force: .working)
-        RunLoop.main.run(until: Date().addingTimeInterval(SumiDigest.window + SumiDigest.retryInterval + 0.5))
+        RunLoop.main.run(until: Date().addingTimeInterval(SumiDigest.soonWindow + SumiDigest.retryInterval + 0.5))
         XCTAssertTrue(store.sumiDigest.isEmpty, "sent on the retry, though Sumi's state changed without a report")
     }
 
@@ -248,12 +249,12 @@ final class SumiTests: XCTestCase {
         var digest = SumiDigest()
         let start = Date(timeIntervalSince1970: 1000)
         XCTAssertFalse(digest.isDue(at: start))
-        digest.add(SumiEvent(label: "api", kind: .exited), at: start)
-        digest.add(SumiEvent(label: "web", kind: .exited), at: start.addingTimeInterval(SumiDigest.window / 2))
+        digest.add(SumiEvent(label: "api", kind: .exited), pace: .gather, at: start)
+        digest.add(SumiEvent(label: "web", kind: .exited), pace: .gather, at: start.addingTimeInterval(SumiDigest.window / 2))
         XCTAssertFalse(digest.isDue(at: start.addingTimeInterval(SumiDigest.window / 2)))
         XCTAssertTrue(digest.isDue(at: start.addingTimeInterval(SumiDigest.window)))
 
-        let message = digest.take(cleared: true) ?? ""
+        let message = digest.take(cleared: SessionStore(previewSessions: [], previewLayout: .grid).sumiCarryOver(), at: start.addingTimeInterval(SumiDigest.window)) ?? ""
         XCTAssertTrue(message.hasPrefix("Tako: Context was cleared: call standup, plan and recall"), message)
         XCTAssertTrue(message.contains(ControlPaths.sumiNotes), message)
         XCTAssertTrue(message.hasSuffix("[1] @api exited [2] @web exited"), message)

@@ -261,6 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if session.foregroundProcess != snapshot.foreground { session.foregroundProcess = snapshot.foreground }
             session.backgroundShells = snapshot.backgroundShells
             session.nestedShells = snapshot.nestedShells
+            session.agentCLI = session.kind.isAgent ? nil : snapshot.agentCLIs.sorted().first
             if session.kind == .claude {
                 if let status = snapshot.claudeStatus {
                     lastRegistryStatus[session.id] = status

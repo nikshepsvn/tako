@@ -31,6 +31,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     var backgroundShells = 0
     /// Scripts running in a shell or server terminal, from the last process snapshot.
     var nestedShells = 0
+    /// The agent CLI someone started by hand in this shell ("agy"), from the last process snapshot.
+    var agentCLI: String?
     @Published var unread = false
     /// Finished a turn the user hasn't looked at since: its tile is marked until they do.
     @Published var finishedUnseen = false
@@ -42,8 +44,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published var pendingRequest: String?
     /// What the agent asked with AskUserQuestion, while it waits for the answer.
     @Published var pendingQuestion: PendingQuestion?
-    /// The user handed this session's waits to Sumi (in memory only).
-    @Published var delegation: Delegation?
+    /// The user handed this session's waits to Sumi (saved with Sumi's desk).
+    @Published var delegation: Delegation? { didSet { if delegation != oldValue { store?.deskChanged() } } }
     /// True while a PermissionRequest hook is held open, so approvals go through the CLI's API.
     @Published var hasHookApproval = false
     /// A held request nobody answered in time: Tako let go of it, and the agent's own prompt is
@@ -105,7 +107,15 @@ final class TerminalSession: ObservableObject, Identifiable {
     var turnIsMessage = false
     /// The agent's whole closing message for its last turn (Stop's last_assistant_message);
     /// `summary` holds only its first line. Cleared when a turn starts.
-    var lastReply: String?
+    var lastReply: String? { didSet { if lastReply != nil { replyCount += 1 } } }
+    /// How many closing messages this agent has reported. An agent can go from working to idle
+    /// again without a new one (a background task ending, a restart on the same conversation),
+    /// and Sumi shouldn't hear the old one twice.
+    private(set) var replyCount = 0
+    /// Commands it sent to the background and hasn't heard back from, by task id (BackgroundJobs).
+    var backgroundJobs: [String: BackgroundJob] = [:]
+    /// Its last prompt, report and edit with their times (AgentFacts).
+    var facts = AgentFacts() { didSet { if facts != oldValue { store?.deskChanged() } } }
     /// The current turn began with the user's own prompt: not another agent's message, not a
     /// Tako event digest, not a channel event. Sumi's `user_requested` counts only in such a turn.
     var turnFromUser = true
@@ -444,6 +454,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     }
 
     func record(_ kind: TimelineEvent.Kind, _ text: String) {
+        facts.note(kind, text)
         timeline.append(TimelineEvent(date: Date(), kind: kind, text: String(text.prefix(300))))
         if timeline.count > 300 { timeline.removeFirst(timeline.count - 300) }
     }
@@ -722,6 +733,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         guard let command = kind.adapter?.newConversationCommand else { return false }
         type(command, submit: true, countsAsWork: false)
         usage.contextPercent = nil
+        usage.contextTokens = nil
         return true
     }
 
@@ -968,7 +980,7 @@ extension TerminalSession: TerminalSurfaceEvents {
 
     func surfaceUserSubmitted() {
         // Typed while Sumi works, a prompt may join its turn without a hook reporting it.
-        if isSumi, userDraftInProgress { store?.sumiConsent.userTyped() }
+        if isSumi, userDraftInProgress { store?.userTypedToSumi() }
         userDraftInProgress = false
         // Typed by the user, so the last prompt Tako sent doesn't describe this turn.
         lastPrompt = nil

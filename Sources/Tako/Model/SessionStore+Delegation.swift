@@ -3,8 +3,8 @@ import AppKit
 /// A session whose waits the user handed to Sumi, for as long as they said: its
 /// questions and permission prompts wake Sumi instead of the user. The user still hears
 /// about anything Sumi leaves, or doesn't answer within `fallback`.
-struct Delegation: Equatable {
-    enum Scope: Equatable {
+struct Delegation: Codable, Equatable {
+    enum Scope: Codable, Equatable {
         /// Until the agent finishes its current task: its next working → idle with nothing pending.
         case turn
         /// The next n waits.

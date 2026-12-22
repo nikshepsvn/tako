@@ -85,7 +85,9 @@ extension SessionStore {
     func sumiTurnStarted(prompt: String?, now: Date = Date()) {
         let command = prompt?.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
         let byUser = prompt.map(isUsersOwnPrompt) ?? false
-        sumiConsent.turnStarted(byUser: byUser && !Self.takoSlashCommands.contains(command), at: now)
+        let spoke = byUser && !Self.takoSlashCommands.contains(command)
+        sumiConsent.turnStarted(byUser: spoke, at: now)
+        if spoke { sumiBrain.userWords.spoke(prompt, at: now) }
     }
 
     /// Nil when the user said yes to exactly this; otherwise what Sumi must do to get it. Being

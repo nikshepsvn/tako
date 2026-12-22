@@ -16,6 +16,10 @@ struct SidebarView: View {
                 .padding(.horizontal, Space.m)
                 .padding(.bottom, Space.m)
             Hairline()
+            if store.phoneModeCameBack, let since = store.phoneModeSince {
+                PhoneModeReturnedRow(since: since) { store.setPhoneMode(false) }
+                    .padding([.horizontal, .top], Space.s)
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Space.xxs) {

@@ -298,7 +298,7 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
     ],
     [
         "name": "watch_terminal",
-        "description": "Get a message from Tako when an agent finishes its current or next turn (or fails or exits), with its last summary and your note. One message per call unless repeat is true. Use it to chain work: hand one agent's result to the next.",
+        "description": "Get a message from Tako when an agent finishes its current or next turn (or fails or exits), with its last summary and your note. An agent waiting on its own background job hasn't finished. One message per call unless repeat is true. Use it to chain work: hand one agent's result to the next.",
         "inputSchema": [
             "type": "object",
             "properties": [

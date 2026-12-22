@@ -45,6 +45,13 @@ final class SumiBrainTests: XCTestCase {
         XCTAssertEqual(store.sumiBrain.plan.task("web")?.status, .todo)
         XCTAssertTrue(web.pendingMessages.isEmpty, "not briefed before its dependency is done")
 
+        api.lastReply = "Which database should it use?"
+        set(api, .idle, from: .working, store)
+        XCTAssertEqual(store.sumiBrain.plan.task("api")?.status, .running, "a question isn't a result")
+        XCTAssertTrue(store.sumiDigest.events.last?.line.contains("without saying whether it is done (Which database") == true)
+
+        set(api, .working, from: .idle, store)
+        api.lastReply = "Added the endpoint.\n\n**TASK api: done**"
         set(api, .idle, from: .working, store)
 
         XCTAssertEqual(store.sumiBrain.plan.task("api")?.status, .done)
@@ -65,11 +72,15 @@ final class SumiBrainTests: XCTestCase {
         _ = try store.planCommand(["action": "add", "tasks": [["id": "fix", "title": "Fix", "owner": "api", "brief": "fix it"]]]).get()
         XCTAssertEqual(api.pendingMessages.count, 1)
 
+        XCTAssertTrue(api.pendingMessages[0].contains("TASK fix: done"), "the brief says how to report")
+
         // The turn it was already in ends: that wasn't this task.
         set(api, .idle, from: .working, store)
         XCTAssertEqual(store.sumiBrain.plan.task("fix")?.status, .running)
+        XCTAssertTrue(store.sumiDigest.isEmpty, "and Sumi isn't asked about it")
 
         set(api, .working, from: .idle, store)
+        api.lastReply = "TASK fix: done"
         set(api, .idle, from: .working, store)
         XCTAssertEqual(store.sumiBrain.plan.task("fix")?.status, .done)
     }
@@ -87,6 +98,43 @@ final class SumiBrainTests: XCTestCase {
         XCTAssertEqual(store.sumiBrain.plan.task("b")?.status, .todo)
         XCTAssertTrue(web.pendingMessages.isEmpty)
         XCTAssertTrue(store.sumiBrain.plan.describe().contains("after a"))
+    }
+
+    func testABlockedTaskSaysWhyAndAnErrorOnlyPausesOne() throws {
+        let api = agent("api", state: .working), sumi = agent("sumi", sumi: true, state: .needsInput("busy"))
+        let store = SessionStore(previewSessions: [api, sumi], previewLayout: .grid)
+        _ = try store.planCommand(["action": "add", "tasks": [["id": "a", "title": "A", "owner": "api"]]]).get()
+
+        set(api, .failed("API overloaded"), from: .working, store)
+        XCTAssertEqual(store.sumiBrain.plan.task("a")?.status, .failed)
+        set(api, .working, from: .failed("API overloaded"), store)
+        XCTAssertEqual(store.sumiBrain.plan.task("a")?.status, .running, "the owner went on, so the task does too")
+
+        api.lastReply = "TASK a: blocked: needs the staging password"
+        set(api, .idle, from: .working, store)
+        XCTAssertEqual(store.sumiBrain.plan.task("a")?.status, .blocked)
+        XCTAssertTrue(store.sumiDigest.events.last?.line.contains("a blocked on @api: needs the staging password") == true)
+    }
+
+    func testTaskResultLines() {
+        XCTAssertEqual(PlanResult("All good.\nTASK t1: done.", id: "t1"), .done)
+        XCTAssertEqual(PlanResult("- `task t1: DONE, 12 tests pass`", id: "t1"), .done)
+        XCTAssertEqual(PlanResult("TASK t1: blocked: no access", id: "t1"), .blocked("no access"))
+        XCTAssertNil(PlanResult("TASK t1: done except the tests", id: "t1"))
+        XCTAssertNil(PlanResult("TASK t12: done", id: "t1"))
+        XCTAssertNil(PlanResult("The task is done.", id: "t1"))
+        XCTAssertNil(PlanResult(nil, id: "t1"))
+    }
+
+    func testTheUsersOwnPromptToAnOwnerNeitherEndsItsTaskNorAsksSumi() throws {
+        let api = agent("api", state: .idle), sumi = agent("sumi", sumi: true, state: .needsInput("busy"))
+        let store = SessionStore(previewSessions: [api, sumi], previewLayout: .grid)
+        [api, sumi].forEach { $0.store = store }
+        _ = try store.planCommand(["action": "add", "tasks": [["id": "a", "title": "A", "owner": "api"]]]).get()
+        store.applyHook(source: "claude", session: api, json: ["hook_event_name": "UserPromptSubmit", "prompt": "what does this file do?"], sentAt: nil)
+        store.applyHook(source: "claude", session: api, json: ["hook_event_name": "Stop", "last_assistant_message": "It routes orders."], sentAt: nil)
+        XCTAssertEqual(store.sumiBrain.plan.task("a")?.status, .running)
+        XCTAssertTrue(store.sumiDigest.isEmpty)
     }
 
     func testAReadyTaskWithNoOneToDoItIsAnnouncedOnce() throws {
@@ -130,14 +178,72 @@ final class SumiBrainTests: XCTestCase {
         XCTAssertTrue(text.contains("$1.50"), text)
     }
 
-    func testTurnSummarySkipsPromptEchoesAndChannelTags() {
-        let api = agent("api")
-        api.summary = "› <channel source=\"tako\">"
-        XCTAssertNil(SessionStore.turnSummary(api))
-        api.record(.done, "Shipped the fix")
-        XCTAssertEqual(SessionStore.turnSummary(api), "Shipped the fix")
+    /// The mistake this was written for: an agent on new work shown with its old closing report.
+    func testAnOldReportIsNeverShownAsTheCurrentWorks() {
+        let api = agent("api", state: .idle)
+        let store = SessionStore(previewSessions: [api], previewLayout: .grid)
+        api.store = store
+        let start = Date()
+        api.facts.note(.prompt, "add /orders", at: start)
+        api.facts.note(.done, "Added /orders, all tests pass", at: start.addingTimeInterval(600))
+        var text = store.describeStandup([api], git: [:], now: start.addingTimeInterval(1200))
+        XCTAssertTrue(text.contains("last report 10m ago: Added /orders"), text)
+
+        api.facts.note(.prompt, "now migrate the database", at: start.addingTimeInterval(1800))
+        text = store.describeStandup([api], git: [:], now: start.addingTimeInterval(2400))
+        XCTAssertTrue(text.contains("asked 10m ago: now migrate the database"), text)
+        XCTAssertTrue(text.contains("last report 30m ago, before the current work: Added /orders"), text)
+
+        api.facts.note(.done, "", at: start.addingTimeInterval(2400))
+        text = store.describeStandup([api], git: [:], now: start.addingTimeInterval(2460))
+        XCTAssertTrue(text.contains("last turn ended without a message 1m ago"), text)
+        XCTAssertFalse(text.contains("Added /orders"), text)
+    }
+
+    func testAReportFromBeforeTakoKeptTimesSaysSoAndPromptEchoesAreNoReport() {
+        let api = agent("api", state: .idle)
+        let store = SessionStore(previewSessions: [api], previewLayout: .grid)
         api.summary = "All green."
-        XCTAssertEqual(SessionStore.turnSummary(api), "All green.")
+        XCTAssertEqual(store.reportNote(api, now: Date()), "last report, from before Tako restarted: All green.")
+        api.summary = "› <channel source=\"tako\">"
+        XCTAssertNil(store.reportNote(api, now: Date()))
+    }
+
+    func testTestsDiffsAndShellsSayWhatIsKnown() {
+        let api = agent("api", state: .idle)
+        var cloud = LaunchSpec(label: "far", kind: .claude, cwd: "/workspace/atlas")
+        cloud.cloud = true
+        let far = TerminalSession(spec: cloud, resume: false)
+        let shell = TerminalSession(spec: LaunchSpec(label: "sh", kind: .shell, cwd: "/workspace"), resume: false)
+        shell.agentCLI = "agy"
+        let store = SessionStore(previewSessions: [api, far, shell], previewLayout: .grid)
+        let now = Date()
+        api.testEvidence = TestEvidence(passed: true, summary: "ok", date: now.addingTimeInterval(-600))
+        XCTAssertEqual(store.testNote(api, now: now), "tests pass 10m ago")
+        api.facts.note(.edit, "Edit a.ts", at: now.addingTimeInterval(-60))
+        XCTAssertEqual(store.testNote(api, now: now), "tests pass 10m ago, then edited")
+        XCTAssertEqual(store.finishFacts(api, now: now), ["tests pass 10m ago, then edited"])
+
+        api.diffStat = DiffStat(added: 9, removed: 9, files: 9)
+        far.diffStat = DiffStat(added: 8, removed: 8, files: 8)
+        let text = store.describeStandup([api, far, shell], git: [:], now: now)
+        XCTAssertTrue(text.contains("diff not read (git was slow)"), text)
+        XCTAssertTrue(text.contains("diff unknown (cloud)"), text)
+        XCTAssertFalse(text.contains("9 files") || text.contains("8 files"), "an undated number was shown: \(text)")
+        XCTAssertTrue(text.contains("@sh [shell, running agy]"), text)
+        XCTAssertEqual(store.gitProbes([api, far, shell]).map(\.id), [api.id], "this Mac's copy says nothing about a cloud agent")
+    }
+
+    func testABackgroundTestRunHasNoResultYet() {
+        let api = agent("api", state: .working)
+        let store = SessionStore(previewSessions: [api], previewLayout: .grid)
+        var hook: [String: Any] = ["hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": ["command": "npm test"],
+                                   "tool_response": ["stdout": "", "stderr": "", "backgroundTaskId": "b1"]]
+        store.applyHook(source: "claude", session: api, json: hook, sentAt: nil)
+        XCTAssertNil(api.testEvidence)
+        hook["tool_response"] = ["stdout": "12 passed", "stderr": ""]
+        store.applyHook(source: "claude", session: api, json: hook, sentAt: nil)
+        XCTAssertEqual(api.testEvidence?.passed, true)
     }
 
     // MARK: - Event feed
@@ -149,11 +255,16 @@ final class SumiBrainTests: XCTestCase {
             Escalation(sessionID: "s", label: "api", kind: .memory, footprintBytes: UInt64(gb * 1_073_741_824),
                        cpuPercent: 0, since: now, message: "using \(gb) GB")
         }
-        XCTAssertTrue(store.stewardWarningIsNews(memory(3.1), now: now))
-        XCTAssertFalse(store.stewardWarningIsNews(memory(3.3), now: now.addingTimeInterval(300)), "hovering at the limit")
-        XCTAssertTrue(store.stewardWarningIsNews(memory(4.3), now: now.addingTimeInterval(400)), "a gigabyte worse")
-        XCTAssertFalse(store.stewardWarningIsNews(memory(4.4), now: now.addingTimeInterval(500)))
-        XCTAssertTrue(store.stewardWarningIsNews(memory(4.4), now: now.addingTimeInterval(500 + SessionStore.stewardQuiet)))
+        func isNews(_ gb: Double, _ pressure: MemoryPressure = .warning, after seconds: TimeInterval) -> Bool {
+            store.stewardWarningIsNews(memory(gb), pressure: pressure, now: now.addingTimeInterval(seconds))
+        }
+        XCTAssertFalse(isNews(8, .normal, after: 0), "bigger than usual on a Mac with room: standup shows it")
+        XCTAssertTrue(isNews(3.1, after: 0))
+        XCTAssertFalse(isNews(3.3, after: 300), "hovering at the limit")
+        XCTAssertTrue(isNews(4.3, after: 400), "a gigabyte worse")
+        XCTAssertFalse(isNews(4.4, after: 500))
+        XCTAssertTrue(isNews(4.4, after: 500 + SessionStore.stewardQuiet))
+        XCTAssertTrue(isNews(13, .normal, after: 600 + SessionStore.stewardQuiet), "a runaway, whatever the pressure")
     }
 
     func testARepeatingWatchReArmsAndAFinishCarriesItsDiff() {
@@ -161,12 +272,17 @@ final class SumiBrainTests: XCTestCase {
         let store = SessionStore(previewSessions: [api, sumi], previewLayout: .grid)
         store.sumiWatches[api.id] = "relay it"
         store.sumiBrain.repeatWatches[api.id] = "relay it"
-        api.summary = "Done."
-        api.diffStat = DiffStat(added: 3, removed: 1, files: 1)
+        api.lastReply = "Done."
+        // What the last poll saw, before the turn's final commit.
+        api.diffStat = DiffStat(added: 900, removed: 0, files: 30)
+        store.readFinishDiff = { _ in DiffStat(added: 3, removed: 1, files: 1) }
 
         store.reportToSumi(api, from: .working)
 
         XCTAssertEqual(store.sumiWatches[api.id], "relay it", "re-armed for the next turn")
+        let read = expectation(description: "diff read")
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) { DispatchQueue.main.async { read.fulfill() } }
+        wait(for: [read], timeout: 5)
         store.flushSumiDigest(now: Date().addingTimeInterval(SumiDigest.window))
         let report = sumi.pendingMessages.joined()
         XCTAssertTrue(report.contains("@api finished: Done. [+3 −1 · 1 file]"), report)

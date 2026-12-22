@@ -754,7 +754,8 @@ struct ControlHandler {
         store.sumiWatches[target.id] = String(note.prefix(1000))
         let repeats = request.label == "repeat"
         store.sumiBrain.repeatWatches[target.id] = repeats ? String(note.prefix(1000)) : nil
-        return .success(text: "you'll get a message when @\(target.label) finishes " + (repeats ? "each turn, until it closes" : "its turn"))
+        return .success(text: "you'll get a message when @\(target.label) finishes " + (repeats ? "each turn, until it closes" : "its turn")
+            + store.watchCaveat(target))
     }
 
     /// The user handed a session's waits to Sumi: take them over, stop, or list.
@@ -1031,6 +1032,7 @@ struct ControlHandler {
             if sender.isSumi, !target.isSumi, store.sumiWatches[target.id] == nil {
                 store.sumiWatches[target.id] = ""
             }
+            if sender.isSumi, target.state == .working { store.sumiBrain.sentMidTurn.insert(target.id) }
             // Queued behind a dialog, the message waits on whoever answers it: say so, with the
             // choices, so Sumi answers the dialog instead of assuming the message went through.
             if sender.isSumi, result.lowercased().hasPrefix("queued"), target.dialogOnScreen {

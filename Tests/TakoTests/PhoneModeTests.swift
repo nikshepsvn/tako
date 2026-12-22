@@ -57,6 +57,97 @@ final class PhoneModeTests: XCTestCase {
         XCTAssertEqual(delegation.scopePhrase, "while Phone Mode is on")
     }
 
+    func testAnAgentGoingIdleAgainWithNoNewReplyIsNotToldTwice() {
+        let (store, api, _) = fixture()
+        store.setPhoneMode(true)
+        api.turnFromUser = false
+        api.lastReply = "The search is finished: 2C is the best version."
+        // Each report lands in its own digest, as they do minutes apart.
+        func told() -> [String] {
+            store.reportToSumi(api, from: .working)
+            defer { store.sumiDigest = SumiDigest() }
+            return finishes(store)
+        }
+
+        XCTAssertEqual(told(), ["@api finished: The search is finished: 2C is the best version."])
+        XCTAssertEqual(told(), [], "a background task ended, or it was restarted on the same conversation")
+        api.lastReply = "The search is finished: 2C is the best version."
+        XCTAssertEqual(told(), [], "a turn nobody typed (a task notification) ended on the very same words")
+
+        api.lastReply = "No setup we've tested reaches the bar."
+        XCTAssertEqual(told(), ["@api finished: No setup we've tested reaches the bar."], "a new reply is news")
+    }
+
+    func testTheSameWordsAnsweringTheUsersOwnPromptAreStillTold() {
+        let (store, api, _) = fixture()
+        store.setPhoneMode(true)
+        api.turnFromUser = true
+        api.lastReply = "Done."
+        store.reportToSumi(api, from: .working)
+        api.lastReply = "Done."
+        store.reportToSumi(api, from: .working)
+
+        XCTAssertEqual(store.sumiHeard[api.id]?.count, api.replyCount, "the second Done. was heard as its own reply")
+    }
+
+    func testAReplyToAPromptTheUserTypedThemselvesWakesNobody() {
+        let (store, api, _) = fixture()
+        // Typed before leaving: the user hasn't seen the reply, so Sumi hears it.
+        prompt(store, api, "which vitamins?")
+        store.setPhoneMode(true)
+        reply(store, api, "C and D.")
+        XCTAssertEqual(finishes(store), ["@api finished: C and D."])
+
+        prompt(store, api, "keep the vitamin C")
+        reply(store, api, "Keep the vitamin C.")
+        XCTAssertEqual(finishes(store).count, 1, "they read it where they asked")
+
+        // One Sumi asked for (a watch, a message it sent) is Sumi's to act on in full.
+        store.sumiWatches[api.id] = "tell the user the total"
+        prompt(store, api, "swap it")
+        reply(store, api, "Swapped it.")
+        XCTAssertEqual(finishes(store).last, "@api finished: Swapped it. (your note: tell the user the total)")
+    }
+
+    func testATurnWithNoClosingMessageSaysSoInsteadOfRepeatingAnOlderOne() {
+        let (store, api, _) = fixture()
+        api.summary = "Shipped the fix"
+        api.record(.done, "Shipped the fix")
+        store.sumiWatches[api.id] = ""
+        prompt(store, api, "and the docs?")
+        store.applyHook(source: "claude", session: api, json: ["hook_event_name": "Stop"], sentAt: nil)
+        XCTAssertTrue(finishes(store).last?.contains("its turn ended without a message") == true, "\(finishes(store))")
+        XCTAssertFalse(finishes(store).last?.contains("Shipped") == true)
+    }
+
+    func testAWatchedAgentEndingATurnWithNoNewReplyIsToldBriefly() {
+        let (store, api, _) = fixture()
+        api.turnFromUser = false
+        api.lastReply = "Tests pass."
+        store.sumiBrain.repeatWatches[api.id] = ""
+        store.sumiWatches[api.id] = ""
+        store.reportToSumi(api, from: .working)
+        store.reportToSumi(api, from: .working)
+
+        XCTAssertEqual(finishes(store), [
+            "@api finished: Tests pass.",
+            "@api finished: its turn ended with no new reply: the closing message is the one you already have",
+        ])
+    }
+
+    private func prompt(_ store: SessionStore, _ session: TerminalSession, _ text: String) {
+        store.applyHook(source: "claude", session: session, json: ["hook_event_name": "UserPromptSubmit", "prompt": text], sentAt: nil)
+    }
+
+    private func reply(_ store: SessionStore, _ session: TerminalSession, _ text: String) {
+        store.applyHook(source: "claude", session: session, json: ["hook_event_name": "Stop", "last_assistant_message": text], sentAt: nil)
+    }
+
+    /// The finished lines waiting in Sumi's digest.
+    private func finishes(_ store: SessionStore) -> [String] {
+        store.sumiDigest.events.filter { if case .finished = $0.kind { return true } else { return false } }.map(\.line)
+    }
+
     func testAgentsStartedWhileOnAreAdopted() {
         let (store, _, _) = fixture()
         store.setPhoneMode(true)
