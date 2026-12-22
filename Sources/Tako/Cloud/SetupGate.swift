@@ -9,7 +9,15 @@ actor SetupGate {
 
     /// The setup each box is known to have, as `BoxBootstrap.stamp`.
     private var ready: [String: String] = [:]
-    private var leading: [String: Task<Error?, Never>] = [:]
+    private var leading: [String: Task<Outcome, Never>] = [:]
+
+    private enum Outcome {
+        case ready
+        /// It failed for everyone who waits.
+        case failed(Error)
+        /// The leader's pane was closed before anything was sent: the next one leads.
+        case abandoned
+    }
 
     /// `known`: the box has been set up before, so the light script is worth a try first. Returns
     /// the result as the box gave it, also when the agent's own part failed.
@@ -17,7 +25,7 @@ actor SetupGate {
         // Twice at most: a box that keeps saying it isn't ready gets the whole setup from each.
         for _ in 0..<2 {
             while let leader = leading[box] {
-                if let failure = await leader.value { throw failure }
+                if case .failed(let failure) = await leader.value { throw failure }
             }
             guard ready[box] == stamp else { return try await lead(box, stamp, known ? Self.lightFirst(light, full) : full) }
             let result = try await light()
@@ -32,22 +40,22 @@ actor SetupGate {
     private func lead(_ box: String, _ stamp: String, _ work: @escaping Work) async throws -> BoxCommandResult {
         let task = Task { try await work() }
         leading[box] = Task {
-            let failure = await Self.sharedFailure(task)
-            ready[box] = failure == nil ? stamp : nil
+            let outcome = await Self.outcome(task)
+            if case .ready = outcome { ready[box] = stamp } else { ready[box] = nil }
             leading[box] = nil
-            return failure
+            return outcome
         }
         return try await task.value
     }
 
     /// What went wrong before the box was ready; an agent's own trouble after that is its own.
-    private static func sharedFailure(_ task: Task<BoxCommandResult, Error>) async -> Error? {
+    private static func outcome(_ task: Task<BoxCommandResult, Error>) async -> Outcome {
         do {
             let result = try await task.value
-            if BoxBootstrap.said("box-ready", in: result.stdout) { return nil }
+            if BoxBootstrap.said("box-ready", in: result.stdout) { return .ready }
             _ = try BoxSetup.checked(result)
-            return nil
-        } catch { return error }
+            return .ready
+        } catch is StartAbandoned { return .abandoned } catch { return .failed(error) }
     }
 
     private static func lightFirst(_ light: @escaping Work, _ full: @escaping Work) -> Work {
