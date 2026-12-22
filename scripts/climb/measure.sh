@@ -6,7 +6,7 @@
 #
 # With two apps they are measured in alternation on the same machine, as "base" and "head"
 # (outdir/base/metrics.json, outdir/head/metrics.json); scripts/climb/compare.py reads both. With
-# one, it is "app". About 20 minutes for two apps. -q: one short round, to try the harness itself.
+# one, it is "app". About 40 minutes for two apps. -q: one short round, to try the harness itself.
 # -l: also measure idle CPU over two minutes after launch.
 # -p: also profile Tako (/usr/bin/sample) that long after each busy window, into outdir/*.sample.txt.
 #

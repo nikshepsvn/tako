@@ -31,7 +31,7 @@ permissions:
 jobs:
   measure:
     runs-on: ${{ vars.MACOS_26_RUNNER || 'macos-26' }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,7 +74,7 @@ jobs:
           # Tako's shell integration, which most users have, needs zsh as the login shell.
           sudo chsh -s /bin/zsh "$USER"
           sudo mdutil -a -i off >/dev/null 2>&1 || true
-          caffeinate -dimsu -t 3600 &
+          caffeinate -dimsu -t 4200 &
           sleep 20
 
       - name: Measure
@@ -83,8 +83,7 @@ jobs:
           export CLIMB_BASE_COMMIT CLIMB_HEAD_COMMIT
           # An A/A run also takes the slower look at idling long after launch.
           EXTRA=(); if grep -q "A/A" "$RUNNER_TEMP/climb/sides.txt"; then EXTRA=(-l); fi
-          # Profile only: no launch rounds, two steady rounds a side.
-          scripts/climb/measure.sh -o out -n 0 -r 2 -i 5 -p 25 ${EXTRA[@]+"${EXTRA[@]}"} "$RUNNER_TEMP/climb/base/Tako.app" "$RUNNER_TEMP/climb/head/Tako.app"
+          scripts/climb/measure.sh -o out ${EXTRA[@]+"${EXTRA[@]}"} "$RUNNER_TEMP/climb/base/Tako.app" "$RUNNER_TEMP/climb/head/Tako.app"
 
       - name: Compare
         if: always()

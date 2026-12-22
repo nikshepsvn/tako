@@ -22,12 +22,13 @@ _TICK = _timebase.numer / _timebase.denom / 1e9  # rusage times are in mach tick
 
 
 def usage(pid):
-    """CPU seconds of the process and of the children it has reaped (with theirs), and wakeups."""
+    """CPU seconds of the process and of the children it has reaped (with theirs), wakeups, and the
+    instructions and cycles it ran (0 where the machine doesn't count them)."""
     raw = _Rusage()
     if lib.proc_pid_rusage(pid, 4, ctypes.byref(raw)) != 0:
         raise ProcessLookupError(pid)
     return {"cpu": (raw.user + raw.system) * _TICK, "child_cpu": (raw.child_user + raw.child_system) * _TICK,
-            "wakeups": raw.interrupt_wakeups, "footprint": raw.footprint, "at": time.monotonic()}
+            "instructions": raw.instructions, "cycles": raw.cycles, "wakeups": raw.interrupt_wakeups, "footprint": raw.footprint, "at": time.monotonic()}
 
 
 def children(pid):
