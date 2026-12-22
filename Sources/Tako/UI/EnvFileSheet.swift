@@ -30,9 +30,9 @@ enum EnvFileSheet {
 
     static func make(_ question: EnvQuestion) -> (alert: NSAlert, boxes: [NSButton]) {
         let alert = NSAlert()
-        alert.messageText = question.isReview ? "Env files for \(question.project)'s cloud box"
-            : "Send \(question.files.count == 1 ? "this env file" : "these env files") to \(question.project)'s cloud box?"
-        alert.informativeText = "Git doesn't have them, so agents there start without. The ticked ones go to this project's box only, now and "
+        alert.messageText = question.isReview ? "Env files for \(question.project)'s cloud boxes"
+            : "Send \(question.files.count == 1 ? "this env file" : "these env files") to \(question.project)'s cloud boxes?"
+        alert.informativeText = "Git doesn't have them, so agents there start without. The ticked ones go to this project's boxes only, now and "
             + "whenever they change. Any code that runs on the box can read them. You can change this in the Run menu."
         let boxes = question.files.map { file -> NSButton in
             let title = file.summary + (file.looksLikeProduction ? ", looks like production" : "")
@@ -76,7 +76,7 @@ final class CarryMenu: NSObject {
         let env = NSMenuItem(title: CloudSettings.envTitle, action: #selector(chooseEnvFiles(_:)), keyEquivalent: "")
         env.target = self
         env.representedObject = root
-        env.toolTip = "Which of this project's env files Tako sends to its box"
+        env.toolTip = "Which of this project's env files Tako sends to its boxes"
         menu.addItem(env)
         let setup = NSMenuItem(title: CloudSettings.setupTitle, action: #selector(toggleSetup(_:)), keyEquivalent: "")
         setup.target = self
