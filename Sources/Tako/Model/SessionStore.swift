@@ -165,8 +165,9 @@ final class SessionStore: ObservableObject {
     var confirmHandler: ((String, String, @escaping (Bool) -> Void) -> Void)?
 
     private var childCancellables: [UUID: AnyCancellable] = [:]
-    private var childChangeQueued = false
-    private var lastOutline: [SessionOutline] = []
+    /// Sessions that said they are changing since the store last compared them.
+    private var changedChildren: Set<UUID> = []
+    private var outlines: [UUID: SessionOutline] = [:]
     private var persistWork: DispatchWorkItem?
     let notifier = AttentionNotifier()
     /// Receipts for queued messages, gathered per sender.
@@ -201,7 +202,7 @@ final class SessionStore: ObservableObject {
         tileOrder = []
         selectedID = previewSessions.first?.id
         recent = previewSessions.map(\.id)
-        lastOutline = previewSessions.map(SessionOutline.init)
+        for session in previewSessions { outlines[session.id] = SessionOutline(session) }
     }
 
     /// A store that loads and saves in `directory`, for tests of restoring.
@@ -364,20 +365,25 @@ final class SessionStore: ObservableObject {
 
     /// Rows observe their own session, so the store only re-publishes when something its own
     /// views read (grouping, ordering, counts, the attention queue) actually changed. Coalesced:
-    /// a poll that touches every session costs one comparison, not one re-render per property.
-    private func childWillChange() {
-        guard !childChangeQueued else { return }
-        childChangeQueued = true
+    /// a poll that touches every session costs one comparison, not one re-render per property. Only
+    /// the sessions that changed are compared; which ones there are, `sessions` publishes itself.
+    private func childWillChange(_ id: UUID) {
+        let queued = !changedChildren.isEmpty
+        changedChildren.insert(id)
+        guard !queued else { return }
         // objectWillChange fires before the value lands; compare once it has.
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.childChangeQueued = false
-                self.persistMarks()
-                let outline = self.sessions.map(SessionOutline.init)
-                guard outline != self.lastOutline else { return }
-                self.lastOutline = outline
-                self.objectWillChange.send()
+                let changed = self.changedChildren
+                self.changedChildren = []
+                self.marksMayHaveChanged()
+                var differs = false
+                for session in self.sessions where changed.contains(session.id) {
+                    let outline = SessionOutline(session)
+                    if self.outlines.updateValue(outline, forKey: session.id) != outline { differs = true }
+                }
+                if differs { self.objectWillChange.send() }
             }
         }
     }
@@ -478,8 +484,8 @@ final class SessionStore: ObservableObject {
         if let task, !task.isEmpty { oweTurn(session, for: TurnTracker.launchTask) }
         sessions.insert(session, at: restoration.position(of: session.id, among: sessions.map(\.id)))
         if session.kind.isAgent, !session.isSumi { FirstRun.noteAgentStarted() }
-        childCancellables[session.id] = session.objectWillChange.sink { [weak self] _ in
-            self?.childWillChange()
+        childCancellables[session.id] = session.objectWillChange.sink { [weak self, id = session.id] _ in
+            self?.childWillChange(id)
         }
         onSurfaceChange?(session)
         if select { self.select(session) }
@@ -559,6 +565,7 @@ final class SessionStore: ObservableObject {
         sumiHeard[session.id] = nil
         interrupted.remove(session.id)
         childCancellables[session.id] = nil
+        outlines[session.id] = nil
         addressBook.forget(session.id)
         recent.removeAll { $0 == session.id }
         onRemove?(session)
@@ -595,7 +602,7 @@ final class SessionStore: ObservableObject {
         // set: its window becoming key reports back as a choice of what is already chosen.
         if let session, session.isDetached { onShowDetached?(session) }
         onArrangementChange?()
-        persistMarks()
+        marksMayHaveChanged()
     }
 
     @discardableResult
