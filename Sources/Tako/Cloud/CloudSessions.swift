@@ -324,7 +324,7 @@ final class CloudSessions {
 
     /// Opens on this Mac what the box's running agents listen on. Only a link that is up can.
     private func openPorts(_ snapshot: BoxSnapshot, box: String) {
-        guard links[box]?.connected == true, let name = plans.values.first(where: { boxIDs[$0.project.key] == box })?.project.name else { return }
+        guard links[box]?.connected == true, let project = plans.values.first(where: { boxIDs[$0.project.key] == box })?.project else { return }
         let agents = cloudIDs.compactMap { id -> CloudPorts.Agent? in
             guard let plan = plan(id), boxIDs[plan.project.key] == box, snapshot.panes[plan.tmuxSession]?.alive == true,
                   let session = known[id]?.session else { return nil }
@@ -332,7 +332,7 @@ final class CloudSessions {
                          show: { [weak session] ports in if let session, session.ports != ports { session.ports = ports } },
                          note: { [weak session] in session?.record(.note, $0) })
         }
-        ports.look(snapshot.listeners, box: box, project: name, agents: agents)
+        ports.look(snapshot.listeners, box: box, project: project.key, name: project.name, agents: agents)
     }
 
     /// Ports of this Mac that belong to someone who may not listen yet: Tako's own browser, whose

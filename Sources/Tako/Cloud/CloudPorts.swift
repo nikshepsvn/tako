@@ -20,6 +20,7 @@ final class CloudPorts {
 
     private struct Box {
         var forwarder: PortForwarder
+        var project: String
         var host: String
         var agents: [Agent] = []
         var listeners: [BoxListener] = []
@@ -37,10 +38,10 @@ final class CloudPorts {
         self.run = run
     }
 
-    /// One poll of `box`. A nil list means the box couldn't say, and changes nothing.
-    func look(_ listeners: [BoxListener]?, box id: String, project: String, agents: [Agent]) {
+    /// One poll of `box`, for the project with that key and folder name. A nil list means the box couldn't say, and changes nothing.
+    func look(_ listeners: [BoxListener]?, box id: String, project: String, name: String, agents: [Agent]) {
         guard let listeners else { return }
-        var box = boxes[id] ?? Box(forwarder: forwarder(for: id), host: ForwardedPorts.host(project: project))
+        var box = boxes[id] ?? Box(forwarder: forwarder(for: id), project: project, host: ForwardedPorts.host(project: name))
         let gone = box.agents.filter { old in !agents.contains { $0.id == old.id } }
         box.agents = agents
         box.listeners = listeners
@@ -72,7 +73,8 @@ final class CloudPorts {
     private func show(_ id: String) {
         guard let box = boxes[id] else { return }
         let ready = box.forwarder.ready
-        ForwardedPorts.set(Dictionary(uniqueKeysWithValues: ready.map { (Int($0.local), .init(remote: Int($0.remote), host: box.host)) }), box: id)
+        ForwardedPorts.set(Dictionary(uniqueKeysWithValues: ready.map { (Int($0.local), .init(remote: Int($0.remote), host: box.host)) }), box: id,
+                           project: box.project, agents: Set(box.agents.map(\.id)))
         for agent in box.agents {
             let ports = Set(box.listeners(of: agent).map(\.port))
             agent.show(ready.filter { ports.contains($0.remote) }.map { Int($0.local) })

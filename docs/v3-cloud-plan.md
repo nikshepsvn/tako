@@ -274,7 +274,7 @@ click opens it like a local one. Nothing is public: the forward listens on this 
 - **Opened** by asking the bridge link's ssh (`ssh -O forward -L 127.0.0.1:<here>:127.0.0.1:<there>`, or
   `[::1]` for a server on IPv6 only), and closed (`-O cancel`) when the port closes, the agent ends or its
   pane does. They end with the link; the poll after a reconnect puts them back on the same numbers. At
-  most 12 per box, usual dev ports before 32768 and up; the timeline says when some are left out.
+  most 32 per box, usual dev ports before 32768 and up; the timeline says when some are left out.
 - **The number** is the box's own when nothing on this Mac holds it, else the next free one, and the chip
   says ":5173 → 5174". Tako looks at 127.0.0.1, 0.0.0.0, ::1 and :: itself, since ssh takes 127.0.0.1
   beside a server on 0.0.0.0 and answers in its place. A local server that arrives later gets the
