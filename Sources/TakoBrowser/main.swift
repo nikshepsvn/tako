@@ -10,8 +10,18 @@ import CefKit
 /// Ends this process and Chromium's helpers. Works while the main thread is stuck.
 func end(_ code: Int32 = 0) -> Never {
     for child in ProcessUsage.children(of: getpid()) { kill(child, SIGKILL) }
-    if let folder = OwnFolder.path { try? FileManager.default.removeItem(atPath: folder) }
+    if let folder = OwnFolder.path { clearAway(folder) }
     _exit(code)
+}
+
+/// Chromium's own threads still write in there until the exit, and a file that comes or goes in the
+/// middle of it makes a removal fail.
+private func clearAway(_ folder: String) {
+    for _ in 0..<50 {
+        try? FileManager.default.removeItem(atPath: folder)
+        guard FileManager.default.fileExists(atPath: folder) else { return }
+        usleep(10_000)
+    }
 }
 
 /// Set once, by the first line, before any other thread asks.
