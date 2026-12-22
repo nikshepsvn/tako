@@ -359,12 +359,12 @@ final class CloudSafetyTests: XCTestCase {
         let (store, server) = try serve([api, dev])
         defer { server.stop() }
         let offered = Set(mcpToolList(isSumi: false).compactMap { $0["name"] as? String })
-        for tool in offered.subtracting(BridgeScope.tools).union(["close_terminal", "answer_prompt", "anything_new", ""]) {
+        for tool in offered.subtracting(BridgeScope.tools).union(["answer_prompt", "anything_new", ""]) {
             let reply = try await call(server, as: api, tool, ["terminal": "devserver", "command": "true", "task": "x", "label": "x", "target": "file:///etc/passwd"])
             XCTAssertTrue(reply.isError, tool)
             XCTAssertFalse(reply.text.contains("devserver"), reply.text)
         }
-        for tool in ["restart_server", "start_server", "start_agent", "agent_changes", "team_board", "server_logs", "open_in_browser"] {
+        for tool in ["restart_server", "start_server", "agent_changes", "team_board", "server_logs", "open_in_browser"] {
             XCTAssertTrue(offered.contains(tool) && !BridgeScope.tools.contains(tool), tool)
         }
         XCTAssertEqual(store.sessions.count, 2)

@@ -68,7 +68,7 @@ func typedToolArguments(_ tool: String, _ arguments: [String: Any]) -> Result<[S
     return .success(result)
 }
 
-private let typeNames = ["integer": "a whole number", "boolean": "true or false", "string": "text", "array": "a list"]
+private let typeNames = ["integer": "a whole number", "number": "a number", "boolean": "true or false", "string": "text", "array": "a list"]
 
 private func typedValue(_ value: Any, type: String, key: String, items: [String: Any]?) -> Any? {
     let isBool = (value as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } ?? false
@@ -76,6 +76,9 @@ private func typedValue(_ value: Any, type: String, key: String, items: [String:
     switch type {
     case "integer":
         let parsed: Int? = isBool ? nil : value as? Int ?? text.flatMap { Int($0) }
+        return parsed
+    case "number":
+        let parsed: Double? = isBool ? nil : (value as? NSNumber)?.doubleValue ?? text.flatMap { Double($0.hasPrefix("$") ? String($0.dropFirst()) : $0) }
         return parsed
     case "boolean":
         if isBool { return value }

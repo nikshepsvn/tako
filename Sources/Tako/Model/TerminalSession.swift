@@ -515,6 +515,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         // A CLI that exited or relaunched took its subagents with it.
         if next == .starting { runningSubagents = [:] }
         if case .exited = next { runningSubagents = [:] }
+        if source == "cloud box" { runningSubagents = [:] }
         let previous = state
         state = next
         stateSource = source

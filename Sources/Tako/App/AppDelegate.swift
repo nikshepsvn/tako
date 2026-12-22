@@ -314,6 +314,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastBrowserTidy = Date()
             store.tidyBrowsers()
         }
+        store.settleSwarms()
         CloudSessions.tickIfNeeded(store.sessions, coming: Array(store.restoration.waiting.keys),
                                    settled: oldCopies != nil && !store.restoration.isUnderWay)
         for session in store.sessions {
