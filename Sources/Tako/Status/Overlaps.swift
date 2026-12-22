@@ -55,18 +55,12 @@ enum Overlaps {
         environment["GIT_OPTIONAL_LOCKS"] = "0"
         environment.merge(extra) { _, new in new }
         process.environment = environment
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        switch process.terminationStatus {
-        case 0: return []
-        case 1:
+        guard let result = try? ChildProcess.run(process) else { return nil }
+        switch result.exitCode {
+        case 0?: return []
+        case 1?:
             // The merged tree's id, then one conflicted path per line.
-            let lines = String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
+            let lines = String(decoding: result.output, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
             return lines.dropFirst().prefix { !$0.isEmpty }.map(String.init)
         default: return nil
         }

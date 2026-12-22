@@ -51,9 +51,9 @@ extension SessionStore {
         let lock = NSLock()
         DispatchQueue.concurrentPerform(iterations: probes.count) { index in
             let probe = probes[index]
-            let status = Git.run(["status", "--porcelain"], at: probe.path)
-            let result = (Review.diffStat(at: probe.path, base: probe.base),
-                          status.map { $0.split(separator: "\n").count })
+            // Only a worktree has a recorded base. Shares the poll's reading, but looks again.
+            let reading = WorkspaceStats.shared.reading(.init(path: probe.path, base: probe.base, isWorktree: probe.base != nil), fresh: true)
+            let result = (reading.diff, reading.uncommitted)
             lock.lock(); git[probe.id] = result; lock.unlock()
         }
         return git

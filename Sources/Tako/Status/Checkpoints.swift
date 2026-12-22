@@ -352,18 +352,8 @@ enum Git {
         environment["GIT_OPTIONAL_LOCKS"] = "0"
         environment.merge(extra) { _, new in new }
         process.environment = environment
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        let killer = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        killer.cancel()
-        guard process.terminationStatus == 0 else { return nil }
-        let text = String(decoding: data, as: UTF8.self)
+        guard let result = try? ChildProcess.run(process, timeout: timeout), result.succeeded else { return nil }
+        let text = String(decoding: result.output, as: UTF8.self)
         return trim ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text
     }
 }

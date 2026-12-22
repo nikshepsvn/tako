@@ -17,6 +17,7 @@ scripts/lint-design.sh || [ "${ALLOW_DESIGN_DEBT:-}" = 1 ]
 
 # Pure Foundation files and the tests that cover them.
 LOGIC=(
+  Sources/Shared/ChildProcess.swift
   Sources/Tako/UI/LayoutTree.swift
   Sources/Tako/Status/Checkpoints.swift
   Sources/Tako/Status/ProjectActions.swift

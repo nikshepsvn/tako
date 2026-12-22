@@ -275,12 +275,13 @@ extension SessionStore {
     /// Recomputes the diff and, after a turn, marks the agent ready for review when it changed files.
     func refreshReview(_ session: TerminalSession, turnEnded: Bool = false) {
         guard !session.spec.isCloud else { return }
-        let path = session.spec.workPath, base = session.spec.baseBranch, id = session.id.uuidString
+        let path = session.spec.workPath, id = session.id.uuidString
+        let target = WorkspaceStats.Target(session.spec)
         let turn = OwnChanges.Turn(ownFolder: session.spec.isWorktree, edited: session.editedThisTurn,
                                    fromMessage: session.turnIsMessage, checkpointed: AppSettings.checkpointsEnabled)
         // Behind the turn's closing checkpoint, which shares this queue.
         checkpointQueue(for: session).async {
-            let stat = Review.diffStat(at: path, base: base)
+            let stat = WorkspaceStats.shared.reading(target, fresh: true).diff
             let changed = turnEnded && OwnChanges.happened(in: turn, at: path, session: id)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {

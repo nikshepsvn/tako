@@ -18,11 +18,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var gitInFlight = false
     private var quickAskHotKey: GlobalHotKey?
 
-    private struct DiffTarget: Hashable, Sendable {
-        let directory: String
-        let base: String?
-    }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         // As a unit-test host, don't spawn terminals or take over the live control socket.
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
@@ -371,28 +366,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard !agents.isEmpty else { return }
         diffStatsInFlight = true
-        let jobs = agents.map { ($0.id, DiffTarget(directory: $0.spec.workPath, base: $0.spec.baseBranch)) }
+        let jobs = agents.map { ($0.id, WorkspaceStats.Target($0.spec)) }
         let targets = Set(jobs.map { $0.1 })
-        let worktrees = Set(agents.filter { $0.spec.isWorktree }.map { DiffTarget(directory: $0.spec.workPath, base: $0.spec.baseBranch) })
         DispatchQueue.global(qos: .utility).async {
-            let stats = Dictionary(uniqueKeysWithValues: targets.map {
-                ($0, Review.diffStat(at: $0.directory, base: $0.base))
-            })
-            let risks = Dictionary(uniqueKeysWithValues: worktrees.map {
-                ($0, WorkAtRisk.evaluate(at: $0.directory, base: $0.base))
-            })
+            // Runs no git for a workspace where nothing changed.
+            let readings = Dictionary(uniqueKeysWithValues: targets.map { ($0, WorkspaceStats.shared.reading($0)) })
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self.diffStatsInFlight = false
                     for (id, target) in jobs {
-                        guard let session = self.store.sessions.first(where: { $0.id == id }),
-                              session.spec.workPath == target.directory, session.spec.baseBranch == target.base else { continue }
-                        let stat = stats[target] ?? nil
-                        if session.diffStat != stat { session.diffStat = stat }
-                        if worktrees.contains(target) {
-                            let risk = (risks[target] ?? nil).flatMap { $0.isEmpty ? nil : $0 }
-                            if session.atRisk != risk { session.atRisk = risk }
-                        }
+                        guard let session = self.store.sessions.first(where: { $0.id == id }), WorkspaceStats.Target(session.spec) == target,
+                              let reading = readings[target] else { continue }
+                        if session.diffStat != reading.diff { session.diffStat = reading.diff }
+                        // Git failing says nothing about the work: a warning already up stays up.
+                        guard target.isWorktree, reading.risk != nil || !reading.folderExists else { continue }
+                        let risk = reading.risk.flatMap { $0.isEmpty ? nil : $0 }
+                        if session.atRisk != risk { session.atRisk = risk }
                     }
                 }
             }

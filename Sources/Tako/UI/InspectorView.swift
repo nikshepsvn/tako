@@ -164,6 +164,8 @@ private struct ChangesView: View {
     @State private var parsed: [String: [PatchLine]] = [:]
     @State private var selected: String?
     @State private var loading = false
+    /// Why the changes couldn't be read, so that doesn't look like having none.
+    @State private var loadProblem: String?
     /// Kept on the session so drafts survive switching tabs or agents.
     private var comments: [ReviewComment] {
         get { session.reviewComments }
@@ -197,9 +199,9 @@ private struct ChangesView: View {
             toolbar
             Hairline()
             if files.isEmpty {
-                EmptyMessage(symbol: loading ? "hourglass" : "checkmark.circle",
-                             title: loading ? "Reading changes…" : emptyTitle,
-                             detail: loading ? "" : "Changes \(session.label) makes appear here. Double-click a line, or press C on it, to leave a comment.")
+                EmptyMessage(symbol: loading ? "hourglass" : loadProblem == nil ? "checkmark.circle" : "exclamationmark.triangle",
+                             title: loading ? "Reading changes…" : loadProblem == nil ? emptyTitle : "Changes unavailable",
+                             detail: loading ? "" : loadProblem ?? "Changes \(session.label) makes appear here. Double-click a line, or press C on it, to leave a comment.")
             } else {
                 fileList
                 Hairline()
@@ -422,7 +424,8 @@ private struct ChangesView: View {
                     if let base = session.spec.baseBranch, let branch = session.git?.branch, isWorktree {
                         Button("Merge into \(base)") {
                             let root = session.git.map(GitInfo.mainRoot) ?? path
-                            run { Review.merge(branch: branch, into: base, mainRoot: root) }
+                            let directory = path
+                            run { Review.merge(branch: branch, into: base, mainRoot: root, worktree: directory) }
                         }
                     }
                     Divider()
@@ -483,12 +486,16 @@ private struct ChangesView: View {
             }
             reviewScope = .turn(from: turn.start, to: turn.end)
         }
-        let (loaded, lines) = await Task.detached {
-            let diffs = Review.fileDiffs(at: path, base: base, scope: reviewScope, ignoreWhitespace: whitespace)
-            return (diffs, Dictionary(diffs.map { ($0.path, PatchLine.parse($0.patch)) }, uniquingKeysWith: { first, _ in first }))
+        let (loaded, lines, problem) = await Task.detached { () -> ([Review.FileDiff], [String: [PatchLine]], String?) in
+            switch Review.changes(at: path, base: base, scope: reviewScope, ignoreWhitespace: whitespace) {
+            case .success(let diffs):
+                return (diffs, Dictionary(diffs.map { ($0.path, PatchLine.parse($0.patch)) }, uniquingKeysWith: { first, _ in first }), nil)
+            case .failure(let error): return ([], [:], error.description)
+            }
         }.value
         // A refresh triggered while Git was reading may finish first. Keep the latest load.
         guard loadRequest == request else { return }
+        loadProblem = problem
         files = loaded
         parsed = lines
         if selected == nil || !loaded.contains(where: { $0.path == selected }) { selected = loaded.first?.path }
@@ -545,14 +552,25 @@ private struct ChangesView: View {
         failure = nil
         result = "Writing the pull request…"
         Task {
+            let (nothing, uncommitted) = await Task.detached {
+                (Review.nothingToPropose(at: directory, base: base), Review.uncommittedFiles(at: directory) ?? 0)
+            }.value
+            if let nothing {
+                working = false
+                result = nil
+                failure = (nothing, { openPullRequest() })
+                return
+            }
+            // Described from what is committed: that is all the pull request will hold.
             let request = await Task.detached { () -> CommitWriter.PullRequest? in
-                CommitWriter.pullRequest(diff: Review.patchText(at: directory, base: base, scope: .branch), context: context, at: directory)
+                CommitWriter.pullRequest(diff: Review.committedPatch(at: directory, base: base), context: context, at: directory)
             }.value
             working = false
             let title = request?.title ?? String((context ?? "Changes from \(session.label)").prefix(72))
             let alert = NSAlert()
             alert.messageText = "Open a pull request"
             alert.informativeText = "Pushes the branch and opens the pull request with gh."
+                + (uncommitted > 0 ? " \(uncommitted) uncommitted file\(uncommitted == 1 ? "" : "s") won't be in it." : "")
             let field = NSTextField(string: title)
             field.frame = NSRect(x: 0, y: 0, width: 360, height: 24)
             alert.accessoryView = field
