@@ -249,5 +249,11 @@ public struct CefBrowserOptions {
     /// Chromium drive gestures itself.
     public var forwardsRawTouchEvents: Bool = false
 
+    /// Tako patch: whether an offscreen browser paints only when its host sends a begin-frame. When
+    /// false, Chromium keeps the time, at `frameRate`, and does nothing while the page stands still.
+    public var hostDrivesFrames = true
+    /// Tako patch: the most frames a second an offscreen browser paints.
+    public var frameRate: Int32 = 60
+
     public init() {}
 }

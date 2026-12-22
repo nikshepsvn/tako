@@ -28,7 +28,7 @@ extension CefMetalHostView {
         CefMetalHostView.cefModifiers(NSEvent.modifierFlags, pressedButtons: NSEvent.pressedMouseButtons)
     }
 
-    var osrBrowser: CefBrowser? { browser }
+    var osrBrowser: (any CefBrowserControl)? { browser }
 
     // MARK: Mouse
 

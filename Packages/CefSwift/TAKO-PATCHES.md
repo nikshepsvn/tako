@@ -60,3 +60,25 @@ agents' tools, still get every message.
 ## A page whose process is gone (`CefWebViewModel.swift`)
 
 `CefWebViewModel.terminated` holds why the renderer went away until the next load starts.
+
+## A browser in another process (`CefBrowserControl.swift`, `CefMetalHostView*.swift`, `CefWebViewModel.swift`, `SurfacePort.c`)
+
+Tako runs cloud agents' browsers in a process of their own, which paints offscreen and hands the
+pictures over. `CefBrowserControl` is what a view and a view model need of a browser; `CefBrowser`
+is one, and so is Tako's stand-in for a page over there. `CefMetalHostView(remote:)` shows such a page
+with the same input, IME and menus, but without drag and drop, raw touches or an accessibility tree.
+`CefWebViewModel.mirror…` takes over the page's state. `SurfacePort` sends an `IOSurface` from one
+process to the other over a Mach port and says which process each came from.
+
+## Offscreen browsers (`CefBrowser.swift`, `CefBrowserDelegate.swift`, `CefMetalHostView.swift`, `CefContextMenu.swift`)
+
+- `CefBrowserOptions.hostDrivesFrames = false` lets Chromium keep the time (`external_begin_frame_enabled`
+  off), at `frameRate`: upstream asks for 60 frames a second even of a page that stands still.
+- As with windowed ones, no browser is created when the profile asked for gives no context, and a
+  fenced profile's rules hold (`isFenced`).
+- A page changes the cursor only while the mouse is over it, and a closed dropdown leaves no picture.
+- `CefMenuModel.isEnabled(at:)`; menu entries that can't be chosen are grey.
+
+## An executable outside its app (`CefConfiguration.swift`, `CefRuntime.swift`)
+
+`CefConfiguration.mainBundlePath` passes CEF's `main_bundle_path` on.

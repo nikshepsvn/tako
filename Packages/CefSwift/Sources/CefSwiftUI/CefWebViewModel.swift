@@ -36,7 +36,7 @@ public final class CefWebViewModel {
             // Feedback-loop guard: don't navigate when the change originated from the
             // browser's own address-change notification, and skip no-op assignments.
             guard !isApplyingBrowserURL, let url, url != oldValue else { return }
-            browser?.load(url)
+            control?.load(url)
         }
     }
 
@@ -69,6 +69,13 @@ public final class CefWebViewModel {
 
     /// The underlying CEF browser, available once the hosting view has created it.
     public private(set) var browser: CefBrowser?
+
+    /// Tako patch: a browser in another process, which this model drives and whoever carries its news
+    /// keeps up to date with ``mirror(_:)``. Unset when that browser is gone.
+    @ObservationIgnored public weak var remote: (any CefBrowserControl)?
+
+    /// Tako patch: the browser commands go to, wherever it lives.
+    public var control: (any CefBrowserControl)? { browser ?? remote }
 
     /// Options used when the browser is created. Changes after creation have no effect.
     public var options: CefBrowserOptions
@@ -173,16 +180,16 @@ public final class CefWebViewModel {
     }
 
     /// Navigates back in history.
-    public func goBack() { browser?.goBack() }
+    public func goBack() { control?.goBack() }
 
     /// Navigates forward in history.
-    public func goForward() { browser?.goForward() }
+    public func goForward() { control?.goForward() }
 
     /// Reloads the current page.
-    public func reload() { browser?.reload() }
+    public func reload() { control?.reload() }
 
     /// Stops the current load.
-    public func stopLoading() { browser?.stopLoading() }
+    public func stopLoading() { control?.stopLoading() }
 
     /// Executes JavaScript in the page's main frame.
     /// - Parameter script: The JavaScript source to evaluate.
@@ -320,6 +327,53 @@ extension CefWebViewModel: CefBrowserDelegate {
 
     public func browser(_ b: CefBrowser, contextMenuCommand commandID: Int, params: CefContextMenuParams) -> Bool {
         onContextMenuCommand?(commandID, params) ?? false
+    }
+}
+
+// MARK: - A browser in another process (Tako patch)
+
+/// What a page shows, as told from another process.
+public struct CefPageState: Codable, Equatable, Sendable {
+    public var url: String?
+    public var title = ""
+    public var isLoading = false
+    public var canGoBack = false
+    public var canGoForward = false
+    public var progress = 0.0
+
+    public init() {}
+}
+
+extension CefWebViewModel {
+    /// Takes on what the remote browser shows. Only what changed is set, so views aren't redrawn for the rest.
+    public func mirror(_ state: CefPageState) {
+        if state.isLoading, !isLoading { terminated = nil }
+        if title != state.title { title = state.title }
+        if isLoading != state.isLoading { isLoading = state.isLoading }
+        if canGoBack != state.canGoBack { canGoBack = state.canGoBack }
+        if canGoForward != state.canGoForward { canGoForward = state.canGoForward }
+        if estimatedProgress != state.progress { estimatedProgress = state.progress }
+        let address = state.url.flatMap { URL(string: $0) }
+        guard let address, address != url else { return }
+        isApplyingBrowserURL = true
+        url = address
+        isApplyingBrowserURL = false
+    }
+
+    /// A load of the remote browser's main frame ended.
+    public func mirrorLoad(url: String, httpStatus: Int?, errorCode: Int?, error: String?) {
+        record(url: url, httpStatus: httpStatus, errorCode: errorCode, error: error)
+    }
+
+    /// The remote page's renderer process went away.
+    public func mirrorTermination() { terminated = .crashed }
+
+    /// The remote browser is gone; the address stays, so it can be opened again.
+    public func mirrorClosed() {
+        remote = nil
+        var state = CefPageState()
+        state.title = title
+        mirror(state)
     }
 }
 

@@ -45,7 +45,9 @@ extension CefMetalHostView: NSMenuItemValidation, NSUserInterfaceValidations {
     ///   (Spotlight) — and any combo while no browser is focused.
     /// - Plain function keys / media keys (no Cmd) — AppKit/system own these.
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard let browser = osrBrowser, window?.firstResponder === self else {
+        // Tako patch: with the browser in another process the app's menu comes first (Tako's own
+        // shortcuts, and Edit, which calls the actions below). What it doesn't take arrives in keyDown.
+        guard let browser = localBrowser, window?.firstResponder === self else {
             return super.performKeyEquivalent(with: event)
         }
         guard Self.shouldForwardKeyEquivalent(
@@ -105,7 +107,7 @@ extension CefMetalHostView: NSMenuItemValidation, NSUserInterfaceValidations {
     /// where a character payload exists, a CHAR. Mirrors the deferred-model
     /// send used in `keyDown` but without IME accumulation (Cmd-combos never
     /// compose).
-    private func forwardEditingKeyEvent(_ event: NSEvent, to browser: CefBrowser) {
+    private func forwardEditingKeyEvent(_ event: NSEvent, to browser: any CefBrowserControl) {
         var e = makeKeyEvent(event)
         e.type = KEYEVENT_KEYDOWN
         browser.sendKeyEvent(e)

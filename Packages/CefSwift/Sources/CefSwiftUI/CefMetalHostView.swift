@@ -23,8 +23,12 @@ public final class CefMetalHostView: NSView, CefOSRHost {
         }
     }
 
-    /// The hosted offscreen browser, available once async creation completes.
-    private(set) var browser: CefBrowser?
+    /// The hosted offscreen browser, available once async creation completes. Tako patch: one in
+    /// another process when the view was made for it; its owner then opens and closes it.
+    private(set) var browser: (any CefBrowserControl)?
+    /// The browser when it is in this process.
+    var localBrowser: CefBrowser? { browser as? CefBrowser }
+    private let isRemote: Bool
     private var isTornDown = false
 
     /// Layer that displays the IOSurface (the web pixels).
@@ -84,8 +88,8 @@ public final class CefMetalHostView: NSView, CefOSRHost {
         keyInput.markedTextValue = ""
     }
 
-    /// In-flight native context-menu callback (resolved by the menu action).
-    var pendingContextMenuCallback: CefRunContextMenuCallback?
+    /// Set by the menu's action while a context menu is up.
+    private var chosenContextMenuCommand: Int?
 
     /// Allowed drag operations for an in-flight page-initiated (page→system)
     /// drag session. Set when `start_dragging` fires; consumed by the
@@ -97,7 +101,17 @@ public final class CefMetalHostView: NSView, CefOSRHost {
 
     // MARK: Init
 
-    init() {
+    /// Tako patch: a view for a browser in another process. Whoever hears from that one calls the
+    /// `osr…` methods. Drag and drop, raw touches and an accessibility tree need a browser in this process.
+    public convenience init(remote: any CefBrowserControl) {
+        self.init(remoteBrowser: remote)
+    }
+
+    convenience init() { self.init(remoteBrowser: nil) }
+
+    private init(remoteBrowser: (any CefBrowserControl)?) {
+        browser = remoteBrowser
+        isRemote = remoteBrowser != nil
         super.init(frame: .zero)
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
@@ -114,7 +128,7 @@ public final class CefMetalHostView: NSView, CefOSRHost {
         // Receive indirect (trackpad) touches for raw-touch forwarding.
         allowedTouchTypes = [.indirect]
         // Accept system → page drags.
-        registerDragTypes()
+        if !isRemote { registerDragTypes() }
     }
 
     @available(*, unavailable)
@@ -171,7 +185,7 @@ public final class CefMetalHostView: NSView, CefOSRHost {
     // MARK: Display-link (external begin-frame pacing)
 
     private func startDisplayLink() {
-        guard displayLink == nil, window != nil else { return }
+        guard displayLink == nil, window != nil, !isRemote else { return }
         // macOS 14+ gives a window/display-matched CADisplayLink from the view.
         let link = displayLink(target: self, selector: #selector(stepBeginFrame))
         link.add(to: .main, forMode: .common)
@@ -184,7 +198,7 @@ public final class CefMetalHostView: NSView, CefOSRHost {
     }
 
     @objc private func stepBeginFrame() {
-        browser?.sendExternalBeginFrame()
+        localBrowser?.sendExternalBeginFrame()
     }
 
     public override func viewDidChangeBackingProperties() {
@@ -260,13 +274,14 @@ public final class CefMetalHostView: NSView, CefOSRHost {
     }
 
     private func closeBrowser() {
-        guard let browser else { return }
-        model?.detach()
-        browser.close(force: true)
+        if let localBrowser {
+            model?.detach()
+            localBrowser.close(force: true)
+        }
         self.browser = nil
     }
 
-    func tearDown() {
+    public func tearDown() {
         guard !isTornDown else { return }
         isTornDown = true
         stopDisplayLink()
@@ -332,10 +347,12 @@ public final class CefMetalHostView: NSView, CefOSRHost {
 
     public func osrDidChangeCursor(_ cursor: CefCursorType) {
         currentCursor = cursor.nsCursor ?? .arrow
+        window?.invalidateCursorRects(for: self)
+        // Tako patch: a page an agent drives changes its cursor too; the user's changes only over it.
+        guard let window, window.isKeyWindow, visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) else { return }
         // Apply immediately, and make AppKit re-apply it via cursorUpdate(_:)
         // on subsequent mouse-moves (otherwise it reverts to the arrow).
         currentCursor.set()
-        window?.invalidateCursorRects(for: self)
     }
 
     public override func cursorUpdate(with event: NSEvent) {
@@ -348,7 +365,10 @@ public final class CefMetalHostView: NSView, CefOSRHost {
 
     public func osrPopupDidChangeVisibility(_ visible: Bool) {
         popupLayer.isHidden = !visible
-        if !visible { popupRectDIP = .zero }
+        if !visible {
+            popupRectDIP = .zero
+            popupLayer.contents = nil
+        }
     }
 
     public func osrPopupDidResize(_ rect: CGRect) {
@@ -490,7 +510,7 @@ extension CefMetalHostView {
     }
 
     private func forwardTouches(_ event: NSEvent, type: cef_touch_event_type_t) {
-        guard forwardsRawTouches, let browser = osrBrowser else { return }
+        guard forwardsRawTouches, localBrowser != nil else { return }
         let phase: NSTouch.Phase
         switch type {
         case CEF_TET_PRESSED: phase = .began
@@ -506,7 +526,7 @@ extension CefMetalHostView {
             let n = touch.normalizedPosition
             let point = CGPoint(x: n.x * viewSize.width, y: (1 - n.y) * viewSize.height)
             let id = Int32(truncatingIfNeeded: touch.identity.hash)
-            browser.sendTouchEvent(id: id, point: point, type: type,
+            localBrowser?.sendTouchEvent(id: id, point: point, type: type,
                                    pressure: 1.0, pointerType: CEF_POINTER_TYPE_TOUCH)
         }
     }
@@ -633,52 +653,61 @@ extension CefMetalHostView {
         // callback (only start_dragging may). So we snapshot the menu items
         // synchronously, then present the NSMenu on the next runloop tick and
         // resolve the callback then. We return having retained the callback.
-        struct Item { let label: String; let commandID: Int; let isSeparator: Bool }
-        var items: [Item] = []
-        for i in 0..<menu.count {
-            if menu.isSeparator(at: i) {
-                items.append(Item(label: "", commandID: -1, isSeparator: true))
-            } else {
-                let label = menu.label(at: i).replacingOccurrences(of: "&", with: "")
-                guard !label.isEmpty else { continue }
-                items.append(Item(label: label, commandID: menu.commandID(at: i), isSeparator: false))
-            }
-        }
+        let items = CefMenuItem.items(of: menu)
         guard !items.isEmpty else {
             callback.cancel()
             return
         }
-
-        pendingContextMenuCallback = callback
-        let location = NSPoint(x: viewPoint.x, y: viewPoint.y)
-
         DispatchQueue.main.async { [weak self] in
             guard let self else { callback.cancel(); return }
-            let nsMenu = NSMenu()
-            nsMenu.autoenablesItems = false
-            for item in items {
-                if item.isSeparator {
-                    nsMenu.addItem(.separator())
-                    continue
-                }
-                let mi = NSMenuItem(title: item.label, action: #selector(self.contextMenuItemSelected(_:)), keyEquivalent: "")
-                mi.target = self
-                mi.tag = item.commandID
-                nsMenu.addItem(mi)
-            }
-            nsMenu.popUp(positioning: nil, at: location, in: self)
-            // popUp is modal; the action selector resolved the callback if an
-            // item was chosen. Otherwise cancel.
-            if let cb = self.pendingContextMenuCallback {
-                cb.cancel()
-                self.pendingContextMenuCallback = nil
+            if let command = self.showContextMenu(items, at: viewPoint) {
+                callback.select(commandID: command)
+            } else {
+                callback.cancel()
             }
         }
     }
 
-    @objc private func contextMenuItemSelected(_ sender: NSMenuItem) {
-        guard let cb = pendingContextMenuCallback else { return }
-        cb.select(commandID: sender.tag)
-        pendingContextMenuCallback = nil
+    /// Tako patch: shows the menu and waits. The command chosen, or nil.
+    public func showContextMenu(_ items: [CefMenuItem], at viewPoint: CGPoint) -> Int? {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for item in items {
+            guard !item.isSeparator else {
+                menu.addItem(.separator())
+                continue
+            }
+            let entry = NSMenuItem(title: item.label, action: #selector(contextMenuItemSelected(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.tag = item.commandID
+            entry.isEnabled = item.isEnabled
+            menu.addItem(entry)
+        }
+        chosenContextMenuCommand = nil
+        menu.popUp(positioning: nil, at: viewPoint, in: self)
+        defer { chosenContextMenuCommand = nil }
+        return chosenContextMenuCommand
+    }
+
+    @objc private func contextMenuItemSelected(_ sender: NSMenuItem) { chosenContextMenuCommand = sender.tag }
+}
+
+/// Tako patch: one entry of a page's context menu.
+public struct CefMenuItem: Codable, Equatable, Sendable {
+    public var label: String
+    public var commandID: Int
+    public var isSeparator = false
+    public var isEnabled = true
+
+    public init(label: String, commandID: Int, isSeparator: Bool = false, isEnabled: Bool = true) {
+        (self.label, self.commandID, self.isSeparator, self.isEnabled) = (label, commandID, isSeparator, isEnabled)
+    }
+
+    public static func items(of menu: CefMenuModel) -> [CefMenuItem] {
+        (0..<menu.count).compactMap { index in
+            if menu.isSeparator(at: index) { return CefMenuItem(label: "", commandID: -1, isSeparator: true) }
+            let label = menu.label(at: index).replacingOccurrences(of: "&", with: "")
+            return label.isEmpty ? nil : CefMenuItem(label: label, commandID: menu.commandID(at: index), isEnabled: menu.isEnabled(at: index))
+        }
     }
 }

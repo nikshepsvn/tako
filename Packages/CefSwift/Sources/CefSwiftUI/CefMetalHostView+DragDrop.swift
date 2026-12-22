@@ -32,7 +32,7 @@ extension CefMetalHostView: NSDraggingSource {
     // MARK: NSDraggingDestination (system → page)
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard let browser = osrBrowser else { return [] }
+        guard let browser = localBrowser else { return [] }
         let pb = sender.draggingPasteboard
         let text = pb.string(forType: .string)
         let html = pb.string(forType: .html)
@@ -52,18 +52,18 @@ extension CefMetalHostView: NSDraggingSource {
     }
 
     public override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard let browser = osrBrowser else { return [] }
+        guard let browser = localBrowser else { return [] }
         let allowed = CefDragOperation(sender.draggingSourceOperationMask)
         browser.dragTargetOver(at: dipPoint(sender), modifiers: cefMods(sender), allowedOps: allowed)
         return sender.draggingSourceOperationMask
     }
 
     public override func draggingExited(_ sender: NSDraggingInfo?) {
-        osrBrowser?.dragTargetLeave()
+        localBrowser?.dragTargetLeave()
     }
 
     public override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard let browser = osrBrowser else { return false }
+        guard let browser = localBrowser else { return false }
         let allowed = CefDragOperation(sender.draggingSourceOperationMask)
         browser.dragTargetOver(at: dipPoint(sender), modifiers: cefMods(sender), allowedOps: allowed)
         browser.dragTargetDrop(at: dipPoint(sender), modifiers: cefMods(sender))
@@ -96,7 +96,7 @@ extension CefMetalHostView: NSDraggingSource {
     public func draggingSession(
         _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
     ) {
-        guard let browser = osrBrowser else { return }
+        guard let browser = localBrowser else { return }
         // Convert the screen end-point back into view DIP (top-left origin).
         let inWindow = window?.convertPoint(fromScreen: screenPoint) ?? screenPoint
         let viewPoint = convert(inWindow, from: nil)

@@ -382,6 +382,7 @@ extension CefBrowser {
 
         let client = BrowserClient()
         client.osrHost = host
+        if case .fenced = options.profile?.kind { client.isFenced = true }  // Tako patch
         let clientPointer = client.makeClient()
 
         var windowInfo = cef_window_info_t()
@@ -390,7 +391,8 @@ extension CefBrowser {
         windowInfo.shared_texture_enabled = 1
         // Display-synced painting: the host drives begin-frames from a
         // CADisplayLink so scrolling/animation pace to the real refresh rate.
-        windowInfo.external_begin_frame_enabled = 1
+        // Tako patch: unless Chromium keeps the time itself, which it does only while something changes.
+        windowInfo.external_begin_frame_enabled = options.hostDrivesFrames ? 1 : 0
         windowInfo.bounds = cef_rect_t(
             x: 0, y: 0,
             width: Int32(max(1, initialSize.width.rounded())),
@@ -402,7 +404,7 @@ extension CefBrowser {
 
         var browserSettings = cef_browser_settings_t()
         browserSettings.size = MemoryLayout<cef_browser_settings_t>.stride
-        browserSettings.windowless_frame_rate = 60
+        browserSettings.windowless_frame_rate = options.frameRate
         if let color = options.backgroundColor?.usingColorSpace(.sRGB) {
             browserSettings.background_color = cefColorFromNSColor(color)
         }
@@ -410,6 +412,11 @@ extension CefBrowser {
         let requestContext = options.profile?.makeRequestContext()
 
         let browser = CefBrowser(raw: nil, client: client, delegate: delegate)
+        // Tako patch: as for a windowed browser, never the global profile instead of the one asked for.
+        if let profile = options.profile, profile.kind != .global, requestContext == nil {
+            cefRelease(UnsafeMutableRawPointer(clientPointer))
+            return browser
+        }
         client.attach(browser)
         client.pendingOSRBrowser = browser
 
