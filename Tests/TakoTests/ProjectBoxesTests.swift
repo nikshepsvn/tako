@@ -156,6 +156,8 @@ final class ProjectBoxesTests: XCTestCase {
         places.allow(3, project)
         places.allow(2, project)
         XCTAssertEqual([places.allowance(project), places.allowance(other)], [3, 1])
+        // An agent that found two boxes full before that yes doesn't ask again; one that finds three does.
+        XCTAssertEqual([places.isAllowed(more: 2, project), places.isAllowed(more: 3, project), places.isAllowed(more: 1, other)], [true, false, false])
         clock.advance(minutes: 24 * 60)
         XCTAssertEqual(places.allowance(project), 1)
     }

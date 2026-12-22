@@ -3,8 +3,14 @@ import XCTest
 
 /// Checkpoint refs of sessions gone for good are pruned; live, reopenable and recent ones stay.
 final class CheckpointJanitorTests: XCTestCase {
-    private let now = Date()
+    /// Read as each test starts: XCTest makes every test object up front, minutes before the last ones run.
+    private var now = Date()
     private let week: TimeInterval = 7 * 24 * 3600
+
+    override func setUp() {
+        super.setUp()
+        now = Date()
+    }
 
     private func makeRepository() throws -> String {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("checkpoints-\(UUID().uuidString)")
