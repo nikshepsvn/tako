@@ -40,7 +40,8 @@ extension TerminalSession {
     }
 
     private var overlapPartners: [(label: String, path: String, files: [String])] {
-        guard let store else { return [] }
+        // Usually none, and each other session's path costs a copy of its spec.
+        guard let store, !overlaps.isEmpty else { return [] }
         return store.sessions.compactMap { other in overlaps[other.id].map { (other.label, other.spec.workPath, $0) } }
     }
 }
