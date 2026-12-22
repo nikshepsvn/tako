@@ -54,4 +54,16 @@ final class MCPArgumentTests: XCTestCase {
         handler.handle(request) { reply = $0 }
         XCTAssertEqual(reply?.error, "say which terminal: pass terminal, e.g. \"@api\". Known: @api")
     }
+
+    func testStartAgentCarriesAModelAndEffortOnlyWhenNamed() throws {
+        func request(_ extra: [String: Any]) throws -> ControlRequest {
+            let arguments = extra.merging(["task": "x"]) { first, _ in first }
+            return try mcpToolRequest("start_agent", arguments, sessionID: nil, cwd: "/", selfKind: "claude").get()
+        }
+        let named = try request(["model": "opus", "effort": "high"])
+        XCTAssertEqual(named.model, "opus")
+        XCTAssertEqual(named.effort, "high")
+        XCTAssertNil(try request([:]).model)
+        XCTAssertNil(try request([:]).effort)
+    }
 }
