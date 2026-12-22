@@ -55,7 +55,10 @@ extension RiskyCommand {
 
         /// A rehearsal changes nothing.
         static func isRehearsal(_ args: [String]) -> Bool {
-            args.contains { $0 == "--dry-run" || ($0.hasPrefix("--dry-run=") && !["none", "false"].contains($0.dropFirst(10))) }
+            args.indices.contains { at in
+                if args[at] == "--dry-run" { return at + 1 == args.count || !["none", "false"].contains(args[at + 1]) }
+                return args[at].hasPrefix("--dry-run=") && !["none", "false"].contains(args[at].dropFirst(10))
+            }
         }
 
         // MARK: - Reading arguments
@@ -299,7 +302,7 @@ extension RiskyCommand {
         private static func runsFiles(_ arg: String) -> Bool {
             if ["-exec", "-execdir", "-ok", "-okdir", "--exec", "--exec-batch"].contains(arg) { return true }
             guard arg.hasPrefix("-"), !arg.hasPrefix("--"), arg.last == "x" || arg.last == "X" else { return false }
-            return arg != "-regex" && arg != "-iregex" && arg.dropFirst().allSatisfy(\.isLetter)
+            return arg != "-regex" && arg != "-iregex" && arg.dropFirst().allSatisfy { $0.isLetter || $0.isNumber }
         }
 
         /// What `find -exec` and `fd -x` run on each file.
@@ -506,7 +509,7 @@ extension RiskyCommand {
         /// `make -n`, `make -kn`, but not `make -Cinfra`: after such a letter comes its value.
         static func onlyPrints(_ args: [String]) -> Bool {
             args.contains { arg in
-                arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.dropFirst().prefix { !"CfIjloWE".contains($0) }.contains("n")
+                arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.dropFirst().prefix { !"CdfIjloWE".contains($0) }.contains("n")
             }
         }
 
@@ -808,7 +811,7 @@ extension RiskyCommand {
         static let fileTools: Set<String> = ordinary.subtracting(Rules.runners).subtracting(wrappers).subtracting([
             "swift", "cargo", "go", "docker", "podman", "docker-compose", "kubectl", "oc", "k", "helm", "helmfile", "aws", "vercel", "vc", "security", "git", "gh",
             "glab", "xcrun", "dotnet", "tako", "xcodebuild", "cmake", "ninja", "java", "find", "fd", "curl", "wget", "rm", "echo", "printf", "vim", "vi",
-            "for", "case", "select", "in", "export", "read", "set", "local", "declare", "typeset", "readonly", "return", "kill", "history", "done", "fi", "esac",
+            "open", "brew", "dotnet", "for", "case", "select", "in", "export", "read", "set", "local", "declare", "typeset", "readonly", "return", "kill", "history", "done", "fi", "esac",
         ])
 
         static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "fish"]

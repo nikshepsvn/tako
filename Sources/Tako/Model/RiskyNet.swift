@@ -106,11 +106,11 @@ extension RiskyCommand {
             case "awk", "gawk": inert.formUnion(names.filter { index in !["system", "getline", "|", "@"].contains { words[index].contains($0) } })
             // What runs in the folder goes by a name that says less than the folder's.
             case "cd", "pushd": if commands.indices.allSatisfy({ $0 == index || onlyReads(commands[$0]) }) { inert.formUnion(all) }
-            case "vim", "vi", "nvim": inert.formUnion(names.filter { !words[$0].contains("!") })
+            case "vim", "vi", "nvim": inert.formUnion(names.filter { !words[$0].contains("!") && !words[$0].hasPrefix("+") && !Self.couldRun(words[$0]) })
             case "curl", "wget": inert.formUnion(names.filter { words[$0].contains("://") })
             case "ssh": inert.formUnion(names.filter { words[$0].range(of: #"^[\w.-]+@[\w.-]+$"#, options: .regularExpression) != nil })
             case "npm", "pnpm", "yarn", "bun": inert.formUnion(shifted(package(program, args)))
-            case "cargo", "go", "swift", "dotnet":
+            case "cargo", "go", "swift":
                 if ["test", "build", "check", "vet", "fmt", "clippy", "bench", "add", "doc", "get"].contains(args.first ?? "") { inert.formUnion(names) }
                 if program == "cargo", args.first == "publish", Rules.isRehearsal(args) { return whole }
             case "docker", "podman", "docker-compose", "kubectl", "oc", "k", "helm": if onlyLooks(program, args) { inert.formUnion(names) }
@@ -171,7 +171,7 @@ extension RiskyCommand {
 
         /// Work inside the repository: what follows is branches, files and messages.
         private static let localGit: Set<String> = [
-            "add", "am", "apply", "blame", "branch", "checkout", "cherry-pick", "commit", "config", "describe", "diff", "fetch", "for-each-ref", "format-patch",
+            "add", "am", "apply", "blame", "branch", "checkout", "cherry-pick", "commit", "describe", "diff", "fetch", "for-each-ref", "format-patch",
             "init", "log", "ls-files", "ls-remote", "ls-tree", "merge", "merge-base", "mv", "pull", "reflog", "remote", "restore", "rev-list", "rev-parse",
             "revert", "shortlog", "show", "show-ref", "stash", "status", "switch", "tag", "worktree", "check-ignore", "cat-file", "clone", "grep",
         ]
@@ -199,14 +199,16 @@ extension RiskyCommand {
             let words = Rules.withoutFlags(args), texts = Secrets.textValues(program, args)
             if words.first == "secret", words.dropFirst().first == "list" { return Set(args.indices) }
             guard ["pr", "mr", "issue", "run", "release", "api", "repo", "workflow", "label", "search", "browse"].contains(words.first ?? "") else { return texts }
-            return texts.union(args.indices.filter { !Secrets.isFile(args[$0], isPath: true) })
+            // These start a job, by its name or by a label.
+            if ["run", "workflow"].contains(words.first ?? ""), !["view", "list", "watch", "download"].contains(words.dropFirst().first ?? "") { return texts }
+            return texts.union(args.indices.filter { !Secrets.isFile(args[$0], isPath: true) && !($0 > 0 && ["--add-label", "--label", "-l"].contains(args[$0 - 1])) })
         }
 
         private func package(_ program: String, _ args: [String]) -> Set<Int> {
             if args.contains("publish"), Rules.isRehearsal(args) { return Set(args.indices) }
             let words = Rules.withoutFlags(args, values: Programs.packageFlags(program))
             let isRun = ["run", "run-script"].contains(words.first ?? ""), name = (isRun ? words.dropFirst().first : words.first) ?? ""
-            var inert = Set(args.indices.dropFirst().filter { ["--filter", "-F", "-C", "--prefix", "--dir", "--cwd"].contains(args[$0 - 1]) })
+            var inert = Set(args.indices.dropFirst().filter { ["--filter", "-F"].contains(args[$0 - 1]) })
             // `npm run test:deploy`, `pnpm test deploy`, `npm install deploy-lib`
             if ScriptName.isOrdinaryKind(name) || (!isRun && (Programs.packageCommands.contains(name) || name == "t")) {
                 inert.formUnion(args.indices.filter { !Secrets.isFile(args[$0], isPath: true) })
@@ -221,7 +223,7 @@ extension RiskyCommand {
             case "kubectl", "oc", "k": return ["get", "logs", "describe", "top", "explain"].contains(first) || (first == "rollout" && ["status", "history"].contains(second))
             default:
                 let action = first == "compose" ? second : first
-                return ["build", "buildx", "images", "ps", "logs", "inspect", "config", "pull", "tag", "stats", "port"].contains(action)
+                return ["build", "images", "ps", "logs", "inspect", "config", "pull", "tag", "stats", "port"].contains(action)
             }
         }
 
@@ -240,10 +242,12 @@ extension RiskyCommand {
         /// Printed for the reader, and given to nothing that could run it.
         private var isOnlyShown: Bool {
             guard !command.isNested || isInText, command.outputs.allSatisfy({ $0.hasPrefix("/dev/") }) else { return false }
+            // `exec > Makefile` sends there what every later command prints.
+            guard !commands.contains(where: { $0.words.first == "exec" && !$0.outputs.isEmpty }) else { return false }
             // In a block, the pipe or the file can come after the closing bracket.
-            let isGrouped = line.contains("(") || line.contains("{") || line.contains("done")
+            let isGrouped = line.contains("(") || commands.contains { ["{", "}", "done", "fi", "esac"].contains($0.words.first) }
             let rest = commands[(index + 1)...], readers = isGrouped ? rest.filter(\.piped) : Array(rest.prefix(while: \.piped))
-            let isBlockSaved = isGrouped && rest.contains { ["}", "done", "fi", nil].contains($0.words.first) && !$0.outputs.isEmpty }
+            let isBlockSaved = isGrouped && rest.contains { ["}", "done", "fi", "esac", nil].contains($0.words.first) && !$0.outputs.isEmpty }
             return !isBlockSaved && readers.allSatisfy { reader in
                 Self.isPlainReader(reader) && reader.outputs.isEmpty
             }
@@ -282,6 +286,8 @@ extension RiskyCommand {
         /// script, a Makefile or a git hook is asked about: it runs later by a name that says nothing.
         private func goesToQuietFile(_ text: String) -> Bool {
             guard !command.isNested, !command.outputs.isEmpty, commands.indices.contains(index + 1) ? !commands[index + 1].piped : true else { return false }
+            // `cat > conftest.py …; pytest` runs it without a word about it.
+            guard commands.indices.allSatisfy({ $0 == index || onlyReads(commands[$0]) || ["mkdir", "chmod"].contains(commands[$0].words.first ?? "") }) else { return false }
             return command.outputs.allSatisfy { file in
                 let name = programName(file).lowercased(), kind = (name as NSString).pathExtension
                 let isUsed = commands.enumerated().contains { other, command in
