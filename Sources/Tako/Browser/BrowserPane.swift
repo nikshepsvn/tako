@@ -139,6 +139,7 @@ private struct BrowserBar: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .help("More")
+        .accessibilityLabel("More browser actions")
     }
 
     private func openInChrome() {

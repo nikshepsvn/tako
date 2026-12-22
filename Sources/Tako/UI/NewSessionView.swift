@@ -213,6 +213,8 @@ struct NewSessionView: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
+                    .help("Choose a model")
+                    .accessibilityLabel("Choose a model")
                 }
                 if draft.kind == .codex || draft.kind == .agy {
                     Picker("Reasoning effort", selection: $draft.options.effort) {
