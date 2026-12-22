@@ -121,7 +121,6 @@ final class OwnWorkTests: XCTestCase {
         let tree = fixture.worktree("agent")
         fixture.commit(tree, "mine.txt")
         fixture.git(tree, "switch", "-q", "-c", "fix/better-name")
-        dump(tree)
         check(tree, base: "main", files: 1, commits: 1)
         fixture.git(tree, "switch", "-q", "-c", "fix/another", "tako/agent")
         check(tree, base: "main", files: 1, commits: 1)
@@ -201,14 +200,15 @@ final class OwnWorkTests: XCTestCase {
         XCTAssertTrue(report.contains("1 file, +1 −0"), report)
     }
 
-    private func dump(_ tree: String) {
-        for arguments in [["--version"], ["log", "--oneline", "--all", "--graph"], ["reflog", "show", "--all"], ["config", "--list", "--show-origin"],
-                          ["for-each-ref", "--format=%(refname) %(objectname) %(upstream)"], ["status", "--porcelain=v2", "--branch"]] {
-            print("DUMP error:", arguments, (runGit(["-C", tree] + arguments) ?? "nil").replacingOccurrences(of: "\n", with: " ; "))
+    /// Branch names on both sides of "main" in git's sorted answer: none may get lost from it.
+    func testBranchNamesOnEitherSideOfTheBase() {
+        for name in ["aaa", "zzz"] {
+            let tree = fixture.worktree(name, branch: name)
+            fixture.commit(tree, name + ".txt")
+            // Another branch holding the same commit must not make it look landed.
+            fixture.git(root, "branch", name + "-copy", name)
+            check(tree, base: "main", files: 1, commits: 1)
         }
-        let place = GitPlace.find(tree)!
-        print("DUMP error:", place, BranchStart.read(branch: "fix/better-name", place: place) as Any)
-        print("DUMP error:", ((try? String(contentsOfFile: place.gitDir + "/logs/HEAD", encoding: .utf8)) ?? "no log").replacingOccurrences(of: "\n", with: " ; "))
     }
 
     func testStatusParsing() {

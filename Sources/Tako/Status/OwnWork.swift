@@ -184,12 +184,16 @@ struct OwnWork: Equatable {
 
     private static func refs(at path: String, base: String?, branch: String?, git: GitRunner) -> [Ref]? {
         func read(_ patterns: [String]) -> [Ref]? {
-            git(["-C", path, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(tree)%09%(upstream)"] + patterns)?
-                .split(separator: "\n").compactMap { line in
-                    let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-                    guard fields.count == 4, !fields[2].isEmpty else { return nil }
-                    return Ref(name: fields[0], commit: fields[1], tree: fields[2], upstream: fields[3].isEmpty ? nil : fields[3])
-                }
+            // The name goes last: it is never empty, and runGit trims the end of what git prints.
+            guard let text = git(["-C", path, "for-each-ref", "--format=%(objectname)%09%(tree)%09%(upstream)%09%(refname)"] + patterns) else { return nil }
+            var refs: [Ref] = []
+            for line in text.split(separator: "\n") {
+                let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+                // A branch dropped here would silently change what counts as the agent's own.
+                guard fields.count == 4, !fields[1].isEmpty else { return nil }
+                refs.append(Ref(name: fields[3], commit: fields[0], tree: fields[1], upstream: fields[2].isEmpty ? nil : fields[2]))
+            }
+            return refs
         }
         let wanted = names(base: base) + [branch].compactMap { $0 }
         guard var refs = read(wanted.map { "refs/heads/\($0)" } + (["HEAD"] + wanted).map { "refs/remotes/*/\($0)" }) else { return nil }
