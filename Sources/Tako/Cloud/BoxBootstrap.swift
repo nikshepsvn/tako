@@ -5,17 +5,26 @@ import Foundation
 /// on disk). Every step checks before it acts, so running it on each attach is cheap:
 /// - every time: the bridge's files (RemoteAgentConfig: the `ht` shim, the agent wrappers,
 ///   their settings), and Tako's server in agy's MCP config when agy is set up;
-/// - once per box (marker `~/.tako/bootstrap-v<version>`): tmux.conf, mosh, git's GitHub
-///   credential helper (it reads `GH_TOKEN` from the agent's env), sshd keepalives (so a
-///   bridge tunnel left by a Mac that went away frees its port within a minute);
-/// - once per boot (a marker in /dev/shm): the firewall opening for mosh's UDP ports;
-/// - once per project: the clone at ~/work/<repo>;
+/// - for an agent that already runs: nothing more;
+/// - once per box (marker `~/.tako/bootstrap-v<version>`): tmux.conf, git's GitHub credential
+///   helper (it reads `GH_TOKEN` from the agent's env), sshd keepalives (so a bridge tunnel left
+///   by a Mac that went away frees its port within a minute);
+/// - once per boot (markers in /dev/shm): mosh, while the clone runs, and the firewall opening
+///   for its UDP ports. Without either ssh still works, so they are noted, not fatal;
+/// - once per project: the clone at ~/work/<repo>, made beside it and moved into place whole;
 /// - once per agent: its git worktree (Tako-made ones; Claude makes its own) and its tmux
 ///   session, whose launcher reads the secrets and the bridge variables from a RAM file it
 ///   deletes.
+///
+/// Everything after the files runs under one lock per box: two agents started together set the
+/// box up once. The kernel drops the lock with its holder, so a killed setup blocks nobody.
+///
+/// Output lines: what was done, one word each, and "note: <text>" for what the user should know.
 enum BoxBootstrap {
     /// Bump when the once-per-box part changes; boxes rerun it on their next attach.
-    static let version = 2
+    static let version = 3
+    /// How long one agent waits for another's setup.
+    static let lockSeconds = 2400
     static let moshPorts = "60000:60100"
 
     static let tmuxConf = """
@@ -59,15 +68,28 @@ enum BoxBootstrap {
           fi
         fi
 
+        # Agents whose panes were closed while the box was stopped or out of reach.
+        for ended in ${TAKO_END:-}; do
+          tmux kill-session -t "=$ended" 2>/dev/null
+          rm -f "$HOME/.tako/sessions/$ended.sh"
+        done
+
+        s="$TAKO_SESSION"
+        runs() { tmux has-session -t "=$s" 2>/dev/null; }
+        attached() { cat >/dev/null; echo attached; exit 0; }
+        runs && attached
+
+        command -v flock >/dev/null 2>&1 || fail "the box has no flock (util-linux), which Tako needs to set it up safely"
+        exec 9>"$shm/tako-setup.lock"
+        flock -w \(lockSeconds) 9 || fail "another agent has been setting this box up for \(lockSeconds / 60) minutes. Try again once it is done"
+        # Another request for this same agent may have been first.
+        runs && attached
+
         if [ ! -f "$mark" ]; then
           cat > "$HOME/.tmux.conf" <<'TAKO_TMUX'
         \(tmuxConf)
         TAKO_TMUX
           tmux source-file "$HOME/.tmux.conf" >/dev/null 2>&1
-          if ! command -v mosh-server >/dev/null 2>&1; then
-            sudo -n apt-get update -qq >/dev/null 2>&1
-            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq mosh >/dev/null 2>&1 || fail "installing mosh on the box failed"
-          fi
           git config --global credential.https://github.com.helper '!gh auth git-credential' || fail "git config failed"
           if [ -d /etc/ssh/sshd_config.d ] && [ ! -f /etc/ssh/sshd_config.d/tako.conf ]; then
             printf 'ClientAliveInterval 15\\nClientAliveCountMax 3\\n' | sudo -n tee /etc/ssh/sshd_config.d/tako.conf >/dev/null 2>&1 \
@@ -77,32 +99,75 @@ enum BoxBootstrap {
           echo bootstrapped
         fi
 
-        if [ ! -f "$shm/tako-firewall" ]; then
-          if command -v ufw >/dev/null 2>&1; then
-            sudo -n ufw allow \(moshPorts)/udp >/dev/null 2>&1 || fail "opening UDP \(moshPorts) for mosh failed"
+        # mosh and its ports, beside the clone: both mostly wait for the network.
+        (
+          if ! command -v mosh-server >/dev/null 2>&1 && [ ! -f "$shm/tako-mosh" ]; then
+            sudo -n apt-get -o DPkg::Lock::Timeout=60 update -qq >/dev/null 2>&1
+            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y -qq mosh >/dev/null 2>&1
+            command -v mosh-server >/dev/null 2>&1 || echo "note: mosh couldn't be installed on the box, so this pane uses ssh: typing will feel slower."
+            touch "$shm/tako-mosh"
           fi
-          touch "$shm/tako-firewall"
-        fi
+          if [ ! -f "$shm/tako-firewall" ]; then
+            if command -v ufw >/dev/null 2>&1; then
+              sudo -n ufw allow \(moshPorts)/udp >/dev/null 2>&1 || echo "note: the box's firewall didn't open for mosh, so this pane may fall back to ssh."
+            fi
+            touch "$shm/tako-firewall"
+          fi
+        ) &
+        mosh=$!
 
         repo="$HOME/work/$TAKO_REPO_NAME"
-        if [ ! -d "$repo/.git" ]; then
-          export GIT_TERMINAL_PROMPT=0
+        whole="$repo/.git/tako-complete"
+        # A stalled transfer ends after a minute instead of holding the lock.
+        export GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60
+        if [ -d "$repo/.git" ] && [ ! -f "$whole" ] && git -C "$repo" rev-parse -q --verify 'HEAD^{tree}' >/dev/null 2>&1 \
+          && git -C "$repo" fsck --connectivity-only >/dev/null 2>&1; then
+          touch "$whole"
+        fi
+        if [ ! -f "$whole" ]; then
+          if [ -e "$repo" ]; then
+            aside="$repo.broken-$(date +%s)"
+            mv "$repo" "$aside" || fail "can't move the unfinished clone at $repo aside"
+            echo "note: the clone on the box was incomplete. It was moved to $aside and made again."
+          fi
+          new="$repo.tako-clone"
           if [ -n "${GH_TOKEN:-}" ]; then
             auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\\n')
-            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \\
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git clone -q "$TAKO_REPO_URL" "$repo" 2>&1 >/dev/null \\
-              || fail "git clone $TAKO_REPO_URL failed with this Mac's GitHub sign-in"
-          else
-            git clone -q "$TAKO_REPO_URL" "$repo" >/dev/null 2>&1 || fail "git clone $TAKO_REPO_URL failed. If it is private, turn on '\(CloudSettings.githubTitle)' in the Run menu (it uses gh's sign-in on this Mac)"
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
           fi
+          # A box that has just started can fail its first connections.
+          for wait in 2 5 0; do
+            rm -rf "$new"
+            said=$(git clone -q "$TAKO_REPO_URL" "$new" 2>&1 >/dev/null) && break
+            rm -rf "$new"
+            case "$said" in *"not found"*|*"could not read Username"*|*"uthentication failed"*|*"ermission"*|*"No space"*) break ;; esac
+            sleep $wait
+          done
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+          if [ ! -d "$new/.git" ]; then
+            wait "$mosh"
+            said=$(printf '%s' "$said" | tail -n 1)
+            [ -n "${GH_TOKEN:-}" ] && fail "git clone $TAKO_REPO_URL failed with this Mac's GitHub sign-in: $said"
+            fail "git clone $TAKO_REPO_URL failed: $said. If it is private, turn on '\(CloudSettings.githubTitle)' in the Run menu (it uses gh's sign-in on this Mac)"
+          fi
+          mkdir -p "$new/.git/info"
+          printf '.tako/\\n.claude/worktrees/\\n' >> "$new/.git/info/exclude"
+          touch "$new/.git/tako-complete" && mv "$new" "$repo" || fail "can't put the clone at $repo"
           echo cloned
+        elif ! git -C "$repo" fetch -q origin >/dev/null 2>&1; then
+          echo "note: the box couldn't fetch from GitHub, so the agent starts from the code it had before."
         fi
 
         if [ -n "${TAKO_WT_PATH:-}" ] && [ ! -d "$repo/$TAKO_WT_PATH" ]; then
           cd "$repo" || fail "no clone at $repo"
-          git fetch -q origin >/dev/null 2>&1
           base=HEAD
-          if [ -n "${TAKO_WT_BASE:-}" ] && git rev-parse -q --verify "origin/$TAKO_WT_BASE" >/dev/null 2>&1; then base="origin/$TAKO_WT_BASE"; fi
+          if [ -n "${TAKO_WT_BASE:-}" ]; then
+            if git rev-parse -q --verify "origin/$TAKO_WT_BASE" >/dev/null 2>&1; then
+              base="origin/$TAKO_WT_BASE"
+            else
+              echo "note: branch $TAKO_WT_BASE isn't on GitHub, so the agent starts from $(git rev-parse --abbrev-ref HEAD 2>/dev/null)."
+            fi
+          fi
           if git rev-parse -q --verify "refs/heads/$TAKO_WT_BRANCH" >/dev/null 2>&1; then
             git worktree add -q "$TAKO_WT_PATH" "$TAKO_WT_BRANCH" >/dev/null 2>&1 || fail "git worktree add $TAKO_WT_PATH failed"
           else
@@ -110,19 +175,15 @@ enum BoxBootstrap {
           fi
           echo worktree
         fi
+        wait "$mosh"
+        command -v mosh-server >/dev/null 2>&1 || echo no-mosh
 
-        s="$TAKO_SESSION"
-        if tmux has-session -t "=$s" 2>/dev/null; then
-          cat >/dev/null
-          echo attached
-          exit 0
-        fi
         launcher="$HOME/.tako/sessions/$s.sh"
         cat > "$launcher" || fail "can't write the launcher"
         env_file="$shm/tako-$s.env"
         ( umask 077; : > "$env_file" ) || fail "can't write $env_file"
         \(exportedNames.map { "if [ -n \"${\($0):-}\" ]; then printf \"export \($0)='%s'\\n\" \"$(q \"$\($0)\")\" >> \"$env_file\"; fi" }.joined(separator: "\n"))
-        env \(exportedNames.map { "-u \($0)" }.joined(separator: " ")) tmux new-session -d -s "$s" -x 200 -y 50 "sh $launcher" || fail "tmux new-session failed"
+        env \(exportedNames.map { "-u \($0)" }.joined(separator: " ")) tmux new-session -d -s "$s" -x 200 -y 50 "sh $launcher" 9>&- || fail "tmux new-session failed"
         echo created
         """
     }
@@ -131,11 +192,22 @@ enum BoxBootstrap {
     static func install(_ files: [RemoteAgentConfig.File]) -> String {
         files.map { file in
             let dir = (file.path as NSString).deletingLastPathComponent
-            let tmp = file.path + ".tako-tmp"
             let data = Data(file.contents.utf8).base64EncodedString()
-            return "mkdir -p \(shellQuote(dir)) && printf '%s' '\(data)' | base64 -d > \(shellQuote(tmp)) && chmod \(file.executable ? "755" : "644") \(shellQuote(tmp))"
-                + " && mv -f \(shellQuote(tmp)) \(shellQuote(file.path)) || fail \(shellQuote("can't write " + file.path))"
+            // Its own temporary name: another agent's setup may write the same file right now.
+            let tmp = shellQuote(file.path + ".tako-tmp.") + "$$"
+            return "mkdir -p \(shellQuote(dir)) && printf '%s' '\(data)' | base64 -d > \(tmp) && chmod \(file.executable ? "755" : "644") \(tmp)"
+                + " && mv -f \(tmp) \(shellQuote(file.path)) || fail \(shellQuote("can't write " + file.path))"
         }.joined(separator: "\n")
+    }
+
+    /// The lines of the script's output meant for the user.
+    static func notes(in output: String) -> [String] {
+        output.split(separator: "\n").filter { $0.hasPrefix("note: ") }.map { String($0.dropFirst("note: ".count)) }
+    }
+
+    /// Whether the script said one of its words ("created", "no-mosh").
+    static func said(_ word: String, in output: String) -> Bool {
+        output.split(separator: "\n").contains { $0 == word }
     }
 
     /// The session's bridge variables: who it is to Tako, its token, and where the tunnel ends.
@@ -148,9 +220,11 @@ enum BoxBootstrap {
 
     /// The variables the script reads. Secrets are included only when they are plain tokens.
     static func environment(for plan: CloudSessionPlan, secrets: [String: String], bridge: [String: String] = [:],
-                            home: String? = nil) -> [String: String] {
+                            home: String? = nil, ended: [String] = []) -> [String: String] {
         var env = ["TAKO_REPO_NAME": plan.projectName, "TAKO_REPO_URL": plan.repoURL, "TAKO_SESSION": plan.tmuxSession]
         if let home { env["TAKO_HOME"] = home }
+        let ended = ended.filter { $0 != plan.tmuxSession && CloudTransport.isSafePathPart($0) }
+        if !ended.isEmpty { env["TAKO_END"] = ended.joined(separator: " ") }
         for name in bridgeNames { if let value = bridge[name] { env[name] = value } }
         if let path = plan.worktreePath, let branch = plan.worktreeBranch {
             env["TAKO_WT_PATH"] = path

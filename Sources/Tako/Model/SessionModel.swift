@@ -175,15 +175,19 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     /// Runs on a cloud box. Never Sumi, which drives the user's own sessions.
     var isCloud: Bool { kind.isAgent && sumi != true && cloud == true }
 
-    /// Where the agent's files actually live.
+    /// Where the agent's files actually live. A cloud agent's own worktree exists only on its
+    /// box: the path is the same under the project, and on this Mac names nothing.
     var workPath: String {
+        if isCloud, let folder = CloudTransport.worktreeFolder(for: self) {
+            return (expandTilde(cwd) as NSString).appendingPathComponent(folder)
+        }
         if let worktreeName { return (expandTilde(cwd) as NSString).appendingPathComponent(".claude/worktrees/\(worktreeName)") }
         return expandTilde(cwd)
     }
     var createdAt: Date
 
-    /// Tako or Claude made a dedicated worktree for this session.
-    var isWorktree: Bool { worktreeBranch != nil || worktreeName != nil }
+    /// Tako or Claude made a dedicated worktree for this session, on this Mac.
+    var isWorktree: Bool { !isCloud && (worktreeBranch != nil || worktreeName != nil) }
 
     var agentMayRename: Bool { (labelSource ?? .user) != .user }
 

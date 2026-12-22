@@ -31,12 +31,15 @@ final class ControlLink {
     private var attempt = 0
     private var aliasIndex = 0
     private var startedAt = Date.distantPast
-    private var stderr: Pipe?
+    private var errors = ErrorTail()
+    /// Polls in a row that got no answer from a link that looks up.
+    private var missed = 0
+    private let ssh: String
     private(set) var connected = false
 
     init(endpoint: BoxEndpoint, configPath: String, socketPath: String,
          localPort: @escaping () -> UInt16? = { Bridge.port }, freePort: @escaping () async -> Void = {},
-         boxIsUp: @escaping () async -> Bool? = { true },
+         boxIsUp: @escaping () async -> Bool? = { true }, ssh: String = ControlLink.sshPath,
          onConnect: @escaping () -> Void) {
         boxID = endpoint.boxID
         self.configPath = configPath
@@ -47,7 +50,10 @@ final class ControlLink {
         self.onConnect = onConnect
         self.freePort = freePort
         self.boxIsUp = boxIsUp
+        self.ssh = ssh
     }
+
+    nonisolated static let sshPath = "/usr/bin/ssh"
 
     var alias: String { aliases.isEmpty ? "" : aliases[aliasIndex % aliases.count] }
 
@@ -85,23 +91,22 @@ final class ControlLink {
          "-R", "127.0.0.1:\(boxPort):127.0.0.1:\(localPort)", alias]
     }
 
-    /// The poll's command: one line per pane, "<session> <dead>", through the master.
-    nonisolated static func pollArguments(configPath: String, socketPath: String, alias: String) -> [String] {
+    /// The poll's command (`BoxSnapshot`), through the master.
+    nonisolated static func pollArguments(configPath: String, socketPath: String, alias: String, work: Bool = false) -> [String] {
         ["-F", configPath, "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=\(socketPath)", alias,
-         "tmux list-panes -a -F '#{session_name} #{pane_dead}' 2>/dev/null || true"]
+         BoxSnapshot.script(work: work)]
     }
 
-    /// Live tmux sessions from `tmux list-panes` output: a session with a pane not dead.
-    nonisolated static func liveSessions(_ output: String) -> Set<String> {
-        Set(output.split(separator: "\n").compactMap { line in
-            let parts = line.split(separator: " ")
-            return parts.count == 2 && parts[1] == "0" ? String(parts[0]) : nil
-        })
-    }
-
+    /// Dials, unless the link is up and answers. An ssh whose network went away can look alive for
+    /// a minute, and an agent started meanwhile would lose its first hooks.
     func start() {
         wanted = true
-        if process == nil { launch(checked: true) }
+        guard let current = process else { return launch(checked: true) }
+        guard connected else { return }
+        Task { [weak self] in
+            guard let self, await self.poll() == nil, self.process === current else { return }
+            self.reconnect()
+        }
     }
 
     func stop() {
@@ -136,17 +141,17 @@ final class ControlLink {
 
     private func dial() {
         guard let port = localPort() else {
-            NSLog("Tako cloud: no bridge listener, so agents on \(boxID) can't reach Tako")
-            return
+            NSLog("Tako cloud: no bridge listener yet, so agents on \(boxID) can't reach Tako; trying again")
+            return retryLater()
         }
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        task.executableURL = URL(fileURLWithPath: ssh)
         task.arguments = Self.arguments(configPath: configPath, socketPath: socketPath, alias: alias, boxPort: Self.boxPort, localPort: port)
         task.standardInput = FileHandle.nullDevice
         task.standardOutput = FileHandle.nullDevice
-        let errors = Pipe()
-        task.standardError = errors
-        stderr = errors
+        let errors = ErrorTail()
+        task.standardError = errors.pipe
+        self.errors = errors
         task.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.ended(task) } }
         }
@@ -154,9 +159,10 @@ final class ControlLink {
             try task.run()
         } catch {
             NSLog("Tako cloud: ssh for the bridge to \(boxID) didn't start: \(error)")
-            return
+            return retryLater()
         }
         process = task
+        missed = 0
         startedAt = Date()
         waitUntilUp(task)
     }
@@ -193,7 +199,7 @@ final class ControlLink {
         guard wanted else { return }
         // Died before it was up: say why, and try the other address family next time.
         if Date().timeIntervalSince(startedAt) < 20 {
-            let said = stderr.map { String(decoding: $0.fileHandleForReading.availableData, as: UTF8.self) } ?? ""
+            let said = errors.text
             NSLog("Tako cloud: the bridge link to \(boxID) via \(alias) ended: \(said.trimmingCharacters(in: .whitespacesAndNewlines).suffix(300))")
             if said.contains("remote port forwarding failed") {
                 // The box is reachable; a stale tunnel holds the port. Same address next time.
@@ -225,7 +231,7 @@ final class ControlLink {
     /// Runs ssh for a quick local control command, at most 5 seconds.
     nonisolated private static func runSSH(_ args: [String]) {
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        task.executableURL = URL(fileURLWithPath: sshPath)
         task.arguments = args
         task.standardInput = FileHandle.nullDevice
         task.standardOutput = FileHandle.nullDevice
@@ -240,23 +246,59 @@ final class ControlLink {
     nonisolated static let freePortCommand = "pids=$(sudo -n ss -ltnpH 'sport = :\(boxPort)' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); "
         + "[ -z \"$pids\" ] || sudo -n kill $pids"
 
-    /// The box's live tmux sessions, or nil when the link is down or the poll failed.
-    func poll() async -> Set<String>? {
-        guard connected else { return nil }
-        let args = Self.pollArguments(configPath: configPath, socketPath: socketPath, alias: alias)
-        return await Task.detached { () -> Set<String>? in
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-            task.arguments = args
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            task.standardError = FileHandle.nullDevice
-            task.standardInput = FileHandle.nullDevice
-            guard (try? task.run()) != nil else { return nil }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            guard task.terminationStatus == 0 else { return nil }
-            return ControlLink.liveSessions(String(decoding: data, as: UTF8.self))
-        }.value
+    /// A look at the box, or nil when the link is down or gave no answer in ten seconds. Two
+    /// misses in a row end the connection and dial again.
+    func poll(work: Bool = false) async -> BoxSnapshot? {
+        guard connected, let current = process else { return nil }
+        let args = Self.pollArguments(configPath: configPath, socketPath: socketPath, alias: alias, work: work)
+        let ssh = ssh
+        let output = await Task.detached { Self.output(of: ssh, args, within: work ? 30 : 10) }.value
+        guard process === current else { return nil }
+        guard let snapshot = output.flatMap(BoxSnapshot.init) else {
+            missed += 1
+            if missed >= 2 { reconnect() }
+            return nil
+        }
+        missed = 0
+        return snapshot
     }
+
+    /// Standard output of a command that ended well in time, else nil.
+    nonisolated static func output(of program: String, _ args: [String], within seconds: Double) -> String? {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: program)
+        task.arguments = args
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        task.standardInput = FileHandle.nullDevice
+        guard (try? task.run()) != nil else { return nil }
+        let limit = DispatchWorkItem { if task.isRunning { task.terminate() } }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds, execute: limit)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        limit.cancel()
+        guard task.terminationReason == .exit, task.terminationStatus == 0 else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
+/// The end of what ssh says on stderr, read as it comes: a pipe nobody empties fills up and
+/// stops the program writing to it.
+private final class ErrorTail: @unchecked Sendable {
+    let pipe = Pipe()
+    private let lock = NSLock()
+    private var tail = Data()
+
+    init() {
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let self else { handle.readabilityHandler = nil; return }
+            self.lock.withLock { self.tail = (self.tail + data).suffix(2048) }
+        }
+    }
+
+    deinit { pipe.fileHandleForReading.readabilityHandler = nil }
+
+    var text: String { lock.withLock { String(decoding: tail, as: UTF8.self) } }
 }
