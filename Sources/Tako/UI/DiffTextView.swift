@@ -251,24 +251,70 @@ final class DiffTextView: NSTextView {
             return
         }
         let point = convert(event.locationInWindow, from: nil)
-        if let clamped = characterIndex(onLineAt: point),
-           let id = storage.attribute(DiffDocument.lineKey, at: clamped, effectiveRange: nil) as? Int,
-           let line = lineByID[id], line.newNumber != nil, line.kind != .header {
+        if let clamped = characterIndex(onLineAt: point), let line = commentable(at: clamped, in: storage) {
             onComment?(line)
         } else {
             super.mouseDown(with: event)
         }
     }
 
+    /// Up and Down go line by line, and C or Return comments on the line reached: the keyboard's
+    /// double-click.
+    override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        guard modifiers.isEmpty else { return super.keyDown(with: event) }
+        switch event.specialKey {
+        case .upArrow?: selectLine(forward: false)
+        case .downArrow?: selectLine(forward: true)
+        case .carriageReturn?, .enter?:
+            if !commentOnSelectedLine() { super.keyDown(with: event) }
+        default:
+            if event.charactersIgnoringModifiers == "c", commentOnSelectedLine() { return }
+            super.keyDown(with: event)
+        }
+    }
+
+    /// Selects the next line a comment can go on. Stays put at either end.
+    func selectLine(forward: Bool) {
+        guard let storage = textStorage, storage.length > 0 else { return }
+        let text = storage.string as NSString, selected = selectedRange()
+        let current = selected.length > 0 ? commentable(at: selected.location, in: storage)?.id : nil
+        var range = text.paragraphRange(for: NSRange(location: min(selected.location, storage.length - 1), length: 0))
+        while true {
+            if let line = commentable(at: range.location, in: storage), line.id != current {
+                setSelectedRange(range)
+                scrollRangeToVisible(range)
+                return
+            }
+            let next = forward ? NSMaxRange(range) : range.location - 1
+            guard next >= 0, next < storage.length else { return }
+            range = text.paragraphRange(for: NSRange(location: next, length: 0))
+        }
+    }
+
+    /// False when no line that takes a comment is selected.
+    func commentOnSelectedLine() -> Bool {
+        guard let storage = textStorage, selectedRange().length > 0,
+              let line = commentable(at: selectedRange().location, in: storage) else { return false }
+        onComment?(line)
+        return true
+    }
+
+    /// The line at a character, when it is in the new file and so can carry a comment.
+    private func commentable(at index: Int, in storage: NSTextStorage) -> PatchLine? {
+        guard index < storage.length, let id = storage.attribute(DiffDocument.lineKey, at: index, effectiveRange: nil) as? Int,
+              let line = lineByID[id], line.newNumber != nil, line.kind != .header else { return nil }
+        return line
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
         guard let storage = textStorage, storage.length > 0 else { return menu }
         if let index = characterIndex(onLineAt: convert(event.locationInWindow, from: nil)),
-           let id = storage.attribute(DiffDocument.lineKey, at: index, effectiveRange: nil) as? Int,
-           let line = lineByID[id], line.newNumber != nil, line.kind != .header {
+           let line = commentable(at: index, in: storage) {
             let item = NSMenuItem(title: "Add Review Comment", action: #selector(commentFromMenu(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = id
+            item.representedObject = line.id
             menu.insertItem(item, at: 0)
             menu.insertItem(.separator(), at: 1)
         }
