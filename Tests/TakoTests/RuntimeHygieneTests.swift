@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import XCTest
 @testable import Tako
 
@@ -144,6 +145,42 @@ final class RuntimeHygieneTests: XCTestCase {
         _ = ledger.conclude([], labels: [], addresses: [])
         XCTAssertTrue(ledger.pages.isEmpty)
     }
+
+    /// A page of an agent on a cloud box may say it is a live browser's, or never answer.
+    @MainActor
+    func testJanitorNeverAsksACloudPageAndClosesOneLeftBehind() {
+        var ledger = BrowserJanitor.Ledger()
+        let cloud = page("C", "http://localhost:3000")
+        ledger.noteCloudPage("C")
+        let labels: Set<String> = ["alpha"], addresses: Set<String> = ["http://localhost:3000"]
+        for _ in 0..<3 {
+            XCTAssertFalse(ledger.needsTag(cloud, labels: labels, addresses: addresses))
+            XCTAssertEqual(ledger.conclude([cloud], labels: labels, addresses: addresses, openCloud: ["C"]), .init())
+        }
+        XCTAssertEqual(ledger.conclude([cloud], labels: labels, addresses: addresses).close, [])
+        XCTAssertFalse(ledger.needsTag(cloud, labels: labels, addresses: addresses))
+        XCTAssertEqual(ledger.conclude([cloud], labels: labels, addresses: addresses).close, ["C"], "showing a live browser's address doesn't save it")
+    }
+
+    /// A server that takes the connection and says nothing, as a page in an endless loop.
+    @MainActor
+    func testJanitorWaitsForNoPageForLong() async throws {
+        let queue = DispatchQueue(label: "silent-page")
+        let kept = Kept()
+        let started = await DevToolsSocket.listen(on: queue) { connection in
+            kept.connections.append(connection)
+            connection.start(queue: queue)
+        }
+        let listener = try XCTUnwrap(started)
+        defer { listener.cancel() }
+        let target = BrowserJanitor.Target(id: "D", type: "page", url: "about:blank", webSocketDebuggerUrl: "ws://127.0.0.1:\(listener.port?.rawValue ?? 0)/")
+        let asked = Date()
+        let answer = await BrowserJanitor.devTools(target, #"{"id":1,"method":"Runtime.evaluate"}"#)
+        XCTAssertNil(answer)
+        XCTAssertLessThan(Date().timeIntervalSince(asked), BrowserJanitor.answerSeconds + 3)
+    }
+
+    private final class Kept: @unchecked Sendable { var connections: [NWConnection] = [] }
 
     // MARK: - Chromium profile
 

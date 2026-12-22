@@ -82,6 +82,7 @@ final class CloudBrowserPage {
             surface.goDormant()
             return fail("Chromium didn't open the page in time. Try again.")
         }
+        BrowserJanitor.shared.noteCloudPage(tab.page)
         // Closed while it opened.
         guard surface.isLive else { return false }
         self.tab = tab
