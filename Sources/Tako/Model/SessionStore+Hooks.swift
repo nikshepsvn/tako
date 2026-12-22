@@ -176,9 +176,12 @@ extension SessionStore {
             // Another agent's message, or a wrapper the harness injected (a channel push, a task
             // notification), isn't the user's turn: no checkpoint, and the card keeps its summary.
             session.turnIsMessage = !(prompt.map(PromptOrigin.init) ?? .user).isUser
-            session.turnFromUser = prompt.map(isUsersOwnPrompt) ?? false
+            let isOwn = prompt.map(isUsersOwnPrompt) ?? false
+            // Sent with Return alone, it isn't theirs either: what stood there was the CLI's.
+            let isUnspoken = isOwn && session.isSumi && session.tookNoWords()
+            session.turnFromUser = isOwn && !isUnspoken
             session.userPrompt = session.turnFromUser ? prompt : nil
-            if session.isSumi { sumiTurnStarted(prompt: prompt) }
+            if session.isSumi { sumiTurnStarted(prompt: isUnspoken ? nil : prompt) }
             notifier.turnStarted(session)
             session.lastReply = nil
             // A turn already opened before the hooks could report it isn't opened twice.

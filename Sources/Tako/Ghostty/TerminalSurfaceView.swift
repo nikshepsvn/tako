@@ -22,6 +22,8 @@ protocol TerminalSurfaceEvents: AnyObject {
     func surfaceUserSubmitted()
     func surfaceSearch(total: Int?, selected: Int?, start: Bool)
     func surfaceUserEdited(clearsDraft: Bool)
+    /// What that did to the text in the prompt; told before `surfaceUserEdited`.
+    func surfaceUserPut(_ edit: PromptEdit)
     /// Control-V with a picture on the clipboard: the program fetches it by itself, and shows it later.
     func surfaceUserPastedPicture()
     /// The user typed @@: pick a session to name.
@@ -659,6 +661,7 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
         let pickerCanShow = NSApp.windows.contains { $0 is KuronamiWindow && $0.isVisible }
         if typedAt && lastKeyWasAt && pickerCanShow {
             _ = pressKey(named: "backspace")
+            events?.surfaceUserPut(.deleteBack)
             events?.surfaceMentionRequested()
             return
         }
@@ -693,6 +696,10 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
             let control = event.modifierFlags.contains(.control)
             let chars = event.charactersIgnoringModifiers ?? ""
             let clears = event.keyCode == UInt16(kVK_Escape) || (control && ["c", "u"].contains(chars))
+            // Option as Alt types nothing: the text it comes with is a command to the program.
+            let isAlt = event.modifierFlags.contains(.option) && !translationEvent.modifierFlags.contains(.option)
+            events?.surfaceUserPut(.of(keyCode: Int(event.keyCode), characters: chars, modifiers: event.modifierFlags,
+                                       texts: isAlt ? [] : keyTextAccumulator ?? [], isComposing: hadMarkedText || markedText.length > 0))
             if control, chars == "v", NSPasteboard.general.holdsPicture { events?.surfaceUserPastedPicture() }
             if clears || (!control && !event.modifierFlags.contains(.command) && !(event.characters ?? "").isEmpty) {
                 events?.surfaceUserEdited(clearsDraft: clears)
@@ -791,19 +798,23 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     }
 
     /// Set by libghostty's clipboard callback, which runs inside the call that pastes.
-    var clipboardWasRead = false
+    var clipboardRead = ""
 
     /// What the user pastes is a draft in the prompt, once text really went in.
     private func pasting(_ action: () -> Void) {
-        clipboardWasRead = false
+        clipboardRead = ""
         action()
-        if clipboardWasRead { events?.surfaceUserEdited(clearsDraft: false) }
+        guard !clipboardRead.isEmpty else { return }
+        events?.surfaceUserPut(.put(clipboardRead))
+        events?.surfaceUserEdited(clearsDraft: false)
+        clipboardRead = ""
     }
 
     /// Text of the user's that doesn't come from keys. It is a draft in the prompt, like typed text.
     private func insertFromUser(_ text: String) {
         if events?.surfaceTakesText(text) == true { return }
         sendText(text)
+        events?.surfaceUserPut(.put(text))
         events?.surfaceUserEdited(clearsDraft: false)
     }
     @objc override func selectAll(_ sender: Any?) { performBinding("select_all") }

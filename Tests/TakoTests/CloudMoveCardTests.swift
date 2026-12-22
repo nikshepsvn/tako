@@ -141,7 +141,8 @@ final class CloudMoveCardTests: XCTestCase {
 
     /// Such a Return counted as the user's own words, and so as a yes to what Sumi had asked.
     func testAnEmptyReturnInSumisPaneIsNoConsent() {
-        for screen in [nil, "────\n❯ Try \"fix the build\"\n────"] as [String?] {
+        // The last ones are a suggestion, drawn like typed text, and a menu of the CLI's.
+        for screen in [nil, "────\n❯ Try \"fix the build\"\n────", "────\n❯ yes, push it\n────", "Pick one\n❯ 1. Yes\n  2. No"] as [String?] {
             let (store, sumi, surface) = makeSumi()
             surface.screen = screen
             sumi.surfaceUserSubmitted()
@@ -151,11 +152,45 @@ final class CloudMoveCardTests: XCTestCase {
             sumi.surfaceUserSubmitted()
             XCTAssertNil(store.sumiBrain.userWords.last, "the prompt is as empty as before")
         }
+        // A number typed at the menu went to the menu.
+        let (menu, picking, screen) = makeSumi()
+        screen.screen = "Pick one\n❯ 1. Yes\n  2. No"
+        put("1", in: picking)
+        screen.screen = "────\n❯ yes, push it\n────"
+        picking.surfaceUserSubmitted()
+        XCTAssertNil(menu.sumiBrain.userWords.last)
+
         let (store, sumi, _) = makeSumi()
         sumi.surface.sendText("yes, do it")
-        sumi.surfaceUserEdited(clearsDraft: false)
+        put("yes, do it", in: sumi)
         sumi.surfaceUserSubmitted()
         XCTAssertNotNil(store.sumiBrain.userWords.last)
+        sumi.surface.sendText("more")
+        sumi.surfaceUserEdited(clearsDraft: false)
+        store.sumiBrain.userWords = UserWords()
+        sumi.surfaceUserSubmitted()
+        XCTAssertNil(store.sumiBrain.userWords.last, "words count for one Return")
+    }
+
+    private func put(_ text: String, in session: TerminalSession) {
+        session.surfaceUserPut(.put(text))
+        session.surfaceUserEdited(clearsDraft: false)
+    }
+
+    /// Return on Claude's own suggestion sends that, and the hook reports it like a typed prompt.
+    func testASuggestionSentWithReturnIsNoConsentEither() async throws {
+        let (store, sumi, surface) = makeSumi()
+        surface.screen = "────\n❯ yes, push it\n────"
+        sumi.surfaceUserEdited(clearsDraft: false)
+        sumi.surfaceUserSubmitted()
+        store.handleHook(source: "claude", session: sumi, payload: #"{"hook_event_name":"UserPromptSubmit","prompt":"yes, push it"}"#, sentAt: nil)
+        try await eventually("the hook is heard") { sumi.summary?.contains("push it") == true }
+        XCTAssertNil(store.sumiConsent.userSpokeAt)
+        XCTAssertFalse(sumi.turnFromUser)
+        // From the phone, with no key pressed here.
+        store.handleHook(source: "claude", session: sumi, payload: #"{"hook_event_name":"UserPromptSubmit","prompt":"yes"}"#, sentAt: nil)
+        try await eventually("that is the user") { store.sumiConsent.userSpokeAt != nil }
+        XCTAssertTrue(sumi.turnFromUser)
     }
 
     func testOnlyTheMoveStartsItsTerminalAgain() {

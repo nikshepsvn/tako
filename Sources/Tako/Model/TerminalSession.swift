@@ -1,5 +1,4 @@
 import AppKit
-import Carbon.HIToolbox
 import Combine
 
 /// A running Claude subagent.
@@ -506,6 +505,7 @@ final class TerminalSession: ObservableObject, Identifiable {
             let draft = self.wakeDraft
             self.wakeDraft = ""
             terminal.sendText(draft)
+            self.typedWords.note(.put(draft))
         }
     }
 
@@ -642,8 +642,9 @@ final class TerminalSession: ObservableObject, Identifiable {
     }
 
     /// A selection dialog (permission prompt, question, menu) is on screen.
-    var dialogOnScreen: Bool {
-        let screen = surface.readViewport()
+    var dialogOnScreen: Bool { isDialog(surface.readViewport()) }
+
+    private func isDialog(_ screen: String) -> Bool {
         // Trust and sign-in screens too: a queued message's Return there would answer them.
         return PromptScreen.hasDialog(screen, kind: kind) || PromptScreen.hasTrustDialog(screen) || PromptScreen.hasSignIn(screen, kind: kind)
             || PromptScreen.autoModeOfferKeys(screen) != nil || accountDialogIsUp(screen)
@@ -779,9 +780,16 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// The user typed into this terminal since their last submit. Screen text can't separate a
     /// draft from Claude's dimmed prompt suggestion, so keystrokes decide.
-    private(set) var userDraftInProgress = false
-    /// Whether they had put words in Sumi's prompt, at the Return that is being sent.
-    private var promptHadWords: Bool?
+    private(set) var userDraftInProgress = false {
+        didSet { if !userDraftInProgress { typedWords = TypedWords() } }
+    }
+    /// Their own words in Sumi's prompt. Only these can be a yes to what Sumi asked (SumiConsent).
+    private var typedWords = TypedWords()
+    /// Sumi's screen as it was before the key that is being sent, which can change it.
+    private var screenBeforeKey: String?
+    /// When Return sent something from Sumi's prompt that the user hadn't put there, such as the
+    /// CLI's suggestion or an older prompt; and whether it may wait behind a turn.
+    private var sentNoWords: (at: Date, waits: Bool)?
     /// Until when a pasted picture may still be on its way into the prompt.
     private var pictureDue: Date?
     private static let pictureTakes: TimeInterval = 5
@@ -1281,9 +1289,8 @@ extension TerminalSession: TerminalSurfaceEvents {
 
     func surfaceUserSubmitted() {
         // Typed while Sumi works, a prompt may join its turn without a hook reporting it.
-        // Words, not only keys: this counts as the user's yes to what Sumi asked (SumiConsent).
-        if isSumi, promptHadWords ?? promptHasWords { store?.userTypedToSumi() }
-        promptHadWords = nil
+        if isSumi { noteSentToSumi() }
+        screenBeforeKey = nil
         userEdits += 1
         userSubmittedPending()
         userDraftInProgress = false
@@ -1297,6 +1304,13 @@ extension TerminalSession: TerminalSurfaceEvents {
         userEdits += 1
         userDraftInProgress = !clearsDraft
         if clearsDraft { pictureDue = nil }
+    }
+
+    func surfaceUserPut(_ edit: PromptEdit) {
+        guard isSumi else { return }
+        // What is typed at a menu or a dialog answers that, and never gets to the prompt.
+        if case .put = edit, hasMenu(screenBeforeKey ?? surface.readViewport()) { return }
+        typedWords.note(edit)
     }
 
     func surfaceUserPastedPicture() {
@@ -1313,18 +1327,33 @@ extension TerminalSession: TerminalSurfaceEvents {
     }
 
     func surfaceInterceptsKey(_ event: NSEvent) -> Bool {
-        // Looked at before Return reaches the CLI, which clears its prompt.
-        promptHadWords = isSumi && event.type == .keyDown && event.keyCode == UInt16(kVK_Return) ? promptHasWords : nil
+        screenBeforeKey = isSumi ? surface.readViewport() : nil
         return interceptWhileAsleep(event)
     }
 
-    /// The user put something in the prompt and it is still there. A key or a click that left the
-    /// prompt blank, or only with the CLI's own hint in it, doesn't count.
-    private var promptHasWords: Bool {
-        userDraftInProgress && !PromptScreen.inputIsEmpty(surface.readViewport(), kind: kind)
+    /// The user pressed Return in Sumi's prompt. It counts as their words only when they put some
+    /// there; the screen can only speak against it.
+    private func noteSentToSumi() {
+        let screen = screenBeforeKey ?? surface.readViewport()
+        sentNoWords = nil
+        if typedWords.isEmpty {
+            if !PromptScreen.promptLineIsBlank(screen, kind: kind) { sentNoWords = (Date(), state == .working) }
+        } else if !hasMenu(screen), !PromptScreen.inputIsEmpty(screen, kind: kind) { store?.userTypedToSumi() }
     }
 
-    func surfaceTakesText(_ text: String?) -> Bool { keepWhileAway(text) }
+    private func hasMenu(_ screen: String) -> Bool { PromptScreen.menu(screen, kind: kind).count > 1 || isDialog(screen) }
+
+    /// Whether the prompt Sumi's CLI has just reported is that Return's, and so no words of the user's.
+    func tookNoWords(now: Date = Date()) -> Bool {
+        guard let sent = sentNoWords else { return false }
+        sentNoWords = nil
+        return sent.waits || now.timeIntervalSince(sent.at) < 10
+    }
+
+    func surfaceTakesText(_ text: String?) -> Bool {
+        screenBeforeKey = isSumi ? surface.readViewport() : nil
+        return keepWhileAway(text)
+    }
 }
 
 @MainActor
