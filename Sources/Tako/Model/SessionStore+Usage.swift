@@ -18,9 +18,10 @@ extension SessionStore {
     }
 
     /// The limits of the account `session` runs on; nil until that account has reported. Another
-    /// account's numbers are never shown for it.
+    /// account's numbers are never shown for it. A box has its own sign-in, which may not be this
+    /// Mac's, so a cloud agent has only what it said itself.
     func limits(for session: TerminalSession) -> RateLimits? {
-        reading(of: AccountStore.shared.given(session.spec.account, kind: session.kind))
+        session.spec.isCloud ? session.usage.limits : reading(of: AccountStore.shared.given(session.spec.account, kind: session.kind))
     }
 
     /// An account's last reading, its own only.
