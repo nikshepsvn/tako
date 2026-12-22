@@ -378,6 +378,9 @@ script, and starts or sends nothing more for it. A setup that is already on its 
 ended then. Until that is certain the box's record keeps the note (`ended`), and a poll that sees such an
 agent ends it. A box others wait for goes on.
 
+A box that isn't running is started only while an agent that asked for that start is still there. Another open pane of
+the same box asked for nothing and doesn't count (`BoxManager.checkWanted`).
+
 **Questions don't keep a box on.** A start counts as work only once its questions are answered.
 
 **After a stop** boat may bring a box back with its agents still running. The setup looks for the agent's

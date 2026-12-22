@@ -612,7 +612,7 @@ final class CloudFastTests: XCTestCase {
     // MARK: - boat's limit on starts
 
     /// A manager that keeps what it told the panes and how long it waited.
-    private func pacedManager(_ said: Trail, isWanted: @escaping @Sendable (String) async -> Bool = { _ in true }) -> BoxManager {
+    private func pacedManager(_ said: Trail, isWanted: @escaping @Sendable (UUID) async -> Bool = { _ in true }) -> BoxManager {
         let clock = clock!
         return BoxManager(provider: provider, directory: directory, now: { clock.now }, pause: { if $0 >= 3 { said.add("waited \(Int($0))") } },
                           limits: { BoxLimits(idleMinutes: 20, silentMinutes: 60, dailyDollars: 1) },
@@ -655,10 +655,90 @@ final class CloudFastTests: XCTestCase {
         let boxes = pacedManager(Trail(), isWanted: { _ in false })
         provider.failures["create"] = [.startRate(limit: 12, window: "minute", retryAfter: 20)]
         do {
-            _ = try await boxes.ensureRunning(project("web"), .start)
+            _ = try await boxes.ensureRunning(project("web"), .start, by: UUID())
             XCTFail("it started")
         } catch { XCTAssertTrue(error is StartAbandoned, "\(error)") }
         XCTAssertEqual(provider.created, 0)
+    }
+
+    /// The panes that are open.
+    private final class Panes: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ids: Set<UUID> = []
+        func open(_ id: UUID) { lock.withLock { _ = ids.insert(id) } }
+        func close(_ id: UUID) { lock.withLock { _ = ids.remove(id) } }
+        func has(_ id: UUID) -> Bool { lock.withLock { ids.contains(id) } }
+    }
+
+    /// The pause at a full minute lasts until the door opens; the minute has room after it.
+    private func waitingManager(_ panes: Panes, _ waiting: Flag, _ goAhead: Door) -> BoxManager {
+        let clock = clock!
+        provider.onLimits = { waiting.value ? Self.account(0) : Self.account(minute: 0, 0.03) }
+        return BoxManager(provider: provider, directory: directory, now: { clock.now },
+                          pause: { seconds in
+                              guard seconds >= 3 else { return }
+                              waiting.value = true
+                              await goAhead.pass()
+                          },
+                          limits: { BoxLimits(idleMinutes: 20, silentMinutes: 60, dailyDollars: 1) },
+                          publicKey: { "ssh-ed25519 AAAApub me@mac" }, macID: "mac1", isWanted: { panes.has($0) })
+    }
+
+    private func until(_ flag: Flag) async throws { while !flag.value { try await Task.sleep(nanoseconds: 2_000_000) } }
+
+    /// The idle pane asked for nothing, so it doesn't keep the start of an agent that was closed.
+    func testAnIdlePaneDoesNotKeepTheStartOfAnAgentThatWasClosed() async throws {
+        let panes = Panes(), waiting = Flag(false), goAhead = Door(), idle = UUID(), asking = UUID()
+        let boxes = waitingManager(panes, waiting, goAhead), web = project("web")
+        [idle, asking].forEach(panes.open)
+        let start = Task { try await boxes.ensureRunning(web, .start, by: asking) }
+        try await until(waiting)
+        let attach = Task { try await boxes.ensureRunning(web, .attach, by: idle) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        panes.close(asking)
+        await goAhead.open()
+        do {
+            _ = try await start.value
+            XCTFail("it started")
+        } catch { XCTAssertTrue(error is StartAbandoned, "\(error)") }
+        // Its pane is still there and has to hear something.
+        do {
+            _ = try await attach.value
+            XCTFail("it attached")
+        } catch { XCTAssertEqual(error as? BoxError, .stopped) }
+        XCTAssertEqual(provider.count("create") + provider.count("resume"), 0)
+        let ledger = await boxes.ledger
+        XCTAssertEqual(ledger, BoxLedger(), "nothing on the ledger")
+    }
+
+    func testAStartGoesOnForAnotherThatAskedForIt() async throws {
+        let panes = Panes(), waiting = Flag(false), goAhead = Door(), first = UUID(), second = UUID()
+        let boxes = waitingManager(panes, waiting, goAhead), web = project("web")
+        [first, second].forEach(panes.open)
+        let one = Task { try await boxes.ensureRunning(web, .start, by: first) }
+        try await until(waiting)
+        let two = Task { try await boxes.ensureRunning(web, .start, by: second) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        panes.close(first)
+        await goAhead.open()
+        _ = try await two.value
+        _ = try await one.value
+        XCTAssertEqual(provider.created, 1, "one box for both")
+    }
+
+    /// The one who asked again once the first start was given up gets a start of its own.
+    func testOneThatAsksAfterAStartWasGivenUpGetsABox() async throws {
+        let panes = Panes(), waiting = Flag(false), goAhead = Door(), first = UUID(), second = UUID()
+        let boxes = waitingManager(panes, waiting, goAhead), web = project("web")
+        [first, second].forEach(panes.open)
+        let one = Task { try await boxes.ensureRunning(web, .start, by: first) }
+        try await until(waiting)
+        panes.close(first)
+        await goAhead.open()
+        _ = try? await one.value
+        XCTAssertEqual(provider.created, 0)
+        _ = try await boxes.ensureRunning(web, .start, by: second)
+        XCTAssertEqual(provider.created, 1)
     }
 
     func testBoatsAnswerToTooManyStartsIsRead() {

@@ -115,8 +115,8 @@ final class CloudSessions {
         self.provider = provider
         // Dollars allowed before a restart still hold, from the first box on.
         _ = SwarmBook.shared
-        self.boxes = BoxManager(provider: provider, directory: Self.directory, isWanted: { key in
-            await MainActor.run { CloudSessions.active?.hasAgents(on: key) ?? true }
+        self.boxes = BoxManager(provider: provider, directory: Self.directory, isWanted: { id in
+            await MainActor.run { CloudSessions.active?.cloudIDs.contains(id) ?? true }
         }, mayPay: { project, offer in
             await CloudSessions.active?.mayPay(project, offer)
         }, tell: { key, progress in
@@ -375,8 +375,6 @@ final class CloudSessions {
 
     /// From the click on, also while a question is open.
     private func isStartUnderWay(on key: String) -> Bool { starting.keys.contains { plan($0)?.project.key == key } }
-
-    private func hasAgents(on key: String) -> Bool { cloudIDs.contains { plan($0)?.project.key == key } }
 
     private func request(_ plan: CloudSessionPlan, _ ask: BoxManager.Ask, fresh: Bool, feed: PaneFeed, clock: StartClock,
                          signingIn: Task<BoxSignIn?, Never>) -> BoxStart.Request {
