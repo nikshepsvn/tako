@@ -277,8 +277,9 @@ actor BoxManager {
     }
 
     func endLater(_ session: String, project: CloudProject) {
-        guard records[project.key] != nil else { return }
-        records[project.key]?.ended = (records[project.key]?.ended ?? []).filter { $0 != session } + [session]
+        guard let known = records[project.key] else { return }
+        // Read first: reading `records` inside its own change ends the app (exclusive access).
+        records[project.key]?.ended = (known.ended ?? []).filter { $0 != session } + [session]
         saveRecords()
     }
 
