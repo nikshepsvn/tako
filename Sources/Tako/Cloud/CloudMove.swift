@@ -358,6 +358,7 @@ final class CloudMove {
                 agent.show("Bringing its conversation here", holdsKeys: true)
             }
             try await Task.detached {
+                try GitPrograms(at: new.workPath).filter(new.workPath)
                 for copy in MoveTalk.others(id: id, workFolder: new.workPath, root: history.root) { try MoveTalk.setAside(copy) }
                 guard try MoveTalk.place(scratch, id: id, workFolder: new.workPath, root: history.root) == talk else {
                     throw MoveFailure("the conversation that arrived isn't what the box has")

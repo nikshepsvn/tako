@@ -41,13 +41,13 @@ enum MoveGit {
                                "--no-color", "--src-prefix=a/", "--dst-prefix=b/"]
 
     static func run(_ arguments: [String], at folder: String, environment: [String: String] = [:], input: Data? = nil,
-                    or why: String) throws -> Data {
+                    timeout: TimeInterval = 120, or why: String) throws -> Data {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Git.executable)
         process.arguments = ["-C", folder, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"] + arguments
         process.environment = ProcessInfo.processInfo.environment
             .merging(["GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "GIT_LITERAL_PATHSPECS": "1"]) { $1 }.merging(environment) { $1 }
-        let result = try ChildProcess.run(process, input: input, capturesErrors: true, timeout: 120)
+        let result = try ChildProcess.run(process, input: input, capturesErrors: true, timeout: timeout)
         guard result.succeeded else {
             let said = String(decoding: result.errors, as: UTF8.self).split(separator: "\n").last.map { ": " + BoxText.printable(String($0)) } ?? ""
             throw MoveFailure(why + said)
@@ -273,7 +273,8 @@ struct MoveLanding: Sendable {
     var extras: [MoveExtra] = []
     var limits = MoveLimits()
 
-    /// Blocking. Undone again when anything differs.
+    /// Blocking. Undone again when anything differs. Git runs none of its programs meanwhile: they can
+    /// be files that come from the box. So LFS files are pointers until `GitPrograms.filter`.
     func land(_ folder: URL) throws {
         guard [commit, tree, staged].allSatisfy({ $0.range(of: "^[0-9a-f]{40,64}$", options: .regularExpression) != nil }) else {
             throw MoveFailure("the box gave no commit to compare with")
@@ -321,14 +322,17 @@ struct MoveLanding: Sendable {
             // The zeros: only where there is none of that name.
             _ = try MoveGit.run(["update-ref", "refs/heads/" + extra.branch, extra.id, String(repeating: "0", count: extra.id.count)], at: root, or: "git couldn't make branch \(extra.branch)")
         }
-        _ = try MoveGit.run(["worktree", "add", "-q", "-b", branch, path, commit], at: root, or: "git couldn't make a folder for the agent")
+        // The files come second: git can be set up differently for this folder or branch.
+        _ = try MoveGit.run(["worktree", "add", "-q", "--no-checkout", "-b", branch, path, commit], at: root, or: "git couldn't make a folder for the agent")
+        let off = try GitPrograms(at: path).off
+        _ = try MoveGit.run(["reset", "-q", "--hard"], at: path, environment: off, or: "git couldn't make a folder for the agent")
         let why = "the uncommitted changes didn't apply"
-        try apply(folder.appendingPathComponent("changes"), ["--index"], or: why)
-        guard try MoveGit.line(["rev-parse", "HEAD"], at: path, or: why) == commit, try MoveGit.line(["write-tree"], at: path, or: why) == tree,
-              Git.run(["diff", "--quiet"], at: path) != nil else { throw MoveFailure("what arrived isn't what the box has") }
-        _ = try MoveGit.run(["reset", "-q"], at: path, or: why)
-        try apply(folder.appendingPathComponent("staged"), ["--cached"], or: "what was staged didn't apply")
-        guard try MoveGit.line(["write-tree"], at: path, or: why) == staged else { throw MoveFailure("what is staged isn't what the box has staged") }
+        try apply(folder.appendingPathComponent("changes"), ["--index"], off, or: why)
+        guard try MoveGit.line(["rev-parse", "HEAD"], at: path, environment: off, or: why) == commit, try MoveGit.line(["write-tree"], at: path, environment: off, or: why) == tree,
+              Git.run(["diff", "--quiet", "--no-ext-diff", "--no-textconv"], at: path, environment: off) != nil else { throw MoveFailure("what arrived isn't what the box has") }
+        _ = try MoveGit.run(["reset", "-q"], at: path, environment: off, or: why)
+        try apply(folder.appendingPathComponent("staged"), ["--cached"], off, or: "what was staged didn't apply")
+        guard try MoveGit.line(["write-tree"], at: path, environment: off, or: why) == staged else { throw MoveFailure("what is staged isn't what the box has staged") }
         dropRefs()
     }
 
@@ -336,9 +340,9 @@ struct MoveLanding: Sendable {
         for ref in [ref] + extras.map({ "\(refs)/\($0.number)" }) { _ = Git.run(["update-ref", "-d", ref], at: root) }
     }
 
-    private func apply(_ patch: URL, _ options: [String], or why: String) throws {
+    private func apply(_ patch: URL, _ options: [String], _ off: [String: String], or why: String) throws {
         guard let size = try FileManager.default.attributesOfItem(atPath: patch.path)[.size] as? Int, size > 0 else { return }
-        _ = try MoveGit.run(["apply", "--binary", "--whitespace=nowarn"] + options + [patch.path], at: path, or: why)
+        _ = try MoveGit.run(["apply", "--binary", "--whitespace=nowarn"] + options + [patch.path], at: path, environment: off, or: why)
     }
 
     /// Only for a folder this made, in which no agent has worked.

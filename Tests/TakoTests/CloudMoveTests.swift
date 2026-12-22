@@ -400,7 +400,9 @@ final class FakeMovingAgent: MovingAgent {
     var allows = true
     var askedAbout: [[String]] = []
     var askedCommands: [[String]] = []
+    var onAsk: () -> Void = {}
     func mayRunHere(_ found: MoveTrust.Found) async -> Bool {
+        onAsk()
         askedAbout.append(found.files)
         askedCommands.append(found.commands)
         did.append("ask")

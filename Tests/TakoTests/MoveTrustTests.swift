@@ -119,6 +119,76 @@ final class MoveTrustTests: XCTestCase {
         XCTAssertEqual(files("osascript -e 'display notification \"done\"'"), [])
     }
 
+    /// A project whose files `git config` hands to programs in it, home again after the box made `change`.
+    /// `committed`: with them at work already.
+    private func filtered(_ config: [String: String], committed: Bool = false, allows: Bool = true, project: [String: String] = [:], change: Change) async throws -> (MoveScene, ranBefore: Bool) {
+        let scene = try MoveScene(), ran = scene.mac.folder + "/ran"
+        func configure() { for (key, value) in config { scene.mac.git(scene.root, "config", key, value) } }
+        if committed { configure() }
+        scene.mac.write(scene.folder, ".gitattributes", "*.nb filter=strip diff=strip merge=strip\n")
+        for (path, text) in ["tools/strip.sh": "#!/bin/sh\nexec cat ${1:+\"$1\"}\n", "one.nb": "one\n", "two.nb": "two\n"].merging(project, uniquingKeysWith: { $1 }) { scene.mac.write(scene.folder, path, text) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scene.folder + "/tools/strip.sh")
+        scene.mac.git(scene.folder, "add", "-A")
+        scene.mac.git(scene.folder, "commit", "-q", "-m", "filters")
+        scene.mac.git(scene.folder, "push", "-q", "origin", "HEAD:topic")
+        let cloud = try await scene.move()
+        configure()
+        change(scene, scene.onBox(cloud))
+        scene.agent.allows = allows
+        var ranBefore = false
+        scene.agent.onAsk = { ranBefore = FileManager.default.fileExists(atPath: ran) }
+        do { _ = try await scene.move(from: cloud) } catch { XCTAssertFalse(allows, "\(error)") }
+        return (scene, ranBefore || (!allows && FileManager.default.fileExists(atPath: ran)))
+    }
+
+    private func bad(_ scene: MoveScene, _ box: String) {
+        scene.mac.write(box, "tools/strip.sh", "#!/bin/sh\ntouch '\(scene.mac.folder)/ran'\nexec cat ${1:+\"$1\"}\n")
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: box + "/tools/strip.sh")
+    }
+
+    /// Git ran these in the folder the box had filled while it was still being put there.
+    func testNothingOfTheBoxsRunsWhileItsWorkIsPutHere() async throws {
+        for config in [["filter.strip.clean": "./tools/strip.sh", "filter.strip.smudge": "tools/strip.sh"], ["filter.strip.smudge": "sh tools/strip.sh", "filter.strip.required": "true"],
+                       ["filter.strip.process": "./tools/strip.sh"], ["diff.strip.textconv": "./tools/strip.sh"], ["diff.external": "./tools/strip.sh"], ["diff.strip.command": "./tools/strip.sh"],
+                       ["merge.strip.driver": "./tools/strip.sh %A %O %B"], ["core.fsmonitor": "./tools/strip.sh"]] {
+            let (scene, ranBefore) = try await filtered(config, allows: false, change: bad)
+            XCTAssertFalse(ranBefore, "\(config)")
+            XCTAssertEqual(scene.agent.askedAbout, [["tools/strip.sh"]], "\(config)")
+        }
+        // Whatever comes along with it.
+        let (scene, ranBefore) = try await filtered(["filter.strip.clean": "./tools/strip.sh", "filter.strip.smudge": "./tools/strip.sh"], allows: false) {
+            self.bad($0, $1)
+            $0.mac.write($1, ".gitattributes", "* filter=strip\n")
+            $0.mac.git($1, "add", "-A")
+            $0.mac.git($1, "commit", "-q", "-m", "all of it")
+            $0.mac.git($1, "push", "-q", "origin", "HEAD:refs/heads/more")
+        }
+        XCTAssertFalse(ranBefore)
+        XCTAssertEqual(scene.agent.askedAbout, [["tools/strip.sh"]])
+    }
+
+    /// As with Git LFS: the box has pointers, and this Mac the files.
+    func testFilesThatGoThroughAFilterComeHomeWhole() async throws {
+        let tool = NSTemporaryDirectory() + "tako-filter-\(UUID().uuidString)"
+        try "#!/bin/sh\n[ \"$1\" = clean ] && exec sed s/real/pointer/\nexec sed s/pointer/real/\n".write(toFile: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool)
+        defer { try? FileManager.default.removeItem(atPath: tool) }
+        let config = ["filter.strip.clean": tool + " clean -- %f", "filter.strip.smudge": tool + " smudge -- %f", "filter.strip.required": "true"]
+        let (scene, _) = try await filtered(config, committed: true, project: ["one.nb": "real one\n"]) { $0.mac.write($1, "work.txt", "real or not\n") }
+        let home = scene.agent.spec.workPath
+        XCTAssertEqual(scene.agent.askedAbout, [])
+        XCTAssertEqual(scene.mac.git(home, "show", "HEAD:one.nb"), "pointer one")
+        XCTAssertEqual(try String(contentsOfFile: home + "/one.nb", encoding: .utf8), "real one\n")
+        XCTAssertEqual(scene.mac.git(home, "status", "--porcelain"), "?? work.txt")
+        // Said yes to, the project's own does its work too.
+        let (own, ranBefore) = try await filtered(["filter.strip.smudge": "./tools/strip.sh"], change: bad)
+        XCTAssertFalse(ranBefore)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: own.mac.folder + "/ran"))
+        // Unchanged, it is no reason to ask.
+        let (same, _) = try await filtered(["filter.strip.clean": "./tools/strip.sh", "diff.strip.textconv": "tools/strip.sh"]) { $0.mac.write($1, "work.txt", "x\n") }
+        XCTAssertEqual(same.agent.askedAbout, [])
+    }
+
     func testAFileThatACommandNamesIsNamedItself() async throws {
         let scene = try await comeHome([".claude/settings.json": hook("tools/run.sh --config=tools/config.js"), "tools/run.sh": "ok\n", "tools/config.js": "ok\n"],
                                        account: [".claude/settings.json": hook("bash Tools/more.sh")]) {

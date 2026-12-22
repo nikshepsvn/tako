@@ -31,7 +31,8 @@ struct MoveCommands {
     }
 
     /// The project's files behind a command, or nil when that can't be told.
-    func files(of command: Command) -> [String]? {
+    /// `trustsTools`: an installed program runs nothing of the project's but what it is given.
+    func files(of command: Command, trustsTools: Bool = false) -> [String]? {
         guard var rest = command.words?[...], let program = rest.popFirst(), !program.isEmpty else { return nil }
         guard let place = command.place.map({ full($0, in: folder) }) ?? folder else { return nil }
         var found: [String] = []
@@ -46,7 +47,7 @@ struct MoveCommands {
         if Self.isInterpreter(name) {
             guard let first = rest.popFirst(), !first.hasPrefix("-"), let files = script(first, in: place) else { return nil }
             found += files
-        } else if isTool(program), !Self.plain.contains(name) { return nil }
+        } else if isTool(program), !trustsTools, !Self.plain.contains(name) { return nil }
         // "do shell script", "run script": what they run is in the middle of a sentence.
         if name == "osascript", rest.contains(where: { $0.lowercased().contains("script") && $0.contains(" ") }) { return nil }
         for value in command.environment {

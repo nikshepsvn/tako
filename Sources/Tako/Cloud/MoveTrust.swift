@@ -41,14 +41,15 @@ enum MoveTrust {
     /// `account` is the config folder of the agent's account, `project` its checkout. Blocking.
     static func found(in folder: String, known: Known, project: String, account: URL) throws -> Found {
         let why = "git couldn't compare what Claude runs by itself"
-        let older = known.main.flatMap { Git.run(["merge-base", "HEAD", $0], at: folder) }
+        let programs = try GitPrograms(at: folder), off = programs.off
+        let older = known.main.flatMap { Git.run(["merge-base", "HEAD", $0], at: folder, environment: off) }
         let commits = Array(Set([known.main, known.left, older].compactMap { $0 }))
-        let differing = try differing(in: folder, from: commits, or: why)
-        let hooks = gitHooks(in: folder)
-        var here = try loaded(in: folder, or: why)
+        let differing = try differing(in: folder, from: commits, off: off, or: why)
+        let hooks = gitHooks(in: folder, off)
+        var here = try loaded(in: folder, off, or: why)
         // Where agents that came home before work, and what a conversation brings along.
         let brought = [".claude/worktrees", ".tako/worktrees"].map { project + "/" + $0 } + ["projects", "file-history", "tasks"].map { account.appendingPathComponent($0).path }
-        let settings = named(by: settings(in: folder, project: project, account: account), in: folder, differing: differing, brought: brought)
+        let settings = named(by: settings(in: folder, project: project, account: account), programs, in: folder, differing: differing, brought: brought)
         here.formUnion(settings.files)
         here.formUnion(instructions(from: here, in: folder))
         if let hooks {
@@ -56,17 +57,17 @@ enum MoveTrust {
             walk(hooks, in: folder, real: CloudTransport.realPath(folder), seen: &seen, into: &here)
         }
         let before = try (known.left ?? older ?? known.main).map {
-            try list(["ls-tree", "-r", "-z", "--name-only", $0], at: folder, or: why).filter { path in isLoaded(path) || hooks.map { path.hasPrefix($0 + "/") } == true }
+            try list(["ls-tree", "-r", "-z", "--name-only", $0], at: folder, off, or: why).filter { path in isLoaded(path) || hooks.map { path.hasPrefix($0 + "/") } == true }
         } ?? []
         let removed = before.filter { !exists(folder + "/" + $0) }.map { $0 + " (removed)" }
 
         // Git takes these one to a line.
         let odd = here.filter { $0.contains("\n") }
         let paths = here.subtracting(odd).sorted()
-        let now = try contents(of: paths, in: folder, or: why)
+        let now = try contents(of: paths, in: folder, off, or: why)
         var trusted = [Set<String>](repeating: [], count: paths.count)
         for commit in commits {
-            for (index, id) in try contents(of: paths, at: commit, in: folder, or: why).enumerated() {
+            for (index, id) in try contents(of: paths, at: commit, in: folder, off, or: why).enumerated() {
                 if let id { trusted[index].insert(id) }
             }
         }
@@ -75,13 +76,13 @@ enum MoveTrust {
     }
 
     /// Every file that no trusted commit has like this.
-    private static func differing(in folder: String, from commits: [String], or why: String) throws -> Set<String> {
+    private static func differing(in folder: String, from commits: [String], off: [String: String], or why: String) throws -> Set<String> {
         var all: Set<String>?
         for commit in commits {
-            let paths = Set(try list(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", commit], at: folder, or: why))
+            let paths = Set(try list(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", commit], at: folder, off, or: why))
             all = all?.intersection(paths) ?? paths
         }
-        return try (all ?? Set(list(["ls-files", "-z"], at: folder, or: why))).union(list(["ls-files", "-z", "--others"], at: folder, or: why))
+        return try (all ?? Set(list(["ls-files", "-z"], at: folder, off, or: why))).union(list(["ls-files", "-z", "--others"], at: folder, off, or: why))
     }
 
     // MARK: - Which files
@@ -99,8 +100,8 @@ enum MoveTrust {
         return ["claude.md", "claude.local.md", "agents.md"].contains((path as NSString).lastPathComponent) || path.contains("/.claude/rules/")
     }
 
-    private static func loaded(in folder: String, or why: String) throws -> Set<String> {
-        var paths = Set(try list(["ls-files", "-z", "--cached", "--others"], at: folder, or: why).filter(isLoaded).filter { exists(folder + "/" + $0) })
+    private static func loaded(in folder: String, _ off: [String: String], or why: String) throws -> Set<String> {
+        var paths = Set(try list(["ls-files", "-z", "--cached", "--others"], at: folder, off, or: why).filter(isLoaded).filter { exists(folder + "/" + $0) })
         // As the disk has them, whatever git calls them, and through links to other folders.
         let real = CloudTransport.realPath(folder)
         var seen: Set<String> = []
@@ -113,9 +114,9 @@ enum MoveTrust {
 
     /// Where git looks for its hooks, when that is in the project: they run at the user's next commit.
     /// Where the folder isn't there yet, the one above it, which is what an installer makes it from.
-    private static func gitHooks(in folder: String) -> String? {
+    private static func gitHooks(in folder: String, _ off: [String: String]) -> String? {
         // One line each, "local<tab>.githooks", the last one counts. "command" is Tako's own: its git runs no hooks.
-        let said = Git.run(["config", "--type=path", "--show-scope", "--get-all", "core.hooksPath"], at: folder)?.split(separator: "\n") ?? []
+        let said = Git.run(["config", "--type=path", "--show-scope", "--get-all", "core.hooksPath"], at: folder, environment: off)?.split(separator: "\n") ?? []
         guard let set = said.last(where: { !$0.hasPrefix("command\t") })?.split(separator: "\t", maxSplits: 1).last.map(String.init) else { return nil }
         let real = CloudTransport.realPath(folder)
         var place = set.hasPrefix("/") ? set : folder + "/" + set
@@ -205,12 +206,19 @@ enum MoveTrust {
 
     /// The project's files that settings name, to be compared, and the commands that can't be followed
     /// to theirs. With nothing of the box's in the project, those do what they always did.
-    private static func named(by settings: [(name: String, contents: Any?)], in folder: String, differing: Set<String>, brought: [String]) -> (files: Set<String>, commands: [String]) {
+    private static func named(by settings: [(name: String, contents: Any?)], _ programs: GitPrograms, in folder: String, differing: Set<String>, brought: [String]) -> (files: Set<String>, commands: [String]) {
         let follow = MoveCommands(folder: folder, real: CloudTransport.realPath(folder), differing: differing,
                                   brought: brought.flatMap { [$0, CloudTransport.realPath($0)] })
         let inPath = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-/@+"))
         var files: Set<String> = [], unknown: [String] = []
-        for (name, contents) in settings {
+        // An installed program is what git was given it for, so only the project's files count.
+        for text in programs.onFiles {
+            let command = MoveCommands.Command(text: text, words: MoveCommands.words(text, folder: folder, home: follow.home))
+            if let found = follow.files(of: command, trustsTools: true) { files.formUnion(found) } else if !unknown.contains(text) { unknown.append(text) }
+        }
+        // Says from where Git LFS gets the files.
+        if !programs.onFiles.isEmpty, exists(folder + "/.lfsconfig") { files.insert(".lfsconfig") }
+        for (name, contents) in settings + [("git config", programs.onFiles + programs.others)] {
             guard let contents else {
                 unknown.append(name + " (can't be read)")
                 continue
@@ -230,22 +238,24 @@ enum MoveTrust {
     }
 
     // MARK: - Asking git
+    // `off` goes with every call in a folder a box has filled: even `git write-tree` may read files
+    // through a filter.
 
     /// Also true for a link that leads nowhere.
     private static func exists(_ path: String) -> Bool { (try? FileManager.default.attributesOfItem(atPath: path)) != nil }
 
-    private static func list(_ arguments: [String], at folder: String, or why: String) throws -> [String] {
-        try MoveGit.run(arguments, at: folder, or: why).split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+    private static func list(_ arguments: [String], at folder: String, _ off: [String: String], or why: String) throws -> [String] {
+        try MoveGit.run(arguments, at: folder, environment: off, or: why).split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
     }
 
     /// Git's id for what is read at each path on the disk.
-    private static func contents(of paths: [String], in folder: String, or why: String) throws -> [String] {
+    private static func contents(of paths: [String], in folder: String, _ off: [String: String], or why: String) throws -> [String] {
         var isFolder: ObjCBool = false
         let readable = paths.filter { FileManager.default.fileExists(atPath: folder + "/" + $0, isDirectory: &isFolder) && !isFolder.boolValue }
         var ids: [String: String] = [:]
         if !readable.isEmpty {
             let input = Data(readable.map { folder + "/" + $0 + "\n" }.joined().utf8)
-            let said = try MoveGit.run(["hash-object", "--no-filters", "--stdin-paths"], at: folder, input: input, or: why).split(separator: 10)
+            let said = try MoveGit.run(["hash-object", "--no-filters", "--stdin-paths"], at: folder, environment: off, input: input, or: why).split(separator: 10)
             guard said.count == readable.count else { throw MoveFailure(why) }
             for (path, id) in zip(readable, said) { ids[path] = String(decoding: id, as: UTF8.self) }
         }
@@ -253,10 +263,10 @@ enum MoveTrust {
     }
 
     /// The same for each path in a commit, links followed; nil where it has no such file.
-    private static func contents(of paths: [String], at commit: String, in folder: String, or why: String) throws -> [String?] {
+    private static func contents(of paths: [String], at commit: String, in folder: String, _ off: [String: String], or why: String) throws -> [String?] {
         guard !paths.isEmpty else { return [] }
         let input = Data(paths.map { "\(commit):\($0)\n" }.joined().utf8)
-        var lines = String(decoding: try MoveGit.run(["cat-file", "--batch-check", "--follow-symlinks"], at: folder, input: input, or: why), as: UTF8.self)
+        var lines = String(decoding: try MoveGit.run(["cat-file", "--batch-check", "--follow-symlinks"], at: folder, environment: off, input: input, or: why), as: UTF8.self)
             .components(separatedBy: "\n")[...]
         return try paths.map { path in
             guard let line = lines.popFirst() else { throw MoveFailure(why) }
