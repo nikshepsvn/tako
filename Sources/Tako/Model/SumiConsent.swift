@@ -13,9 +13,10 @@ struct SumiConsent {
     /// When the user last wrote to Sumi, never later than the moment they really typed it.
     private(set) var userSpokeAt: Date?
     private var told: [String: Date] = [:]
-    /// Sumi's turn in progress (or its last one): a prompt that arrives the moment a turn ends was
-    /// typed while that turn ran, perhaps before Sumi had heard of the request.
-    private var turnStartedAt: Date?
+    /// Since when Sumi has gone from turn to turn without a rest. A prompt that arrives the moment a
+    /// turn ends was typed while Sumi was busy, perhaps before it had heard of the request: in that
+    /// turn, or, behind another queued prompt, in one before it.
+    private var busySince: Date?
     private var turnEndedAt: Date?
 
     /// A prompt arriving this soon after a turn ended was waiting in the CLI's queue.
@@ -36,8 +37,9 @@ struct SumiConsent {
     }
 
     /// The request is over (answered or withdrawn): the same one asked again needs a new yes.
-    mutating func forget(prefix: String) {
-        told = told.filter { !$0.key.hasPrefix(prefix) }
+    /// `except`: the ones still open.
+    mutating func forget(prefix: String, except open: Set<String> = []) {
+        told = told.filter { !$0.key.hasPrefix(prefix) || open.contains($0.key) }
     }
 
     /// The user pressed Return on text they typed in Sumi's own terminal.
@@ -45,13 +47,12 @@ struct SumiConsent {
 
     /// Sumi's CLI started a turn. `byUser`: with the user's own words.
     mutating func turnStarted(byUser: Bool, at now: Date = Date()) {
-        if byUser {
-            // Typed during the turn before, at some moment nobody recorded: count it from the
-            // earliest it could have been.
-            let queued = turnEndedAt.map { now.timeIntervalSince($0) < Self.queuedPromptGap } ?? (turnStartedAt != nil)
-            spoke(at: queued ? turnStartedAt ?? now : now)
-        }
-        turnStartedAt = now
+        // A rest means the queue was empty: whatever starts this turn was sent just now.
+        let rested = turnEndedAt.map { now.timeIntervalSince($0) >= Self.queuedPromptGap } ?? (busySince == nil)
+        let earliest = rested ? now : busySince ?? .distantPast
+        // Nobody recorded when a queued prompt was typed: count it from the earliest it could have been.
+        if byUser { spoke(at: earliest) }
+        busySince = earliest
         turnEndedAt = nil
     }
 
@@ -107,7 +108,7 @@ extension SessionStore {
             EventLog.record("consent", session: session?.label, "no yes from the user: \(ask.what)",
                             fields: ["user_said_at": sumiConsent.userSpokeAt.map(HookLog.stamp) ?? "-", "outcome": "refused"])
         }
-        let early = userApproved ? "user_approved doesn't count yet: the user hasn't written to you since you learned of this. " : ""
+        let early = userApproved ? "that yes doesn't count yet: the user hasn't written to you since you learned of this. " : ""
         return DelegationError(early + "Ask the user: \"\(ask.question)\" Then end your turn, so their answer reaches you. "
             + "If they say yes, call \(ask.then)")
     }

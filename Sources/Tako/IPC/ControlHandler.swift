@@ -883,10 +883,15 @@ struct ControlHandler {
         }
     }
 
-    /// Phone Mode: Sumi turns it on when the user, away from the Mac, asks it to.
+    /// Phone Mode: Sumi turns it on when the user, away from the Mac, asks it to. It lets every
+    /// agent's ordinary requests through, so another agent's word that they left isn't enough.
     private func phoneMode(_ request: ControlRequest) -> ControlResponse {
         switch request.text {
         case "on":
+            if callerSumi != nil, !store.isPhoneModeOn, store.userRequestRefusal(true) != nil {
+                return .failure("Phone Mode stays off: only the user turns it on, and this turn began with, or was joined by, "
+                    + "a message from an agent or Tako. Ask the user; if they say yes, call phone_mode on in the turn their answer starts")
+            }
             store.setPhoneMode(true)
             return .success(text: "Phone Mode on: Tako approves agents' ordinary requests; every agent's questions and risky requests come to you.")
         case "off":
@@ -998,14 +1003,20 @@ struct ControlHandler {
 
     /// Nil when the user, knowing these risks, said to close it anyway.
     private func closeRefusal(_ target: TerminalSession, _ risk: CloseRisk, force: Bool) -> DelegationError? {
-        // A yes covers the kinds of risk it was told of: one that appears since is asked about again.
-        let keys = risk.kinds.map { "\(target.id)|close|\($0.rawValue)" }
+        // A yes covers what it was told of, in this turn of the agent's, and one close. Anything
+        // else at risk by now is asked about, and what is no longer at risk is forgotten.
+        let prefix = "\(target.id)|close|"
+        let keys = risk.things.map { "\(prefix)\(target.turnLog.number)|\($0)" }
+        store.sumiConsent.forget(prefix: prefix, except: Set(keys))
         let ask = SumiAsk(key: keys[0], alsoNeeds: Array(keys.dropFirst()),
                           what: "closing it anyway (\(risk.text))",
                           question: "Close @\(target.label) anyway? \(risk.text.prefix(1).uppercased() + risk.text.dropFirst()).",
                           then: "close_terminal again with user_requested and force true")
-        return store.consentRefusal(ask, userApproved: force, session: target)
-            .map { DelegationError("@\(target.label) left open: \(risk.text). \($0.description)") }
+        if let refusal = store.consentRefusal(ask, userApproved: force, session: target) {
+            return DelegationError("@\(target.label) left open: \(risk.text). \(refusal.description)")
+        }
+        store.sumiConsent.forget(prefix: prefix)
+        return nil
     }
 
     private func close(_ target: TerminalSession, _ request: ControlRequest, completion: @escaping (Result<String, DelegationError>) -> Void) {

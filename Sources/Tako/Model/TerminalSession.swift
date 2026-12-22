@@ -1259,6 +1259,17 @@ enum PromptScreen {
         return Array(repeating: step, count: abs(number - current)) + ["enter"]
     }
 
+    /// Whether `screen` names what `request` is about: the start of its first line, or its file.
+    /// Letters and digits only, since a CLI wraps, indents and frames what it draws.
+    static func shows(_ request: RequestDetail, on screen: String) -> Bool {
+        func bare(_ text: String) -> String { text.filter { $0.isLetter || $0.isNumber } }
+        guard let first = request.lines.first, let colon = first.range(of: ": ") else { return true }
+        let subject = String(first[colon.upperBound...])
+        let named = subject.contains(" ") ? subject : (subject as NSString).lastPathComponent
+        let wanted = bare(named).prefix(24)
+        return wanted.isEmpty || bare(screen).contains(wanted)
+    }
+
     /// Claude's folder-trust prompt lists its choices unnumbered ("❯ No, exit" over "Yes, I trust
     /// this folder"), so the cursor is moved to the right line and Enter confirms. Never "always".
     static func trustKeys(for answer: PromptAnswer, screen: String) -> [String]? {
@@ -1471,10 +1482,7 @@ enum PromptScreen {
     static func keys(for answer: PromptAnswer, screen: String, kind: SessionKind) -> [String]? {
         // Its options are exit, sign in or continue in a copy: neither "allow" nor "deny" names one.
         if kind == .claude, hasAccountDialog(screen) { return nil }
-        // Only the block under the cursor: a "1. …" line in the agent's reply above the dialog must
-        // never be what "deny" presses. Codex menus drawn without a cursor fall back to every line.
-        let underCursor = menu(screen, kind: kind)
-        let options = underCursor.isEmpty && kind.adapter?.optionsAloneMakeDialog == true ? options(screen) : underCursor
+        let options = answerable(screen, kind: kind)
         if options.isEmpty, hasTrustDialog(screen) { return trustKeys(for: answer, screen: screen) }
         guard hasDialog(screen, kind: kind) || kind.adapter?.optionsAloneMakeDialog == true, !options.isEmpty else { return nil }
         func pick(_ predicate: (String) -> Bool) -> [String]? {
@@ -1485,9 +1493,23 @@ enum PromptScreen {
             // "Yes, proceed" for a command; "Trust and continue" for Codex's folder prompt.
             return pick { ($0.hasPrefix("yes") || $0.hasPrefix("trust")) && !$0.contains("don't ask") && !$0.contains("always") && !$0.contains("auto") }
         case .always:
-            return pick { $0.contains("don't ask again") || $0.contains("always") }
+            return pick(isAlways)
         case .deny:
             return pick { $0.hasPrefix("no") } ?? ["esc"]
         }
+    }
+
+    /// Only the block under the cursor: a "1. …" line in the agent's reply above the dialog must
+    /// never be what "deny" presses. Codex menus drawn without a cursor fall back to every line.
+    private static func answerable(_ screen: String, kind: SessionKind) -> [(number: Int, text: String)] {
+        let underCursor = menu(screen, kind: kind)
+        return underCursor.isEmpty && kind.adapter?.optionsAloneMakeDialog == true ? options(screen) : underCursor
+    }
+
+    private static func isAlways(_ option: String) -> Bool { option.contains("don't ask again") || option.contains("always") }
+
+    /// The option "always" picks, as the CLI words it.
+    static func alwaysOption(_ screen: String, kind: SessionKind) -> String? {
+        answerable(screen, kind: kind).first { isAlways($0.text.lowercased()) }?.text
     }
 }
