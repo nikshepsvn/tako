@@ -3,8 +3,9 @@ import Foundation
 import XCTest
 @testable import Tako
 
-/// Dev servers on a box, opened on this Mac: what the poll reads out of `ss`, which port of this
-/// Mac each gets, the ssh commands, and what is left after a reconnect, a close or a stop.
+/// Dev servers on a box: what the poll reads out of `ss`, that nothing is opened here before somebody
+/// asks, which port of this Mac each then gets, the ssh commands, and what is left after a reconnect,
+/// a close or a stop.
 final class BoxPortsTests: XCTestCase {
     private var root: URL!
     private var bin: URL { root.appendingPathComponent("bin") }
@@ -149,6 +150,18 @@ final class BoxPortsTests: XCTestCase {
         XCTAssertEqual(LocalPorts.pick(for: 65535, last: nil) { $0 != 65535 }, nil)
     }
 
+    /// A tool of this Mac that looks for its database there would talk to the box.
+    func testAServicesNumberNeverLeadsToABox() {
+        for port in [UInt16(22), 80, 1023, 2375, 3306, 5432, 5433, 6379, 9229, 11434, 27017] {
+            XCTAssertTrue(LocalPorts.isWellKnown(port), "\(port)")
+            let local = LocalPorts.pick(for: port, last: nil) { _ in true }
+            XCTAssertTrue(port < 900 ? local == nil : local.map { $0 > port && !LocalPorts.isWellKnown($0) } == true, "\(port) as \(local ?? 0)")
+        }
+        XCTAssertEqual(LocalPorts.pick(for: 5432, last: nil) { _ in true }, 5434)
+        XCTAssertEqual(LocalPorts.pick(for: 5431, last: nil) { $0 != 5431 }, 5434, "nor for a server beside it")
+        for port in [UInt16(3000), 3001, 4200, 4321, 5000, 5173, 5174, 8000, 8080, 8081, 8888] { XCTAssertFalse(LocalPorts.isWellKnown(port), "\(port)") }
+    }
+
     // MARK: - Forwarding
 
     @MainActor private final class Mac {
@@ -164,7 +177,14 @@ final class BoxPortsTests: XCTestCase {
         }, changed: {})
 
         func poll(_ ports: [UInt16]) async -> [UInt16: UInt16] {
-            forwarder.want(ports.map { BoxListener(owner: "a", port: $0) })
+            forwarder.listens(ports.map { BoxListener(owner: "a", port: $0) })
+            return await settled()
+        }
+
+        /// One poll that finds these, and a click on each.
+        func open(_ ports: [UInt16]) async -> [UInt16: UInt16] {
+            _ = await poll(ports)
+            for port in ports { _ = await forwarder.open(port) }
             return await settled()
         }
 
@@ -175,36 +195,80 @@ final class BoxPortsTests: XCTestCase {
     }
 
     @MainActor
+    func testNothingIsOpenedBeforeSomebodyAsks() async {
+        let mac = Mac()
+        var asked: [UInt16] = []
+        let forwarder = PortForwarder(isFree: { asked.append($0); return true }, isShared: { asked.append($0); return false },
+                                      run: { _, _ in XCTFail("ran ssh"); return true }, changed: {})
+        for _ in 0..<3 {
+            forwarder.listens([3000, 5432, 6379].map { BoxListener(owner: "a", port: $0) })
+            let open = await mac.poll([3000, 5432, 6379])
+            XCTAssertEqual(open, [:])
+        }
+        XCTAssertEqual(mac.log, [])
+        XCTAssertEqual(asked, [], "no number of this Mac was even tried")
+        let unknown = await mac.forwarder.open(4000)
+        XCTAssertNil(unknown, "nobody listens there")
+        let one = await mac.forwarder.open(3000)
+        XCTAssertEqual(one, PortForward(remote: 3000, local: 3000))
+        let database = await mac.forwarder.open(5432)
+        XCTAssertEqual(database?.local, 5434, "never under its own number")
+        XCTAssertEqual(mac.log, ["forward 127.0.0.1:3000:127.0.0.1:3000", "forward 127.0.0.1:5434:127.0.0.1:5432"], "and 6379 stays shut")
+    }
+
+    @MainActor
+    func testAnOpenPortStaysUntilItsServerEndsOrTheUserClosesIt() async {
+        let mac = Mac()
+        _ = await mac.open([3000, 5173])
+        let kept = await mac.poll([3000, 5173, 8000])
+        XCTAssertEqual(kept, [3000: 3000, 5173: 5173])
+        mac.forwarder.close(3000)
+        let closed = await mac.poll([3000, 5173])
+        XCTAssertEqual(closed, [5173: 5173])
+        _ = await mac.poll([3000])
+        let back = await mac.poll([3000, 5173])
+        XCTAssertEqual(back, [:], "another server on that port is another click")
+        XCTAssertEqual(mac.log.count, 4)
+        _ = await mac.open([3000])
+        mac.forwarder.dropped()
+        let again = await mac.poll([3000])
+        XCTAssertEqual(again, [3000: 3000], "a lost connection closes nothing for good")
+        mac.forwarder.ended()
+        let stopped = await mac.poll([3000])
+        XCTAssertEqual(stopped, [:], "a stopped box does")
+    }
+
+    @MainActor
     func testTakenNumbersGoToTheNextFreeOne() async {
         let mac = Mac()
         mac.taken = [5173, 9341]
-        let first = await mac.poll([5173, 5174, 9339])
+        let first = await mac.open([5173, 5174, 9339])
         XCTAssertEqual(first, [5173: 5175, 5174: 5174, 9339: 9340], "5174 keeps its own number, and the browser's DevTools port is nobody's")
-        let again = await mac.poll([5173, 5174, 9339])
+        let again = await mac.open([5173, 5174, 9339])
         XCTAssertEqual(again, first)
         XCTAssertEqual(mac.log.count, 3, "nothing to do, nothing run")
         let closed = await mac.poll([5174])
         XCTAssertEqual(closed, [5174: 5174])
         XCTAssertEqual(mac.log.suffix(2), ["cancel 127.0.0.1:5175:127.0.0.1:5173", "cancel 127.0.0.1:9340:127.0.0.1:9339"])
         mac.taken = []
-        let back = await mac.poll([5173, 5174])
-        XCTAssertEqual(back, [5173: 5175, 5174: 5174], "a restarted server is where it was")
+        let back = await mac.open([5173, 5174])
+        XCTAssertEqual(back, [5173: 5175, 5174: 5174], "opened again, it is where it was")
     }
 
     @MainActor
     func testABoxGetsAtMostSoManyPorts() async {
-        let mac = Mac()
-        let many: [UInt16] = Array(40_000..<40_040) + Array(3000..<3005)
-        let open = await mac.poll(many)
+        let mac = Mac(), many = Array(UInt16(40_000)..<40_040)
+        let open = await mac.open(many)
         XCTAssertEqual(open.count, PortForwarder.limit)
-        XCTAssertEqual(mac.forwarder.leftOut, 45 - PortForwarder.limit)
-        XCTAssertTrue((UInt16(3000)..<3005).allSatisfy { open[$0] != nil }, "dev servers come before a test runner's own ports")
+        mac.forwarder.close(40_000)
+        let next = await mac.forwarder.open(40_039)
+        XCTAssertNotNil(next, "closing one makes room")
     }
 
     @MainActor
     func testAServerOfThisMacGetsItsNumberBack() async {
         let mac = Mac()
-        _ = await mac.poll([3000])
+        _ = await mac.open([3000])
         mac.shared = [3000]
         let moved = await mac.poll([3000])
         XCTAssertEqual(moved, [3000: 3001])
@@ -212,22 +276,29 @@ final class BoxPortsTests: XCTestCase {
     }
 
     @MainActor
-    func testARefusedForwardIsTriedElsewhereOnTheNextPoll() async {
+    func testANumberSshRefusesIsReplacedAtOnceAndNotForEver() async {
         let mac = Mac()
         mac.refuses = [3000]
-        let first = await mac.poll([3000])
-        XCTAssertEqual(first, [:])
-        XCTAssertEqual(mac.log, ["forward 127.0.0.1:3000:127.0.0.1:3000", "cancel 127.0.0.1:3000:127.0.0.1:3000"], "once, and not left half open")
-        let second = await mac.poll([3000])
-        XCTAssertEqual(second, [3000: 3001])
+        let first = await mac.open([3000])
+        XCTAssertEqual(first, [3000: 3001])
+        XCTAssertEqual(mac.log.prefix(2), ["forward 127.0.0.1:3000:127.0.0.1:3000", "cancel 127.0.0.1:3000:127.0.0.1:3000"], "not left half open")
+        mac.refuses = Set(4000...4010)
+        let none = await mac.open([4000])
+        XCTAssertEqual(none, [:], "3000 ended, and 4000 can't be had")
+        let tried = mac.log.count
+        _ = await mac.poll([4000])
+        XCTAssertEqual(mac.log.count, tried, "what failed waits for the next click")
     }
 
     @MainActor
     func testAnAnswerAboutTheOldConnectionIsNotBelieved() async {
         let mac = Mac()
-        mac.forwarder.want([BoxListener(owner: "a", port: 3000)])
+        _ = await mac.poll([3000])
+        let opening = Task { await mac.forwarder.open(3000) }
         while mac.log.isEmpty { await Task.yield() }
         mac.forwarder.dropped()
+        let answer = await opening.value
+        XCTAssertNil(answer)
         let after = await mac.settled()
         XCTAssertEqual(after, [:])
         let back = await mac.poll([3000])
@@ -258,8 +329,9 @@ final class BoxPortsTests: XCTestCase {
         let held = try [listen("127.0.0.1"), listen("127.0.0.1")]
         let (web, api) = (held[0].port, held[1].port)
         held.forEach { close($0.fd) }
-        var card: [Int] = [], other: [Int] = []
-        let agents = [CloudPorts.Agent(id: UUID(), names: ["tako-a"], show: { card = $0 }), .init(id: UUID(), names: ["tako-b", "B"], show: { other = $0 })]
+        var card: [Int] = [], other: [Int] = [], shut: [Int] = [], notes: [String] = []
+        let agents = [CloudPorts.Agent(id: UUID(), names: ["tako-a"], show: { card = $0; shut = $1.map(\.remote) }, note: { notes.append($0) }),
+                      .init(id: UUID(), names: ["tako-b", "B"], show: { open, _ in other = open })]
         let listeners = [BoxListener(owner: "tako-a", port: web), .init(owner: "B", port: api, ipv6Only: true), .init(owner: "someone", port: 3000)]
         func look() { ports.look(listeners, box: box, project: "/r/web", name: "Web Shop", agents: agents) }
         func until(_ what: () -> Bool) async throws { for _ in 0..<150 where !what() { try await Task.sleep(nanoseconds: 100_000_000) } }
@@ -267,9 +339,16 @@ final class BoxPortsTests: XCTestCase {
         link.start()
         try await until { link.connected }
         look()
-        try await until { !card.isEmpty && !other.isEmpty }
+        XCTAssertEqual(shut, [Int(web)], "the card shows it")
+        XCTAssertEqual(card, [])
+        XCTAssertNil(ForwardedPorts.entry(Int(web)))
+        XCTAssertTrue(LocalPorts.isFree(web))
+        let opened = [await ports.open(web, box: box), await ports.open(api, box: box), await ports.open(3000, box: box), await ports.open(web, box: "bx_other")]
+        XCTAssertEqual(opened, [Int(web), Int(api), nil, nil], "only what an agent listens on, on its own box")
+        XCTAssertEqual(shut, [])
         XCTAssertEqual(card, [Int(web)])
         XCTAssertEqual(other, [Int(api)])
+        XCTAssertEqual(ForwardedPorts.boxPort(Int(web)), BoxPort(box: box, remote: Int(web)))
         XCTAssertEqual(ForwardedPorts.entry(Int(web)), .init(remote: Int(web), host: "web-shop-box.localhost"))
         func line(_ action: String, _ port: UInt16, _ target: String) -> String {
             "-F|/none|-o|BatchMode=yes|-o|ControlPath=\(socket)|-O|\(action)|-L|127.0.0.1:\(port):\(target):\(port)|tako-\(box)|"
@@ -296,10 +375,22 @@ final class BoxPortsTests: XCTestCase {
         XCTAssertEqual(log().last, line("cancel", web, "127.0.0.1"))
 
         look()
-        try await until { !card.isEmpty }
+        XCTAssertEqual(card, [], "a new agent's server is not opened for it")
+        _ = await ports.open(web, box: box)
+        XCTAssertEqual(card, [Int(web)])
+        ports.close(web, box: box)
+        XCTAssertEqual(card, [], "the user closed it")
+        XCTAssertEqual(shut, [Int(web)])
+        _ = await ports.open(web, box: box)
         link.stop()
+        ports.ended(box: box)
         XCTAssertEqual(card, [], "the box stopped")
         XCTAssertNil(ForwardedPorts.entry(Int(web)))
+        XCTAssertEqual(notes, [])
+        look()
+        let dead = await ports.open(web, box: box)
+        XCTAssertNil(dead)
+        XCTAssertTrue(notes.count == 1 && notes[0].contains("port \(web)"), "\(notes)")
     }
 
     // MARK: - Pages from a box

@@ -90,6 +90,7 @@ extension SessionStore {
         var line = "@\(session.label) [\(kind)] " + (session.isAsleep ? "asleep" : session.state.key) + " \(since)"
         if let branch = session.git?.branch { line += " · \(branch)" }
         if !session.ports.isEmpty { line += " · " + session.ports.map { ":\($0)" }.joined(separator: " ") }
+        if !session.boxPorts.isEmpty { line += " · on its box, not open here: " + session.boxPorts.prefix(4).map(\.label).joined(separator: " ") }
         guard session.kind.isAgent else {
             if let cli = session.agentCLI { line += " · \(cli) was started by hand here, so Tako can't tell what it is doing" }
             if case .exited(let code) = session.state, code != 0 { line += " · CRASHED (exit \(code))" }

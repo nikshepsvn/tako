@@ -187,6 +187,8 @@ actor BoxManager {
     /// What the last start of each project found, for the timings.
     private var kinds: [String: StartKind] = [:]
     private var stopping: [String: Task<Bool, Never>] = [:]
+    /// Takes the user's sign-ins off a box; answers within seconds, whatever the box does.
+    private let beforeStop: @Sendable (String) async -> Void
     /// Boxes Tako brought up and has not seen stop, by project key.
     private(set) var running: Set<String> = []
     private var lastActive: [String: Date] = [:]
@@ -207,7 +209,9 @@ actor BoxManager {
          publicKey: @escaping @Sendable () -> String? = { BoxSSHKey().publicKey },
          upTimeout: TimeInterval = 300, macID: String = CloudSettings.macID,
          isWanted: @escaping @Sendable (String) async -> Bool = { _ in true },
-         tell: @escaping @Sendable (String, BoxProgress) -> Void = { _, _ in }) {
+         tell: @escaping @Sendable (String, BoxProgress) -> Void = { _, _ in },
+         beforeStop: @escaping @Sendable (String) async -> Void = { _ in }) {
+        self.beforeStop = beforeStop
         self.provider = provider
         self.storeURL = directory.appendingPathComponent(CloudFile.boxes)
         self.ledgerURL = directory.appendingPathComponent(CloudFile.usage)
@@ -870,6 +874,12 @@ actor BoxManager {
         return report
     }
 
+    /// Of the boxes a heartbeat found stopped, those that still are. With several to stop, the first
+    /// may be started again before the last is done, and must not lose its link and agents then.
+    func stillStopped(_ stopped: [String: BoxStop]) -> [String: BoxStop] {
+        stopped.filter { !running.contains($0.key) && !isStarting($0.key) }
+    }
+
     /// Today's limit, an hour and again ten minutes before it is reached; each once, and anew when
     /// the limit was changed.
     private func limitAhead() -> LimitAhead? {
@@ -1031,7 +1041,8 @@ actor BoxManager {
     /// Whether boat took the stop. Until it does, the box stays watched and is tried again.
     private func stop(_ key: String, box: String) async -> Bool {
         if let task = stopping[key] { return await task.value }
-        let task = Task { [provider, retry = BoxRetry(limit: 20, pause: pause)] in
+        let task = Task { [provider, beforeStop, retry = BoxRetry(limit: 20, pause: pause)] in
+            await beforeStop(box)
             var done = true
             do {
                 try await retry { try await provider.stop(box) }
@@ -1083,6 +1094,7 @@ actor BoxManager {
     }
 
     private func stopStray(_ box: BoxInfo) async {
+        await beforeStop(box.id)
         do {
             try await provider.stop(box.id)
             NSLog("Tako cloud: stopped box \(box.id), which no project uses")

@@ -69,8 +69,8 @@ final class CloudSessions {
     /// Box id per box key (`CloudProject.key`), from the last attach.
     private var boxIDs: [String: String] = [:]
     private var links: [String: ControlLink] = [:]
-    /// The agents' dev servers, opened on this Mac.
-    private lazy var ports = CloudPorts(isReserved: CloudSessions.isPortReserved) { [weak self] box, action, forward in
+    /// The agents' dev servers: what listens, and what was opened on this Mac.
+    private(set) lazy var ports = CloudPorts(isReserved: CloudSessions.isPortReserved) { [weak self] box, action, forward in
         await self?.links[box]?.forward(action, forward) ?? false
     }
     /// Live tmux sessions per box, from the last poll.
@@ -117,9 +117,12 @@ final class CloudSessions {
             await MainActor.run { CloudSessions.active?.hasAgents(on: key) ?? true }
         }, tell: { key, progress in
             Task { @MainActor in CloudSessions.active?.tellAll(key, progress) }
-        })
+        }, beforeStop: { await CloudSignIns.shared.beforeStop($0) })
         signIns.send = { box, script, env in
-            (try? await provider.run(box, command: script, env: env, stdin: nil, timeoutSeconds: 60))?.succeeded == true
+            do { return try await provider.run(box, command: script, env: env, stdin: nil, timeoutSeconds: 60).succeeded } catch {
+                // A box that is gone has no sign-in to take off, and no agent to renew one for.
+                return (error as? BoxError)?.isNotFound == true
+            }
         }
         self.carry = CloudCarry(provider: provider, directory: Self.directory)
         carry.boxIsUp = { [boxes] in await boxes.isUp($0) != false }
@@ -364,6 +367,9 @@ final class CloudSessions {
         if isBusy { preparing[key, default: 0] += 1 } else { preparing[key] = preparing[key].flatMap { $0 > 1 ? $0 - 1 : nil } }
     }
 
+    /// From the click on, also while a question is open.
+    private func isStartUnderWay(on key: String) -> Bool { starting.keys.contains { plan($0)?.project.key == key } }
+
     private func hasAgents(on key: String) -> Bool { cloudIDs.contains { plan($0)?.project.key == key } }
 
     private func request(_ plan: CloudSessionPlan, _ ask: BoxManager.Ask, fresh: Bool, feed: PaneFeed, clock: StartClock,
@@ -518,6 +524,7 @@ final class CloudSessions {
     private func stopLink(project key: String) {
         guard let id = boxIDs[key] else { return }
         links.removeValue(forKey: id)?.stop()
+        ports.ended(box: id)
         panes[id] = nil
         polls[id] = nil
         short.remove(id)
@@ -546,7 +553,7 @@ final class CloudSessions {
             guard let plan = plan(id), boxIDs[plan.project.key] == box, let pane = snapshot.panes[plan.tmuxSession] else { continue }
             pulses[id, default: AgentPulse()].note(pane, boxNow: snapshot.now, at: now)
         }
-        openPorts(snapshot, box: box)
+        notePorts(snapshot, box: box)
         guard let key = boxIDs.first(where: { $0.value == box })?.key else { return }
         if let alive = panes[box]?.sessions, let project = cloudIDs.lazy.compactMap({ self.plan($0)?.project }).first(where: { $0.key == key }) {
             let open = Set(cloudIDs.compactMap { plan($0)?.tmuxSession })
@@ -572,14 +579,18 @@ final class CloudSessions {
         notify(sessions.first, advice)
     }
 
-    /// Opens on this Mac what the box's running agents listen on. Only a link that is up can.
-    private func openPorts(_ snapshot: BoxSnapshot, box: String) {
+    /// Puts what the box's running agents listen on onto their cards. Only a link that is up can open them.
+    private func notePorts(_ snapshot: BoxSnapshot, box: String) {
         guard links[box]?.connected == true, let project = plans.values.first(where: { boxIDs[$0.project.key] == box })?.project else { return }
         let agents = cloudIDs.compactMap { id -> CloudPorts.Agent? in
             guard let plan = plan(id), boxIDs[plan.project.key] == box, snapshot.panes[plan.tmuxSession]?.alive == true,
                   let session = known[id]?.session else { return nil }
             return .init(id: id, names: [plan.tmuxSession, plan.sessionID],
-                         show: { [weak session] ports in if let session, session.ports != ports { session.ports = ports } },
+                         show: { [weak session] open, onBox in
+                             guard let session else { return }
+                             if session.ports != open { session.ports = open }
+                             if session.boxPorts != onBox { session.boxPorts = onBox }
+                         },
                          note: { [weak session] in session?.record(.note, $0) })
         }
         ports.look(snapshot.listeners, box: box, project: project.projectKey, name: project.name, agents: agents)
@@ -696,7 +707,10 @@ final class CloudSessions {
             if let ahead = report.limit {
                 sessions.first?.store?.notifier.postCloudLimit(title: ahead.title, body: ahead.body, limit: ahead.limit)
             }
-            for (key, reason) in report.stopped { self.boxStopped(key, reason, panes: byProject[key] ?? []) }
+            // A pane whose start is under way is one as well, before its box is asked for.
+            for (key, reason) in await self.boxes.stillStopped(report.stopped) where !self.isStartUnderWay(on: key) {
+                self.boxStopped(key, reason, panes: byProject[key] ?? [])
+            }
             if let store = sessions.first?.store, let reached = self.limitReached.news(report.stopped) {
                 store.notifier.postCloudLimit(title: reached.title, body: reached.body, limit: reached.limit)
             }

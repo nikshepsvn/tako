@@ -273,10 +273,11 @@ final class WireProtocol: URLProtocol, @unchecked Sendable {
 
 /// The program that takes Claude Code's place on the box: nobody signs in there. Tako starts it
 /// exactly as it starts Claude, through its own wrapper. It keeps a conversation file where Claude
-/// does, sends Claude's hooks, and starts a web server when told to.
+/// does, sends Claude's hooks, answers a line typed into its pane, and starts a web server when told to.
 enum StandIn {
     static let folder = ".tako-live"
     static let ready = "LIVE_READY"
+    static let heard = "LIVE_HEARD"
 
     static let program = #"""
     #!/bin/sh
@@ -307,26 +308,35 @@ enum StandIn {
     {
       echo "how=$how"
       echo "cwd=$(pwd)"
+      echo "pid=$$"
       echo "token=$(printf '%s' "${CLAUDE_CODE_OAUTH_TOKEN:-}" | sha256sum | cut -c1-64)"
     } > "$live/$id.report"
     ht="$HOME/.tako/bin/ht"
     printf '{"hook_event_name":"SessionStart","session_id":"%s","source":"startup"}' "$id" | "$ht" hook claude
     printf '{"hook_event_name":"UserPromptSubmit","session_id":"%s","prompt":"live check"}' "$id" | "$ht" hook claude
     printf 'LIVE_READY %s %s\n' "$how" "$id"
-    while :; do
-      if [ -f "$live/$id.serve" ]; then
-        port=$(cat "$live/$id.serve")
-        rm -f "$live/$id.serve"
-        if command -v python3 >/dev/null 2>&1; then
-          python3 -m http.server "$port" --bind 127.0.0.1 --directory "$live/www" >/dev/null 2>&1 &
-        elif command -v node >/dev/null 2>&1; then
-          node -e 'const [p,d]=process.argv.slice(1);require("http").createServer((q,s)=>require("fs").readFile(d+q.url,(e,b)=>{s.statusCode=e?404:200;s.end(b)})).listen(+p,"127.0.0.1")' "$port" "$live/www" >/dev/null 2>&1 &
-        else
-          echo "LIVE_FAILED neither python3 nor node on the box"
-        fi
+    serve() {
+      port=$(cat "$live/$id.serve")
+      rm -f "$live/$id.serve"
+      if command -v python3 >/dev/null 2>&1; then
+        python3 -m http.server "$port" --bind 127.0.0.1 --directory "$live/www" >/dev/null 2>&1 &
+      elif command -v node >/dev/null 2>&1; then
+        node -e 'const [p,d]=process.argv.slice(1);require("http").createServer((q,s)=>require("fs").readFile(d+q.url,(e,b)=>{s.statusCode=e?404:200;s.end(b)})).listen(+p,"127.0.0.1")' "$port" "$live/www" >/dev/null 2>&1 &
+      else
+        echo "LIVE_FAILED neither python3 nor node on the box"
       fi
-      sleep 0.5
+    }
+    while :; do [ ! -f "$live/$id.serve" ] || serve; sleep 0.5; done &
+    # A line typed into the pane is a turn, as with Claude. Only what needs no quoting in JSON is kept.
+    while IFS= read -r line; do
+      line=$(printf '%s' "$line" | tr -cd 'A-Za-z0-9 ')
+      [ -n "$line" ] || continue
+      printf '{"type":"user","sessionId":"%s","text":"%s"}\n' "$id" "$line" >> "$talk"
+      printf '{"hook_event_name":"UserPromptSubmit","session_id":"%s","prompt":"%s"}' "$id" "$line" | "$ht" hook claude
+      printf 'LIVE_HEARD %s\n' "$line"
     done
+    echo "LIVE_FAILED the pane's input ended"
+    wait
     """#
 
     /// The agent's own command, with the program put where the box's `claude` is before anything runs

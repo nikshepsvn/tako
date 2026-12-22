@@ -187,6 +187,18 @@ final class BoxManagerTests: XCTestCase {
     /// An agent at work, seen to be so just now.
     private func busy() -> [String: BoxActivity] { [project.key: BoxActivity(working: true, lastSign: clock.now)] }
 
+    /// A pane was closed: its agent is written down until a setup has ended it.
+    func testAClosedPanesAgentIsWrittenDownUntilItEnds() async throws {
+        let manager = manager()
+        _ = try await manager.ensureRunning(project, .start)
+        for name in ["tako-one", "tako-two", "tako-one"] { await manager.endLater(name, project: project) }
+        var ended = await manager.record(for: project)?.ended
+        XCTAssertEqual(ended, ["tako-two", "tako-one"])
+        await manager.ended(["tako-one"], project: project)
+        ended = await manager.record(for: project)?.ended
+        XCTAssertEqual(ended, ["tako-two"])
+    }
+
     func testCreatesAMissingBoxWaitsForItAndPinsItsHostKey() async throws {
         let manager = manager()
         let endpoint = try await manager.ensureRunning(project, .start)
@@ -234,6 +246,25 @@ final class BoxManagerTests: XCTestCase {
             XCTFail("the box would be unreachable")
         } catch { XCTAssertTrue("\(error)".contains("No SSH key")) }
         XCTAssertEqual(provider.calls, [])
+    }
+
+    /// A stopped box may keep its memory for a while, so what was sent there goes first.
+    func testABoxIsClearedBeforeItIsStopped() async throws {
+        let provider = provider!
+        let seen = LockedCalls()
+        let manager = BoxManager(provider: provider, directory: directory, pause: { _ in }, publicKey: { "ssh-ed25519 AAAApub me@mac" }, macID: "mac1",
+                                 beforeStop: { box in seen.add(["clear \(box)"] + provider.calls.filter { $0.hasPrefix("stop") }) })
+        _ = try await manager.ensureRunning(project, .start)
+        try await manager.stop(project)
+        XCTAssertEqual(seen.all, ["clear bx_newa2345"], "before boat was told")
+        XCTAssertTrue(provider.calls.contains("stop bx_newa2345"))
+    }
+
+    private final class LockedCalls: @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls: [String] = []
+        var all: [String] { lock.withLock { calls } }
+        func add(_ more: [String]) { lock.withLock { calls += more } }
     }
 
     func testResumesAStoppedBoxOnce() async throws {

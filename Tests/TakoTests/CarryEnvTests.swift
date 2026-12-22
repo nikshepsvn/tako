@@ -156,6 +156,19 @@ final class CarryEnvTests: XCTestCase {
         XCTAssertEqual(left.count, 1, "only the commits stay in RAM, for agents still to come: \(left)")
     }
 
+    /// Whatever the box's umask: the store holds the env files' contents and the hashes of all sent before.
+    func testOnlyTheBoxsUserCanReadTheStore() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        scene.mac.write(scene.userHome, ".claude/CLAUDE.md", "mine\n")
+        scene.carry.ask = { $0.ticked }
+        try await scene.start(scene.plan("one"))
+        let store = scene.box.home.path + "/.tako/carry"
+        let paths = try XCTUnwrap(FileManager.default.enumerator(atPath: store)).compactMap { $0 as? String }
+        XCTAssertTrue(["env-repo/parcel", "env-repo/places", "setup/parcel"].allSatisfy { paths.contains($0) }, "\(paths)")
+        XCTAssertEqual(paths.filter { (mode(store + "/" + $0) ?? 0o777) & 0o077 != 0 }, [])
+    }
+
     // MARK: - Agents that share an upload depend on none of the others
 
     /// Env files, setup and a commit to send, already agreed to.

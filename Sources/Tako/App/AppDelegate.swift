@@ -475,8 +475,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func findNext(_ sender: Any?) { store.selected?.surface.performBinding("navigate_search:next") }
     @objc func findPrevious(_ sender: Any?) { store.selected?.surface.performBinding("navigate_search:previous") }
     @objc func openPreview(_ sender: Any?) {
-        guard let port = (sender as? PortSender)?.port ?? store.selected?.ports.first else { NSSound.beep(); return }
-        PreviewWindowController.show(port: port)
+        if let port = (sender as? PortSender)?.port ?? store.selected?.ports.first { return PreviewWindowController.show(port: port) }
+        guard let there = store.selected?.boxPorts.first else { NSSound.beep(); return }
+        Task { @MainActor in
+            guard let server = await there.open() else { return NSSound.beep() }
+            PreviewWindowController.show(port: server.port)
+        }
     }
     /// Channels only load servers from Claude's own MCP config, so turning this on registers
     /// Tako there with `claude mcp add --scope user` (and off removes it), after asking.

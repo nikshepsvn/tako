@@ -92,7 +92,7 @@ Idempotent script pushed and run on create, fork and Tako update:
 - Accounts view gets a "Cloud" row per agent: signed in / not, with one button to fix it.
 
 ### 7. Browser, ports, tools
-- Dev servers run on the box. Tako forwards each listening port (`ss -ltn` over the control link) with `-L`, so `http://localhost:5173` in Tako's browser works as today, as do the portless `*.localhost` URLs. (As built, box pages open under a name of their own: see "Dev servers as built".)
+- Dev servers run on the box. The agent's card shows each port that listens there (`ss -ltn` over the control link); a click, or the agent opening the page in Tako's browser, forwards it with `-L`. Nothing is forwarded by itself. (See "Dev servers as built".)
 - Tako's browser MCP works for remote agents through the bridge (the browser itself stays on the Mac).
 - Not available to remote agents: Claude in Chrome itself (it needs a full claude.ai sign-in and the Mac's Chrome; a box has a setup token) and computer use (Mac apps). Remote agents use Tako's browser tools or headless Playwright on the box instead, or ask a Chrome helper on the Mac: see "The user's own Chrome".
 - User MCP servers: HTTP ones carry over; `npx` stdio ones run on the box (the lazy-MCP config already lists them); Mac-only ones are left out and named in `ht doctor`.
@@ -253,8 +253,12 @@ yes nothing is sent, and the pane says so.
   allows a user "signing in to the unmodified Claude Code binary with their own Claude subscription",
   also on a machine a platform hosts. Keeping a `setup-token` token for the user is close to that line.
 - **Where it is kept.** Per-command env to the box, then memory only. The file goes when the account's last
-  agent on the box ends. A box that boat suspends rather than stops may keep its memory. A stopped one
-  gets everything again with the next start. `BoxSignIn.scrubScript` clears a box that is to be
+  agent on the box ends. Stopping a box doesn't erase it: boat keeps the machine for about 10 minutes, and
+  a box started again in that time has its memory and its agents (seen on a real box). So Tako takes the
+  tokens off before it stops a box (idle, limit, the user's click, a stray), waiting 4 seconds at most; the
+  stop goes on either way. An agent that outlives it gets the newest token before its pane attaches, or
+  with a renewal: Codex 0.178.0 works on while the file is gone and picks up the new one (tried with the
+  stub). Quitting Tako stops no box. One that boat stops at its time limit keeps the token for that time. `BoxSignIn.scrubScript` clears a box that is to be
   copied, and fails if a sign-in is on its disk.
 - **Moving an agent** ends it on the box and starts it on the other account; the conversation is shared on
   the box. An account that isn't signed in there asks first.
@@ -264,8 +268,9 @@ yes nothing is sent, and the pane says so.
   sign-in page with its code copied, sign in on this Mac, send again, or add a token. Only pages of
   OpenAI and Google are opened. A Mac that can't renew is said while the old token still works.
 - **Stopping.** Tako takes the token off boxes that run and sends no more. A box that doesn't answer is named
-  in Settings and told when it does, also after Tako was restarted; a stopped one has lost it already. A
-  copy already made works until it ends or is revoked, and Tako says so.
+  in Settings and told when it does, also after Tako was restarted, and so is a stopped one, which may
+  still have it: Tako keeps a list of the boxes each token went to, until it is taken off or ends. A copy
+  already made works until it ends or is revoked, and Tako says so.
   The grant is looked at again right before a start sends anything (`CloudSignIns.lastCheck`), and once the
   agent runs: a no said while a box starts takes the token off that box again.
 - **No answer.** A start waits 120 seconds for the sign-in question, then goes on and the CLI signs in on
@@ -393,22 +398,30 @@ step, and the median of each kind.
 
 ## Dev servers as built
 
-An agent on a box starts a dev server; within one poll (15 s) its port is on the agent's card, and a
-click opens it like a local one. Nothing is public: the forward listens on this Mac's 127.0.0.1.
+An agent on a box starts a dev server; within one poll (15 s) its port is on the agent's card. Nothing on
+this Mac leads to it until somebody opens it: the user with a click, or an agent by opening the page in
+Tako's browser. Were every port opened by itself, a box could stand in for this Mac's own database and be
+sent its password, and a local server that starts later would find its number taken. Nothing is public
+either: a forward listens on this Mac's 127.0.0.1.
 
 - **Found** in the poll that already runs (`BoxSnapshot`, `ss -ltnp`). A port counts when its process is
   in an agent's tree, or carries the agent's `HT_SESSION_ID` after leaving it (`nohup`). `ss` names only
   the box user's processes, so sshd, DNS, Docker's published ports and the bridge are left out. Only
   plain numbers from 1024 up, on an address the box's `localhost` reaches, are taken from the box.
-- **Opened** by asking the bridge link's ssh (`ssh -O forward -L 127.0.0.1:<here>:127.0.0.1:<there>`, or
-  `[::1]` for a server on IPv6 only), and closed (`-O cancel`) when the port closes, the agent ends or its
-  pane does. They end with the link; the poll after a reconnect puts them back on the same numbers. At
-  most 32 per box, usual dev ports before 32768 and up; the timeline says when some are left out.
-- **The number** is the box's own when nothing on this Mac holds it, else the next free one, and the chip
-  says ":5173 → 5174". Tako looks at 127.0.0.1, 0.0.0.0, ::1 and :: itself, since ssh takes 127.0.0.1
-  beside a server on 0.0.0.0 and answers in its place. A local server that arrives later gets the
-  number: the forward moves at the next poll. Ports given to local agents and the DevTools ports of
-  Tako's browser are never used.
+- **Opened** by a click on the chip, *Open Preview* or *New Browser* on that agent (`BoxPort.open`), or from a
+  cloud agent's browser (`ForwardedPorts.lead(to:box:)`). Tako asks the bridge link's ssh (`ssh -O forward -L
+  127.0.0.1:<here>:127.0.0.1:<there>`, or `[::1]` for a server on IPv6 only). A grey chip is not open, a
+  coloured one is.
+- **Closed** (`-O cancel`) when the port closes, its agent or the box ends, or the user picks *Close on This
+  Mac*. A server that starts again later needs a new click. Forwards end with the link; the poll after a
+  reconnect puts back those that were open, on the same numbers. At most 32 open per box.
+- **The number** is the box's own when nothing on this Mac holds it and it isn't one where local programs
+  look for a service (`LocalPorts.isWellKnown`: databases, caches, queues, Docker, Ollama, debuggers, SSH,
+  anything under 1024). Else it is the next free one, and the chip says ":5173 → 5174". Tako looks at
+  127.0.0.1, 0.0.0.0, ::1 and :: itself, since ssh takes 127.0.0.1 beside a server on 0.0.0.0 and answers in
+  its place. A local server that arrives on 0.0.0.0 or ::1 later gets the number: the forward moves at the
+  next poll. One that wants 127.0.0.1 while the port is open here still finds it taken. Ports given to local
+  agents and the DevTools ports of Tako's browser are never used.
 - **Less trust than a local page.** Pages open as `http://<project>-box.localhost:<port>`, because
   browsers keep cookies by host and not by port: as `localhost` a box would be sent the cookies of every
   dev server here. The preview window keeps `localhost` with a cookie store per project instead. The
@@ -515,8 +528,8 @@ with the Mac's, and goes back to where it was if either differs.
 
 Known gaps: what was staged arrives unstaged. Git LFS content isn't sent. Carried commits count as work
 that exists only on the box, until they are pushed. `~/.claude/rules`, plugins and MCP servers stay on
-the Mac. Checked against real git and `/bin/sh` on a Mac with stand-ins for `tmux`, `flock` and boat, not
-yet on a real box. The features live check below is for that; it is written, not run yet.
+the Mac. Checked against real git and `/bin/sh` on a Mac with stand-ins for `tmux`, `flock` and boat, and on two
+real boxes by the features live check below.
 
 ## Moving an agent (design, not built)
 
@@ -577,7 +590,10 @@ the box's number in `CloudProject`. Tests: `ProjectBoxesTests`.
   click does, in a clone of its own of a public repo. A small program takes Claude's place on the box, so
   nobody signs in, and every secret is made up. It checks what travels and that no secret stays anywhere it
   shouldn't, one upload for three agents that start together, a second box with its env files and its cost,
-  a web server opened on the Mac, and a box stopped and started again. It refuses any box it isn't about, deletes
+  a web server opened on the Mac, and a box stopped and started again. boat may keep a stopped box's memory:
+  the check says whether it did, expects the same process and conversation then and a resumed one
+  otherwise, types a line into the pane and waits for its hook, and wants a sent sign-in gone from RAM in
+  both cases. It refuses any box it isn't about, deletes
   the ones it made, also after a failure or Ctrl-C, and asks boat about each. Not covered: Claude,
   Codex and agy themselves, their sign-ins, and Tako's real terminal. CI builds the driver (`cloud-harness` in app.yml); nothing runs it by itself.
 

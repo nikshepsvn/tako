@@ -33,6 +33,11 @@ enum ForwardedPorts {
     /// Whether this Mac's port is a forward of that box, and not of another one or of nobody.
     static func leads(_ local: Int, to box: String) -> Bool { lock.withLock { boxes[box]?.entries[local] != nil } }
 
+    /// The box's port that this Mac's port leads to.
+    static func boxPort(_ local: Int) -> BoxPort? {
+        lock.withLock { boxes.lazy.compactMap { id, box in box.entries[local].map { BoxPort(box: id, remote: $0.remote) } }.first }
+    }
+
     /// The box an agent runs on, while any of that box's ports is open here.
     static func box(agent id: UUID) -> String? { lock.withLock { boxes.first { $0.value.agents.contains(id) }?.key } }
 
@@ -54,6 +59,16 @@ enum ForwardedPorts {
         let slug = String(words).split(separator: "-").joined(separator: "-").prefix(40).split(separator: "-").joined(separator: "-")
         return (slug.isEmpty ? "" : slug + "-") + "box.localhost"
     }
+}
+
+/// A port an agent on a box listens on that isn't open on this Mac: nothing here leads to it.
+struct BoxPort: Hashable, Sendable {
+    var box: String
+    /// The port on the box.
+    var remote: Int
+
+    var label: String { ":\(remote)" }
+    var help: String { "Runs on the box. Click to open it on this Mac" }
 }
 
 /// A dev server by its port on this Mac, wherever it runs: how it is named and opened.
