@@ -119,6 +119,13 @@ func runChecks(scratch: String) async throws {
                                   body: rpc(5, "tools/call", ["name": "start_server", "arguments": ["label": "x", "command": "rm -rf ~"]]))
     let refused = object(data)["result"] as? [String: Any] ?? [:]
     check(refused["isError"] as? Bool == true && !store.received.contains { $0.0.cmd == .new }, "start_server refused for remote agents")
+    AgentBrowser.agentsMayUseOutsideChrome = true
+    (_, data, _) = try await post(port, "/mcp", session: id, token: token, body: rpc(6, "tools/list"))
+    let withChrome = (object(data)["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
+    AgentBrowser.agentsMayUseOutsideChrome = false
+    check(withChrome.count == tools.count + 1 && withChrome.contains { $0["name"] as? String == AskChrome.name }, "ask_chrome is listed only with the Chrome setting on")
+    (_, data, _) = try await post(port, "/mcp", session: id, token: token, body: rpc(7, "tools/call", ["name": AskChrome.name, "arguments": ["task": "read a title"]]))
+    check(canonical(object(data)["result"] ?? [:]).contains("@api asked: read a title"), "ask_chrome goes to the token's own helper", canonical(object(data)))
     (status, data, _) = try await post(port, "/mcp", session: id, token: token, body: ["jsonrpc": "2.0", "method": "notifications/initialized"])
     check(status == 202 && data.isEmpty, "notification: 202, no body", "\(status)")
     (status, _, _) = try await post(port, "/mcp", session: id, token: token, body: Data("[1,2]".utf8))
