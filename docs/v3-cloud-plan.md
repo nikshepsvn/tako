@@ -557,15 +557,19 @@ the user can watch and use (`Cloud/Browser/`, `IPC/Bridge+Browser.swift`).
   last cloud browser closes. Everything it connects to goes through a proxy in Tako (`CloudBrowserProxy`) that looks
   the name up, judges the address and dials that address (`CloudBrowserReach`). So a redirect, a subresource or a
   name that changes its answer is judged as a typed address is. Refused: this Mac, private, link-local,
-  carrier, multicast and metadata addresses, those inside IPv6 ones, and this Mac's own networks. If the fence
-  can't be set up, no browser opens.
-- **`localhost` is the agent's box**, through the ports Tako forwards from that box and no other. Opening a page there opens the port
-  (`ForwardedPorts.lead(to:box:)`).
+  carrier, multicast and metadata addresses, those inside IPv6 ones (also in a network's own NAT64 prefix), this
+  Mac's own networks, the rest of the home's IPv6 /48, and the router's public IPv4 address when the router tells it.
+  The box hears one reason for all of them and never an address; the user's menu shows it. If the fence can't be
+  set up, no browser opens.
+- **`localhost` is the agent's box**, through the ports Tako forwards from that box and no other. Opening a
+  page there opens the port (`ForwardedPorts.lead(to:box:)`); a no holds for two seconds.
 - **Its own pages only.** chrome-devtools-mcp runs on the Mac, in a sandbox that reaches one port: a filter on the
   DevTools protocol (`DevToolsGate`) that knows the agent's tabs by Chromium's ids. Other pages don't exist behind
-  it, and commands for cookies, files, downloads or the whole browser are refused.
-- **Pages can't** open files, download, read or write the clipboard, use WebRTC or hold the app up with a dialog.
-- **Sizes**: text 100 KB, pictures 500 KB (scaled down off the main thread), zipped on the way. Four tabs an
+  it, and commands for cookies, files, downloads or the whole browser are refused. The rules on a page are held by a
+  connection of its own (`CloudPageGuard`), so a page that breaks it closes itself and no other.
+- **Pages can't** open files, download, print, read or write the clipboard, use WebRTC, ask for the user's
+  certificates or hold the app up with a dialog.
+- **Sizes**: an answer of the browser tools is dropped past 32 MB; text 100 KB, pictures 500 KB (scaled down off the main thread), zipped on the way. Four tabs an
   agent, twelve helpers at once; one unused for five minutes stops.
 - **The user can open one refused address** to the agents on a box: "Allow …" in the browser's menu, after a
   question. Never Tako's own ports or a cloud's metadata address.
@@ -575,6 +579,11 @@ What code on a box can still do with it: open any public site from this Mac's ad
 trusts that address, or a VPN's public names); act in whatever the user signs in to in one of these browsers;
 use the Mac's processor and network within the limits above; show the user a misleading page in the tile; and try a
 hole in Chromium itself. Copying is stopped by a script in the page, not by Chromium.
+
+**Open, so this doesn't ship yet.** Tried in real Chromium: a page that floods the console, its title or another frame
+with messages stops every other page from answering, and Chromium's memory grows by up to 2 GB a second until
+Chromium ends itself, and Tako with it. Any page in Tako's browser can, a local one too; a box may mean to. And a cloud page can pass for a local agent's in
+`ht browser-mcp`, whose servers also wait for a cloud page that never answers.
 
 ## Several boxes per project
 

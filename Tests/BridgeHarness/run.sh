@@ -34,7 +34,7 @@ swiftc -swift-version 5 -parse-as-library -Onone Tests/BridgeHarness/Stubs.swift
   Sources/Shared/*.swift Sources/Tako/IPC/HookServer.swift Sources/Tako/Cloud/HookSecret.swift Sources/Tako/Cloud/CloudRegistry.swift Sources/Tako/Cloud/RemoteHooks.swift Sources/Tako/Cloud/ForwardedPorts.swift Sources/Tako/IPC/Bridge.swift Sources/Tako/IPC/BridgeScope.swift Sources/Tako/IPC/RemoteAgentConfig.swift \
   Sources/Tako/IPC/Bridge+Browser.swift Sources/Tako/IPC/CallerWatch.swift \
   $(for f in Reach Proxy Helper Tools Image Agent Server; do echo Sources/Tako/Cloud/Browser/CloudBrowser$f.swift; done) \
-  Sources/Tako/Cloud/Browser/DevTools*.swift Sources/Tako/Cloud/Browser/Gzip.swift \
+  Sources/Tako/Cloud/Browser/DevTools*.swift Sources/Tako/Cloud/Browser/Gzip.swift Sources/Tako/Cloud/Browser/RouterAddress.swift \
   -o "$OUT/harness"
 if [ "$1" = serve ]; then exec "$OUT/harness" serve "$2"; fi
 # Stdio parity: the new ht mcp against the one before the shared MCP core (feat/agy, whose tool
