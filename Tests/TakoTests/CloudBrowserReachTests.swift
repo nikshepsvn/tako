@@ -69,6 +69,40 @@ final class CloudBrowserReachTests: XCTestCase {
         XCTAssertEqual(reach(grants: [.init(address: .localhost, port: 5432)]).verdict(host: "localhost", port: 5432), .open([.localhost]))
     }
 
+    func testTheWholeHomeIsTheUsersOwn() {
+        // This Mac is on one /64 of the home's; its router has another, and a public IPv4 address.
+        let translated = TranslatedNetwork(answer: IPAddress("2600:1700:64::c000:aa")!)
+        var reach = reach()
+        reach.ownNetworks = {
+            OwnNetworks(networks: [(IPAddress("2600:1700:aa:bb00::5")!, 64), (IPAddress("192.168.1.5")!, 24), (IPAddress("73.20.30.40")!, 32)],
+                        translated: { [translated].compactMap { $0 } })
+        }
+        for address in ["2600:1700:aa:bb00::9", "2600:1700:aa:bb01::9", "73.20.30.40", "2600:1700:64::c0a8:101", "2600:1700:64::4914:1e28",
+                        "2600:1700:64::7f00:1", "2600:1700:64::a9fe:a9fe"] {
+            guard case .refused(.local) = reach.verdict(host: address, port: 80) else { XCTFail("\(address) was let through"); continue }
+        }
+        for address in ["2600:1700:ab::1", "73.20.30.41", "2600:1700:64::5db8:d822"] {
+            XCTAssertEqual(reach.verdict(host: address, port: 80), .open([IPAddress(address)!]), address)
+        }
+        // What is asked about, and opened, is where it leads.
+        guard case .refused(let metadata) = reach.verdict(host: "2600:1700:64::a9fe:a9fe", port: 80) else { return XCTFail("let through") }
+        XCTAssertNil(reach.grant(for: metadata))
+        reach.grants = { [.init(address: IPAddress("192.168.1.1")!, port: 80)] }
+        XCTAssertEqual(reach.verdict(host: "2600:1700:64::c0a8:101", port: 80), .open([IPAddress("2600:1700:64::c0a8:101")!]))
+    }
+
+    /// The examples of RFC 6052, 2.4, for 192.0.2.33.
+    func testAnAddressInsideAnotherIsFoundWhateverThePrefix() {
+        let examples = [("2001:db8:c000:aa::", "2001:db8:c000:221::"), ("2001:db8:1c0:0:aa::", "2001:db8:1c0:2:21::"),
+                        ("2001:db8:122:c000:0:aa00::", "2001:db8:122:c000:2:2100::"), ("2001:db8:122:3c0:0:aa::", "2001:db8:122:3c0:0:221::"),
+                        ("2001:db8:122:344:c0:0:aa00::", "2001:db8:122:344:c0:2:2100::"), ("2001:db8:122:344::c000:aa", "2001:db8:122:344::192.0.2.33")]
+        for (answer, address) in examples {
+            let network = IPAddress(answer).flatMap { TranslatedNetwork(answer: $0) }
+            XCTAssertEqual(IPAddress(address).flatMap { network?.inner($0) }?.description, "192.0.2.33", address)
+        }
+        XCTAssertNil(TranslatedNetwork(answer: IPAddress("2606:4700::1111")!))
+    }
+
     func testARefusalTellsTheBoxNothingOfTheNetwork() {
         let known = reach(names: ["nas.local": ["192.168.1.23"]]).verdict(host: "nas.local", port: 80)
         let unknown = reach().verdict(host: "nas.local", port: 80)

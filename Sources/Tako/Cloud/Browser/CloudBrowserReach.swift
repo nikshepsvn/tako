@@ -106,8 +106,21 @@ struct IPAddress: Hashable, Sendable, CustomStringConvertible {
 /// neighbours, and this Mac itself, can't be told from the internet by the address alone.
 struct OwnNetworks: Sendable {
     var networks: [(address: IPAddress, prefix: Int)]
+    /// Asked for only when an IPv6 address is to be judged. May block.
+    var translated: @Sendable () -> [TranslatedNetwork] = { [] }
 
-    func covers(_ address: IPAddress) -> Bool { networks.contains { address.isIn($0.address, $0.prefix) } }
+    /// A home is given up to a /48 and splits it among its networks, of which this Mac sees one.
+    private static let homePrefix = 48
+
+    func covers(_ address: IPAddress) -> Bool {
+        networks.contains { address.isIn($0.address, $0.address.isV4 || !$0.address.isPublic ? $0.prefix : min($0.prefix, Self.homePrefix)) }
+    }
+
+    /// The address a connection to this one ends at, as far as this network tells.
+    func leads(_ address: IPAddress) -> IPAddress {
+        guard !address.isV4 else { return address }
+        return translated().lazy.compactMap { $0.inner(address) }.first ?? address
+    }
 
     @Sendable static func current() -> OwnNetworks {
         var list: UnsafeMutablePointer<ifaddrs>?
@@ -128,7 +141,9 @@ struct OwnNetworks: Sendable {
             // The whole internet on one interface (a VPN written that way) says nothing about it.
             found.append((address, prefix == 0 ? width : prefix))
         }
-        return OwnNetworks(networks: found)
+        let own = found.map(\.0)
+        if let router = RouterAddress.shared.current() { found.append((router, 32)) }
+        return OwnNetworks(networks: found, translated: { TranslatedNetwork.current(on: own) })
     }
 }
 
@@ -178,10 +193,11 @@ struct CloudBrowserReach: Sendable {
         if addresses.allSatisfy(\.isLoopback) { return loopback(port) }
         let own = ownNetworks(), granted = grants()
         let open = addresses.filter { address in
-            if address.isPublic, !own.covers(address) { return true }
-            return granted.contains(Grant(address: address, port: port)) && mayBeGranted(address, port)
+            let end = own.leads(address)
+            if end.isPublic, !own.covers(end) { return true }
+            return granted.contains(Grant(address: end, port: port)) && mayBeGranted(end, port)
         }
-        return open.isEmpty ? .refused(.local(host: host, addresses.first { !$0.isLoopback } ?? first, port)) : .open(open)
+        return open.isEmpty ? .refused(.local(host: host, own.leads(addresses.first { !$0.isLoopback } ?? first), port)) : .open(open)
     }
 
     private func loopback(_ port: UInt16) -> Verdict {
