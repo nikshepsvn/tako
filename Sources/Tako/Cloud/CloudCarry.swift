@@ -47,9 +47,8 @@ final class CloudCarry {
 
     /// Open questions, by project: agents started together wait for the same answer.
     private var asking: [String: Task<Void, Never>] = [:]
-    /// Starts that went on while the question was open: by project, one for each of its boxes.
-    private var wentAhead: [String: [String: CloudSessionPlan]] = [:]
-    /// These go by box (`CloudProject.key`); what the user agreed to goes by project.
+    /// Projects whose start went on while the question was open.
+    private var wentAhead: Set<String> = []
     private var starting: [String: Int] = [:]
     private var late: [String: Note] = [:]
     private var boxIDs: [String: String] = [:]
@@ -100,7 +99,7 @@ final class CloudCarry {
 
     /// Returns once it is known what may go: at once when everything was asked about before.
     private func settle(_ found: [EnvFile], plan: CloudSessionPlan, attended: Bool, note: @escaping Note) async {
-        let key = plan.project.projectKey
+        let key = plan.project.key
         guard let record = record(note) else { return }
         let choice = record.env[key]
         let new = EnvChoice.sort(found, by: choice).new
@@ -129,17 +128,17 @@ final class CloudCarry {
     }
 
     private func put(_ question: EnvQuestion, plan: CloudSessionPlan, note: @escaping Note) async {
-        let key = plan.project.projectKey
+        let key = plan.project.key
         let picked = await ask(question)
         asking[key] = nil
-        let behind = wentAhead.removeValue(forKey: key) ?? [:]
+        let isLate = wentAhead.remove(key) != nil
         guard let picked, var record = record(note) else { return }
         record.env[key] = (record.env[key] ?? EnvChoice()).answered(asked: question.files.map(\.path), picked: picked)
         // An answer that can't be kept isn't acted on: it would be asked for and sent again unseen.
         guard save(record, note) else { return }
-        guard !picked.isEmpty else { return }
-        for box in behind.keys { late[box] = note }
-        for plan in behind.values { await deliverLate(plan) }
+        guard isLate, !picked.isEmpty else { return }
+        late[key] = note
+        await deliverLate(plan)
     }
 
     /// False when `patience` ran out first. The question stays open.
@@ -159,10 +158,10 @@ final class CloudCarry {
     // MARK: - Sending, once the box is up
 
     func send(_ load: Load, plan: CloudSessionPlan, to box: String, note: @escaping Note) async -> Sent {
-        let key = plan.project.projectKey
-        boxIDs[plan.project.key] = box
+        let key = plan.project.key
+        boxIDs[key] = box
         // From here on an answer comes too late for this start.
-        if asking[key] != nil { wentAhead[key, default: [:]][plan.project.key] = plan }
+        if asking[key] != nil { wentAhead.insert(key) }
         var sent = Sent()
         guard let record = record(nil) else { return sent }
         var parcels: [CarryParcel] = []
@@ -247,7 +246,7 @@ final class CloudCarry {
         guard await boxIsUp(plan.project) else { return note("The box has stopped. The env files go along with the next start.") }
         let (root, home) = (plan.projectRoot, home)
         guard let found = await Task.detached(operation: { EnvFiles.find(in: root, home: home) }).value, let record = record(note),
-              let env = envParcel(found.files, key: plan.project.projectKey, box: box, record: record) else { return }
+              let env = envParcel(found.files, key: key, box: box, record: record) else { return }
         do {
             let session = "late-" + plan.tmuxSession
             let parcel = try await CarryUpload(provider: provider, boxID: box, retry: BoxRetry(pause: pause)).send(env.parcel, session: session)
