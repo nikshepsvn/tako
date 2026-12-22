@@ -119,7 +119,7 @@ final class Wire: @unchecked Sendable {
     private var made: [(key: String, request: String, box: String)] = []
     private var record: URL?
     private var secrets: [String] = []
-    /// May be in a command's variables, which boat doesn't keep, and nowhere else.
+    /// The agents' own, for reaching Tako: in a command's variables, which boat doesn't keep, and nowhere else.
     private var tokens: [String] = []
     private var creating = 0
     private var isClosing = false
@@ -182,8 +182,8 @@ final class Wire: @unchecked Sendable {
             value.flatMap { try? JSONSerialization.data(withJSONObject: $0) }.map { String(decoding: $0, as: UTF8.self) } ?? ""
         }
         let open = (request.url?.absoluteString ?? "") + text(kept), env = text(variables)
-        if secrets.contains(where: { open.contains($0) || env.contains($0) }) { _leaks.insert("the .env value outside standard input") }
-        if tokens.contains(where: open.contains) { _leaks.insert("the sign-in outside a command's variables") }
+        if secrets.contains(where: { open.contains($0) || env.contains($0) }) { _leaks.insert("a value of .env or an old sign-in outside standard input") }
+        if tokens.contains(where: open.contains) { _leaks.insert("an agent's token outside a command's variables") }
     }
 
     fileprivate func answered(_ request: URLRequest, _ body: [String: Any], status: Int, _ data: Data) {
@@ -281,6 +281,14 @@ enum StandIn {
     static let program = #"""
     #!/bin/sh
     # Stands in for Claude Code in Tako's live check.
+    live="$HOME/.tako-live"
+    mkdir -p "$live"
+    # Signed out until it is asked to sign in, and signed in on this box from then on.
+    if [ "${1:-}" = auth ]; then
+      [ "${2:-}" != login ] || echo "$2" >> "$live/logins"
+      [ -f "$live/logins" ]
+      exit
+    fi
     id=""; how=""
     while [ $# -gt 0 ]; do
       case "$1" in
@@ -290,8 +298,6 @@ enum StandIn {
       shift
     done
     [ -n "$id" ] || { echo "LIVE_FAILED no conversation id"; sleep 600; exit 1; }
-    live="$HOME/.tako-live"
-    mkdir -p "$live"
     talk=$(ls "$HOME"/.claude/projects/*/"$id".jsonl 2>/dev/null | head -n 1)
     if [ -z "$talk" ]; then
       talk="$HOME/.claude/projects/$(pwd | sed 's/[^A-Za-z0-9]/-/g')/$id.jsonl"
@@ -323,9 +329,13 @@ enum StandIn {
     done
     """#
 
-    /// Goes before the agent's own command: puts the program where the box's `claude` is, so that
-    /// every later start, which Tako words itself, finds it too.
-    static var install: String {
+    /// The agent's own command, with the program put where the box's `claude` is before anything runs
+    /// it, so that every later start, which Tako words itself, finds it too. Tako's launcher has the
+    /// command in a function, `agent`, and asks `claude` about its sign-in before calling that: the
+    /// program goes in between, in front of the function.
+    static func install(before command: String) -> String { "true\n}\n" + install + "agent() {\n" + command }
+
+    private static var install: String {
         #"""
         at=""
         for dir in $(printf '%s' "$PATH" | tr ':' ' '); do

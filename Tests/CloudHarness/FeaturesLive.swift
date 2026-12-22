@@ -1,6 +1,6 @@
 // Features live check: agents started the way a click starts them (SessionStore.launch, the pane's
-// own attach loop, CloudSessions and boat), on boxes this run makes and deletes. No CLI signs in:
-// StandIn takes Claude Code's place on the box, and every secret is made up.
+// own attach loop, CloudSessions and boat), on boxes this run makes and deletes. Nobody signs in:
+// StandIn takes Claude Code's place on the box, its sign-in too, and every secret is made up.
 // usage: FeaturesLive <a public GitHub repo's https URL, or a checkout of one>
 //        (env: HT_HOME, a new folder; XCTestConfigurationFilePath; TAKO_CLOUD_TRANSPORT=ssh)
 // It works in a clone of its own and never in the checkout given. At most 2 boxes, $0.25 and 8
@@ -67,7 +67,10 @@ final class Scenario {
     /// Made up here, and told from anything real by how they begin.
     var envValue = "takolive" + random()
     var oldValues: [String] = []
-    let token = "takolivetoken" + random()
+    /// A `claude setup-token` token saved by an older Tako, which must stay on this Mac.
+    let oldToken = "takolivetoken" + random()
+    /// Everything that may be in no log, argument or file but its own.
+    var secrets: [String] { oldValues + [envValue, oldToken] + agents.map { HookServer.remoteToken(for: $0.id) } }
 
     var project = CloudProject(root: "", name: "")
     var clone = URL(fileURLWithPath: "/")
@@ -91,7 +94,7 @@ final class Scenario {
 
     /// Nothing made up to be secret is printed either: the wrapper takes it for a leak.
     func clean(_ text: String) -> String {
-        (oldValues + [envValue, token]).reduce(text) { $0.replacingOccurrences(of: $1, with: "<made-up secret>") }
+        secrets.reduce(text) { $0.replacingOccurrences(of: $1, with: "<made-up secret>") }
     }
 
     func wait(_ limit: Double, _ done: () async -> Bool) async throws -> Bool {
@@ -127,8 +130,8 @@ final class Scenario {
         UserDefaults.standard.setVolatileDomain(settings, forName: UserDefaults.argumentDomain)
         guard CloudSettings.dailyDollars == 0.25, !CloudSettings.sharesGitHub, !CloudSettings.forced else { throw Stop("the run's own settings don't hold") }
         HookServer.loadRemoteSecret = { SymmetricKey(size: .bits256) }
-        try Vault.save(token, service: Vault.claudeTokenService)
-        Wire.shared.watch(token: token)
+        try Vault.save(oldToken, service: Vault.claudeTokenService)
+        Wire.shared.watch(secret: oldToken)
         Wire.shared.watch(secret: envValue)
         // A project's own dev server isn't started on this Mac.
         SessionLaunchPreparation.loadConfig = { _ in nil }
@@ -283,6 +286,7 @@ final class Scenario {
         echo "mode=$(stat -c %a .env)"
         echo "env=$(sha256sum < .env | cut -c1-64)"
         cat "$HOME/\(StandIn.folder)/\(agent.talk).report"
+        echo "logins=$(wc -l < "$HOME/\(StandIn.folder)/logins" | tr -d ' ')"
         """)
     }
 
@@ -293,13 +297,14 @@ final class Scenario {
         var spec = LaunchSpec(label: name, kind: .claude, cwd: clone.path)
         spec.cloud = true
         CloudSessions.startedByUser(spec.id)
+        Wire.shared.watch(token: HookServer.remoteToken(for: spec.id.uuidString))
         let clicked = Date()
         let session = await store.launch(spec, select: true, worktree: true)
         // Tako types the pane's line in a moment, and reads the plan after that.
         let file = cloud.appendingPathComponent("sessions/\(session.id.uuidString).json")
         guard let data = try? Data(contentsOf: file), var plan = try? JSONDecoder().decode(CloudSessionPlan.self, from: data),
               let pane = (session.surface as? PaneSurface)?.pty, pane.pid > 0 else { throw Stop("\(name) has no plan or no pane") }
-        plan.command = StandIn.install + plan.command
+        plan.command = StandIn.install(before: plan.command)
         try JSONEncoder().encode(plan).write(to: file, options: .atomic)
         let agent = Agent(session: session, pane: pane, clicked: clicked)
         agents.append(agent)
@@ -385,8 +390,9 @@ final class Scenario {
         check(".env is there, with this Mac's content", there["env"] == envSum, "another content or no file")
         check(".env is ignored by git and only its user can read it", there["ignored"] == "yes" && there["untracked"] == "yes" && there["mode"] == "600",
               "ignored \(there["ignored"] ?? "no"), untracked \(there["untracked"] ?? "no"), mode \(there["mode"] ?? "none")")
-        check("the agent runs in its worktree, with the sign-in it was sent",
-              there["cwd"]?.hasSuffix("/.claude/worktrees/\(a.worktree)") == true && there["token"] == sha256(Data(token.utf8)), "in \(there["cwd"] ?? "none")")
+        check("the agent runs in its worktree", there["cwd"]?.hasSuffix("/.claude/worktrees/\(a.worktree)") == true, "in \(there["cwd"] ?? "none")")
+        check("it was sent no sign-in, though this Mac has an old token", there["token"] == sha256(Data()), "it has one")
+        check("Claude signed in once on the box", there["logins"] == "1", "\(there["logins"] ?? "no") times")
         try await lookForSecrets(a, box)
         lookForSecretsHere()
     }
@@ -416,14 +422,16 @@ final class Scenario {
         let sent = Wire.shared.uploads.dropFirst(before).filter { $0.box == box }
         check("the env files went up once for the three", sent.filter { $0.kind == "env" }.count == 1, "\(sent.filter { $0.kind == "env" }.count) times")
         say("     uploads for the three: " + Dictionary(grouping: sent, by: \.kind).map { "\($0.key) \($0.value.count)" }.sorted().joined(separator: ", "))
-        var folders: Set<String> = []
+        var folders: Set<String> = [], logins: Set<String> = []
         for agent in agents {
             let there = try await worktreeFacts(agent, box)
             folders.insert(there["cwd"] ?? "")
+            logins.insert(there["logins"] ?? "none")
             check("\(agent.name) has a worktree of its own with the new .env", there["cwd"]?.hasSuffix("/" + agent.worktree) == true && there["env"] == envSum && there["mode"] == "600",
                   "in \(there["cwd"] ?? "none"), mode \(there["mode"] ?? "none"), .env \(there["env"] == envSum ? "the same" : "another")")
         }
         check("no two share a folder", folders.count == agents.count, "\(folders.count) folders for \(agents.count) agents")
+        check("none of them had to sign in again", logins == ["1"], "\(logins.sorted()) times")
     }
 
     private func secondBox() async throws {
@@ -438,6 +446,7 @@ final class Scenario {
         check("E is on a box of its own", first != second, "both are \(first)")
         let there = try await worktreeFacts(e, second)
         check("box 2 has the env files", there["env"] == envSum && there["mode"] == "600" && there["ignored"] == "yes", "mode \(there["mode"] ?? "none")")
+        check("Claude signed in once there too", there["logins"] == "1", "\(there["logins"] ?? "no") times")
         check("without a new question about them", envQuestions.count == 1, "asked \(envQuestions.count) times")
         check("and they were sent to it", Wire.shared.uploads.dropFirst(before).contains { $0.box == second && $0.kind == "env" })
         try await lookForSecrets(e, second)
@@ -507,7 +516,7 @@ final class Scenario {
         check("the same box comes back", endpoint.boxID == box, endpoint.boxID)
         let left = try await onBox(box, Self.ram)
         check("the tokens are gone from its RAM", left.isEmpty, left.split(separator: "\n").joined(separator: " "))
-        let hits = try await onBox(box, "grep -rlF -f - /dev/shm 2>/dev/null", stdin: ([token, envValue] + agents.map { HookServer.remoteToken(for: $0.id) }).joined(separator: "\n"))
+        let hits = try await onBox(box, "grep -rlF -f - /dev/shm 2>/dev/null", stdin: secrets.joined(separator: "\n"))
         check("and so is every value of them", hits.isEmpty, hits.split(separator: "\n").joined(separator: " "))
 
         let pressed = Date(), again = a.pane.mark
@@ -519,7 +528,8 @@ final class Scenario {
         check("so is the worktree, with its commit and changes", after["head"] == before["head"] && after["tree"] == before["tree"] && after["status"] == before["status"]
               && after["tree"] != nil, after["status"] ?? "no worktree")
         check("and .env", after["env"] == envSum && after["mode"] == "600", "mode \(after["mode"] ?? "none")")
-        check("the tokens were sent again", after["token"] == sha256(Data(token.utf8)) && sent.contains("/tako-hooks/\(a.id)/auth"))
+        check("the tokens were sent again", sent.contains("/tako-hooks/\(a.id)/auth"), "none for A")
+        check("the box is still signed in", after["logins"] == "1", "\(after["logins"] ?? "no") times")
         try await lookForSecrets(a, box)
     }
 
@@ -541,10 +551,11 @@ final class Scenario {
         { tmux show-environment -g; tmux list-sessions -F '#{session_name}' | while IFS= read -r s; do tmux show-environment -t "=$s"; done; } 2>/dev/null \\
           | grep -qF -f "$p" && echo "found tmux environment"
         grep -rlF -f "$p" "$HOME/.tako" --exclude-dir=carry 2>/dev/null | found "Tako file"
-        grep -rlF -f "$p" /dev/shm --exclude="${p##*/}" 2>/dev/null | found "file in RAM"
+        # An agent's own token is in the file its hooks send it from.
+        grep -rlF -f "$p" /dev/shm --exclude="${p##*/}" --exclude=auth 2>/dev/null | found "file in RAM"
         grep -rlF -f "$p" /tmp /var/tmp "$HOME/.claude" "$HOME/.claude.json" "$HOME"/.*history 2>/dev/null | found "file"
         [ -z "$(find "$HOME"/.tako/carry -perm /077 -print -quit 2>/dev/null)" ] && echo private
-        """, stdin: (oldValues + [envValue, token]).joined(separator: "\n"))
+        """, stdin: secrets.joined(separator: "\n"))
         let lines = found.split(separator: "\n").map(String.init), hits = lines.filter { $0.hasPrefix("found ") }
         check("the search on the box finds a value where it belongs", lines.contains("control") && lines.contains("sudo"), "it proves nothing: \(lines)")
         check("no secret in a log, a process argument, tmux's environment or a Tako file there", hits.isEmpty, hits.joined(separator: "; "))
@@ -552,7 +563,7 @@ final class Scenario {
     }
 
     private func lookForSecretsHere() {
-        let values = (oldValues + [envValue, token]).map { Data($0.utf8) }
+        let values = secrets.map { Data($0.utf8) }
         let temporary = FileManager.default.temporaryDirectory
         let left = ((try? FileManager.default.contentsOfDirectory(atPath: temporary.path)) ?? []).filter { $0.hasPrefix("tako-carry-") }
         // The clone itself is where the value belongs.
