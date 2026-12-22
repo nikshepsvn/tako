@@ -78,6 +78,8 @@ if [ -z "$(running_takos)" ]; then
   if restore_previous "$APP"; then
     open "$APP"
     echo "The new Tako didn't stay open, so the previous one is back. The new one is $APP.failed."
+  elif [ -d "$APP.previous" ]; then
+    echo "The new Tako didn't stay open, and the previous one couldn't be moved back. Open it at $APP.previous."
   else
     echo "The new Tako didn't stay open, and there was no earlier one to go back to."
   fi

@@ -68,12 +68,19 @@ stage_app() {
   return 1
 }
 
+# clear_for_rename <path>: removes it, and fails when it is still there: mv would put the app
+# inside a folder left at that name and call it done.
+clear_for_rename() {
+  rm -rf "$1" 2>/dev/null || return 1
+  if [ -e "$1" ] || [ -L "$1" ]; then return 1; fi
+}
+
 # swap_app <installed app>: puts the staged copy in its place by renaming, and keeps the old one as
-# <installed app>.previous. When the new one can't be moved in, the old one goes back.
+# <installed app>.previous. When the new one can't be moved in, the old one goes back or stays.
 swap_app() {
   [ -d "$1.new" ] || return 1
   if [ -e "$1" ]; then
-    rm -rf "$1.previous"
+    clear_for_rename "$1.previous" || return 1
     mv "$1" "$1.previous" || return 1
   fi
   mv "$1.new" "$1" && return 0
@@ -84,6 +91,6 @@ swap_app() {
 # restore_previous <installed app>: undoes swap_app. The app it replaces is kept as .failed.
 restore_previous() {
   [ -d "$1.previous" ] || return 1
-  rm -rf "$1.failed"
+  clear_for_rename "$1.failed" || return 1
   mv "$1" "$1.failed" && mv "$1.previous" "$1"
 }

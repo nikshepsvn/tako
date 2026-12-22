@@ -79,6 +79,19 @@ final class InstallScriptTests: XCTestCase {
         XCTAssertNil(version("Tako.app.new"), "half a copy isn't left behind")
     }
 
+    /// mv would put the app inside a folder that couldn't be cleared, and report success.
+    func testAnOldCopyThatCannotBeRemovedStopsTheRename() throws {
+        try app("Tako.app", says: "old")
+        try app("Tako.app.new", says: "new")
+        try app("Tako.app.previous", says: "older")
+        try app("Tako.app.failed", says: "broken")
+        XCTAssertEqual(try sh("rm() { return 1; }; if swap_app Tako.app; then exit 0; else exit 9; fi").code, 9)
+        XCTAssertEqual(try sh("rm() { return 0; }; if restore_previous Tako.app; then exit 0; else exit 9; fi").code, 9)
+        XCTAssertEqual(["Tako.app", "Tako.app.new", "Tako.app.previous", "Tako.app.failed"].map(version), ["old", "new", "older", "broken"])
+        XCTAssertNil(version("Tako.app.previous/Tako.app"))
+        XCTAssertNil(version("Tako.app.failed/Tako.app"))
+    }
+
     func testQuittingAsksTakoAndPassesOnARefusal() throws {
         let ht = folder.appendingPathComponent("ht")
         func answer(_ script: String) throws {
