@@ -90,6 +90,10 @@ jobs:
           python3 scripts/climb/compare.py out/base/metrics.json out/head/metrics.json --noise scripts/climb/noise.json | tee out/comparison.txt
           { cat "$RUNNER_TEMP/climb/sides.txt"; echo; python3 scripts/climb/compare.py out/base/metrics.json out/head/metrics.json --noise scripts/climb/noise.json --markdown; } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Gather logs
+        if: always()
+        run: mkdir -p out && cp "$RUNNER_TEMP"/climb/*.log "$RUNNER_TEMP"/climb/sides.txt out/ || true
+
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
@@ -98,6 +102,4 @@ jobs:
           path: |
             out
             !out/window-watch
-            ${{ runner.temp }}/climb/*.log
-            ${{ runner.temp }}/climb/sides.txt
           if-no-files-found: warn

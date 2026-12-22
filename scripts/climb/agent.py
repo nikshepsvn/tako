@@ -110,7 +110,7 @@ def pause(seconds):
     while True:
         frame += 1
         mark = SPINNER[frame % len(SPINNER)]
-        sys.stdout.write(f"\033]2;{mark} {LABEL}\007\r\033[2K{mark} Working… ({frame // 8}s · esc to interrupt)")
+        sys.stdout.write(f"\033]2;{mark} {LABEL}\007\r\033[2K{mark} Working… {frame // 8}s")
         sys.stdout.flush()
         left = end - time.monotonic()
         if left <= 0:
