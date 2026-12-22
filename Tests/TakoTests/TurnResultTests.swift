@@ -71,6 +71,25 @@ final class TurnResultTests: XCTestCase {
         XCTAssertEqual(f["api"].turnLog.last?.reason, "API server error")
     }
 
+    /// After a restart, or for a turn a channel event started, the failing hook is all Tako sees.
+    func testALimitThatEndsAnUnseenTurnStillHasAResult() {
+        let f = MessagingFixture([("api", .idle), ("web", .idle)])
+        f.hook("StopFailure", f["api"], ["error": "rate_limit"])
+        XCTAssertEqual(f["api"].turnLog.last?.status, .limited)
+        XCTAssertEqual(f["api"].turnLog.results.count, 1)
+
+        // Claude's registry said idle a moment before the hook came.
+        f["api"].apply(.processStarted, source: "test", force: .working)
+        f["api"].apply(.processStarted, source: "claude registry", force: .idle)
+        f.hook("StopFailure", f["api"], ["error": "rate_limit"])
+        XCTAssertEqual(f["api"].turnLog.results.map(\.status), [.limited, .limited])
+
+        f.store.oweTurn(f["web"], for: "m1")
+        f.hook("StopFailure", f["web"], ["error": "rate_limit"])
+        XCTAssertEqual(f["web"].turnLog.result(for: "m1")?.status, .limited)
+        XCTAssertEqual(f["web"].turnLog.results.count, 1)
+    }
+
     // MARK: - Delegated results
 
     private func delegated(child state: AgentState = .working) -> MessagingFixture {

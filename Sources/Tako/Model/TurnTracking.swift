@@ -93,9 +93,11 @@ struct TurnTracker {
     /// The turn ended. `confirmed` when the agent itself said so. Returns whether the result
     /// stands already; otherwise `settle` closes it a moment later.
     mutating func ended(_ status: TurnResult.Status, reason: String?, reply: String?, confirmed: Bool, at now: Date = Date()) -> Bool {
+        // Read before `began`, which clears it: the hook that ends an unseen turn is all there is.
+        let said = ending
         if !running { began() }
         running = false
-        settling = TurnResult(number: number, status: ending?.status ?? status, reason: ending?.reason ?? reason,
+        settling = TurnResult(number: number, status: said?.status ?? status, reason: said?.reason ?? reason,
                               reply: reply, messages: taken, endedAt: now)
         taken = []
         ending = nil
@@ -103,9 +105,11 @@ struct TurnTracker {
     }
 
     /// The agent's own word for a turn already seen to end some other way.
-    mutating func confirm(reply: String?) {
-        settling?.status = .finished
+    mutating func confirm(_ status: TurnResult.Status, reason: String?, reply: String?) {
+        settling?.status = ending?.status ?? status
+        settling?.reason = ending?.reason ?? reason
         settling?.reply = reply
+        ending = nil
     }
 
     /// No other turn followed: messages given mid-turn were read during it.
@@ -240,15 +244,18 @@ extension SessionStore {
         delegatedTurnSettled(session)
     }
 
-    /// Stop from an agent Tako didn't see working: a turn a channel event started and that used no
-    /// tools, or one the registry already showed as over.
+    /// Stop or StopFailure from an agent Tako didn't see working: a turn a channel event started and
+    /// that used no tools, one the registry already showed as over, or one from before a restart.
     func turnStoppedUnseen(_ session: TerminalSession) {
+        var reason: String?
+        if case .failed(let why) = session.state { reason = why }
+        let status: TurnResult.Status = reason == nil ? .finished : .failed
         if session.turnLog.settling?.status == .interrupted {
-            session.turnLog.confirm(reply: session.lastReply)
+            session.turnLog.confirm(status, reason: reason, reply: session.lastReply)
             // Messages given midway may still get their own turn: the timer closes it.
             if session.turnLog.midTurn.isEmpty { settleTurn(session) }
         } else {
-            endTurn(session, .finished, confirmed: true)
+            endTurn(session, status, reason: reason, confirmed: true)
         }
         agentToolsStateChanged(session)
     }
@@ -261,7 +268,7 @@ extension SessionStore {
         case "Interrupt":
             session.turnLog.ending = (.interrupted, nil)
         default:
-            break
+            session.turnLog.ending = nil
         }
     }
 }
