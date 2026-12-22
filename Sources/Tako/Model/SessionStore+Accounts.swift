@@ -73,6 +73,10 @@ extension SessionStore {
         switch result {
         case .success(let outcome):
             session.spec.account = plan.destination.id
+            session.usage.limits = nil
+            // The copied log ends with what the old account had used.
+            usageOwners.startLogs(of: plan.destination)
+            saveUsage()
             session.forgetFailure()
             session.record(.note, "Moved to the \(plan.destination.name) account" + (outcome.carried ? " with its whole conversation" : ""))
             session.record(.note, "Not carried: " + outcome.lost.joined(separator: ", "))

@@ -101,6 +101,22 @@ final class LimitStopTests: XCTestCase {
         XCTAssertTrue(reason.hasPrefix("Weekly limit reached · resets "), reason)
     }
 
+    func testACloudAgentsResetIsItsBoxsNotThisMacs() {
+        let (store, session) = agent()
+        session.spec.cloud = true
+        let macs = Date().addingTimeInterval(3600), boxs = Date().addingTimeInterval(4 * 86400)
+        store.accountLimits["claude/default"] = RateLimits(sevenDayPercent: 100, sevenDayResets: macs)
+        let stopped: [String: Any] = ["hook_event_name": "StopFailure", "error": "rate_limit", "last_assistant_message": "You've hit your weekly limit"]
+        store.applyHook(source: "claude", session: session, json: stopped, sentAt: nil)
+        XCTAssertEqual(session.limitStop?.scope, .weekly)
+        XCTAssertNil(store.rateLimitReset(for: session), "no time rather than another account's")
+        store.continueAtReset(session)
+        XCTAssertNil(session.resumeAt)
+        session.usage.limits = RateLimits(sevenDayPercent: 100, sevenDayResets: boxs)
+        store.applyHook(source: "claude", session: session, json: stopped, sentAt: nil)
+        XCTAssertEqual(store.rateLimitReset(for: session), boxs)
+    }
+
     // MARK: - A scheduled continue
 
     func testAScheduledContinueIsSavedAndOldSpecsStillLoad() throws {

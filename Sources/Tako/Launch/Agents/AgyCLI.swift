@@ -10,6 +10,8 @@ enum AgyCLI {
     nonisolated(unsafe) private static var emailCheckedAt = Date.distantPast
     /// The sidebar and account rows draw often; agy is asked at most this often.
     static let emailRefreshInterval: TimeInterval = 60
+    /// Posted, off the main thread, when agy names someone other than it last did.
+    static let signInChanged = Notification.Name("dev.tako.agy.signInChanged")
 
     /// The real agy on the login shell's PATH (not Tako's wrapper). Only a find is kept:
     /// agy may be installed while Tako runs, from the first-run checklist for one.
@@ -49,8 +51,10 @@ enum AgyCLI {
             let output = executable().flatMap { runProcess($0, ["login", "--status"], timeout: 10) }
             let found = output.flatMap(email(fromStatus:))
             lock.lock()
+            let changed = email != found
             email = found
             lock.unlock()
+            if changed { NotificationCenter.default.post(name: signInChanged, object: nil) }
         }
     }
 

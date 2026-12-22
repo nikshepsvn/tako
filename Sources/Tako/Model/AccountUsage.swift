@@ -161,9 +161,8 @@ final class AccountUsages: ObservableObject {
     func identifyAll() {
         for account in Self.known() {
             let email = identify(account)
-            // Somebody else signed in: the old numbers are not theirs.
-            if let before = emails[account.key], let email, before != email { store?.forgetLimits(of: account) }
-            if let email { emails[account.key] = email } else { emails[account.key] = nil }
+            store?.checkOwner(of: account, email: email)
+            emails[account.key] = email
         }
         update()
     }
@@ -190,17 +189,19 @@ final class AccountUsages: ObservableObject {
 
     private func finish(_ account: AgentAccount, _ answer: Result<RateLimits, AccountProbe.Problem>) {
         running.remove(account.key)
+        // Before the new numbers go in: a new sign-in drops whatever is there.
+        identifyAll()
         switch answer {
         case .success(let limits):
             problems[account.key] = nil
-            store?.record(limits.read(at: Date()), kind: account.kind, key: account.key)
+            store?.record(limits.read(at: Date()), of: account)
         case .failure(let problem):
             problems[account.key] = problem.words(account.kind)
         }
-        identifyAll()
+        update()
     }
 
-    private static func known() -> [AgentAccount] { FirstRun.agentKinds.flatMap { AccountStore.shared.accounts(for: $0) } }
+    static func known() -> [AgentAccount] { FirstRun.agentKinds.flatMap { AccountStore.shared.accounts(for: $0) } }
 
     private func update() {
         let accounts = AccountStore.shared
