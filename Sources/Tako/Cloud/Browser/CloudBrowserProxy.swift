@@ -1,14 +1,14 @@
 import Foundation
 import Network
 
-/// The one way out for a project's cloud browser: a SOCKS5 proxy on this Mac's loopback that asks
+/// The one way out for the browsers of a box's agents: a SOCKS5 proxy on this Mac's loopback that asks
 /// CloudBrowserReach about every connection and connects to the address it checked, never to a
 /// name, so a name that changes its mind between check and use changes nothing. Chromium leaves
 /// looking up names to a SOCKS5 proxy, and opens a new connection for every host and port.
 ///
 /// Another program on this Mac that finds the port gets nothing it hasn't already.
 final class CloudBrowserProxy: @unchecked Sendable {
-    /// Connections one project may hold open; a page seldom needs forty.
+    /// Connections one box's pages may hold open; a page seldom needs forty.
     static let maxConnections = 256
     private static let handshakeSeconds = 10.0
     static let connectSeconds = 15
@@ -63,6 +63,9 @@ final class CloudBrowserProxy: @unchecked Sendable {
         listener?.cancel()
         connections.forEach { $0.close() }
     }
+
+    /// Connections open now.
+    var openCount: Int { lock.withLock { open.count } }
 
     /// What was refused since `date`, each once.
     func refused(since date: Date) -> [CloudBrowserReach.Refusal] {
@@ -153,7 +156,7 @@ private final class SocksConnection: @unchecked Sendable {
             guard head[0] == 5, head[1] > 0 else { return close() }
             read(Int(head[1])) { [self] methods in
                 guard methods.contains(0) else { return close() }
-                client.send(content: Data([5, 0]), completion: .contentProcessed { _ in })
+                client.send(content: Data([5, 0]), contentContext: .defaultStream, isComplete: false, completion: .contentProcessed { _ in })
                 request()
             }
         }
@@ -230,7 +233,7 @@ private final class SocksConnection: @unchecked Sendable {
     }
 
     private func answer(_ reply: Reply) {
-        client.send(content: Data([5, reply.rawValue, 0, 1, 0, 0, 0, 0, 0, 0]), completion: .contentProcessed { [self] _ in
+        client.send(content: Data([5, reply.rawValue, 0, 1, 0, 0, 0, 0, 0, 0]), contentContext: .defaultStream, isComplete: false, completion: .contentProcessed { [self] _ in
             if reply != .connected { close() }
         })
     }
@@ -241,7 +244,9 @@ private final class SocksConnection: @unchecked Sendable {
             guard error == nil else { return close() }
             let passOn = data?.isEmpty == false
             guard passOn || ended else { return relay(from: source, to: sink) }
-            sink.send(content: data, contentContext: ended ? .finalMessage : .defaultMessage, isComplete: ended, completion: .contentProcessed { [self] error in
+            // One stream from first to last: an end sent in a context of its own waits for good for
+            // what went before it, and the page's last bytes with it.
+            sink.send(content: data, contentContext: .defaultStream, isComplete: ended, completion: .contentProcessed { [self] error in
                 guard error == nil else { return close() }
                 guard ended else { return relay(from: source, to: sink) }
                 finishedDirections += 1
