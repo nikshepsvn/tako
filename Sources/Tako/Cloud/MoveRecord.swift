@@ -108,4 +108,10 @@ struct MoveFailure: Error, Equatable, CustomStringConvertible {
     var isCancel = false
     init(_ why: String, isCancel: Bool = false) { (self.why, self.isCancel) = (why, isCancel) }
     var description: String { why }
+
+    /// A reason as a sentence of its own. A path it begins with stays as it is.
+    static func sentence(_ why: String) -> String {
+        let isPath = why.prefix { $0 != " " }.contains { "/.~".contains($0) }
+        return (isPath ? why : why.prefix(1).uppercased() + why.dropFirst()) + "."
+    }
 }

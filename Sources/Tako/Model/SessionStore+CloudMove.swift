@@ -43,7 +43,7 @@ extension SessionStore {
                 self.startCloudMove(session, project: question.project, interrupting: answer == .interrupt, yes: yes)
             } catch {
                 let why = "\(error)"
-                self.report(UserFacingError(headline: "@\(session.label) can't move now.", detail: why.prefix(1).uppercased() + why.dropFirst() + "."))
+                self.report(UserFacingError(headline: "@\(session.label) can't move now.", detail: MoveFailure.sentence(why)))
             }
         }
     }
@@ -110,7 +110,7 @@ extension SessionStore {
                 if toBox { BoxPlaces.shared.givenUp(on: move.record.project.key) }
                 session.record(.note, "Not moved, it goes on \(place): \(why)")
                 if (error as? MoveFailure)?.isCancel != true {
-                    self.report(UserFacingError(headline: "@\(session.label) is still \(place).", detail: why.prefix(1).uppercased() + why.dropFirst() + "."))
+                    self.report(UserFacingError(headline: "@\(session.label) is still \(place).", detail: MoveFailure.sentence(why)))
                 }
             }
             self.cloudMoves[session.id] = nil

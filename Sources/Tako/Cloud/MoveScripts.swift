@@ -14,6 +14,9 @@ enum MoveScripts {
     records() { tr '\n\0' '?\n'; }
     common=$(git rev-parse --path-format=absolute --git-common-dir)
     is_own_worktree() { [ "$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" = "$common" ]; }
+    # A box is given up one day, so a submodule's other branches and its stash count too. This Mac keeps
+    # its own. The pattern stands for the stash: --glob adds "/*" to a name without one.
+    beside=${TAKO_SESSION:+--branches --glob=refs/stas[h]}
     # The first submodule in $1, at any depth, with commits that only this machine has. What the
     # project on GitHub points at counts as pushed, also where no branch leads to it any more.
     unpushed() (
@@ -23,8 +26,7 @@ enum MoveScripts {
         [ -e "$sub/.git" ] || continue
         known=$(git rev-parse -q --verify "${base:-HEAD}:$sub" 2>/dev/null)
         [ -n "$known" ] && git -C "$sub" cat-file -e "$known" 2>/dev/null || known=
-        # The pattern stands for the stash: --glob adds "/*" to a name without one.
-        [ -z "$(git -C "$sub" rev-list -n 1 HEAD --branches --glob='refs/stas[h]' --not --remotes $known 2>&1)" ] || { echo "$2$sub"; exit; }
+        [ -z "$(git -C "$sub" rev-list -n 1 HEAD $beside --not --remotes $known 2>&1)" ] || { echo "$2$sub"; exit; }
         unpushed "$sub" "$2$sub/"
       done | head -n 1
     )

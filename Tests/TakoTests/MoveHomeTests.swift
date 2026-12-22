@@ -44,6 +44,12 @@ final class MoveHomeTests: XCTestCase {
         await refused(scene, from: cloud, "sub")
     }
 
+    func testAFoldersNameIsShownAsItIs() {
+        XCTAssertEqual(MoveFailure.sentence("sub/ is a repository of its own"), "sub/ is a repository of its own.")
+        XCTAssertEqual(MoveFailure.sentence("art.psd goes through a git filter"), "art.psd goes through a git filter.")
+        XCTAssertEqual(MoveFailure.sentence("submodule mod has changes"), "Submodule mod has changes.")
+    }
+
     /// Claude keeps the worktrees of its helpers inside the project. They are no part of this agent.
     func testAnotherWorktreeInsideTheFolderIsNoRepositoryOfItsOwn() async throws {
         let scene = try MoveScene()
@@ -88,6 +94,11 @@ final class MoveHomeTests: XCTestCase {
         here.mac.git(here.folder, "add", "-A")
         here.mac.git(here.folder, "commit", "-q", "-m", "module")
         await refused(here, "submodule mod")
+        // Once that is pushed, a stash in it is no reason to stay: it stays here like the project's own.
+        here.mac.git(here.folder + "/mod", "push", "-q", "origin", "HEAD:refs/heads/pushed")
+        here.mac.write(here.folder, "mod/later", "x\n")
+        here.mac.git(here.folder + "/mod", "stash", "push", "-q", "-u")
+        _ = try await here.move()
     }
 
     /// Git sends a pointer in their place, to contents that only this side has.

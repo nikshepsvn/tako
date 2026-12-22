@@ -101,7 +101,7 @@ enum MoveGit {
         process.currentDirectoryURL = URL(fileURLWithPath: root)
         let environment = ProcessInfo.processInfo.environment
         process.environment = environment.merging([
-            "PATH": (Git.executable as NSString).deletingLastPathComponent + ":" + (environment["PATH"] ?? "") + ":/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"]) { $1 }
+            "PATH": (Git.executable as NSString).deletingLastPathComponent + ":" + (environment["PATH"] ?? "") + ":/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "TAKO_SESSION": ""]) { $1 }
         let result = try ChildProcess.run(process, capturesErrors: true, timeout: 120)
         guard result.succeeded else {
             let said = String(decoding: result.errors, as: UTF8.self).split(separator: "\n").last.map(String.init)
