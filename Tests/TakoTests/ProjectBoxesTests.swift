@@ -127,6 +127,23 @@ final class ProjectBoxesTests: XCTestCase {
         XCTAssertEqual(answer, .full(1), "its agents already use what it has")
     }
 
+    func testBoatHasNotCountedABoxThatWasOnlyJustAskedFor() async throws {
+        let manager = manager(), places = places(manager)
+        // Two boxes run by Tako's own count; boat still says there is none.
+        for number in 1...2 { _ = try await manager.ensureRunning(box(number), .start) }
+        account = BoxAccountLimits(mostBoxes: 2, activeBoxes: 0)
+        let refusal = await places.refusal()
+        XCTAssertTrue(refusal?.contains("runs 2 boxes at once, and 2 are in use") == true, refusal ?? "a third box was offered")
+        // Counted by both, they aren't counted twice.
+        account = BoxAccountLimits(mostBoxes: 3, activeBoxes: 2)
+        let none = await places.refusal()
+        XCTAssertNil(none)
+        // Boxes started elsewhere take room too.
+        account = BoxAccountLimits(mostBoxes: 5, activeBoxes: 5)
+        let elsewhere = await places.refusal()
+        XCTAssertNotNil(elsewhere)
+    }
+
     func testBoatsOwnLimitIsSaidInWords() async throws {
         let manager = manager(), places = places(manager)
         account = BoxAccountLimits(mostBoxes: 2, activeBoxes: 1)
@@ -138,6 +155,11 @@ final class ProjectBoxesTests: XCTestCase {
         let third = await places.place(project, atMost: 5)
         XCTAssertEqual(third, .unavailable("your boat plan runs 2 boxes at once, and 2 are in use. Stop one, or change the plan at boat"),
                        "the second one counts though it hasn't started yet")
+        let refusal = await places.refusal()
+        XCTAssertEqual(refusal, "your boat plan runs 2 boxes at once, and 2 are in use. Stop one, or change the plan at boat", "known before the user is asked")
+        account = BoxAccountLimits(mostBoxes: 100, activeBoxes: 1)
+        let none = await places.refusal()
+        XCTAssertNil(none)
     }
 
     func testAPlaceNobodyTookIsFreeAgain() async {
@@ -156,6 +178,8 @@ final class ProjectBoxesTests: XCTestCase {
         places.allow(3, project)
         places.allow(2, project)
         XCTAssertEqual([places.allowance(project), places.allowance(other)], [3, 1])
+        // An agent that found two boxes full before that yes doesn't ask again; one that finds three does.
+        XCTAssertEqual([places.isAllowed(more: 2, project), places.isAllowed(more: 3, project), places.isAllowed(more: 1, other)], [true, false, false])
         clock.advance(minutes: 24 * 60)
         XCTAssertEqual(places.allowance(project), 1)
     }
@@ -245,6 +269,28 @@ final class ProjectBoxesTests: XCTestCase {
         XCTAssertEqual(provider.calls.filter { $0.hasPrefix("delete") }, ["delete bx_newb2345"])
         let left = await manager.allRecords
         XCTAssertEqual(Array(left.keys), [box(1).key])
+    }
+
+    /// One heartbeat stops both; the first is wanted again while the second's stop is still going.
+    func testALateStopReportLeavesABoxStartedAgainAlone() async throws {
+        let manager = manager()
+        for number in 1...2 { _ = try await manager.ensureRunning(box(number), .start) }
+        clock.advance(minutes: 25)
+        final class Restart: @unchecked Sendable { var task: Task<String, Error>? }
+        let restart = Restart(), first = box(1), provider = provider!
+        provider.whileStopping = {
+            guard provider.count("stop") == 2, restart.task == nil else { return }
+            restart.task = Task { try await manager.ensureRunning(first, .start).boxID }
+            while provider.count("resume") == 0 { await Task.yield() }
+        }
+        let report = await manager.heartbeat([:])
+        XCTAssertEqual(Set(report.stopped.keys), [box(1).key, box(2).key])
+        let starting = await manager.stillStopped(report.stopped)
+        XCTAssertEqual(Array(starting.keys), [box(2).key], "it is starting again")
+        let id = try await restart.task?.value
+        XCTAssertEqual(id, "bx_newa2345")
+        let runs = await manager.stillStopped(report.stopped)
+        XCTAssertEqual(Array(runs.keys), [box(2).key], "it runs again")
     }
 
     func testOneBoxLostLeavesTheOthersAlone() async throws {

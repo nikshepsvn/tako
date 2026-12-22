@@ -1,5 +1,10 @@
 import Foundation
 
+/// The pane was closed while its agent was starting: nothing more is started or sent for it.
+struct StartAbandoned: Error, CustomStringConvertible {
+    var description: String { "its pane was closed" }
+}
+
 /// One agent's start, from the click to a tmux session a pane can attach to, with everything that
 /// doesn't wait for something else running at the same time:
 ///
@@ -34,6 +39,11 @@ struct BoxStart: Sendable {
         /// Asked right before the account's sign-in leaves this Mac, with the box's id: the user may
         /// have stopped sharing it since the click.
         var lastCheck: @Sendable (BoxSignIn?, String) async -> BoxSignIn? = { signIn, _ in signIn }
+        /// Whether its pane is still open; asked before each step that starts or sends something.
+        var isWanted: @Sendable () async -> Bool = { true }
+        /// True once every question to the user is answered and the box has work to do, false when
+        /// that is over. A box that waits for an answer isn't a busy one.
+        var busy: @Sendable (Bool) async -> Void = { _ in }
         /// Writes the ssh config and dials the bridge, so it is up when the agent's first hooks fire.
         var link: @Sendable (BoxEndpoint) async throws -> Void
         /// For this agent's pane.
@@ -61,11 +71,13 @@ struct BoxStart: Sendable {
         let clock = request.clock, project = request.plan.project
         let signIns = Task { await clock.time(.signIns) { await request.signIns() } }
         request.tell(.step(request.ask.mayStart ? "Starting the box" : "Finding the box"))
+        try await check(request)
         let box = try await clock.time(.box) { try await boxes.up(project, request.ask, fresh: request.fresh) }
         let kind = await boxes.startKind(project)
         request.tell(.step("Setting up the agent on the box"))
         async let reached = clock.time(.connection) { () -> BoxEndpoint in
             let endpoint = try await boxes.reach(box, fresh: request.fresh)
+            try await check(request)
             try await request.link(endpoint)
             return endpoint
         }
@@ -83,12 +95,19 @@ struct BoxStart: Sendable {
         return Ready(endpoint: endpoint, output: output, kind: kind)
     }
 
+    private func check(_ request: Request) async throws {
+        guard await request.isWanted() else { throw StartAbandoned() }
+    }
+
     private func attempt(_ request: Request, box: BoxInfo, signIns: Task<SignIns, Never>, carried: Task<[String: String], Never>,
                          home: String) async -> Result<String, Error> {
-        do {
-            let signIns = await signIns.value, carried = await carried.value
-            return .success(try await request.clock.time(.setup) { try await setUp(request, box: box.id, signIns: signIns, carried: carried, home: home) })
-        } catch { return .failure(error) }
+        let signIns = await signIns.value, carried = await carried.value
+        await request.busy(true)
+        let result = await request.clock.time(.setup) { () -> Result<String, Error> in
+            do { return .success(try await setUp(request, box: box.id, signIns: signIns, carried: carried, home: home)) } catch { return .failure(error) }
+        }
+        await request.busy(false)
+        return result
     }
 
     /// Everything on the box in one command: its own part once for all agents that start together,
@@ -99,8 +118,9 @@ struct BoxStart: Sendable {
         let known = record?.bootstrapVersion == BoxBootstrap.version
         let files = RemoteAgentConfig(port: ControlLink.boxPort, home: home).files()
         // Made anew for each script: the wait for another agent's setup may have been long.
-        let env = { @Sendable () async -> [String: String] in
-            BoxBootstrap.environment(for: plan, secrets: signIns.secrets, signIn: await request.lastCheck(signIns.account, box),
+        let env = { @Sendable () async throws -> [String: String] in
+            try await check(request)
+            return BoxBootstrap.environment(for: plan, secrets: signIns.secrets, signIn: await request.lastCheck(signIns.account, box),
                                      bridge: BoxBootstrap.bridgeEnvironment(for: plan, token: signIns.token, port: ControlLink.boxPort),
                                      home: home, ended: record?.ended ?? []).merging(carried) { $1 }
         }
@@ -108,8 +128,8 @@ struct BoxStart: Sendable {
         let setup = BoxSetup(provider: provider, boxID: box, pause: pause, onStep: { request.tellAll(.step($0)) })
         let result = try await gate.run(
             box: box, stamp: BoxBootstrap.stamp(files), known: known,
-            light: { try await setup.answer(BoxBootstrap.script(files: files, light: true), env: await env(), stdin: launcher, isSetUp: true) },
-            full: { try await setup.answer(BoxBootstrap.script(files: files), env: await env(), stdin: launcher, isSetUp: known) })
+            light: { try await setup.answer(BoxBootstrap.script(files: files, light: true), env: try await env(), stdin: launcher, isSetUp: true) },
+            full: { try await setup.answer(BoxBootstrap.script(files: files), env: try await env(), stdin: launcher, isSetUp: known) })
         let output = try BoxSetup.checked(result).stdout
         if !known { await boxes.markBootstrapped(project, version: BoxBootstrap.version) }
         if let ended = record?.ended { await boxes.ended(ended, project: project) }

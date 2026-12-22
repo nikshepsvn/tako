@@ -104,7 +104,17 @@ enum BoxBootstrap {
         s="$TAKO_SESSION"
         \(BoxSignIn.setup)
         runs() { tmux has-session -t "=$s" 2>/dev/null; }
-        attached() { cat >/dev/null; echo attached; exit 0; }
+        # For this connection only: Tako asks again each time a pane attaches.
+        mosh_or_ssh() {
+          command -v mosh-server >/dev/null 2>&1 && return
+          if [ -f "$shm/tako-mosh-tried" ]; then
+            echo "note: mosh couldn't be installed on the box, so this pane uses ssh: typing will feel slower."
+          else
+            echo "note: this pane starts over ssh while mosh is being installed on the box. It uses mosh the next time it connects."
+          fi
+          echo no-mosh
+        }
+        attached() { cat >/dev/null; echo attached; mosh_or_ssh; exit 0; }
         runs && attached
         \(light ? "[ -f \"$ready\" ] || exit \(notReady)" : "")
 
@@ -220,14 +230,7 @@ enum BoxBootstrap {
         flock -w \(lockSeconds) 9 || fail "another agent has been setting this box up for \(lockSeconds / 60) minutes. Try again once it is done"
         \(BoxCarry.step)
         exec 9>&-
-        if ! command -v mosh-server >/dev/null 2>&1; then
-          if [ -f "$shm/tako-mosh-tried" ]; then
-            echo "note: mosh couldn't be installed on the box, so this pane uses ssh: typing will feel slower."
-          else
-            echo "note: this pane starts over ssh while mosh is being installed on the box. It uses mosh the next time it connects."
-          fi
-          echo no-mosh
-        fi
+        mosh_or_ssh
 
         launcher="$HOME/.tako/sessions/$s.sh"
         cat > "$launcher" || fail "can't write the launcher"

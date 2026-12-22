@@ -121,16 +121,21 @@ final class BoxPlaces {
         return .box(BoxSlot(key: spot.key, isRunning: spot.runs))
     }
 
+    /// Asked before the user is: a yes to a box that boat won't start would be for nothing.
+    func refusal() async -> String? { await accountRefusal(await machines()) }
+
     /// Why boat wouldn't start one more, counting those Tako is about to start for any project.
     private func accountRefusal(_ machines: [String: BoxMachine]) async -> String? {
         let limits: BoxAccountLimits?
         do { limits = try await self.limits() } catch { return "boat couldn't be asked whether another box may start: \(error)" }
         guard let limits else { return nil }
         if let most = limits.mostBoxes, let active = limits.activeBoxes {
-            let coming = Set(claims.map(\.box)).filter { machines[$0]?.runs != true }.count
-            if active + coming >= most {
-                return "your boat plan runs \(most) box\(most == 1 ? "" : "es") at once, and \(active + coming) "
-                    + (active + coming == 1 ? "is" : "are") + " in use. Stop one, or change the plan at boat"
+            let claimed = Set(claims.map(\.box)), ours = Set(machines.filter(\.value.runs).keys).union(claimed)
+            // boat doesn't count a box yet that Tako has only just asked for.
+            let inUse = max(active + claimed.filter { machines[$0]?.runs != true }.count, ours.count)
+            if inUse >= most {
+                return "your boat plan runs \(most) box\(most == 1 ? "" : "es") at once, and \(inUse) "
+                    + (inUse == 1 ? "is" : "are") + " in use. Stop one, or change the plan at boat"
             }
         }
         return limits.canStart == false ? "boat starts no more boxes for this account now" + (limits.reason.map { ": \($0)" } ?? "") : nil
@@ -160,6 +165,9 @@ final class BoxPlaces {
         guard let yes = allowed[project.projectKey], Calendar.current.isDate(yes.on, inSameDayAs: now()) else { return 1 }
         return yes.boxes
     }
+
+    /// The user has said yes to more than `count` boxes today, so nobody asks for the next one again.
+    func isAllowed(more count: Int, _ project: CloudProject) -> Bool { allowance(project) > count }
 
     func agree(_ boxes: Int, for agent: UUID) { agreed[agent] = boxes }
     /// For this launch only.

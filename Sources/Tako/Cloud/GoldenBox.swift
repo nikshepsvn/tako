@@ -124,6 +124,7 @@ enum GoldenBox {
       [ -z "$(ls -A "$HOME/$d" 2>/dev/null)" ] || echo "found files in ~/$d"
     done
     for f in "$shm"/tako-*.env; do [ -e "$f" ] && echo "found $f"; done
+    [ -z "$(ls -A "$shm/tako-signin" 2>/dev/null)" ] || echo "found sign-ins in $shm/tako-signin"
     for name in \(secretNames.joined(separator: " ")); do eval "[ -z \\"\\${$name:-}\\" ]" || echo "found the variable $name"; done
     find "$HOME" -maxdepth 4 \\( -name .ascii -o -name .cache -o -name .nvm -o -name .npm -o -name .cargo -o -name .rustup -o -name .bun \\
       -o -name node_modules -o -path "$HOME/.local/share" -o -path "$HOME/.local/lib" \\) -prune -o -type f -size -1024k -print0 2>/dev/null \\

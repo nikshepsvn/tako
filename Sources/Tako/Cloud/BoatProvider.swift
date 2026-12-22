@@ -86,10 +86,18 @@ struct BoatProvider: BoxProvider {
 
     func limits() async throws -> BoxAccountLimits? {
         do {
-            let limits = try await send("GET", "limits")
+            // Starts wait for this answer and do without it when it doesn't come.
+            let limits = try await send("GET", "limits", timeout: 10)
+            let starts = limits["starts"] as? [String: Any], included = limits["startLimits"] as? [String: Any]
+            func window(_ name: String, _ plan: String) -> BoxAccountLimits.Window {
+                let window = starts?[name] as? [String: Any]
+                return .init(limit: window?["limit"] as? Int ?? included?[plan] as? Int, remaining: window?["remaining"] as? Int)
+            }
             return BoxAccountLimits(mostBoxes: limits["maxActiveSandboxes"] as? Int, activeBoxes: limits["activeSandboxes"] as? Int,
                                     canStart: limits["canStart"] as? Bool,
-                                    reason: limits["startBlockedReason"] as? String ?? limits["blockedReason"] as? String)
+                                    reason: limits["startBlockedReason"] as? String ?? limits["blockedReason"] as? String,
+                                    minute: window("minute", "perMinute"), hour: window("hour", "perHour"), day: window("day", "perDay"),
+                                    nextStartDollars: limits["nextStartDollars"] as? Double)
         } catch BoxError.http(status: 403, _, _) {
             // A key limited to boxes can't read the account, and doesn't need to.
             return nil
@@ -190,7 +198,13 @@ struct BoatProvider: BoxProvider {
             ?? String(decoding: data.prefix(200), as: UTF8.self)
         let details = nested?["details"] as? [String: Any]
         let retry = retryAfter ?? details?["retryAfter"] as? Int ?? object["retryAfterSeconds"] as? Int
+            ?? nested?["retryAfterSeconds"] as? Int ?? details?["retryAfterSeconds"] as? Int
         if isTemporary(code, details: details) { throw BoxError.temporary(code: code, message: message, retryAfter: retry) }
+        if status == 429, code == "rate_limited", let retry {
+            let limit = object["limit"] as? Int ?? nested?["limit"] as? Int ?? details?["limit"] as? Int
+            let window = object["window"] as? String ?? nested?["window"] as? String ?? details?["window"] as? String
+            throw BoxError.startRate(limit: limit, window: window, retryAfter: retry)
+        }
         switch status {
         case 401: throw BoxError.unauthorized(message)
         case 404: throw BoxError.notFound(path)

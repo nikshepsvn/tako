@@ -36,6 +36,8 @@ final class Pty: @unchecked Sendable {
         environment["PATH"] = (environment["PATH"] ?? "/usr/bin:/bin") + ":/opt/homebrew/bin:/usr/local/bin"
         environment["TERM"] = "xterm-256color"
         environment["PS1"] = "$ "
+        // mosh starts in no other.
+        if environment["LC_ALL"] == nil, environment["LANG"]?.contains("UTF-8") != true { environment["LANG"] = "en_US.UTF-8" }
         environment["HISTFILE"] = "/dev/null"
         environment["BASH_SILENCE_DEPRECATION_WARNING"] = "1"
         let words: [String] = ["/bin/sh", "-i"]
@@ -173,6 +175,14 @@ final class Wire: @unchecked Sendable {
         return what
     }
 
+    /// After a restart of this program: the boxes made before it, still its own to delete, and no new ones.
+    func takeUp(_ boxes: [(key: String, box: String)], record: URL) {
+        lock.withLock {
+            made = boxes.map { ($0.key, "", $0.box) }
+            self.record = record
+        }
+    }
+
     /// Everything but standard input could be kept by boat, or read by any process on the box.
     private func look(_ request: URLRequest, _ body: [String: Any]) {
         var kept = body
@@ -273,10 +283,11 @@ final class WireProtocol: URLProtocol, @unchecked Sendable {
 
 /// The program that takes Claude Code's place on the box: nobody signs in there. Tako starts it
 /// exactly as it starts Claude, through its own wrapper. It keeps a conversation file where Claude
-/// does, sends Claude's hooks, and starts a web server when told to.
+/// does, sends Claude's hooks, answers a line typed into its pane, does what `live do <what>` asks for there, and starts a web server when told to.
 enum StandIn {
     static let folder = ".tako-live"
     static let ready = "LIVE_READY"
+    static let heard = "LIVE_HEARD"
 
     static let program = #"""
     #!/bin/sh
@@ -307,26 +318,59 @@ enum StandIn {
     {
       echo "how=$how"
       echo "cwd=$(pwd)"
+      echo "pid=$$"
       echo "token=$(printf '%s' "${CLAUDE_CODE_OAUTH_TOKEN:-}" | sha256sum | cut -c1-64)"
     } > "$live/$id.report"
     ht="$HOME/.tako/bin/ht"
     printf '{"hook_event_name":"SessionStart","session_id":"%s","source":"startup"}' "$id" | "$ht" hook claude
     printf '{"hook_event_name":"UserPromptSubmit","session_id":"%s","prompt":"live check"}' "$id" | "$ht" hook claude
     printf 'LIVE_READY %s %s\n' "$how" "$id"
-    while :; do
-      if [ -f "$live/$id.serve" ]; then
-        port=$(cat "$live/$id.serve")
-        rm -f "$live/$id.serve"
-        if command -v python3 >/dev/null 2>&1; then
-          python3 -m http.server "$port" --bind 127.0.0.1 --directory "$live/www" >/dev/null 2>&1 &
-        elif command -v node >/dev/null 2>&1; then
-          node -e 'const [p,d]=process.argv.slice(1);require("http").createServer((q,s)=>require("fs").readFile(d+q.url,(e,b)=>{s.statusCode=e?404:200;s.end(b)})).listen(+p,"127.0.0.1")' "$port" "$live/www" >/dev/null 2>&1 &
-        else
-          echo "LIVE_FAILED neither python3 nor node on the box"
-        fi
+    serve() {
+      port=$(cat "$live/$id.serve")
+      rm -f "$live/$id.serve"
+      if command -v python3 >/dev/null 2>&1; then
+        python3 -m http.server "$port" --bind 127.0.0.1 --directory "$live/www" >/dev/null 2>&1 &
+      elif command -v node >/dev/null 2>&1; then
+        node -e 'const [p,d]=process.argv.slice(1);require("http").createServer((q,s)=>require("fs").readFile(d+q.url,(e,b)=>{s.statusCode=e?404:200;s.end(b)})).listen(+p,"127.0.0.1")' "$port" "$live/www" >/dev/null 2>&1 &
+      else
+        echo "LIVE_FAILED neither python3 nor node on the box"
       fi
-      sleep 0.5
+    }
+    while :; do [ ! -f "$live/$id.serve" ] || serve; sleep 0.5; done &
+    beats() {
+      n=0
+      while :; do
+        n=$((n + 1)); event=Stop; [ $((n % 4)) -lt 2 ] && event=UserPromptSubmit
+        printf '{"hook_event_name":"%s","session_id":"%s","prompt":"beat %s"}' "$event" "$id" "$n" | "$ht" hook claude
+        sleep 2
+      done
+    }
+    # A line typed into the pane is a turn, as with Claude. Only what needs no quoting in JSON is kept.
+    while IFS= read -r line; do
+      line=$(printf '%s' "$line" | tr -cd 'A-Za-z0-9 ')
+      [ -n "$line" ] || continue
+      printf '{"type":"user","sessionId":"%s","text":"%s"}\n' "$id" "$line" >> "$talk"
+      printf '{"hook_event_name":"UserPromptSubmit","session_id":"%s","prompt":"%s"}' "$id" "$line" | "$ht" hook claude
+      printf 'LIVE_HEARD %s\n' "$line"
+      case "$line" in
+        "live do mcp")
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_status","arguments":{"text":"hello from the box"}}}' \
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_terminals","arguments":{}}}' \
+            '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"restart_server","arguments":{"terminal":"x"}}}' | "$ht" mcp > "$live/$id.mcp" ;;
+        "live do permission")
+          printf '{"hook_event_name":"PermissionRequest","session_id":"%s","tool_name":"Bash","tool_input":{"command":"make deploy"}}' "$id" | "$ht" permission claude > "$live/$id.permission"
+          printf '{"hook_event_name":"Stop","session_id":"%s"}' "$id" | "$ht" hook claude ;;
+        "live do agy")
+          printf '{"hookEventName":"PreInvocation","conversationId":"agy-1","invocationNum":0,"lastUserInput":"go"}' | "$ht" hook agy >/dev/null
+          sleep 1
+          printf '{"hookEventName":"Stop","conversationId":"agy-1"}' | "$ht" hook agy >/dev/null ;;
+        "live do beats") beats & ;;
+        "live do leave") exit 0 ;;
+      esac
     done
+    echo "LIVE_FAILED the pane's input ended"
+    wait
     """#
 
     /// The agent's own command, with the program put where the box's `claude` is before anything runs
@@ -334,6 +378,23 @@ enum StandIn {
     /// command in a function, `agent`, and asks `claude` about its sign-in before calling that: the
     /// program goes in between, in front of the function.
     static func install(before command: String) -> String { "true\n}\n" + install + "agent() {\n" + command }
+
+    /// Every `claude` on the box and whether it is this one, for the report.
+    static let which = #"""
+    for dir in "$HOME/.tako/bin" "$HOME/.local/bin" /usr/local/bin /usr/bin /opt/*/bin $(printf '%s' "$PATH" | tr ':' ' '); do
+      at="$dir/claude"
+      [ -e "$at" ] || continue
+      grep -q "Stands in for Claude Code" "$at" 2>/dev/null && what=stand-in || what=other
+      echo "$at -> $(readlink -f "$at"): $what, $(stat -L -c '%s bytes, %y' "$at" 2>/dev/null | cut -c1-34)"
+    done | awk '!seen[$0]++'
+    """#
+
+    /// Puts it back at every path in `paths` that has another program now.
+    static func restore(_ paths: [String]) -> String {
+        paths.map { "[ -e \($0) ] && grep -q 'Stands in for Claude Code' \($0) || { as=; [ -w \"$(dirname \($0))\" ] || as='sudo -n'; "
+            + "printf '%s' '\(Data(program.utf8).base64EncodedString())' | $as sh -c 'base64 -d > \"$1.new\" && chmod 755 \"$1.new\" && mv -f \"$1.new\" \"$1\"' sh \($0); }" }
+            .joined(separator: "\n")
+    }
 
     private static var install: String {
         #"""

@@ -80,6 +80,11 @@ final class CloudSessions {
     private var polls: [String: Int] = [:]
     /// Panes being set up, by project: a long clone is not an idle box.
     private var preparing: [String: Int] = [:]
+    /// Starts under way, by agent: until they are over, one may still appear on its box.
+    private var starting: [UUID: Int] = [:]
+    /// Those among them whose user is there to be asked.
+    private var attended: Set<UUID> = []
+    private var limitReached = LimitReached.Said()
     private static var lookedForLeftovers = false
     private let gate = SetupGate()
     /// Starts under way, by session id: what their panes are told.
@@ -110,7 +115,11 @@ final class CloudSessions {
         self.provider = provider
         // Dollars allowed before a restart still hold, from the first box on.
         _ = SwarmBook.shared
-        self.boxes = BoxManager(provider: provider, directory: Self.directory, tell: { key, progress in
+        self.boxes = BoxManager(provider: provider, directory: Self.directory, isWanted: { key in
+            await MainActor.run { CloudSessions.active?.hasAgents(on: key) ?? true }
+        }, mayPay: { project, offer in
+            await CloudSessions.active?.mayPay(project, offer)
+        }, tell: { key, progress in
             Task { @MainActor in CloudSessions.active?.tellAll(key, progress) }
         }, beforeStop: { await CloudSignIns.shared.beforeStop($0) })
         signIns.send = { box, script, env in
@@ -246,6 +255,9 @@ final class CloudSessions {
             do {
                 let ready = try await self.ready(sessionID: sessionID, nonce: nonce, ask)
                 answer = ("\(sessionID).ready.\(nonce)", ready)
+            } catch is StartAbandoned {
+                self.handling.remove(sessionID + nonce)
+                return
             } catch BoxError.lost(let message) {
                 answer = ("\(sessionID).lost.\(nonce)", BoxText.printable(message))
                 self.couldNotStart(sessionID, answer.text)
@@ -290,24 +302,35 @@ final class CloudSessions {
         }
         plan = plan.again(for: known[id]?.session?.spec)
         let project = plan.project
-        preparing[project.key, default: 0] += 1
+        let parcels = Parcels()
+        var isOver = false
+        starting[id, default: 0] += 1
         defer {
-            preparing[project.key] = preparing[project.key].flatMap { $0 > 1 ? $0 - 1 : nil }
+            starting[id] = starting[id].flatMap { $0 > 1 ? $0 - 1 : nil }
+            if starting[id] == nil { self.attended.remove(id) }
+            // Closed meanwhile: an agent that has started, or may yet, is nobody's.
+            if !cloudIDs.contains(id) { endOnBox(plan, mayStillStart: parcels.isSetUpSent && !isOver) }
             if feeds[sessionID] === feed { feeds[sessionID] = nil }
         }
         let signingIn = await startSignIn(plan, again: fresh, ask, feed)
+        // The question may have been open for a while.
+        guard cloudIDs.contains(id) else { throw StartAbandoned() }
         let starts = plan.firstStart != false
         let attended = isAttended(plan, again: fresh, ask)
+        if attended { self.attended.insert(id) }
         let localState = starts && !attended ? noteLocalState(plan, feed) : nil
         let say: CloudCarry.Note = { [weak self] in self?.note($0, feed) }
         let gathering = Task { [carry, plan] in await carry.gather(plan, attended: attended, note: say) }
-        let parcels = Parcels()
         var isCarried = false
         defer { if !isCarried { Task { [carry, plan] in _ = await gathering.value; carry.finish(plan, sent: nil, output: nil, note: say) } } }
         let clock = StartClock()
         var request = self.request(plan, ask, fresh: fresh, feed: feed, clock: clock, signingIn: signingIn)
-        request.carry = { [carry, plan] box in
-            let sent = await carry.send(await gathering.value, plan: plan, to: box.id, note: say)
+        request.isWanted = { [weak self] in await self?.cloudIDs.contains(id) ?? false }
+        request.busy = { [weak self] in await self?.setPreparing(project.key, $0) }
+        request.carry = { [weak self, carry, plan] box in
+            let load = await gathering.value
+            guard await self?.cloudIDs.contains(id) == true else { return [:] }
+            let sent = await carry.send(load, plan: plan, to: box.id, note: say)
             await MainActor.run { parcels.sent = sent }
             return BoxCarry.environment(sent.parcels)
         }
@@ -315,11 +338,13 @@ final class CloudSessions {
             await MainActor.run {
                 let checked = signIns.lastCheck(signIn, account: account, box: box, note: say)
                 parcels.signIn = checked
+                parcels.isSetUpSent = true
                 return checked
             }
         }
         request.mayPrepareBase = Self.mayPrepareBase.remove(id) != nil && !isPhoneModeOn
         let started = try await BoxStart(boxes: boxes, provider: provider, gate: gate).run(request)
+        isOver = true
         if let signIn = parcels.signIn, let account = account(plan) { signIns.started(id, signIn, account: account, box: started.endpoint.boxID) }
         isCarried = true
         carry.finish(plan, sent: parcels.sent, output: started.output, note: say)
@@ -332,8 +357,6 @@ final class CloudSessions {
             if cloudIDs.contains(id), let data = try? JSONEncoder().encode(plan) { try? data.write(to: planURL, options: .atomic) }
         }
         await localState?.value
-        // Closed meanwhile: the agent that has just started is nobody's.
-        if !cloudIDs.contains(id) { endOnBox(plan) }
         // Reattaching to an agent that runs is no start.
         if BoxBootstrap.said("created", in: started.output) { finishing[id] = (clock, started.kind, Date()) }
         return CloudTransport.readyFile(endpoint: started.endpoint, session: plan.tmuxSession, configPath: configURL(started.endpoint).path,
@@ -344,7 +367,19 @@ final class CloudSessions {
     @MainActor private final class Parcels {
         var sent: CloudCarry.Sent?
         var signIn: BoxSignIn?
+        /// A setup script is on its way: from here on the agent may start on the box.
+        var isSetUpSent = false
     }
+
+    /// A box is at work from when its last question is answered until its setup is over.
+    private func setPreparing(_ key: String, _ isBusy: Bool) {
+        if isBusy { preparing[key, default: 0] += 1 } else { preparing[key] = preparing[key].flatMap { $0 > 1 ? $0 - 1 : nil } }
+    }
+
+    /// From the click on, also while a question is open.
+    private func isStartUnderWay(on key: String) -> Bool { starting.keys.contains { plan($0)?.project.key == key } }
+
+    private func hasAgents(on key: String) -> Bool { cloudIDs.contains { plan($0)?.project.key == key } }
 
     private func request(_ plan: CloudSessionPlan, _ ask: BoxManager.Ask, fresh: Bool, feed: PaneFeed, clock: StartClock,
                          signingIn: Task<BoxSignIn?, Never>) -> BoxStart.Request {
@@ -412,6 +447,15 @@ final class CloudSessions {
     /// pane, which every start after a pane's first request is (`again`).
     private func isAttended(_ plan: CloudSessionPlan, again: Bool, _ ask: BoxManager.Ask) -> Bool {
         ask != .attach && !isPhoneModeOn && (plan.byUser == true || again)
+    }
+
+    /// The user's own click on the price of a start above boat's included ones. Nil when the box is
+    /// only wanted by agents nobody started by hand, or in Phone Mode.
+    private func mayPay(_ project: CloudProject, _ offer: ExtraStartOffer) async -> Bool? {
+        guard !isPhoneModeOn, let store = TerminalSessionFactory.store, store.confirmHandler != nil,
+              attended.contains(where: { plan($0)?.project.key == project.key }) else { return nil }
+        guard await store.confirmed(offer.title(project.name), offer.question) else { return false }
+        return isPhoneModeOn ? nil : true
     }
 
     /// Also before the first tick: a start begins with the click.
@@ -528,7 +572,12 @@ final class CloudSessions {
             pulses[id, default: AgentPulse()].note(pane, boxNow: snapshot.now, at: now)
         }
         notePorts(snapshot, box: box)
-        guard let work = snapshot.work(at: now), let key = boxIDs.first(where: { $0.value == box })?.key else { return }
+        guard let key = boxIDs.first(where: { $0.value == box })?.key else { return }
+        if let alive = panes[box]?.sessions, let project = cloudIDs.lazy.compactMap({ self.plan($0)?.project }).first(where: { $0.key == key }) {
+            let open = Set(cloudIDs.compactMap { plan($0)?.tmuxSession })
+            Task { await boxes.endStragglers(alive: alive, open: open, project: project) }
+        }
+        guard let work = snapshot.work(at: now) else { return }
         Task { await boxes.note(work, project: key) }
     }
 
@@ -673,8 +722,16 @@ final class CloudSessions {
             let report = await self.boxes.heartbeat(activity, settled: settled)
             self.tickInFlight = false
             for (key, warning) in report.warnings { self.warn(byProject[key] ?? [], warning) }
-            if let ahead = report.limit { sessions.first?.store?.notifier.postCloudLimit(ahead) }
-            for (key, reason) in report.stopped { self.boxStopped(key, reason, panes: byProject[key] ?? []) }
+            if let ahead = report.limit {
+                sessions.first?.store?.notifier.postCloudLimit(title: ahead.title, body: ahead.body, limit: ahead.limit)
+            }
+            // A pane whose start is under way is one as well, before its box is asked for.
+            for (key, reason) in await self.boxes.stillStopped(report.stopped) where !self.isStartUnderWay(on: key) {
+                self.boxStopped(key, reason, panes: byProject[key] ?? [])
+            }
+            if let store = sessions.first?.store, let reached = self.limitReached.news(report.stopped) {
+                store.notifier.postCloudLimit(title: reached.title, body: reached.body, limit: reached.limit)
+            }
             await self.settleCaps(report.stopped)
         }
     }
@@ -747,8 +804,9 @@ final class CloudSessions {
             endTurn(session, reason.note)
         }
         switch reason {
-        case .dailyLimit, .swarmLimit, .silent: notify(sessions.first, reason.note)
-        case .idle, .noPanes, .byUser, .itself: break
+        case .swarmLimit, .silent: notify(sessions.first, reason.note)
+        // The daily limit stops every box, and is said once for all (`LimitReached`).
+        case .dailyLimit, .idle, .noPanes, .byUser, .itself: break
         }
     }
 
@@ -843,7 +901,9 @@ final class CloudSessions {
         pulses[spec.id] = nil
         known[spec.id] = nil
         finishing[spec.id] = nil
-        early.removeValue(forKey: spec.id)?.task.cancel()
+        // Not cancelled: a start looks whether its pane is open before each step, and one cut off
+        // halfway couldn't tell what it left on the box.
+        early[spec.id] = nil
         ports.closed(spec.id)
         signIns.ended(spec.id)
         unrecorded[spec.id] = nil
@@ -851,20 +911,11 @@ final class CloudSessions {
         for suffix in [".json", ".stopped"] {
             try? FileManager.default.removeItem(at: sessionsDir.appendingPathComponent(spec.id.uuidString + suffix))
         }
-        if let plan { endOnBox(plan) }
+        if let plan { endOnBox(plan, mayStillStart: starting[spec.id] != nil) }
     }
 
-    private func endOnBox(_ plan: CloudSessionPlan) {
-        Task { [provider, boxes] in
-            guard let id = await boxes.record(for: plan.project)?.boxID else { return }
-            // Written down first: a box that is stopped or out of reach ends it on its next setup.
-            await boxes.endLater(plan.tmuxSession, project: plan.project)
-            guard await boxes.running.contains(plan.project.key) else { return }
-            let command = "tmux kill-session -t =\(plan.tmuxSession) 2>/dev/null; rm -rf \"$HOME/.tako/sessions/\(plan.tmuxSession).sh\" \"/dev/shm/tako-hooks/\(plan.sessionID)\"\n"
-                + BoxSignIn.release(plan.tmuxSession)
-            let ran = try? await provider.run(id, command: command, env: [:], stdin: nil, timeoutSeconds: 20)
-            if ran?.succeeded == true { await boxes.ended([plan.tmuxSession], project: plan.project) }
-        }
+    private func endOnBox(_ plan: CloudSessionPlan, mayStillStart: Bool) {
+        Task { [boxes] in await boxes.end(plan.tmuxSession, id: plan.sessionID, project: plan.project, mayStillStart: mayStillStart) }
     }
 
     private func plan(_ id: UUID) -> CloudSessionPlan? {

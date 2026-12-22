@@ -39,6 +39,12 @@ struct BoxAccountLimits: Equatable, Sendable {
     var activeBoxes: Int?
     var canStart: Bool?
     var reason: String?
+    /// Starts in the plan, wherever they were made from.
+    var minute = Window()
+    var hour = Window()
+    var day = Window()
+    /// What the next start costs: 0 while it is included, nil when boat would refuse it.
+    var nextStartDollars: Double?
 }
 
 extension BoxProvider {
@@ -134,6 +140,8 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
     case unauthorized(String)
     /// 429 or a trial/plan 4xx: concurrent boxes, start rate, compute hours, machine size.
     case limit(code: String, message: String, retryAfter: Int?)
+    /// Too many starts in one of boat's windows ("minute", "hour" or "day"). This one didn't count.
+    case startRate(limit: Int?, window: String?, retryAfter: Int)
     case notFound(String)
     case conflict(code: String, message: String)
     /// boat says to ask again shortly (`BoxRetry` does).
@@ -147,6 +155,8 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
     case stopped
     /// Tako's own daily limit leaves no room to start or keep a box.
     case dailyLimit(spent: Double, limit: Double)
+    /// The start costs extra at boat, and the user hasn't agreed to it: they said no, or nobody could ask them.
+    case extraStart(dollars: Double, reason: String, declined: Bool)
     /// The project's box is gone with what was on it. A new, empty one needs the user's yes.
     case lost(String)
 
@@ -157,6 +167,8 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
         case .unauthorized(let message): return "boat refused the API key: \(message)"
         case .limit(let code, let message, let retry):
             return "boat limit reached (\(code)): \(message)" + (retry.map { " Retry in \($0) s." } ?? "")
+        case .startRate(_, _, let seconds):
+            return "\(startRule ?? ""). Try again in " + (seconds < 120 ? "\(seconds) s" : "\((seconds + 59) / 60) min")
         case .notFound(let id): return "Box \(id) no longer exists"
         case .conflict(let code, let message): return "boat: \(message) (\(code))"
         case .temporary(let code, let message, _): return "boat is still not ready: \(message) (\(code)). Try again in a minute"
@@ -169,8 +181,18 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
         case .dailyLimit(let spent, let limit):
             return "today's limit for cloud boxes is reached (\(CloudSettings.dollars(spent)) of \(CloudSettings.dollars(limit))). "
                 + "It starts again at midnight. " + CloudSettings.raiseTodayHint + CloudSettings.raiseLimitHint
+        case .extraStart(let dollars, let reason, let declined):
+            let what = "starting this box costs \(CloudSettings.dollars(dollars)) extra, because \(reason). Nothing was started. "
+            return what + (declined ? "You can try again later" : "Only the user can agree to that, on this Mac and not in Phone Mode: press Return in this pane to be asked")
         case .lost(let message): return message
         }
+    }
+
+    /// "boat allows 12 starts a minute"; nil for every other error.
+    var startRule: String? {
+        guard case .startRate(let limit, let window, _) = self else { return nil }
+        guard let limit, let window, ["minute", "hour", "day"].contains(window) else { return "boat allows no more starts right now" }
+        return "boat allows \(limit) starts \(window == "hour" ? "an" : "a") \(window)"
     }
 
     /// Asking again later can work, without the user doing anything.

@@ -71,7 +71,7 @@ enum BoxCarry {
     case " ${TAKO_CARRY:-}" in *" env:"*) ;; *) [ -d "$HOME/.tako/carry/env-$name" ] && place_env ;; esac
     case " ${TAKO_CARRY:-}" in *" setup:"*) ;; *) [ -d "$HOME/.tako/carry/setup" ] && refill_setup ;; esac
     rm -rf "$carry" "$carry.lists"
-    ) </dev/null 9>&-
+    ) </dev/null 8>&- 9>&-
     """#
 
     /// `step` for a box that is set up already.
@@ -126,7 +126,7 @@ enum BoxCarry {
     # Parcel $1 is in place, unless a file of it couldn't be stored: then it is sent again.
     placed() {
       [ -s "$carry.lists/failed" ] && return 0
-      echo "$1" > "$store/parcel"
+      ( umask 077; echo "$1" > "$store/parcel" )
       [ -z "$shared" ] || rm -rf "$shared"
     }
 
@@ -203,7 +203,7 @@ enum BoxCarry {
       else
         : > "$store/gone"
       fi
-      git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p' > "$store/places"
+      ( umask 077; git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p' > "$store/places" )
       while IFS= read -r place; do
         [ -d "$place" ] || continue
         take_back "$place"

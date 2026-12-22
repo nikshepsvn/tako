@@ -36,9 +36,14 @@ extension SessionStore {
             switch await places.place(project, atMost: agreed ?? places.allowance(project)) {
             case .box(let slot): return (slot, nil)
             case .unavailable(let why):
-                return (await places.crowd(project), "It shares a box that is already full: " + why + ".")
+                return (await places.crowd(project), Self.shares(because: why))
             case .full(let count):
-                guard agreed == nil, !isPhoneModeOn, count < CloudProject.mostBoxes, await userWantsBox(project, beside: count, for: spec.id) else {
+                let mayAsk = agreed == nil && !isPhoneModeOn && count < CloudProject.mostBoxes
+                // Not when another agent got its yes meanwhile: the box that is in use now is one to go to.
+                if mayAsk, let why = await places.refusal(), !places.isAllowed(more: count, project) {
+                    return (await places.crowd(project), Self.shares(because: why))
+                }
+                guard mayAsk, await userWantsBox(project, beside: count, for: spec.id) else {
                     return (await places.crowd(project), count > 0 ? "It shares a box that is already full, so it may be slow." : nil)
                 }
                 places.allow(count + 1, project)
@@ -46,11 +51,15 @@ extension SessionStore {
         }
     }
 
+    private static func shares(because why: String) -> String { "It shares a box that is already full: " + why + "." }
+
     /// Agents that wait for the same answer share one question.
     private func userWantsBox(_ project: CloudProject, beside count: Int, for agent: UUID) async -> Bool {
         // The base box is only ever part of what the user starts themselves.
         let isTheirs = CloudSessions.isStartedByUser(agent)
         let offer = await Task.detached { BoxOffer.read(project, running: count, isTheirs: isTheirs) }.value
+        // Another agent's question may have been answered since this one found the boxes full.
+        if BoxPlaces.shared.isAllowed(more: count, project) { return true }
         // A question that names the base box and one that doesn't are two questions.
         let key = "another-box|\(project.projectKey)" + (offer.preparesBase ? "|base" : "")
         let isYes = await withCheckedContinuation { done in

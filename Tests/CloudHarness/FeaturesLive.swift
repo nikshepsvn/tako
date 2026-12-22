@@ -3,8 +3,11 @@
 // StandIn takes Claude Code's place on the box, its sign-in too, and every secret is made up.
 // usage: FeaturesLive <a public GitHub repo's https URL, or a checkout of one>
 //        (env: HT_HOME, a new folder; XCTestConfigurationFilePath; TAKO_CLOUD_TRANSPORT=ssh)
+//        LIVE_COLD=1  only a box that comes back on a new machine, in another size: 1 box, 4 minutes
+//        LIVE_TEN=1   only ten agents at once, on the boxes Tako picks for them: 3 boxes, 8 minutes
+//        LIVE_LINK=1  only the link between agent and Tako (FeaturesLink.swift): 1 box over mosh, 9 minutes
 // It works in a clone of its own and never in the checkout given. At most 2 boxes, $0.25 and 8
-// minutes. HT_HOME/live/boxes-made lists the boxes it made, for whoever has to clean up after a kill.
+// minutes unless said otherwise. HT_HOME/live/boxes-made lists the boxes it made, for whoever has to clean up after a kill.
 // Prints PASS or FAIL for each check, then RESULT OK or RESULT FAIL.
 import AppKit
 import CryptoKit
@@ -13,9 +16,23 @@ import Foundation
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
-let started = Date()
-/// The scenario is cut off here; ending it and deleting the boxes takes up to a minute more.
-let longest = 400.0
+/// Set when this program started itself again, for the check of a crash.
+let again = Again.read(ProcessInfo.processInfo.environment)
+let started = again?.started ?? Date()
+enum Mode: Sendable {
+    case all, cold, ten, link
+
+    /// At most so many boxes, each a request to boat that is let through.
+    var boxes: Int { self == .all ? 2 : self == .ten ? 3 : 1 }
+    /// Seconds after which the scenario is cut off; ending it and deleting the boxes takes up to a minute more.
+    var longest: Double { self == .cold ? 600 : self == .link ? 480 : 400 }
+
+    /// Nil when more than one is asked for.
+    static func chosen(_ environment: [String: String]) -> Mode? {
+        let asked = [("LIVE_COLD", Mode.cold), ("LIVE_TEN", .ten), ("LIVE_LINK", .link)].filter { environment[$0.0] == "1" }
+        return asked.count > 1 ? nil : asked.first?.1 ?? .all
+    }
+}
 
 func say(_ text: String) { print(String(format: "[%5.1fs] ", Date().timeIntervalSince(started)) + text) }
 func seconds(_ from: Date, _ to: Date?) -> String { to.map { String(format: "%.1fs", $0.timeIntervalSince(from)) } ?? "never" }
@@ -28,7 +45,13 @@ struct Stop: Error, CustomStringConvertible {
     init(_ why: String) { description = why }
 }
 
-extension Pty { func shows(_ text: String, since mark: Int = 0) -> Bool { self.text(since: mark).contains(text) } }
+extension Pty {
+    /// Without regard to spaces: mosh and tmux may move the cursor instead of writing one, and wrap a line.
+    func shows(_ text: String, since mark: Int = 0) -> Bool {
+        func bare(_ text: String) -> String { text.filter { !$0.isWhitespace } }
+        return bare(self.text(since: mark)).contains(bare(text))
+    }
+}
 
 /// A pane with a real shell in it, without libghostty.
 @MainActor
@@ -61,6 +84,7 @@ struct Agent {
 
 @MainActor
 final class Scenario {
+    let mode: Mode
     let store = SessionStore(previewSessions: [])
     let live = ControlPaths.supportDirectory.appendingPathComponent("live")
     let cloud = ControlPaths.supportDirectory.appendingPathComponent("cloud")
@@ -68,20 +92,25 @@ final class Scenario {
     var envValue = "takolive" + random()
     var oldValues: [String] = []
     /// A `claude setup-token` token saved by an older Tako, which must stay on this Mac.
-    let oldToken = "takolivetoken" + random()
+    var oldToken = "takolivetoken" + random()
+    var hookKey = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
     /// Everything that may be in no log, argument or file but its own.
     var secrets: [String] { oldValues + [envValue, oldToken] + agents.map { HookServer.remoteToken(for: $0.id) } }
 
     var project = CloudProject(root: "", name: "")
     var clone = URL(fileURLWithPath: "/")
     var agents: [Agent] = []
-    var hooks: [String: [(event: String, at: Date)]] = [:]
+    var hooks: [String: [(event: String, prompt: String?, talk: String?, at: Date)]] = [:]
+    /// How many of Tako's own times were printed.
+    var timed = 0
     var envQuestions: [[String]] = []
     var questions: [String] = []
     var failures = 0
     var server: HookServer?
     var ticking: Timer?
     var sessions: CloudSessions { CloudSessions.shared }
+
+    init(_ mode: Mode) { self.mode = mode }
 
     // MARK: - Saying and waiting
 
@@ -129,7 +158,7 @@ final class Scenario {
         UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain)
         UserDefaults.standard.setVolatileDomain(settings, forName: UserDefaults.argumentDomain)
         guard CloudSettings.dailyDollars == 0.25, !CloudSettings.sharesGitHub, !CloudSettings.forced else { throw Stop("the run's own settings don't hold") }
-        HookServer.loadRemoteSecret = { SymmetricKey(size: .bits256) }
+        HookServer.loadRemoteSecret = { [hookKey] in SymmetricKey(data: hookKey) }
         try Vault.save(oldToken, service: Vault.claudeTokenService)
         Wire.shared.watch(secret: oldToken)
         Wire.shared.watch(secret: envValue)
@@ -151,15 +180,16 @@ final class Scenario {
         store.confirmHandler = { [unowned self] title, _, answer in
             questions.append(title)
             // As the user would: at once, but not before the question is up.
-            DispatchQueue.main.async { answer(title.hasPrefix("Start another cloud box")) }
+            DispatchQueue.main.async { answer(title.hasPrefix("Start another cloud box") && self.questions.count < self.mode.boxes) }
         }
         TerminalSessionFactory.store = store
         TerminalSessionFactory.surfaceOverride = { _ in PaneSurface() }
 
         let bridge = BridgeRouter(store: store)
         let server = HookServer(advisor: { _, _ in nil }, router: { bridge.route($0, session: $1, connection: $2) }) { [store] source, sessionID, body, sentAt in
-            let event = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["hook_event_name"] as? String ?? "?"
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.hooks[sessionID.uppercased(), default: []].append((event, Date())) } }
+            let hook = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+            let event = hook?["hook_event_name"] as? String ?? "?", prompt = hook?["prompt"] as? String, talk = hook?["session_id"] as? String
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.hooks[sessionID.uppercased(), default: []].append((event, prompt, talk, Date())) } }
             store.receiveHook(source: source, sessionID: sessionID, payload: body, sentAt: sentAt)
         }
         try server.start()
@@ -226,7 +256,7 @@ final class Scenario {
 
         guard let root = GitInspector.query(clone.path)?.mainRoot else { throw Stop("Tako doesn't take the clone for a project") }
         project = CloudProject(root: root, name: (root as NSString).lastPathComponent)
-        Wire.shared.allow([project.key, CloudProject.key(project.key, box: 2)], record: live.appendingPathComponent("boxes-made"))
+        Wire.shared.allow(Set((1...mode.boxes).map { CloudProject.key(project.key, box: $0) }), record: live.appendingPathComponent("boxes-made"))
     }
 
     /// The id git gives everything in a checkout but its .env.
@@ -240,12 +270,12 @@ final class Scenario {
     // MARK: - The box's side
 
     /// `script` ends well unless something is wrong with the box itself.
-    func onBox(_ box: String, _ script: String, stdin: String? = nil) async throws -> String {
+    func onBox(_ box: String, _ script: String, env: [String: String] = [:], stdin: String? = nil) async throws -> String {
         var last: Error = Stop("no answer")
         for _ in 0..<3 {
             try Task.checkCancellation()
             do {
-                let result = try await sessions.provider.run(box, command: script + "\ntrue\n", env: [:], stdin: stdin, timeoutSeconds: 60)
+                let result = try await sessions.provider.run(box, command: script + "\ntrue\n", env: env, stdin: stdin, timeoutSeconds: 60)
                 guard result.succeeded else { throw Stop("exit \(result.exitCode ?? -1) \(result.stderr.suffix(200))") }
                 return result.stdout
             } catch { last = error }
@@ -306,32 +336,65 @@ final class Scenario {
               let pane = (session.surface as? PaneSurface)?.pty, pane.pid > 0 else { throw Stop("\(name) has no plan or no pane") }
         plan.command = StandIn.install(before: plan.command)
         try JSONEncoder().encode(plan).write(to: file, options: .atomic)
+        // Tako's own shells say when they are at their prompt, and this plain one doesn't: without
+        // this, Tako types only after 2.5 s. The app begins the start before the shell is up.
+        _ = try await wait(5) { !pane.text().isEmpty }
+        session.surfacePwdChanged(clone.path)
+        say("     \(name): Tako took \(seconds(clicked, Date())) from the click to the pane's first line")
         let agent = Agent(session: session, pane: pane, clicked: clicked)
         agents.append(agent)
         return agent
     }
 
-    struct Arrival { var attached: Date?; var hook: Date?; var screen: Date? }
+    struct Arrival {
+        var attached: Date?
+        var hook: Date?
+        var screen: Date?
+        var gaveUp = false
+    }
 
-    /// Until the agent's pane is attached, its first hook is in and its screen shows. `from`: a later start of the same agent.
-    func arrival(_ agent: Agent, _ limit: Double, how: String = "new", from: Date? = nil, mark: Int = 0) async throws -> Arrival {
-        var arrival = Arrival()
+    /// Attached with nothing after it for this long, an agent isn't coming up.
+    static let silence = 30.0
+
+    /// Until the agent's pane is attached, its first hook is in and its screen shows. `from`: a later start of the
+    /// same agent. `sendsHook`: false for one that ran all along, which has nothing to say by itself.
+    func arrival(_ agent: Agent, _ limit: Double, how: String = "new", from: Date? = nil, mark: Int = 0, sendsHook: Bool = true) async throws -> Arrival {
+        var arrival = Arrival(), isAttached = false, news = Date()
         let from = from ?? agent.clicked, id = agent.session.id
         _ = try await wait(limit) {
-            if arrival.attached == nil, CloudSessions.attached(id) { arrival.attached = Date() }
-            if arrival.screen == nil, agent.pane.shows("\(StandIn.ready) \(how)", since: mark) { arrival.screen = Date() }
-            arrival.hook = hooks[agent.id]?.first { $0.at > from }?.at
-            return arrival.attached != nil && arrival.hook != nil && arrival.screen != nil
+            let attachedNow = CloudSessions.attached(id), known = (arrival.hook, arrival.screen)
+            if attachedNow != isAttached { (isAttached, news) = (attachedNow, Date()) }
+            if arrival.attached == nil, attachedNow { arrival.attached = Date() }
+            if arrival.screen == nil, agent.pane.shows("\(StandIn.ready) \(how) \(agent.talk)", since: mark) { arrival.screen = Date() }
+            if arrival.hook == nil { arrival.hook = hooks[agent.id]?.first { $0.at > from }?.at }
+            if known != (arrival.hook, arrival.screen) { news = Date() }
+            if arrival.attached != nil && (arrival.hook != nil || !sendsHook) && arrival.screen != nil { return true }
+            arrival.gaveUp = isAttached && Date().timeIntervalSince(news) > Self.silence
+            return arrival.gaveUp
         }
         return arrival
     }
 
-    func cameUp(_ agent: Agent, _ arrival: Arrival, from: Date? = nil) -> Bool {
-        let from = from ?? agent.clicked, good = arrival.attached != nil && arrival.hook != nil && arrival.screen != nil
-        check("\(agent.name) comes up: attached, first hook, its screen", good, "\n" + paneLines(agent))
-        say("     \(agent.name): attached after \(seconds(from, arrival.attached)), first hook after \(seconds(from, arrival.hook)), "
-            + "screen after \(seconds(from, arrival.screen))")
+    func cameUp(_ agent: Agent, _ arrival: Arrival, from: Date? = nil, sendsHook: Bool = true) -> Bool {
+        let from = from ?? agent.clicked, good = arrival.attached != nil && (arrival.hook != nil || !sendsHook) && arrival.screen != nil
+        check("\(agent.name) comes up: attached, \(sendsHook ? "first hook, " : "")its screen", good,
+              (arrival.gaveUp ? "attached, then nothing for \(Int(Self.silence)) s" : "") + "\n" + paneLines(agent))
+        say("     \(agent.name): attached after \(seconds(from, arrival.attached)), "
+            + (sendsHook ? "first hook after \(seconds(from, arrival.hook)), " : "") + "screen after \(seconds(from, arrival.screen))")
         return good
+    }
+
+    /// A line typed into the pane, as the user types it: the agent hears it, and its hook brings the status back to this Mac.
+    func typeInto(_ agent: Agent) async throws {
+        let line = "live check typed " + random(), typed = Date(), mark = agent.pane.mark
+        agent.pane.write(line + "\r")
+        let isHeard = try await wait(30) {
+            agent.pane.shows("\(StandIn.heard) \(line)", since: mark) && hooks[agent.id]?.contains { $0.prompt == line } == true && agent.session.state == .working
+        }
+        let hook = hooks[agent.id]?.first { $0.prompt == line }?.at
+        check("a line typed into \(agent.name)'s pane reaches the agent", agent.pane.shows("\(StandIn.heard) \(line)", since: mark), "\n" + paneLines(agent))
+        check("its hook reaches this Mac, and the agent shows as working", isHeard, "hook after \(seconds(typed, hook)), state \(agent.session.state)")
+        say("     hook after \(seconds(typed, hook))")
     }
 
     func paneLines(_ agent: Agent) -> String {
@@ -340,11 +403,17 @@ final class Scenario {
         return (told.isEmpty ? lines : told).suffix(12).map { "         " + $0.prefix(300) }.joined(separator: "\n")
     }
 
-    /// The steps Tako itself timed, where it does.
-    func printSteps(_ count: Int) {
-        guard let data = try? Data(contentsOf: cloud.appendingPathComponent("timings.json")),
-              let times = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let starts = times["starts"] as? [[String: Any]] else { return }
-        for start in starts.suffix(count) {
+    /// The steps Tako itself timed, where it does: written a moment after the agent's first hook.
+    func printSteps(_ count: Int) async throws {
+        func starts() -> [[String: Any]] {
+            let data = try? Data(contentsOf: cloud.appendingPathComponent("timings.json"))
+            let times = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            return times?["starts"] as? [[String: Any]] ?? []
+        }
+        _ = try await wait(3) { starts().count >= timed + count }
+        let new = starts().dropFirst(timed)
+        timed += new.count
+        for start in new {
             let steps = (start["steps"] as? [String: Int] ?? [:]).sorted { $0.value > $1.value }.map { "\($0.key) \($0.value) ms" }.joined(separator: ", ")
             say("     Tako's own times: \(start["kind"] as? String ?? "?"), \(start["total"] as? Int ?? 0) ms in all; \(steps)")
         }
@@ -353,17 +422,41 @@ final class Scenario {
     // MARK: - The scenario
 
     func run(_ source: String) async throws {
+        if let again {
+            try setUp()
+            try await part("after the crash") { try await self.afterCrash(again) }
+            return lastChecks()
+        }
         say("-- a clone with work of every kind")
         try makeClone(of: source)
         try setUp()
-        try await firstAgent()
-        let a = agents[0]
-        try await part("three more at the same moment") { try await self.threeAtOnce() }
-        try await part("a second box") { try await self.secondBox() }
-        try await part("a web server on box 1") { try await self.webServer(a) }
-        try await part("box 1 stopped and started again") { try await self.stopAndStart(a) }
-        check("only questions a user expects: the env files once, another box once", envQuestions.count == 1 && questions.count == 1,
-              "env files \(envQuestions.count) times; \(questions)")
+        switch mode {
+        case .all:
+            try await firstAgent()
+            let a = agents[0]
+            try await part("three more at the same moment") { try await self.threeAtOnce() }
+            try await part("a second box") { try await self.secondBox() }
+            try await part("a web server on box 1") { try await self.webServer(a) }
+            try await part("box 1 stopped and started again") { try await self.stopAndStart(a) }
+        case .cold:
+            say("-- an agent on a new box")
+            let a = try await start("live-a")
+            guard cameUp(a, try await arrival(a, 240)) else { throw Stop("without the agent there is nothing to stop") }
+            try await printSteps(1)
+            say("     box 1 is \(try await boxID(1))")
+            try await part("box 1 stopped, and started again when its memory is gone") { try await self.stopAndStart(a) }
+        case .ten:
+            try await part("ten agents at once") { try await self.tenAtOnce() }
+        case .link:
+            try await link()
+        }
+        lastChecks()
+    }
+
+    private func lastChecks() {
+        let more = mode.boxes - 1
+        check("only questions a user expects: the env files once, another box \(more == 0 ? "never" : more == 1 ? "once" : "at most \(more) times")",
+              envQuestions.count == 1 && (mode == .ten ? questions.count <= more : questions.count == more), "env files \(envQuestions.count) times; \(questions)")
         check("no secret went to boat but in standard input or a command's variables", Wire.shared.leaks.isEmpty, Wire.shared.leaks.joined(separator: ", "))
         if !Wire.shared.refused.isEmpty { say("     kept from boat: \(Wire.shared.refused.joined(separator: "; "))") }
     }
@@ -375,7 +468,7 @@ final class Scenario {
         let sums = try Self.files.map { sha256(try Data(contentsOf: clone.appendingPathComponent("tako-live/\($0).txt"))) }
         let a = try await start("live-a")
         guard cameUp(a, try await arrival(a, 240)) else { throw Stop("without the first agent there is nothing to look at") }
-        printSteps(1)
+        try await printSteps(1)
         let box = try await boxID(1)
         say("     box 1 is \(box)")
 
@@ -416,7 +509,7 @@ final class Scenario {
         }
         let up = zip(three, arrivals).map { cameUp($0, $1) }
         if up.allSatisfy({ $0 }), let last = arrivals.compactMap(\.screen).max() { say("     all three were up \(seconds(clicked, last)) after the first click") }
-        printSteps(3)
+        try await printSteps(3)
         check("they share box 1", three.allSatisfy { $0.session.spec.cloudBox.map(CloudProject.number(of:)) ?? 1 == 1 },
               three.map { $0.session.spec.cloudBox ?? "none" }.joined(separator: ", "))
         let sent = Wire.shared.uploads.dropFirst(before).filter { $0.box == box }
@@ -434,11 +527,64 @@ final class Scenario {
         check("none of them had to sign in again", logins == ["1"], "\(logins.sorted()) times")
     }
 
+    /// Every agent goes where Tako puts it, four to a standard box, and nobody waits for a box before clicking on.
+    private func tenAtOnce() async throws {
+        let clicked = Date(), count = 10
+        var ten: [(agent: Agent, arrival: Arrival)] = []
+        try await withThrowingTaskGroup(of: (Agent, Arrival).self) { group in
+            for number in 1...count {
+                group.addTask { @MainActor in
+                    let agent = try await self.start("live-\(number)")
+                    return (agent, try await self.arrival(agent, 240))
+                }
+            }
+            for try await (agent, arrival) in group { ten.append((agent, arrival)) }
+        }
+        ten.sort { $0.agent.clicked < $1.agent.clicked }
+        let up = ten.map { cameUp($0.agent, $0.arrival) }
+        let ready = ten.compactMap { one in [one.arrival.attached, one.arrival.hook, one.arrival.screen].compactMap { $0 }.max() }.max()
+        check("all \(count) are ready", up.count == count && up.allSatisfy { $0 }, "\(up.filter { $0 }.count) are")
+        if up.allSatisfy({ $0 }) { say("     all \(count) were ready \(seconds(clicked, ready)) after the first click") }
+        say("     questions: \(envQuestions.count) about env files, \(questions.count) about another box")
+        try await printSteps(count)
+
+        let byBox = Dictionary(grouping: ten.map(\.agent)) { $0.session.spec.cloudBox.map(CloudProject.number(of:)) ?? 1 }
+        let spread = byBox.sorted { $0.key < $1.key }.map { "box \($0.key): \($0.value.map(\.name).joined(separator: " "))" }.joined(separator: "; ")
+        say("     " + spread)
+        let room = BoxMachine().room
+        // boat's trial runs two boxes at once; the agents that find no place then share, and say why.
+        let most = min(mode.boxes, try await sessions.provider.limits()?.mostBoxes ?? mode.boxes)
+        if most < mode.boxes { say("     boat runs \(most) boxes at once for this account, so some agents have to share") }
+        check("they are on \(most) boxes, at most \(room) on each unless boat allows no more",
+              byBox.count == most && (most < mode.boxes || byBox.values.allSatisfy { $0.count <= room }), spread)
+        check("each question about another box led to one", questions.count == most - 1, "\(questions.count) questions, \(most) boxes")
+        var folders: Set<String> = []
+        for (number, agents) in byBox.sorted(by: { $0.key < $1.key }) {
+            let box = try await boxID(number)
+            say("     box \(number) is \(box)")
+            let sent = Wire.shared.uploads.filter { $0.box == box && $0.kind == "env" }.count
+            check("the env files went up once for box \(number)", sent == 1, "\(sent) times")
+            var logins: Set<String> = []
+            for agent in agents {
+                let there = try await worktreeFacts(agent, box)
+                logins.insert(there["logins"] ?? "none")
+                if let folder = there["cwd"] { folders.insert(folder) }
+                check("\(agent.name) has a worktree of its own with the .env", there["cwd"]?.hasSuffix("/" + agent.worktree) == true && there["env"] == envSum
+                      && there["mode"] == "600", "in \(there["cwd"] ?? "none"), mode \(there["mode"] ?? "none"), .env \(there["env"] == envSum ? "the same" : "another")")
+            }
+            check("Claude signed in once on box \(number)", logins == ["1"], "\(logins.sorted()) times")
+            let memory = BoxMemory(try await onBox(box, BoxMemory.script).split(whereSeparator: \.isWhitespace).map(String.init))
+            check("box \(number) isn't short of memory", memory?.isShort(was: false) == false, "\(memory.map { "\($0.availableMB) MB left" } ?? "it doesn't say")")
+            if let memory { say("     box \(number): \(memory.availableMB) of \(memory.totalMB) MB free with \(agents.count) agents, which are small programs here and not Claude") }
+        }
+        check("no two share a folder", folders.count == count, "\(folders.count) folders for \(count) agents")
+    }
+
     private func secondBox() async throws {
         let before = Wire.shared.uploads.count
         let e = try await start("live-e")
         _ = cameUp(e, try await arrival(e, 150))
-        printSteps(1)
+        try await printSteps(1)
         let place = e.session.spec.cloudBox ?? "none"
         guard CloudProject.number(of: place) == 2 else { throw Stop("E went to \(place), not to a second box (questions: \(questions))") }
         let first = try await boxID(1), second = try await boxID(2)
@@ -498,38 +644,112 @@ final class Scenario {
         }.value
     }
 
-    /// What of the agents' tokens is in the box's RAM; names only.
-    private static let ram = "ls -d /dev/shm/tako-*.env /dev/shm/tako-hooks/*/auth /dev/shm/tako-signin/*.json 2>/dev/null"
+    /// What of the agents' hook tokens is in the box's RAM, and of sign-ins sent to it; names only.
+    private static let tokens = "ls -d /dev/shm/tako-*.env /dev/shm/tako-hooks/*/auth 2>/dev/null"
+    private static let signIns = "ls -d /dev/shm/tako-signin/*.json /dev/shm/tako-signin/.[!.]* 2>/dev/null"
 
+    /// Tells a box that was started again from one whose memory was kept: the kernel's run, the agent's process with
+    /// the moment it began, and what /dev/shm is.
+    func life(_ a: Agent, _ box: String) async throws -> [String: String] {
+        try await facts(box, """
+        echo "boot=$(cat /proc/sys/kernel/random/boot_id)"
+        pid=$(sed -n 's/^pid=//p' "$HOME/\(StandIn.folder)/\(a.talk).report")
+        echo "agent=$pid since $(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)"
+        echo "memory=$(findmnt -no SOURCE,FSTYPE,OPTIONS /dev/shm | tr '\\n' ' ')"
+        """)
+    }
+
+    /// A sign-in as Tako sends one, for an account that doesn't exist, put there by Tako's own script.
+    private func sendSignIn(_ a: Agent, _ box: String) async throws {
+        let value = "takolivetoken" + random()
+        Wire.shared.watch(token: value)
+        oldValues.append(value)
+        let signIn = BoxSignIn(kind: .codex, account: "live-check", way: .sent, secret: Secret(value))
+        let said = try await onBox(box, "umask 077; mkdir -p \"/dev/shm/tako-signin/\(signIn.name).used\" && : > \"/dev/shm/tako-signin/\(signIn.name).used/\(a.tmux)\"\n("
+            + BoxSignIn.renewScript + "\n)", env: signIn.environment)
+        let held = try await onBox(box, Self.signIns)
+        check("before the stop, a sign-in sent to the box is in RAM", said.contains("sent") && held.contains("/\(signIn.name).json"), said)
+    }
+
+    /// boat may keep a stopped box's memory or not. Either is fine, and is said; a sent sign-in must be gone in both.
     private func stopAndStart(_ a: Agent) async throws {
         let box = try await boxID(1), before = try await worktreeFacts(a, box)
         let talk = "cat \"$HOME\"/.claude/projects/*/\(a.talk).jsonl"
         let said = try await onBox(box, talk)
-        let held = try await onBox(box, Self.ram)
-        check("before the stop, the agents' tokens are in RAM", held.contains("/tako-hooks/\(a.id)/auth"))
-        let mark = a.pane.mark
+        let held = try await onBox(box, Self.tokens)
+        check("before the stop, the agents' hook tokens are in RAM", held.contains("/tako-hooks/\(a.id)/auth"))
+        try await sendSignIn(a, box)
+        // Where Claude and Codex keep a sign-in made on the box; made up here.
+        let logins = "for f in .claude/.credentials.json .codex/auth.json; do echo \"$f $(sha256sum < \"$HOME/$f\" | cut -c1-64) $(stat -c %a \"$HOME/$f\")\"; done"
+        let kept = try await onBox(box, "umask 077; for f in .claude .codex; do mkdir -p \"$HOME/$f\"; done\n"
+            + "for f in .claude/.credentials.json .codex/auth.json; do [ -e \"$HOME/$f\" ] || echo '{\"live\":\"\(random())\"}' > \"$HOME/$f\"; done\n" + logins)
+        let lines = { (text: String) in text.split(separator: "\n").map(String.init) }
+        let programs = lines(try await onBox(box, StandIn.which))
+        say("     claude before: " + programs.joined(separator: "; "))
+        let standIns = programs.filter { $0.contains(": stand-in,") }.compactMap { $0.components(separatedBy: " -> ").first }
+        let old = try await life(a, box), mark = a.pane.mark
+        guard old["agent"]?.range(of: #"^\d+ since \d+$"#, options: .regularExpression) != nil else { throw Stop("A's process isn't found: \(old["agent"] ?? "none")") }
         try await sessions.stopBox(project.key)
         let offers = try await wait(30) { a.pane.shows("Press Return to start it again", since: mark) }
         check("A's pane says that the box stopped and offers to start it", offers, "\n" + paneLines(a))
 
+        if mode == .cold {
+            // boat keeps a stopped box's machine for ten minutes or more. Another size always gets a new one.
+            let isStopped = try await wait(240) { (try? await sessions.provider.info(box))?.state.isStopped == true }
+            check("boat says the box has stopped", isStopped)
+            CloudSettings.setBoxSize(.small, project: project.key)
+        }
+        defer { UserDefaults.standard.removeObject(forKey: CloudSettings.sizesKey) }
+
         // The box first, by itself: what Tako sends along comes only with the agent.
         let endpoint = try await sessions.boxes.ensureRunning(project, .start)
         check("the same box comes back", endpoint.boxID == box, endpoint.boxID)
-        let left = try await onBox(box, Self.ram)
-        check("the tokens are gone from its RAM", left.isEmpty, left.split(separator: "\n").joined(separator: " "))
-        let hits = try await onBox(box, "grep -rlF -f - /dev/shm 2>/dev/null", stdin: secrets.joined(separator: "\n"))
-        check("and so is every value of them", hits.isEmpty, hits.split(separator: "\n").joined(separator: " "))
+        let new = try await life(a, box)
+        for name in ["boot", "agent", "memory"] { say("     \(name): \(old[name] ?? "none") before, \(new[name] ?? "none") after") }
+        let runsOn = old["agent"] == new["agent"] && old["boot"] == new["boot"]
+        say("     " + (runsOn ? "boat kept the box's memory: A runs on" : "A ended with the stop, so it has to resume"))
+        if mode == .cold {
+            check("a box in another size is a new machine: a new boot, and A ended", old["boot"] != new["boot"] && !runsOn, "boat kept the old one even so")
+            let size = try await sessions.provider.info(box).size
+            check("it has the size that was chosen", size == .small, size?.rawValue ?? "boat doesn't say")
+        }
 
-        let pressed = Date(), again = a.pane.mark
+        let signIns = try await onBox(box, Self.signIns), tokens = try await onBox(box, Self.tokens)
+        check("the sent sign-in is gone from RAM", signIns.isEmpty, signIns.split(separator: "\n").joined(separator: " "))
+        // Hook tokens are each agent's own and last as long as it does.
+        if runsOn { say("     hook tokens in RAM: \(tokens.split(separator: "\n").count), as the agents run on") } else {
+            check("so are the hook tokens", tokens.isEmpty, tokens.split(separator: "\n").joined(separator: " "))
+        }
+        let gone = runsOn ? oldValues.suffix(1) : secrets[...]
+        let hits = try await onBox(box, "grep -rlF -f - /dev/shm 2>/dev/null", stdin: gone.joined(separator: "\n"))
+        check("and every value of them", hits.isEmpty, hits.split(separator: "\n").joined(separator: " "))
+
+        let there = try await onBox(box, logins)
+        check("a sign-in made on the box is still on its disk, for its user only", there == kept && there.components(separatedBy: " 600").count == 3, there)
+        let programsNow = lines(try await onBox(box, StandIn.which))
+        say("     claude after: " + programsNow.joined(separator: "; "))
+        if programsNow != programs, !standIns.isEmpty {
+            // The box has its own Claude again, which would wait for a real person to sign in.
+            _ = try await onBox(box, StandIn.restore(standIns))
+            say("     the stand-in was put back: " + lines(try await onBox(box, StandIn.which)).joined(separator: "; "))
+        }
+
+        let pressed = Date(), again = a.pane.mark, how = runsOn ? "new" : "resume"
         a.pane.write("\r")
-        guard cameUp(a, try await arrival(a, 150, how: "resume", from: pressed, mark: again), from: pressed) else { return }
-        printSteps(1)
-        let after = try await worktreeFacts(a, box), now = try await onBox(box, talk), sent = try await onBox(box, Self.ram)
-        check("the conversation is still there, and goes on", now.hasPrefix(said) && now.count > said.count && after["how"] == "resume", "how: \(after["how"] ?? "none")")
+        let came = try await arrival(a, 150, how: how, from: pressed, mark: again, sendsHook: !runsOn)
+        guard cameUp(a, came, from: pressed, sendsHook: !runsOn) else { return }
+        if !runsOn { try await printSteps(1) }
+        try await typeInto(a)
+        let after = try await worktreeFacts(a, box), now = try await onBox(box, talk), last = try await life(a, box)
+        if runsOn { check("A is the same process as before the stop", last["agent"] == old["agent"], "\(last["agent"] ?? "none"), not \(old["agent"] ?? "none")") }
+        check("the conversation is still there, and goes on", now.hasPrefix(said) && now.count > said.count && after["how"] == how, "how: \(after["how"] ?? "none")")
         check("so is the worktree, with its commit and changes", after["head"] == before["head"] && after["tree"] == before["tree"] && after["status"] == before["status"]
               && after["tree"] != nil, after["status"] ?? "no worktree")
         check("and .env", after["env"] == envSum && after["mode"] == "600", "mode \(after["mode"] ?? "none")")
-        check("the tokens were sent again", sent.contains("/tako-hooks/\(a.id)/auth"), "none for A")
+        if !runsOn {
+            let sent = try await onBox(box, Self.tokens)
+            check("its hook token was sent again", sent.contains("/tako-hooks/\(a.id)/auth"), "none for A")
+        }
         check("the box is still signed in", after["logins"] == "1", "\(after["logins"] ?? "no") times")
         try await lookForSecrets(a, box)
     }
@@ -555,12 +775,15 @@ final class Scenario {
         # An agent's own token is in the file its hooks send it from.
         grep -rlF -f "$p" /dev/shm --exclude="${p##*/}" --exclude=auth 2>/dev/null | found "file in RAM"
         grep -rlF -f "$p" /tmp /var/tmp "$HOME/.claude" "$HOME/.claude.json" "$HOME"/.*history 2>/dev/null | found "file"
-        [ -z "$(find "$HOME"/.tako/carry -perm /077 -print -quit 2>/dev/null)" ] && echo private
+        [ -d "$HOME/.tako/carry" ] && echo carry
+        find "$HOME"/.tako/carry -perm /077 2>/dev/null | head -n 5 | sed "s|^$HOME/|open ~/|"
         """, stdin: secrets.joined(separator: "\n"))
         let lines = found.split(separator: "\n").map(String.init), hits = lines.filter { $0.hasPrefix("found ") }
         check("the search on the box finds a value where it belongs", lines.contains("control") && lines.contains("sudo"), "it proves nothing: \(lines)")
         check("no secret in a log, a process argument, tmux's environment or a Tako file there", hits.isEmpty, hits.joined(separator: "; "))
-        check("Tako's own copy for later worktrees is only its user's to read", lines.contains("private"), "~/.tako/carry is open to others")
+        let open = lines.filter { $0.hasPrefix("open ") }
+        check("Tako's own copy for later worktrees is only its user's to read", lines.contains("carry") && open.isEmpty,
+              open.isEmpty ? "there is no ~/.tako/carry" : open.joined(separator: "; "))
     }
 
     private func lookForSecretsHere() {
@@ -612,7 +835,7 @@ final class Scenario {
             }
             say("     cost as Tako counted it: \(dollars(cost)) for \(made.count) box\(made.count == 1 ? "" : "es")")
         }
-        check("at most 2 boxes", made.count <= 2, "\(made.count)")
+        check("at most \(mode.boxes) box\(mode.boxes == 1 ? "" : "es")", made.count <= mode.boxes, "\(made.count)")
         say(String(format: "     %.0f seconds in all", Date().timeIntervalSince(started)))
         UserDefaults.standard.removePersistentDomain(forName: ProcessInfo.processInfo.processName)
         print(failures == 0 ? "RESULT OK" : "RESULT FAIL (\(failures))")
@@ -624,11 +847,12 @@ final class Scenario {
 
 let arguments = CommandLine.arguments
 let environment = ProcessInfo.processInfo.environment
+let chosen = Mode.chosen(environment)
 let home = ControlPaths.supportDirectory.path
-guard arguments.count == 2, environment["XCTestConfigurationFilePath"] != nil, environment["HT_HOME"]?.isEmpty == false,
+guard arguments.count == 2, let mode = chosen, environment["XCTestConfigurationFilePath"] != nil, environment["HT_HOME"]?.isEmpty == false,
       home != FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tako").path,
-      !FileManager.default.fileExists(atPath: home + "/cloud"), !FileManager.default.fileExists(atPath: home + "/live") else {
-    print("usage: FeaturesLive <repo>, with HT_HOME a new folder and XCTestConfigurationFilePath set (Tests/CloudHarness/run.sh features does that)")
+      again != nil || !["/cloud", "/live"].contains(where: { FileManager.default.fileExists(atPath: home + $0) }) else {
+    print("usage: FeaturesLive <repo>, at most one of LIVE_COLD=1, LIVE_TEN=1 and LIVE_LINK=1, with HT_HOME a new folder and XCTestConfigurationFilePath set (Tests/CloudHarness/run.sh features does that)")
     exit(2)
 }
 // Only what is in the clone counts, not how this Mac's user has set git up.
@@ -639,8 +863,10 @@ for (name, value) in ["GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "
 // `NSApp` is nil until someone asks for the application, and the store reads it.
 let scenario = MainActor.assumeIsolated { () -> Scenario in
     _ = NSApplication.shared
-    return Scenario()
+    return Scenario(mode)
 }
+if mode == .link { unsetenv("TAKO_CLOUD_TRANSPORT") }
+if let again { MainActor.assumeIsolated { scenario.takeUp(again) } }
 /// Why the run was cut short.
 var cut: String?
 let work = Task { @MainActor in try await scenario.run(arguments[1]) }
@@ -664,7 +890,7 @@ Task { @MainActor in
     case .failure(let error): end(cut ?? "\(error)")
     }
 }
-let signals = [SIGINT, SIGTERM, SIGHUP].map { number in
+let signals = stopSignals.map { number in
     // Caught, not ignored: what is ignored stays so in every ssh started from here.
     signal(number) { _ in }
     let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
@@ -672,7 +898,12 @@ let signals = [SIGINT, SIGTERM, SIGHUP].map { number in
     source.resume()
     return source
 }
-DispatchQueue.main.asyncAfter(deadline: .now() + longest) { MainActor.assumeIsolated { cutShort("it took longer than \(Int(longest)) seconds") } }
-withExtendedLifetime(signals) { RunLoop.main.run(until: Date().addingTimeInterval(longest + 180)) }
+// One that came while this program started itself again.
+var waiting = sigset_t(), blocked = stopSignalSet()
+sigpending(&waiting)
+if stopSignals.contains(where: { sigismember(&waiting, $0) == 1 }) { MainActor.assumeIsolated { cutShort("stopped by a signal during the crash") } }
+sigprocmask(SIG_UNBLOCK, &blocked, nil)
+DispatchQueue.main.asyncAfter(deadline: .now() + mode.longest - Date().timeIntervalSince(started)) { MainActor.assumeIsolated { cutShort("it took longer than \(Int(mode.longest)) seconds") } }
+withExtendedLifetime(signals) { RunLoop.main.run(until: Date().addingTimeInterval(mode.longest + 180)) }
 print("RESULT FAIL: the end took too long; look at \(home)/live/boxes-made")
 _exit(1)

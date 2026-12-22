@@ -68,20 +68,29 @@ struct BoxSnapshot: Equatable, Sendable {
     /// the clone's status, which would list them as new files. "unread" stands for whatever git
     /// can't look at, which is never taken for nothing. A worktree whose folder was deleted has no
     /// files left to lose, and its commits still count.
+    /// Nothing here may wait for ever: the Mac gives up on a poll, but what it started would stay on
+    /// the box, one more every five minutes. So git gets no input, asks nothing, runs no program the
+    /// repository names, and ends after ten seconds where the box has `timeout` (Linux does).
     private static let workScript = #"""
+        export GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0
+        limit=$(command -v timeout) && limit="$limit -k 2 10"
         for r in "$HOME"/work/*/; do
           case "$r" in *.tako-clone/) continue ;; esac
           [ -n "$(ls -A "$r" 2>/dev/null)" ] || continue
           (
             r=$(cd "$r" && pwd -P) || exit 1
             # Named outright: from a broken folder git would go up and answer for the one around it.
-            of() { d="$1"; shift; git --no-optional-locks -C "$d" --git-dir="$d/.git" --work-tree="$d" "$@"; }
+            of() { d="$1"; shift; $limit git -c core.fsmonitor=false -C "$d" --git-dir="$d/.git" --work-tree="$d" "$@"; }
             list=$(of "$r" worktree list --porcelain) && stashes=$(of "$r" stash list) || exit 1
             heads=$(printf '%s\n' "$list" | sed -n 's/^HEAD //p' | grep -v '^0*$')
             u=$(of "$r" rev-list --count $heads --branches --not --remotes) || exit 1
             c=$(printf '%s\n' "$list" | sed -n 's/^worktree //p' | while IFS= read -r w; do
               [ -d "$w" ] || continue
-              of "$w" status --porcelain -- . ':(exclude).tako' ':(exclude).claude/worktrees' || echo unread
+              of "$w" status --porcelain -- . ':(exclude).tako' ':(exclude).claude/worktrees' && continue
+              late=$?
+              echo unread
+              # One that had to be ended is enough: the rest would take as long.
+              [ "$late" -ge 124 ] && [ "$late" -ne 128 ] && break
             done)
             echo "work $u $(printf '%s\n' "$c" | grep -vx unread | grep -c .)"
             echo "stashes $(printf '%s\n' "$stashes" | grep -c .)"
@@ -90,7 +99,7 @@ struct BoxSnapshot: Equatable, Sendable {
               [ -n "$(ls -A "$w")" ] || continue
               printf '%s\n' "$list" | grep -qxF "worktree ${w%/}" || exit 1
             done
-          ) 2>/dev/null || echo unread
+          ) </dev/null 2>/dev/null || echo unread
         done
         """#
 

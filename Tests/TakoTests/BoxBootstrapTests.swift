@@ -212,6 +212,31 @@ final class BoxBootstrapTests: XCTestCase {
         XCTAssertTrue(BoxBootstrap.notes(in: result.output).contains { $0.contains("couldn't be installed") }, result.output)
     }
 
+    /// The link can drop while mosh is still being installed. A pane that is offered mosh then sees
+    /// it fail, and stays on ssh for good.
+    func testAReattachSaysWhetherMoshIsThereYet() throws {
+        let env = BoxBootstrap.environment(for: plan, secrets: [:])
+        XCTAssertEqual(try run(env: env, stdin: "").status, 0)
+        try waitForMosh()
+        let server = bin.appendingPathComponent("mosh-server"), tried = shm.appendingPathComponent("tako-mosh-tried")
+        try FileManager.default.removeItem(at: server)
+        try FileManager.default.removeItem(at: tried)
+        try FileManager.default.removeItem(at: log)
+        for light in [false, true] {
+            let early = try run(env: env, stdin: "", light: light)
+            XCTAssertEqual(early.status, 0, early.output)
+            XCTAssertTrue(BoxBootstrap.said("attached", in: early.output) && BoxBootstrap.said("no-mosh", in: early.output), early.output)
+            XCTAssertTrue(BoxBootstrap.notes(in: early.output).contains { $0.contains("the next time it connects") }, early.output)
+        }
+        XCTAssertFalse(try String(contentsOf: log, encoding: .utf8).contains("apt-get"), "one install is enough")
+
+        stub("mosh-server", "exit 0")
+        try "".write(to: tried, atomically: true, encoding: .utf8)
+        for light in [false, true] {
+            XCTAssertEqual(try run(env: env, stdin: "", light: light).output, "attached\n")
+        }
+    }
+
     func testAMissingBranchAndAFailedFetchAreSaid() throws {
         _ = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
         stub("git", #"echo "git $*" >> "$LOG"; case "$*" in *fetch*) exit 1 ;; "rev-parse --abbrev-ref HEAD") echo trunk ;; rev-parse*) exit 1 ;; worktree*) mkdir -p "$6" ;; esac; exit 0"#)
@@ -246,6 +271,7 @@ final class BoxBootstrapTests: XCTestCase {
         XCTAssertTrue(BoxBootstrap.script(files: config.files(), light: true).utf8.count < BoxBootstrap.script(files: config.files()).utf8.count / 2)
 
         // Files from another version of Tako: the running agent gets the new ones first.
+        try waitForMosh()
         let newer = RemoteAgentConfig(port: 47_831, home: home.path)
         XCTAssertEqual(try run(env: env, stdin: "", files: newer.files(), light: true).status, Int32(BoxBootstrap.notReady))
         XCTAssertEqual(try run(env: env, stdin: "", files: newer.files()).output, "attached\n")
@@ -343,6 +369,7 @@ final class BoxBootstrapTests: XCTestCase {
         XCTAssertFalse(tmuxEnv.contains("tok123"))
 
         // A second attach rewrites the files (an update reaches running boxes) and nothing else.
+        try waitForMosh()
         try "stale".write(toFile: config.htPath, atomically: true, encoding: .utf8)
         let again = try run(env: env, stdin: "", files: config.files())
         XCTAssertEqual(again.output, "attached\n")

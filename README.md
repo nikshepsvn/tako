@@ -125,6 +125,15 @@ Embedded **Chromium**, right next to the terminal. Each agent gets its own (`@ap
 </tr>
 </table>
 
+### Send agents to the cloud when your Mac is full
+Optional, and off until you set it up. Pick **Cloud** next to an agent's folder and it runs on a Linux box at [boat.dev](https://boat.dev), under your own account there, with its terminal, approvals, status, messages, diffs and dev servers in Tako as if it ran here.
+
+- **Set it up once** in *Settings › Cloud*: paste a boat key. Codex needs one yes per account; Claude and `agy` sign in once on each box, from the agent's own pane.
+- **Your project comes along:** env files (Tako asks once, and leaves ones that look like production unticked), skills, `CLAUDE.md`, and your unpushed and uncommitted work for agents you start yourself.
+- **Scale up:** four agents fit a standard box. When it's full, Tako asks before it starts another and says what it costs. Agents and Sumi can start cloud helpers after one yes from you.
+- **Spending stays yours:** a dollar limit for each day ($1 until you change it), and a box stops by itself when no agent is working. *Boxes…* in the same settings lists every box and its cost.
+- **Stays on this Mac:** Claude's own sign-in, your Chrome, and anything that needs macOS, such as Xcode. Code on a box can read whatever you send there.
+
 **And it's fast.** Pure Swift and AppKit, with terminals rendered by **libghostty**, Ghostty's own Metal engine. Your `~/.config/ghostty/config` (fonts, theme, keybinds) just works. There's no Electron, no account, no server, and no telemetry. Chromium starts only when you first open a browser.
 
 ## A closer look

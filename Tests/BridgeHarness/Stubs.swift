@@ -14,27 +14,31 @@ enum ControlServer { typealias Reply = @Sendable (ControlResponse) -> Void }
 
 enum CallerIdentity: Sendable, Equatable { case session(String), detachedInside, external, unknown }
 
+enum AgentBrowser { nonisolated(unsafe) static var agentsMayUseOutsideChrome = false }
+
+/// Answers with the task it was given: what AskChrome hands over and passes back.
+@MainActor final class ChromeHelpers {
+    enum Outcome { case answered(String), failed(String) }
+    func ask(_ agent: TerminalSession, _ task: String, done: @escaping (Outcome) -> Void) {
+        done(task.isEmpty ? .failed("no task") : .answered("@\(agent.label) asked: \(task)"))
+    }
+}
+
 enum SessionKind: String { case claude, codex, shell, server
     var isAgent: Bool { self == .claude || self == .codex }
     var displayName: String { rawValue }
 }
 
-/// Nobody delegates here, and helpers aren't started.
-struct Delegator {
-    var session: UUID
-    static let deepest = 2
-    static func depth(of spec: Spec) -> Int { 0 }
-}
-enum HelperPlace: String { case mac, cloud }
-
-/// The user's own Chrome, which nobody turned on.
-enum AskChrome {
-    static func offered(_ reply: [String: Any]) -> [String: Any] { reply }
-    static func isCall(_ message: [String: Any]) -> Bool { false }
-    @MainActor static func answer(_ message: [String: Any], from caller: TerminalSession, store: SessionStore, respond: @escaping ([String: Any]?) -> Void) { respond(nil) }
-}
-
 struct Spec { var workPath: String; var previousLabels: [String]?; var delegatedBy: Delegator? }
+
+/// Nobody here was started by another agent.
+struct Delegator {
+    let session: UUID
+    static let deepest = 2
+    static func depth(of spec: Spec) -> Int { spec.delegatedBy == nil ? 0 : 1 }
+}
+
+enum HelperPlace: String { case mac, cloud }
 
 final class TerminalSession {
     var boxPorts: [BoxPort] = []
@@ -46,6 +50,7 @@ final class TerminalSession {
 
 @MainActor final class SessionStore {
     var sessions: [TerminalSession] = []
+    let chromeHelpers = ChromeHelpers()
     nonisolated(unsafe) static var channelsEnabled = true
     /// What each control request looked like, as the handler saw it.
     var received: [(ControlRequest, CallerIdentity)] = []
