@@ -1,9 +1,5 @@
 import Foundation
 
-/// The pinned server. scripts/browser-mcp-tools.sh captures its handshake and tools into
-/// BrowserMCPTools.swift; rerun it after changing this.
-let chromeDevtoolsMCP = "chrome-devtools-mcp@1.10.1"
-
 /// `ht browser-mcp`: an agent's browser tools. Proxies `chrome-devtools-mcp`, which is attached
 /// to Tako's Chromium and sees every Tako browser, and scopes it to this agent:
 ///
