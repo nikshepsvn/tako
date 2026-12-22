@@ -223,6 +223,30 @@ final class ProjectBoxesTests: XCTestCase {
         XCTAssertEqual(running, [box(1).key])
     }
 
+    /// The Boxes list: a line for each box, with its own costs, and Stop and Delete for that one.
+    func testTheListStopsAndDeletesOneBoxOfSeveral() async throws {
+        let manager = manager(), start = clock.now
+        for number in 1...2 { _ = try await manager.ensureRunning(box(number), .start) }
+        clock.advance(minutes: 10)
+        try await manager.stop(key: box(2).key)
+        let running = await manager.running
+        XCTAssertEqual(running, [box(1).key])
+        clock.advance(minutes: 5)
+        let records = await manager.allRecords, ledger = await manager.ledger
+        let rows = BoxRow.rows(records: records, running: running, ledger: ledger, names: [box(1).key: "web"], agents: [box(1).key: ["one"]],
+                               now: clock.now)
+        XCTAssertEqual(rows.map(\.project), ["web", "web, box 2"])
+        XCTAssertEqual(rows.map(\.agents), [["one"], []])
+        XCTAssertEqual(rows.map(\.mayDelete), [false, true])
+        let sum = rows.reduce(0) { $0 + $1.dollarsToday }, all = ledger.spent(project: project.projectKey, since: start, now: clock.now)
+        XCTAssertTrue(rows[0].dollarsToday > rows[1].dollarsToday && abs(sum - all) < 0.0001, "\(rows.map(\.dollarsToday)) of \(all)")
+
+        try await manager.delete(key: box(2).key, accepting: rows[1].loss)
+        XCTAssertEqual(provider.calls.filter { $0.hasPrefix("delete") }, ["delete bx_newb2345"])
+        let left = await manager.allRecords
+        XCTAssertEqual(Array(left.keys), [box(1).key])
+    }
+
     func testOneBoxLostLeavesTheOthersAlone() async throws {
         let manager = manager()
         for number in 1...3 {
