@@ -1,12 +1,12 @@
 import Foundation
 
 /// An agent that comes home from a box brings files Claude loads or runs by itself, with the user's
-/// rights and without asking: settings with their hooks and helper commands, MCP servers, skills.
-/// On the box they could do little harm; here they could. So before anything starts they are
+/// rights and without asking: settings with their hooks and helper commands, MCP servers, skills, and
+/// the instructions it follows. On the box they could do little harm; here they could. So before anything starts they are
 /// compared with what this Mac already has, and the user decides about the rest.
 ///
 /// It sees the files themselves and those their commands name, not what such a script calls in turn;
-/// the question about the move says that code from the box will run here.
+/// both questions on the way back say so.
 enum MoveTrust {
     /// The commits this Mac trusts such files from.
     struct Known: Sendable {
@@ -57,7 +57,14 @@ enum MoveTrust {
     /// By its name in git. This Mac's disk ignores case, so `.Claude` is `.claude` here.
     static func isLoaded(_ path: String) -> Bool {
         let parts = path.lowercased().split(separator: "/")
-        return parts.contains(".claude") || parts.last == ".mcp.json"
+        return parts.contains(".claude") || parts.last == ".mcp.json" || isInstructions(path)
+    }
+
+    /// What Claude reads as its instructions, in any folder. AGENTS.md is read where there is no
+    /// CLAUDE.md, so it counts either way (https://code.claude.com/docs/en/memory).
+    private static func isInstructions(_ path: String) -> Bool {
+        let path = "/" + path.lowercased()
+        return ["claude.md", "claude.local.md", "agents.md"].contains((path as NSString).lastPathComponent) || path.contains("/.claude/rules/")
     }
 
     private static func found(in folder: String, or why: String) throws -> Set<String> {
@@ -76,7 +83,39 @@ enum MoveTrust {
                 if FileManager.default.fileExists(atPath: folder + "/" + name, isDirectory: &isFolder), !isFolder.boolValue { paths.insert(name) }
             }
         }
+        // Instructions take in other files, and those take in more.
+        var unread = paths.filter(isInstructions), read: Set<String> = []
+        while let path = unread.popFirst() {
+            guard read.insert(path).inserted, let data = FileManager.default.contents(atPath: folder + "/" + path) else { continue }
+            for name in imported(in: String(decoding: data, as: UTF8.self), of: path) {
+                var isFolder: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: folder + "/" + name, isDirectory: &isFolder), !isFolder.boolValue else { continue }
+                paths.insert(name)
+                unread.insert(name)
+            }
+        }
         return paths
+    }
+
+    /// Paths in the project that the instructions at `path` take in, written as `@path` from their own
+    /// folder. An @ that means something else names no file, or one that is looked at for nothing.
+    static func imported(in text: String, of path: String) -> Set<String> {
+        let folder = path.split(separator: "/").dropLast().map(String.init)
+        var names: Set<String> = []
+        for part in text.components(separatedBy: "@").dropFirst() {
+            // A space in a path has a backslash in front.
+            let word = part.replacingOccurrences(of: "\\ ", with: "\0").prefix { !$0.isWhitespace }.replacingOccurrences(of: "\0", with: " ")
+            guard !word.hasPrefix("/"), !word.hasPrefix("~") else { continue }
+            // The end of a sentence, a quote or a bracket may follow.
+            for name in [word, String(word.reversed().drop { ".,;:!?)]}>\"'`*".contains($0) }.reversed())] {
+                var place: [String]? = folder
+                for step in name.split(separator: "/") where step != "." {
+                    if step != ".." { place?.append(String(step)) } else if place?.popLast() == nil { place = nil }
+                }
+                if let place, !place.isEmpty { names.insert(place.joined(separator: "/")) }
+            }
+        }
+        return names
     }
 
     private static func walk(_ path: String, in folder: String, real: String, seen: inout Set<String>, into paths: inout Set<String>) {

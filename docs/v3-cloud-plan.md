@@ -580,12 +580,18 @@ only lends it connections, so the tests run it as it is, on the real `BoxManager
 - *Chrome.* A helper in the user's Chrome never moves, and one an agent has closes when it comes home.
 
 **What may run on this Mac** (`MoveTrust`). On the way back, before anything starts, all of `.claude`,
-`.mcp.json` and the files that hooks and helper commands name are compared by content with GitHub's default
+`.mcp.json`, every `CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md` with what they take in by `@path`, and the
+files that hooks and helper commands name are compared by content with GitHub's default
 branch as this Mac had it before the move, and with the commit the agent left with. Anything else is named
-and asked about; a no leaves the agent on its box. What such a script calls in turn isn't followed, so
-the first question also says that code from the box will run here. The permission mode never comes home wider than the agent had
+and asked about; a no leaves the agent on its box. What such a script calls in turn isn't followed:
+both questions say that, and the first also that code from the box will run here. The permission mode never comes home wider than the agent had
 here or the user's own new agents get, and it is always passed: a resumed conversation would otherwise take up
 the mode it had on the box.
+
+**Meanwhile, on the card.** Once its work is being packed, what the user types, pastes, drops or dictates is kept
+and goes into the prompt after the move; the card says so. A picture is refused with a beep. Text pasted
+before that counts as a draft, and the move waits for it. A crash of Tako loses text that is kept. When boat
+makes the box's start wait, the card says which limit and for how long, and "Stop Moving" then starts no box.
 
 After a crash the record decides before any session starts: earlier than `switched` the agent is where it
 was, from it on where it was going. The other copy is ended on the box, at its next setup if it is off.

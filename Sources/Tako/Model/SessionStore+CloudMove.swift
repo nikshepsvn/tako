@@ -306,6 +306,7 @@ struct CloudMoveQuestion: Sendable {
             lines.append("Its commits, uncommitted changes and whole conversation come along, into a new folder and branch here. Files git ignores stay on the box.")
             lines.append("Code and a conversation from the box will then run on this Mac, with your files and sign-ins in reach. "
                 + "It may do no more without asking than it could here before, or than your own new agents can.")
+            lines.append("Tako asks again if files that Claude loads or runs by itself aren't what this Mac has. \(Self.notFollowed)")
         }
         lines.append(stops.isEmpty ? "Dev servers and commands it started don't come along." : "This ends \(stops.joined(separator: " and ")), and dev servers it started.")
         if !sharing.isEmpty {
@@ -324,12 +325,14 @@ struct CloudMoveQuestion: Sendable {
 
     static func trustTitle(_ label: String) -> String { "Start @\(label) on this Mac with files from its box?" }
 
+    private static let notFollowed = "It looks at the scripts that hooks name, but not at what those scripts call in turn."
+
     /// The names come from the box, so they are shown as plain text and not without end.
     static func trustText(_ files: [String]) -> String {
         let shown = files.prefix(12).map { String(BoxText.printable($0).prefix(100)) }
-        return "Claude loads or runs these by itself, as you and without asking, and they aren't what this Mac has:\n\n"
+        return "Claude follows, loads or runs these by itself, as you and without asking, and they aren't what this Mac has:\n\n"
             + shown.joined(separator: "\n") + (files.count > shown.count ? "\nand \(files.count - shown.count) more" : "")
-            + "\n\nThey can start other code of the project too. Allow only what you know. Otherwise the agent stays on its box, where you can look at them."
+            + "\n\n\(notFollowed) Allow only what you know. Otherwise the agent stays on its box, where you can look at them."
     }
 
     @MainActor
