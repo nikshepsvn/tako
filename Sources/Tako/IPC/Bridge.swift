@@ -152,9 +152,10 @@ final class BridgeRouter: @unchecked Sendable {
                 send(ControlRequest(cmd: .list)) { found((try? $0.get())?.sessions?.first { $0.id == session }) }
             }
             let answer: ([String: Any]?) -> Void = { reply in
-                guard let reply = reply.map(Self.forBox) else { return connection.respond(status: "202 Accepted") }
+                guard let reply = reply.map({ AskChrome.offered(Self.forBox($0)) }) else { return connection.respond(status: "202 Accepted") }
                 connection.respond(status: "200 OK", contentType: "application/json", body: Self.json(reply))
             }
+            if AskChrome.isCall(message) { return AskChrome.answer(message, from: caller, store: store, respond: answer) }
             if let refused = BridgeScope.refusal(message) { return answer(refused) }
             core.handle(message, isSumi: false, me: me, respond: answer)
         }
@@ -168,7 +169,10 @@ final class BridgeRouter: @unchecked Sendable {
         }
         if let instructions = result["instructions"] as? String {
             result["instructions"] = instructions + "\n\nYou run on this project's cloud box, not on the user's Mac. You can "
-                + "see and message only the other agents on it, with the tools listed here; the rest above doesn't apply."
+                + "see and message only this project's other cloud agents, with the tools listed here; the rest above doesn't apply. Helpers "
+                + "you start with start_agent run in the cloud too, each in its own worktree from what is pushed to GitHub: push what "
+                + "they need first. They cost the user money, so say with helpers how many the task needs, and close each with "
+                + "close_terminal once you have its result."
         }
         var reply = reply
         reply["result"] = result

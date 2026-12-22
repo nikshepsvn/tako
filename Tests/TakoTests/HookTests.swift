@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import Tako
 
@@ -46,6 +47,42 @@ final class HookTests: XCTestCase {
 
         var pre: [String: Any] = ["hook_event_name": "PreToolUse", "tool_name": "Read", "tool_response": "kept"]
         XCTAssertFalse(SessionStore.dropUnusedToolOutput(&pre))
+    }
+
+    /// Every publish redraws the agent's row, and an agent at work ends several tool calls a second.
+    func testAToolCallEndingWithNothingNewPublishesNothing() {
+        let session = TerminalSession(spec: LaunchSpec(label: "api", kind: .claude, cwd: "/workspace/atlas"), resume: false)
+        defer { session.terminate() }
+        let store = SessionStore(previewSessions: [session], previewLayout: .focus)
+        session.apply(.processStarted, source: "test", force: .working)
+        store.applyHook(source: "claude", session: session,
+                        json: ["hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": ["file_path": "/a"]], sentAt: nil)
+        var published = 0
+        let watch = session.objectWillChange.sink { published += 1 }
+        defer { watch.cancel() }
+        store.applyHook(source: "claude", session: session,
+                        json: ["hook_event_name": "PostToolUse", "tool_name": "Read", "tool_input": ["file_path": "/a"]], sentAt: nil)
+        XCTAssertEqual(published, 0)
+        XCTAssertEqual(session.state, .working)
+    }
+
+    /// Read off the main thread on the way in, and only from the output itself.
+    func testATestRunsResultArrivesWithItsHook() async throws {
+        let session = TerminalSession(spec: LaunchSpec(label: "api", kind: .claude, cwd: "/workspace/atlas"), resume: false)
+        defer { session.terminate() }
+        let store = SessionStore(previewSessions: [session], previewLayout: .focus)
+        func hook(_ json: [String: Any]) throws {
+            store.receiveHook(source: "claude", sessionID: session.id.uuidString,
+                              payload: try JSONSerialization.data(withJSONObject: json), sentAt: DispatchTime.now().uptimeNanoseconds)
+        }
+        try hook(["hook_event_name": "PostToolUse", "tool_name": "Read", "tool_input": ["file_path": "/a"], "tako_test_summary": "9 passed"])
+        try hook(["hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": ["command": "npm test"],
+                  "tool_response": ["stdout": "ok\n 3 passed\n", "stderr": ""]])
+        let deadline = Date().addingTimeInterval(5)
+        while session.testEvidence == nil, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(session.testEvidence?.summary, "3 passed")
+        XCTAssertEqual(session.testEvidence?.passed, true)
+        XCTAssertEqual(session.timeline.filter { $0.kind == .test }.count, 1, "a name in the payload is not a result")
     }
 
     func testAgentMessageTurnsTakeNoCheckpoint() {

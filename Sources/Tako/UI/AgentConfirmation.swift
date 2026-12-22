@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 /// Something an agent asks Tako itself to do (start a server or an agent, close a terminal), which
 /// needs the user's yes. The user didn't open it and may be typing, here or in another app, so it
@@ -21,18 +22,20 @@ final class AgentConfirmation: NSObject {
     private static let rows = 12, columns = 44
     private static let scrollSize = NSSize(width: 320, height: 200)
 
-    init(title: String, message: String, completion: @escaping (Bool) -> Void) {
+    init(title: String, message: String, offer: SwarmOffer? = nil, completion: @escaping (Bool) -> Void) {
         self.title = title
         self.message = message
         self.completion = completion
         super.init()
         let request = RequestDetail(summary: message)
         alert.messageText = title
+        var extras = offer.map { [Self.terms($0)] } ?? []
         if request.preview(rows: Self.rows, columns: Self.columns).isWhole {
             alert.informativeText = request.text
         } else {
-            alert.accessoryView = Self.scrolling(request.text)
+            extras.append(Self.scrolling(request.text))
         }
+        alert.accessoryView = extras.count > 1 ? Self.stacked(extras) : extras.first
         // NSAlert gives its first button Return; its own actions end a modal session there isn't.
         let allow = alert.addButton(withTitle: "Allow"), deny = alert.addButton(withTitle: "Don't Allow")
         alert.layout()
@@ -82,6 +85,26 @@ final class AgentConfirmation: NSObject {
         completion(answer)
     }
 
+    private static func terms(_ offer: SwarmOffer) -> NSView {
+        let view = NSHostingView(rootView: SwarmTermsView(offer: offer).frame(width: scrollSize.width))
+        view.frame = NSRect(origin: .zero, size: view.fittingSize)
+        return view
+    }
+
+    /// One above the other, first on top, in a frame the alert can measure.
+    private static func stacked(_ views: [NSView]) -> NSView {
+        let height = views.reduce(CGFloat(views.count - 1) * Space.m) { $0 + $1.frame.height }
+        let box = NSView(frame: NSRect(origin: .zero, size: NSSize(width: scrollSize.width, height: height)))
+        var top = height
+        for view in views {
+            top -= view.frame.height
+            view.setFrameOrigin(NSPoint(x: 0, y: top))
+            box.addSubview(view)
+            top -= Space.m
+        }
+        return box
+    }
+
     private static func scrolling(_ text: String) -> NSView {
         let scroll = NSTextView.scrollableTextView()
         scroll.frame = NSRect(origin: .zero, size: scrollSize)
@@ -116,9 +139,9 @@ final class AgentConfirmations {
 
     /// Returns what takes the question down again, unanswered, wherever it is in line.
     @discardableResult
-    func ask(_ title: String, _ message: String, completion: @escaping (Bool) -> Void) -> () -> Void {
+    func ask(_ title: String, _ message: String, offer: SwarmOffer? = nil, completion: @escaping (Bool) -> Void) -> () -> Void {
         var id: UUID?
-        let confirmation = AgentConfirmation(title: title, message: message) { [weak self] answer in
+        let confirmation = AgentConfirmation(title: title, message: message, offer: offer) { [weak self] answer in
             if let id { self?.answered(id) }
             completion(answer)
         }

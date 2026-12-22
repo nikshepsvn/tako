@@ -45,7 +45,7 @@ extension SessionStore {
     /// waited longest comes first; the rest keep the sidebar's order. `git` is `probeGit`'s
     /// result; without it the last diff the session reported stands in.
     func standupRows(git: [UUID: (stat: DiffStat?, dirty: Int?)] = [:], now: Date = Date()) -> [StandupRow] {
-        let agents = orderedSessions.filter { $0.kind.isAgent && !$0.isSumi }
+        let agents = orderedSessions.filter { $0.kind.isAgent && !$0.isSumi && !$0.isChromeHelper }
         let rows = agents.enumerated().map { index, session in (index, standupRow(session, git: git[session.id], now: now)) }
         return rows.sorted { lhs, rhs in
             if lhs.1.group != rhs.1.group { return lhs.1.group < rhs.1.group }
@@ -57,7 +57,7 @@ extension SessionStore {
     /// The git probe standup runs, for the agents `standupRows` lists. Off the main thread;
     /// `completion` runs on it.
     func probeStandupGit(_ completion: @escaping @MainActor ([UUID: (stat: DiffStat?, dirty: Int?)]) -> Void) {
-        let probes = gitProbes(orderedSessions.filter { !$0.isSumi && !$0.isAsleep })
+        let probes = gitProbes(orderedSessions.filter { !$0.isSumi && !$0.isChromeHelper && !$0.isAsleep })
         guard !probes.isEmpty else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             let git = Self.probeGit(probes)

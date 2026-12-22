@@ -158,7 +158,7 @@ struct CloudBrowserReach: Sendable {
     /// An address the user opened with a click, by number: a name could point elsewhere tomorrow.
     struct Grant: Hashable, Sendable { var address: IPAddress; var port: UInt16 }
 
-    /// This Mac's port that leads to `port` of the box, or nil. Answers from memory.
+    /// This Mac's port that leads to `port` of the box, or nil. May block, as a name lookup does.
     var forward: @Sendable (_ port: UInt16) -> UInt16?
     var lookUp: @Sendable (_ host: String) -> [IPAddress] = Self.resolve
     var ownNetworks: @Sendable () -> OwnNetworks = OwnNetworks.current

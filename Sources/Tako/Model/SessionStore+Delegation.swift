@@ -221,8 +221,7 @@ extension SessionStore {
         let request = approval?.request ?? pending ?? waiting
         let summary = approval?.summary ?? waiting
         let detail = session.pendingDetail, whole = detail?.forSumi
-        let unnamed = approval?.unnamed ?? detail?.unnamed
-        if answer != .deny, let why = unnamed ?? RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) {
+        if answer != .deny, let why = whyLeftToUser(session, waiting: waiting) {
             if phoneModeSince != nil {
                 let ask = requestAsk(session, why: why, then: answerAgain(session))
                 if let refusal = consentRefusal(ask, userApproved: userApproved, session: session) { return .failure(refusal) }
@@ -240,10 +239,13 @@ extension SessionStore {
                 return .failure(DelegationError("left for the user: \(why), and nobody approves what they haven't read"))
             }
         }
-        // "Always" outlives this request, so it takes a yes of its own.
+        // "Always" outlives this request, so it takes a yes of its own, to the rules it really sets:
+        // they can allow far more than what was asked.
         if answer == .always {
-            let ask = SumiAsk(key: "\(session.id)|always|\(request)", what: "always allowing \(summary)",
-                              question: "Always allow @\(session.label) to do this without asking: \(summary)?",
+            let rules = alwaysAllows(session).joined(separator: "; ")
+            let ask = SumiAsk(key: "\(session.id)|always|\(request)|\(rules)", what: "always allowing \(rules.isEmpty ? summary : rules)",
+                              question: rules.isEmpty ? "Always allow @\(session.label) to do this without asking: \(summary)?"
+                                  : "Let @\(session.label) do all of this without asking from now on: \(rules)? It asked for \(summary).",
                               then: "answer_prompt again with always and user_approved true, otherwise approve or deny this one")
             if let refusal = consentRefusal(ask, userApproved: userApproved, session: session) { return .failure(refusal) }
         }
@@ -486,10 +488,7 @@ extension SessionStore {
     /// The risky-request guard for keys: approving a risky permission request needs the user's yes.
     private func riskyOnScreen(_ session: TerminalSession, approving: Bool, userApproved: Bool) -> DelegationError? {
         guard approving, case .needsInput(let waiting) = session.state else { return nil }
-        let approval = approvals[session.id]
-        let request = approval?.request ?? session.pendingRequest ?? waiting
-        guard let why = approval?.unnamed ?? session.pendingDetail?.unnamed
-            ?? RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) else { return nil }
+        guard let why = whyLeftToUser(session, waiting: waiting) else { return nil }
         return consentRefusal(requestAsk(session, why: why, then: "the same tool again with user_approved true"),
                               userApproved: userApproved, session: session)
     }

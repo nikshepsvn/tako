@@ -119,7 +119,7 @@ final class BridgeTests: XCTestCase {
         let tools = result(listData)["tools"] as? [[String: Any]] ?? []
         let shared = mcpToolList(isSumi: false).filter { BridgeScope.tools.contains($0["name"] as? String ?? "") }
         XCTAssertEqual(canonical(tools), canonical(shared), "the same definitions `ht mcp` lists, for the tools a box has")
-        XCTAssertEqual(tools.count, 7)
+        XCTAssertEqual(tools.count, 10)
 
         let (status, body) = try await post(server, "/mcp", session: id, token: token, body: ["jsonrpc": "2.0", "method": "notifications/initialized"])
         XCTAssertEqual(status, 202)

@@ -2,11 +2,13 @@ import AppKit
 import CefKit
 import Observation
 
-/// Set by the code that forwards a box's dev servers to this Mac.
-enum CloudBrowserPorts {
-    /// This Mac's port that leads to `port` on that box, or nil when Tako forwards none. `port` is
-    /// the box's own number, or already this Mac's. Must answer from memory; called from any thread.
-    nonisolated(unsafe) static var lookup: @Sendable (_ box: String, _ port: UInt16) -> UInt16? = { _, _ in nil }
+extension ForwardedPorts {
+    /// This Mac's port that leads to `port` on that box, or nil when there is none. `port` is the
+    /// box's own number, or already this Mac's. Called off the main thread, which it may keep waiting.
+    static func lead(to port: UInt16, box: String) -> UInt16? {
+        if let local = local(for: Int(port), box: box) { return UInt16(exactly: local) }
+        return leads(Int(port), to: box) ? port : nil
+    }
 }
 
 /// The browsers of cloud agents: one empty profile per box, kept in memory only, whose only
@@ -68,7 +70,7 @@ final class CloudBrowsers {
 
     private func prepare(_ key: String) async -> Fence? {
         let grants = Grants()
-        let reach = CloudBrowserReach(forward: { CloudBrowserPorts.lookup(key, $0) }, grants: { grants.all }, isTakos: { OwnPorts.listens(on: $0) })
+        let reach = CloudBrowserReach(forward: { ForwardedPorts.lead(to: $0, box: key) }, grants: { grants.all }, isTakos: { OwnPorts.listens(on: $0) })
         let proxy = CloudBrowserProxy(reach: reach) { refusal in
             DispatchQueue.main.async { MainActor.assumeIsolated { CloudBrowsers.shared.note(refusal, box: key) } }
         }

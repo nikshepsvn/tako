@@ -257,7 +257,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store.adviseEditHook(sessionID: sessionID, payload: payload)
         }) { request, caller, peer, reply in
             if request.cmd == .heavy { Steward.shared.handleHeavy(request, caller: caller, peer: peer, reply: reply); return }
-            ControlHandler(store: store, caller: caller).handle(request, reply: reply)
+            ChromeHelperGate(store: store, caller: caller).pass(request, reply: reply) {
+                ControlHandler(store: store, caller: caller).handle($0, reply: $1)
+            }
         }
         do {
             try server.start()
@@ -314,6 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastBrowserTidy = Date()
             store.tidyBrowsers()
         }
+        store.settleSwarms()
         CloudSessions.tickIfNeeded(store.sessions, coming: Array(store.restoration.waiting.keys),
                                    settled: oldCopies != nil && !store.restoration.isUnderWay)
         for session in store.sessions {
@@ -323,7 +326,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             session.retryPendingMessages()
             if session.kind.isAgent { trackAgentProcess(session, snapshots[session.id.uuidString]) }
             guard let snapshot = snapshots[session.id.uuidString] else { continue }
-            if session.ports != snapshot.ports { session.ports = snapshot.ports }
+            // A cloud agent's ports are its box's (CloudPorts); its processes here have none.
+            if session.spec.cloud != true, session.ports != snapshot.ports { session.ports = snapshot.ports }
             session.portsSeen.looked(at: snapshot.takenAt)
             if session.foregroundProcess != snapshot.foreground { session.foregroundProcess = snapshot.foreground }
             session.backgroundShells = snapshot.backgroundShells
@@ -506,6 +510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     @objc func cleanUpWorktrees(_ sender: Any?) { windowController?.presentWorktreeCleanup() }
+    @objc func showCloudBoxes(_ sender: Any?) { windowController?.presentCloudBoxes() }
     @objc func toggleInspectorPane(_ sender: Any?) { windowController?.toggleInspector() }
     @objc func toggleSidebarPane(_ sender: Any?) { windowController?.toggleSidebar() }
     @objc func toggleSumi(_ sender: Any?) { windowController?.toggleSumi() }
@@ -561,6 +566,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func newSession(_ sender: Any?) { windowController?.presentNewSession() }
+    @objc func newCloudSession(_ sender: Any?) { windowController?.presentNewCloudSession() }
     @objc func newShellHere(_ sender: Any?) { windowController?.quickCreate(.shell) }
     @objc func newClaudeHere(_ sender: Any?) { windowController?.quickCreate(.claude) }
     @objc func newCodexHere(_ sender: Any?) { windowController?.quickCreate(.codex) }

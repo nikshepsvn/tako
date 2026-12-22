@@ -5,6 +5,7 @@ import Foundation
 /// on disk). Every step checks before it acts, so running it on each attach is cheap:
 /// - every time: the bridge's files (RemoteAgentConfig: the `ht` shim, the agent wrappers,
 ///   their settings), and Tako's server in agy's MCP config when agy is set up;
+/// - every time: how the agent signs in (BoxSignIn), so one that runs gets the newest token;
 /// - for an agent that already runs: nothing more;
 /// - once per box (marker `~/.tako/bootstrap-v<version>`): tmux.conf, git's GitHub credential
 ///   helper (it reads `GH_TOKEN` from the agent's env), sshd keepalives (so a bridge tunnel left
@@ -12,7 +13,7 @@ import Foundation
 /// - once per boot (markers in /dev/shm): mosh, while the clone runs, and the firewall opening
 ///   for its UDP ports. Without either ssh still works, so they are noted, not fatal;
 /// - once per project: the clone at ~/work/<repo>, made beside it and moved into place whole;
-/// - once per agent: its git worktree (Tako-made ones; Claude makes its own) and its tmux
+/// - once per agent: its git worktree, what travels from the Mac (BoxCarry) and its tmux
 ///   session, whose launcher reads the secrets and the bridge variables from a RAM file it
 ///   deletes.
 ///
@@ -41,7 +42,7 @@ enum BoxBootstrap {
     static let bridgeNames = ["HT_SESSION_ID", "HT_HOOK_TOKEN", "HT_LABEL", "TAKO_BRIDGE_PORT", "HT_CHANNELS"]
 
     /// What the env file carries into the agent's session.
-    static var exportedNames: [String] { secretNames + bridgeNames }
+    static var exportedNames: [String] { secretNames + bridgeNames + BoxSignIn.sessionNames }
 
     /// Single-quotes a value for the env file.
     private static let quoteFunction = #"q() { printf '%s' "$1" | sed "s/'/'\\\\''/g"; }"#
@@ -75,6 +76,7 @@ enum BoxBootstrap {
         done
 
         s="$TAKO_SESSION"
+        \(BoxSignIn.setup)
         runs() { tmux has-session -t "=$s" 2>/dev/null; }
         attached() { cat >/dev/null; echo attached; exit 0; }
         runs && attached
@@ -164,7 +166,7 @@ enum BoxBootstrap {
           if [ -n "${TAKO_WT_BASE:-}" ]; then
             if git rev-parse -q --verify "origin/$TAKO_WT_BASE" >/dev/null 2>&1; then
               base="origin/$TAKO_WT_BASE"
-            else
+            elif case " ${TAKO_CARRY:-}" in *" work:"*) false ;; esac; then
               echo "note: branch $TAKO_WT_BASE isn't on GitHub, so the agent starts from $(git rev-parse --abbrev-ref HEAD 2>/dev/null)."
             fi
           fi
@@ -175,6 +177,7 @@ enum BoxBootstrap {
           fi
           echo worktree
         fi
+        \(BoxCarry.step)
         wait "$mosh"
         command -v mosh-server >/dev/null 2>&1 || echo no-mosh
 
@@ -183,7 +186,7 @@ enum BoxBootstrap {
         env_file="$shm/tako-$s.env"
         ( umask 077; : > "$env_file" ) || fail "can't write $env_file"
         \(exportedNames.map { "if [ -n \"${\($0):-}\" ]; then printf \"export \($0)='%s'\\n\" \"$(q \"$\($0)\")\" >> \"$env_file\"; fi" }.joined(separator: "\n"))
-        env \(exportedNames.map { "-u \($0)" }.joined(separator: " ")) tmux new-session -d -s "$s" -x 200 -y 50 "sh $launcher" 9>&- || fail "tmux new-session failed"
+        env \(exportedNames.map { "-u \($0)" }.joined(separator: " ")) -u \(BoxCarry.variable) tmux new-session -d -s "$s" -x 200 -y 50 "sh $launcher" 9>&- || fail "tmux new-session failed"
         echo created
         """
     }
@@ -219,10 +222,12 @@ enum BoxBootstrap {
     }
 
     /// The variables the script reads. Secrets are included only when they are plain tokens.
-    static func environment(for plan: CloudSessionPlan, secrets: [String: String], bridge: [String: String] = [:],
+    static func environment(for plan: CloudSessionPlan, secrets: [String: String], signIn: BoxSignIn? = nil, bridge: [String: String] = [:],
                             home: String? = nil, ended: [String] = []) -> [String: String] {
         var env = ["TAKO_REPO_NAME": plan.projectName, "TAKO_REPO_URL": plan.repoURL, "TAKO_SESSION": plan.tmuxSession]
         if let home { env["TAKO_HOME"] = home }
+        if let signIn { env.merge(signIn.environment) { $1 } }
+        if let replace = plan.replace { env["TAKO_REPLACE"] = replace }
         let ended = ended.filter { $0 != plan.tmuxSession && CloudTransport.isSafePathPart($0) }
         if !ended.isEmpty { env["TAKO_END"] = ended.joined(separator: " ") }
         for name in bridgeNames { if let value = bridge[name] { env[name] = value } }
@@ -253,7 +258,7 @@ enum BoxBootstrap {
           while [ $i -lt 20 ] && ! curl -s -m 1 -o /dev/null "http://127.0.0.1:$TAKO_BRIDGE_PORT/" 2>/dev/null; do sleep 0.5; i=$((i + 1)); done
         fi
         cd "$HOME/work/\(plan.projectName)\(dir)" || { echo "[tako] no folder $HOME/work/\(plan.projectName)\(dir) on the box"; sleep 30; exit 1; }
-        \(plan.firstCommand ?? plan.command)
+        \(BoxSignIn.launch(plan.firstCommand ?? plan.command, session: plan.tmuxSession, kind: plan.kind))
 
         """
     }

@@ -381,7 +381,8 @@ final class Steward: ObservableObject {
     /// and a launch stops being reserved once its session is starting (it's counted there).
     func launchBlocker() -> String? {
         reservations.removeAll { Date().timeIntervalSince($0) > 10 }
-        let sessions = (store?.sessions ?? []).filter { $0.kind.isAgent && !$0.isSumi }
+        // A cloud agent works on its box, not here.
+        let sessions = (store?.sessions ?? []).filter { $0.kind.isAgent && !$0.isSumi && !$0.spec.isCloud }
         let footprints = sessions.compactMap { samples[$0.id]?.footprint }
         let active = sessions.filter { $0.state == .working || $0.state == .starting }.count
         let recent = sessions.filter { Date().timeIntervalSince($0.createdAt) < 10 }.count

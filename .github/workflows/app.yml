@@ -1,0 +1,91 @@
+name: app
+
+# Builds what a Mac without Xcode can't: the Release app for scripts/install.sh (TAKO_APP), and the
+# cloud harness's drivers for a real box. No secrets are used; both run on the user's own Mac.
+#   gh run download <run> -n Tako-app -D <folder>
+on:
+  push:
+    branches: ["app/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    runs-on: ${{ vars.MACOS_26_RUNNER || 'macos-26' }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tools
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          xcodebuild -downloadComponent MetalToolchain || true
+          brew install xcodegen
+
+      - name: Restore libghostty
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            GhosttyKit.xcframework
+            Resources/ghostty
+            Resources/terminfo
+          key: ghosttykit-${{ hashFiles('scripts/build-ghosttykit.sh') }}
+          fail-on-cache-miss: true
+
+      - name: Restore Chromium
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/Tako/cef
+          key: cef-${{ hashFiles('scripts/embed-cef.sh') }}
+
+      - name: Build
+        run: |
+          xcodegen generate
+          xcodebuild -project Tako.xcodeproj -scheme Tako -configuration Release \
+            -derivedDataPath build/DerivedData build > build.log 2>&1 || true
+          grep -E "error:|BUILD (SUCCEEDED|FAILED)" build.log | sort -u || true
+          grep -q "BUILD SUCCEEDED" build.log
+
+      - name: Pack
+        run: |
+          app=build/DerivedData/Build/Products/Release/Tako.app
+          # The build's own marker, written after signing: codesign takes it for tampering.
+          rm -f "$app/Contents/Frameworks/Chromium Embedded Framework.framework/.cef-version"
+          codesign --verify --deep --strict "$app"
+          /usr/libexec/PlistBuddy -c "Print :TakoCommit" "$app/Contents/Info.plist"
+          # ditto keeps the framework's links and signatures; the artifact's own zip doesn't.
+          ditto -c -k --keepParent "$app" Tako.zip
+          shasum -a 256 Tako.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tako-app
+          path: Tako.zip
+          compression-level: 0
+          retention-days: 14
+
+  harness:
+    runs-on: ${{ vars.MACOS_26_RUNNER || 'macos-26' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the drivers
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          HARNESS_DIR="$RUNNER_TEMP/harness" Tests/CloudHarness/run.sh build
+          mkdir -p out && cp "$RUNNER_TEMP"/harness/.build/debug/{Live,BridgeLive,FeaturesLive} out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloud-harness
+          path: out
+          retention-days: 14

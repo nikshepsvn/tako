@@ -84,9 +84,11 @@ final class HookServer: @unchecked Sendable {
     }
 
     /// Browsers send Origin; agents' HTTP clients don't. A page in a browser on this Mac must
-    /// not reach the bridge (DNS rebinding), so any Origin but a loopback one is refused.
+    /// not reach the bridge (DNS rebinding), so any Origin but a loopback one is refused, and so is
+    /// a loopback one whose page comes from a box (a forwarded port).
     static func originAllowed(_ headers: [String: String]) -> Bool {
-        guard let origin = headers["origin"], let host = URL(string: origin)?.host else { return headers["origin"] == nil }
+        guard let origin = headers["origin"], let url = URL(string: origin), let host = url.host else { return headers["origin"] == nil }
+        if let port = url.port, ForwardedPorts.entry(port) != nil { return false }
         return host == "127.0.0.1" || host == "localhost" || host == "::1"
     }
 

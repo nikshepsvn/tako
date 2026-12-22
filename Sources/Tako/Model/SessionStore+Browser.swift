@@ -19,7 +19,7 @@ extension SessionStore {
         let current = selected
         let port = current?.ports.first ?? sessions.first { $0.kind == .server && !$0.ports.isEmpty }?.ports.first
         var spec = LaunchSpec(label: "", kind: .browser, cwd: current?.spec.cwd ?? NSHomeDirectory())
-        spec.url = (url ?? port.flatMap { URL(string: "http://localhost:\($0)") })?.absoluteString
+        spec.url = (url ?? port.flatMap { DevServer(port: $0).url })?.absoluteString
         if let agent = current, agent.kind.isAgent, !agent.spec.isCloud, browsers(ownedBy: agent).isEmpty {
             spec.owner = agent.id
         }
