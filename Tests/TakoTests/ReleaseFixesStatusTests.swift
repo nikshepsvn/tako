@@ -107,6 +107,7 @@ final class ReleaseFixesStatusTests: XCTestCase {
         let api = track(TerminalSession(spec: spec, resume: false))
         let other = track(TerminalSession(spec: LaunchSpec(label: "web", kind: .claude, cwd: "/tmp"), resume: false))
         let store = SessionStore(previewSessions: [api, other], previewLayout: .grid)
+        api.store = store
         let mine = Date().addingTimeInterval(3600), global = Date().addingTimeInterval(7200)
         store.accountLimits["claude/work"] = RateLimits(fiveHourPercent: 100, fiveHourResets: mine)
         store.rateLimits = RateLimits(fiveHourPercent: 100, fiveHourResets: global)
