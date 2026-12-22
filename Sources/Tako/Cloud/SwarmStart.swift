@@ -51,7 +51,7 @@ struct HelperStart {
 
 extension SessionStore {
     /// Who chooses the box of each helper.
-    nonisolated(unsafe) static var boxPlacing: BoxPlacing = OneBoxPlacing()
+    nonisolated(unsafe) static var boxPlacing: BoxPlacing = ProjectBoxPlacing()
     /// Agents a running box takes in Phone Mode without anyone's yes: nobody is there to give it.
     static let unaskedOnBox = 5
 
@@ -92,7 +92,7 @@ extension SessionStore {
         if let refusal = cloud.refusal { return reply(.failure(refusal)) }
         let root = earlier?.root ?? me
         let suggested = ask.isFromBox ? min(ask.helpers ?? 1, SwarmTerms.mostSuggestedByBox) : ask.helpers ?? 1
-        let terms = SwarmTerms(helpers: suggested, boxes: 1, dollars: min(SwarmTerms.usualDollars, cloud.left ?? 0))
+        let terms = SwarmTerms(helpers: suggested, boxes: ProjectBoxPlacing.boxes(for: suggested), dollars: min(SwarmTerms.usualDollars, cloud.left ?? 0))
         let question = SwarmQuestion(root: root, title: "@\(ask.parent.label) wants to start helpers in the cloud",
                                      message: ([ask.place] + cloud.swarmNotes(earlier) + ["", ask.title + ":", ask.task]).joined(separator: "\n"),
                                      declined: "the user declined to start that agent")
@@ -129,7 +129,7 @@ extension SessionStore {
             guard let me = sumi?.id else { return completion(.failure(DelegationError("Sumi isn't running"))) }
             let book = SwarmBook.shared
             let go: @MainActor (UUID) -> Void = { [self] id in
-                place(cloud, under: id, reply: { completion(.failure(DelegationError($0.error ?? "no box"))) }) { completion(.success($0)) }
+                place(cloud, under: id, count: count, reply: { completion(.failure(DelegationError($0.error ?? "no box"))) }) { completion(.success($0)) }
             }
             if let id = book.take(count, for: me, project: cloud.project) { return go(id) }
             let earlier = book.swarm(for: me, project: cloud.project)
@@ -138,7 +138,7 @@ extension SessionStore {
             }
             if let refusal = cloud.refusal { return completion(.failure(DelegationError(refusal))) }
             // Not cut to what today has left, which moves while the user answers.
-            let terms = SwarmTerms(helpers: max(request.helpers ?? count, count), boxes: request.boxes ?? 1,
+            let terms = SwarmTerms(helpers: max(request.helpers ?? count, count), boxes: request.boxes ?? ProjectBoxPlacing.boxes(for: max(request.helpers ?? count, count)),
                                    dollars: request.dollars ?? SwarmTerms.usualDollars)
                 .within(boxes: Self.boxPlacing.mostBoxes, dollars: cloud.limit)
             if isPhoneModeOn {
@@ -238,17 +238,19 @@ extension SessionStore {
     }
 
     /// The box the helper goes to, just before it starts.
-    private func place(_ cloud: CloudStart, under id: UUID, reply: @escaping @MainActor (ControlResponse) -> Void,
+    private func place(_ cloud: CloudStart, under id: UUID, count: Int = 1, reply: @escaping @MainActor (ControlResponse) -> Void,
                        then: @escaping @MainActor (StartPermit) -> Void) {
         let project = CloudProject(root: cloud.root, name: (cloud.root as NSString).lastPathComponent)
         let boxes = SwarmBook.shared.swarms.first { $0.id == id }?.terms.boxes ?? 1
+        // One call that starts several has one permit: each finds its box as it starts.
+        guard count == 1 else { return then(StartPermit(cloud: true, mayStartBox: true, swarm: id, boxes: boxes)) }
         Task { @MainActor in
             switch await Self.boxPlacing.place(project, wanting: 1, atMost: boxes) {
             case .refused(let why):
                 SwarmBook.shared.giveBack(id)
                 reply(.failure(why))
             case .box(let slot):
-                then(StartPermit(cloud: true, mayStartBox: true, swarm: id, box: slot.key == project.key ? nil : slot.key))
+                then(StartPermit(cloud: true, mayStartBox: true, swarm: id, box: slot.key))
             }
         }
     }

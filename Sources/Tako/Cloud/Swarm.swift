@@ -56,6 +56,10 @@ extension BoxLedger {
             .reduce(0) { $0 + max(0, $1.stopped(by: now).timeIntervalSince(max($1.start, start))) * $1.dollarsPerSecond }
     }
 
+    func spent(box: String, since start: Date, now: Date) -> Double {
+        runs.filter { $0.box == box }.reduce(0) { $0 + max(0, $1.stopped(by: now).timeIntervalSince(max($1.start, start))) * $1.dollarsPerSecond }
+    }
+
     /// When the cap is reached if the project's boxes that run now keep running.
     func secondsUntil(_ cap: SpendCap, project: String, now: Date) -> TimeInterval {
         let rate = runs.filter { $0.project == project && $0.isOpen(at: now) }.reduce(0) { $0 + $1.dollarsPerSecond }

@@ -73,6 +73,7 @@ final class StatusReducerTests: XCTestCase {
         XCTAssertEqual(summarize("\n## Done\n\nMore detail"), "Done")
         XCTAssertEqual(summarize("   \n "), nil)
         XCTAssertEqual(summarize(String(repeating: "a", count: 300), limit: 10), "aaaaaaaaa…")
+        XCTAssertEqual(summarize("**\r\n`\r\n- **Fixed** the `auth` test\r\nmore"), "Fixed the auth test")
     }
 
     func testCleanTitleDropsSpinnerGlyphs() {

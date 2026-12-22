@@ -12,6 +12,10 @@ struct Helper: Identifiable {
 @MainActor
 final class TerminalSession: ObservableObject, Identifiable {
     let id: UUID
+    /// Fixed for the session's life, and kept beside the spec: these are read many times for every
+    /// hook, and reading them from `spec` copied all of it each time.
+    let kind: SessionKind
+    let isSumi: Bool
     @Published var spec: LaunchSpec
     @Published private(set) var state: AgentState = .starting
     @Published private(set) var stateSource = "launch"
@@ -196,12 +200,12 @@ final class TerminalSession: ObservableObject, Identifiable {
     weak var store: SessionStore?
 
     var label: String { spec.label }
-    var kind: SessionKind { spec.kind }
     var isMinimized: Bool { spec.minimized == true }
-    var isSumi: Bool { spec.sumi == true }
 
     init(spec: LaunchSpec, resume: Bool, task: String? = nil) {
         self.id = spec.id
+        self.kind = spec.kind
+        self.isSumi = spec.sumi == true
         self.spec = spec
         self.surface = TerminalSessionFactory.makeSurface(spec: spec)
         self.surface.events = self
@@ -1243,9 +1247,11 @@ func abbreviateURL(_ address: String) -> String {
 
 /// Ids typed into shells: letters, digits, dash, underscore, dot. No spaces or metacharacters.
 func isSafeIdentifier(_ value: String) -> Bool {
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
-    return (4...128).contains(value.count) && value.unicodeScalars.allSatisfy { allowed.contains($0) }
+    (4...128).contains(value.count) && value.unicodeScalars.allSatisfy { safeIdentifierCharacters.contains($0) }
 }
+
+/// Built once: every hook has an id to check.
+private let safeIdentifierCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
 
 /// Reading agent TUIs from their screen text.
 enum PromptScreen {

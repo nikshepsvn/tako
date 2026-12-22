@@ -74,13 +74,19 @@ struct BoatProvider: BoxProvider {
     /// only reads, and costs nothing. Throws boat's own answer when it doesn't.
     func checkKey() async throws -> KeyCheck {
         _ = try await list(label: BoxManager.macKey, value: CloudSettings.macID)
+        let limits = try await limits()
+        return KeyCheck(canStart: limits?.canStart, reason: limits?.reason)
+    }
+
+    func limits() async throws -> BoxAccountLimits? {
         do {
             let limits = try await send("GET", "limits")
-            return KeyCheck(canStart: limits["canStart"] as? Bool,
-                            reason: limits["startBlockedReason"] as? String ?? limits["blockedReason"] as? String)
+            return BoxAccountLimits(mostBoxes: limits["maxActiveSandboxes"] as? Int, activeBoxes: limits["activeSandboxes"] as? Int,
+                                    canStart: limits["canStart"] as? Bool,
+                                    reason: limits["startBlockedReason"] as? String ?? limits["blockedReason"] as? String)
         } catch BoxError.http(status: 403, _, _) {
             // A key limited to boxes can't read the account, and doesn't need to.
-            return KeyCheck()
+            return nil
         }
     }
 

@@ -129,6 +129,8 @@ struct BridgeScope {
             info.conflicts = nil
             info.claims = nil
             info.delegation = nil
+            // Its own numbers, not those they have on the Mac.
+            info.ports = info.ports.map { ForwardedPorts.entry($0)?.remote ?? $0 }
             return info
         }
         // Its folder is a path on the Mac.

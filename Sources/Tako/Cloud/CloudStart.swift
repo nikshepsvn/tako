@@ -63,9 +63,11 @@ struct StartPermit: Equatable {
     /// a box that stops before the agent starts stays stopped until Return in its pane.
     var mayStartBox: Bool
 
-    /// The yes it was started under (`SwarmBook`), and the box it was given when that isn't the project's first.
+    /// The yes it was started under (`SwarmBook`), and the box it was given.
     var swarm: UUID?
     var box: String?
+    /// Without a box: how many the project's agents may use at once under that yes.
+    var boxes: Int?
 
     static let local = StartPermit(cloud: false, mayStartBox: false)
 
@@ -75,6 +77,7 @@ struct StartPermit: Equatable {
     func apply(to spec: inout LaunchSpec) {
         spec.cloud = cloud
         spec.cloudBox = box
+        if let boxes { BoxPlaces.shared.agree(boxes, for: spec.id) }
         if cloud && !mayStartBox { CloudSessions.startsNoBox(spec.id) }
     }
 }

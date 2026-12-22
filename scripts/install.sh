@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds an optimized Release and installs it to /Applications/Tako.app.
+# Builds an optimized Release and installs it to /Applications/Tako.app. With TAKO_APP=<path to a
+# built Tako.app> it installs that one instead, which needs no Xcode.
 # Tako quits for this, which stops every agent, server and shell in it; the new app opens the
 # same list and resumes each agent's conversation. It refuses while an agent is mid-turn (exit
 # 75) unless given --now. The app it replaces stays as /Applications/Tako.app.previous.
@@ -18,18 +19,28 @@ if [ -n "${HT_SESSION_ID:-}" ]; then
   exit 1
 fi
 
-xcodegen generate >/dev/null
-# A pipe would hide xcodebuild's exit status from set -e, so keep the log in a file and check it.
-BUILD_LOG=$(mktemp)
-if ! xcodebuild -project Tako.xcodeproj -scheme Tako -configuration Release \
-  -derivedDataPath build/DerivedData build >"$BUILD_LOG" 2>&1; then
+if [ -n "${TAKO_APP:-}" ]; then
+  # A finished Release, e.g. from the app workflow, on a Mac without Xcode.
+  BUILT=$TAKO_APP
+  if ! codesign --verify --deep --strict "$BUILT" 2>/dev/null; then
+    echo "$BUILT isn't a whole, signed Tako.app; nothing was quit or replaced."
+    exit 1
+  fi
+  echo "Installing the finished build of $(plutil -extract TakoCommit raw "$BUILT/Contents/Info.plist" 2>/dev/null || echo "an unknown commit")."
+else
+  xcodegen generate >/dev/null
+  # A pipe would hide xcodebuild's exit status from set -e, so keep the log in a file and check it.
+  BUILD_LOG=$(mktemp)
+  if ! xcodebuild -project Tako.xcodeproj -scheme Tako -configuration Release \
+    -derivedDataPath build/DerivedData build >"$BUILD_LOG" 2>&1; then
+    grep -E "error:|BUILD (SUCCEEDED|FAILED)" "$BUILD_LOG" | sort -u || true
+    rm -f "$BUILD_LOG"
+    echo "Build failed; nothing was quit or replaced."
+    exit 1
+  fi
   grep -E "error:|BUILD (SUCCEEDED|FAILED)" "$BUILD_LOG" | sort -u || true
   rm -f "$BUILD_LOG"
-  echo "Build failed; nothing was quit or replaced."
-  exit 1
 fi
-grep -E "error:|BUILD (SUCCEEDED|FAILED)" "$BUILD_LOG" | sort -u || true
-rm -f "$BUILD_LOG"
 # macOS's App Management protection can stop this terminal from replacing an app in
 # /Applications. Check before quitting anything, so a refused copy never leaves you with no app.
 for OLD in "$APP" /Applications/Kuronami.app; do

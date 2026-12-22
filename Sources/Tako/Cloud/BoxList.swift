@@ -69,13 +69,18 @@ struct BoxRow: Identifiable, Equatable {
         }
     }
 
+    private static func name(_ key: String, _ names: [String: String]) -> String {
+        let number = CloudProject.number(of: key)
+        return (names[key] ?? names[CloudProject.projectKey(of: key)] ?? "Unnamed project") + (number > 1 ? ", box \(number)" : "")
+    }
+
     static func rows(records: [String: BoxRecord], running: Set<String>, ledger: BoxLedger, names: [String: String],
                      agents: [String: [String]], now: Date, calendar: Calendar = .current) -> [BoxRow] {
         let midnight = calendar.startOfDay(for: now)
         return records.map { key, record in
-            BoxRow(id: key, project: names[key] ?? "Unnamed project", boxID: record.boxID,
+            BoxRow(id: key, project: name(key, names), boxID: record.boxID,
                    state: running.contains(key) ? .running : record.expired == true ? .gone : .stopped(record.stoppedAt),
-                   agents: agents[key] ?? [], dollarsToday: ledger.spent(project: key, since: midnight, now: now), loss: BoxLoss(record))
+                   agents: agents[key] ?? [], dollarsToday: ledger.spent(box: record.boxID, since: midnight, now: now), loss: BoxLoss(record))
         }
         .sorted { ($0.state == .running ? 0 : 1, $0.project, $0.boxID) < ($1.state == .running ? 0 : 1, $1.project, $1.boxID) }
     }

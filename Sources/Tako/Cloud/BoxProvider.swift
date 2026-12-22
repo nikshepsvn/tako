@@ -24,6 +24,19 @@ protocol BoxProvider: Sendable {
     func result(_ id: String, process: Int) async throws -> BoxCommandResult?
     /// Stops a started command.
     func cancel(_ id: String, process: Int) async throws
+    /// How many boxes the account may run at once; nil when the provider doesn't say.
+    func limits() async throws -> BoxAccountLimits?
+}
+
+extension BoxProvider {
+    func limits() async throws -> BoxAccountLimits? { nil }
+}
+
+struct BoxAccountLimits: Equatable, Sendable {
+    var mostBoxes: Int?
+    var activeBoxes: Int?
+    var canStart: Bool?
+    var reason: String?
 }
 
 /// Saved until its outcome is known: sending the same request again, key and all, returns the
