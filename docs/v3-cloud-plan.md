@@ -625,7 +625,7 @@ trusts that address, or a VPN's public names); act in whatever the user signs in
 use the Mac's processor and network within the limits above; show the user a misleading page in the tile; and try a
 hole in Chromium itself. Copying is stopped by a script in the page, not by Chromium.
 
-### In a process of its own (built, not yet run with real Chromium)
+### In a process of its own (built, run with real Chromium on CI)
 
 A page that floods the console, its title or another frame with messages makes Chromium's memory grow by up to
 2 GB a second until it ends itself. While that Chromium was Tako's own, Tako ended with it. So the cloud browsers
@@ -639,7 +639,8 @@ along, with what was signed in to there. Tako, the user's own browsers and all a
 - **When it dies** each of its tiles says so and why (it crashed, didn't answer, had grown to so many GB, or was ended
   by something on this Mac) and has Reload. A tile doesn't come back just by being shown, since
   its page may be the one that did it; Reload or the agent's next call opens it.
-- **What it gets**: no environment of Tako's, no Keychain, an empty folder that goes with it. It is not sandboxed:
+- **What it gets**: no environment of Tako's, no Keychain, an empty folder that goes with it (it starts in,
+  and removes, only a folder with Tako's own name directly in the user's temporary folder). It is not sandboxed:
   it runs as the user, as Tako's own Chromium does, and Chromium's own sandbox holds its pages.
 - **The channel** is its input and output, which only Tako holds, in JSON lines (`Sources/BrowserWire`). Pictures come
   over a Mach port under a random name, and only those the kernel says are from this process are taken. What a page
@@ -655,10 +656,28 @@ along, with what was signed in to there. Tako, the user's own browsers and all a
 **Later**: VoiceOver can't read these pages; nothing can be dragged in or out; there is no Developer Tools window.
 The user's own browsers have all three.
 
-**Still to try in real Chromium** (`Tests/BrowserLive`, run by `browser-live.yml` on CI): that it starts from there, its idle cost (the aim is what a tile costs today,
-about 1.3% of a core), dropdown lists, right click, dead keys and Japanese input, copy and paste, scroll and zoom,
-and that the fence holds for pages painted this way. Tried so far, with a program in Chromium's place: start and end,
-death and Reload, a stuck process, and that another process's pictures are refused.
+**Measured with real Chromium** (`Tests/BrowserLive`, run by `browser-live.yml` on a CI Mac, so these are that Mac's
+numbers). The first page shows after about 0.6 seconds, a second one after 0.07.
+
+| 12 seconds each, two rounds | Own process | As the user's browsers |
+| --- | --- | --- |
+| A still page | 1.2-1.3% of a core, 198 MB | 0.7-1.3%, 160 MB |
+| A small animation | 1.2-1.5%, 190 MB | 1.5%, 152 MB |
+| A canvas at 60 frames a second | 32-38%, 250 MB | 26-28%, 216 MB |
+| A video | 34-35%, 294 MB | 29%, 288 MB |
+
+- Killed or stuck, both tiles say why and Reload brings them back; the user's own page goes on. A stuck process is
+  ended after 18 seconds.
+- A page that floods the console, its title or a frame is stopped after 0.5 to 2.1 seconds, with that process at
+  386 MB at most and Tako's main thread held up for 83 ms at most. The other cloud page goes on.
+- Dropdowns, right click, dead keys, Japanese, copy and paste, scroll, zoom and a refused download work, and a click
+  shows after 20 ms (the middle one). The fence holds: no other port of the Mac, no file and no DevTools.
+- Its processes are gone within a second of Tako's end.
+
+**Still open**: after some runs its folder was left behind, and Command-Left and Command-Right didn't move the caret.
+The keys have a change that CI has yet to confirm; why the folder stays isn't known yet, and the next run logs it.
+**Not checked on CI**: a trackpad's phases, momentum and pinching, the user's own keyboard layouts and input methods, and
+two screens.
 
 ## Several boxes per project
 
