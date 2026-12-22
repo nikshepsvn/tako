@@ -5,6 +5,8 @@ struct CloudSetupFacts: Equatable, Sendable {
     var hasBoatKey = false
     var sshKey = BoxSSHKey.State.missing
     var hasClaudeToken = false
+    /// The user agreed that boxes may use this Mac's Codex sign-in (CloudSignIns).
+    var sharesCodex = false
     var hasGitHubCLI = false
     /// Nil when Tako's own record can't be read; it starts no box then.
     var spentToday: Double? = 0
@@ -18,6 +20,7 @@ struct CloudSetupFacts: Equatable, Sendable {
         facts.hasBoatKey = Vault.hasBoatKey()
         facts.sshKey = sshKey.state
         facts.hasClaudeToken = Vault.has(Vault.claudeTokenService)
+        if case .shared? = SignInGrants()[AgentAccount(id: AgentAccount.defaultID, kind: .codex, name: "Default")] { facts.sharesCodex = true }
         facts.hasGitHubCLI = Vault.githubCLI != nil
         let ledger = try? CloudFile.read(directory.appendingPathComponent(CloudFile.usage), empty: BoxLedger())
         facts.spentToday = ledger?.spentToday(now: now)
@@ -74,11 +77,12 @@ struct CloudSetupRow: Equatable {
                 ? "Its token is in your Keychain and goes to each cloud agent as it starts. Code on a box can use it."
                 : "Without a token, Claude asks you to sign in on every new box. It takes a Claude subscription; code on a box can use the token.")
         case .codex:
-            return CloudSetupRow(item: item, state: .onBox, title: "Codex",
-                                 detail: "Not sent. It asks in its pane on each project's box: choose “Sign in with Device Code”.")
+            return CloudSetupRow(item: item, state: facts.sharesCodex ? .done : .onBox, title: "Codex", detail: facts.sharesCodex
+                ? "Boxes get a short-lived access token, never the sign-in itself, and this Mac renews it. Code on a box can use it. Stop it in Accounts."
+                : "Nothing to set up. Your first cloud Codex asks whether boxes may use this Mac's sign-in; if not, it signs in once on each box.")
         case .agy:
             return CloudSetupRow(item: item, state: .onBox, title: "agy",
-                                 detail: "Not sent, and Tako doesn't install it. On a box that has agy, sign in inside its pane.")
+                                 detail: "Its sign-in can't leave the Mac's Keychain, so it signs in once on each box: its card opens the page. Tako doesn't install agy.")
         }
     }
 }
@@ -205,6 +209,9 @@ final class CloudSetup: ObservableObject {
 
     // MARK: - Claude
 
+    /// This screen is for the default account; the others have theirs in Accounts.
+    private static let claude = AgentAccount(id: AgentAccount.defaultID, kind: .claude, name: "Default")
+
     func connectClaude(openPane: () -> Void) {
         openPane()
         connectingClaude = true
@@ -230,6 +237,7 @@ final class CloudSetup: ObservableObject {
         notices[.claude] = .working("Saving…")
         guard await store(token, Vault.claudeTokenService, for: .claude) else { return false }
         connectingClaude = false
+        await CloudSignIns.shared.share(Self.claude)
         notices[.claude] = .good("Saved. Claude uses it the next time a cloud agent starts; only then does it show whether it works. You can close the pane that shows it.")
         await refresh()
         return true
@@ -259,6 +267,7 @@ final class CloudSetup: ObservableObject {
         notices[item] = .working("Removing…")
         do {
             try await Task.detached { try Vault.remove(service) }.value
+            if item == .claude { await CloudSignIns.shared.tokenRemoved(Self.claude) }
             notices[item] = nil
         } catch {
             notices[item] = .failed(Self.words(error))

@@ -123,6 +123,11 @@ final class CloudTransportTests: XCTestCase {
             var plan = try CloudTransport.plan(for: spec, resume: false, task: "go").get()
             spec.agentSessionId = "thread-1"
             XCTAssertEqual(plan.again(for: spec), plan, "a first start that failed half way is still the first")
+            var moved = spec, old = plan
+            moved.account = "work"
+            XCTAssertEqual(plan.again(for: moved).account, "work", "moved before it ever ran")
+            old.kind = nil
+            XCTAssertEqual(old.again(for: spec).kind, kind, "saved before plans named the kind")
             // What `prepare` saves once the agent has run.
             plan.firstCommand = nil
             plan.firstStart = false
