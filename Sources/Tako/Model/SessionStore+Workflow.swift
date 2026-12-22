@@ -366,11 +366,20 @@ extension SessionStore {
     // MARK: - Project actions
 
     /// The selected session's project actions: declared ones, else ones detected from manifests.
+    /// Runs git and reads files on the calling thread.
     func projectActions(for session: TerminalSession?) -> [ProjectAction] {
-        guard let session, session.kind != .browser else { return [] }
-        let path = session.spec.workPath
+        projectActionsPlace(for: session).map { Self.projectActions(at: $0.path, root: $0.root) } ?? []
+    }
+
+    /// Where a session's project actions are looked for, or nil when it can have none.
+    func projectActionsPlace(for session: TerminalSession?) -> (path: String, root: String)? {
+        guard let session, session.kind != .browser else { return nil }
+        return (session.spec.workPath, session.git?.root ?? session.spec.workPath)
+    }
+
+    /// The lookup itself, for callers that must not block the main thread.
+    nonisolated static func projectActions(at path: String, root: String) -> [ProjectAction] {
         if let declared = ProjectConfig.load(for: path)?.actions, !declared.isEmpty { return declared }
-        let root = session.git?.root ?? path
         return ProjectAction.detect(at: root)
     }
 
