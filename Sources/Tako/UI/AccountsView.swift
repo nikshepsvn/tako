@@ -58,7 +58,10 @@ private struct AccountSection: View {
                     AccountRow(usage: usage,
                                makePreferred: { accounts.setPreferred(account) },
                                signIn: { signIn(account) },
-                               remove: account.isDefault ? nil : { accounts.remove(account) })
+                               remove: account.isDefault ? nil : {
+                                   accounts.remove(account)
+                                   Task { await CloudSignIns.shared.accountRemoved(account) }
+                               })
                     if canAdd { Divider().opacity(0.5) }
                 }
                 if canAdd { addField }
@@ -174,6 +177,7 @@ private struct AccountRow: View {
                     .foregroundStyle(Palette.attention)
             }
             if account.kind == .claude, AccountStore.shared.accounts(for: .claude).count > 1 { AccountTakes(account: account) }
+            CloudSignInRow(account: account, signIns: .shared)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 12)
@@ -277,7 +281,7 @@ final class AccountsController: NSObject, NSMenuDelegate {
             item.target = self
             item.representedObject = account.id
             item.state = account.id == current ? .on : .off
-            item.isEnabled = account.id != current && email != nil && !session.spec.isCloud
+            item.isEnabled = account.id != current && email != nil
             menu.addItem(item)
         }
         menu.addItem(.separator())

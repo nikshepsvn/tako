@@ -78,10 +78,10 @@ final class CloudSetupTests: XCTestCase {
         XCTAssertTrue(facts.isReady, "a Claude token isn't needed")
         facts.hasClaudeToken = true
         XCTAssertEqual(state(.claude), .done)
-        for item in [CloudSetupRow.Item.codex, .agy] {
-            XCTAssertEqual(state(item), .onBox)
-            XCTAssertTrue(CloudSetupRow.row(item, facts).detail.hasPrefix("Not sent"), "no promise of a sign-in that doesn't travel")
-        }
+        XCTAssertEqual(state(.agy), .onBox)
+        XCTAssertEqual(state(.codex), .onBox, "nothing goes before the user agreed")
+        facts.sharesCodex = true
+        XCTAssertEqual(state(.codex), .done)
     }
 
     // MARK: - boat key

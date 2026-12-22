@@ -12,6 +12,7 @@ enum CloudDoctor {
         var hasBoatKey = false
         var hasSSHKey = false
         var hasClaudeToken = false
+        var sharesCodex = false
         var sharesGitHub = false
         var hasMosh = false
     }
@@ -27,6 +28,7 @@ enum CloudDoctor {
         facts.hasSSHKey = BoxSSHKey().state == .ready
         facts.hasClaudeToken = Vault.has(Vault.claudeTokenService)
         facts.sharesGitHub = CloudSettings.sharesGitHub
+        facts.sharesCodex = SignInGrants().sharesAny(.codex)
         facts.hasMosh = ["/opt/homebrew/bin/mosh", "/usr/local/bin/mosh"].contains { FileManager.default.isExecutableFile(atPath: $0) }
         return facts
     }
@@ -47,6 +49,7 @@ enum CloudDoctor {
 
     private static func signIns(_ facts: Facts) -> String {
         line(true, "boxes get " + (facts.hasClaudeToken ? "your Claude token" : "no Claude token, so Claude asks to sign in on each box")
+            + (facts.sharesCodex ? ", a short-lived Codex token" : "")
             + (facts.sharesGitHub ? " and your GitHub sign-in" : "; not your GitHub sign-in"))
     }
 

@@ -1329,7 +1329,7 @@ struct SessionMenu: View {
                 .disabled(session.store?.canSleep(session) != true)
                 .help("Quit the agent to free its memory; its next message resumes the conversation")
         }
-        if session.kind.isAgent, !session.spec.isCloud, AccountStore.shared.accounts(for: session.kind).count > 1 {
+        if session.kind.isAgent, AccountStore.shared.accounts(for: session.kind).count > 1 {
             Menu("Move to Account") {
                 ForEach(AccountStore.shared.accounts(for: session.kind)) { account in
                     let current = (session.spec.account ?? AgentAccount.defaultID) == account.id
