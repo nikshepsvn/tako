@@ -883,10 +883,15 @@ struct ControlHandler {
         }
     }
 
-    /// Phone Mode: Sumi turns it on when the user, away from the Mac, asks it to.
+    /// Phone Mode: Sumi turns it on when the user, away from the Mac, asks it to. It lets every
+    /// agent's ordinary requests through, so another agent's word that they left isn't enough.
     private func phoneMode(_ request: ControlRequest) -> ControlResponse {
         switch request.text {
         case "on":
+            if callerSumi != nil, !store.isPhoneModeOn, store.userRequestRefusal(true) != nil {
+                return .failure("Phone Mode stays off: only the user turns it on, and this turn began with, or was joined by, "
+                    + "a message from an agent or Tako. Ask the user; if they say yes, call phone_mode on in the turn their answer starts")
+            }
             store.setPhoneMode(true)
             return .success(text: "Phone Mode on: Tako approves agents' ordinary requests; every agent's questions and risky requests come to you.")
         case "off":
