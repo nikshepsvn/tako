@@ -112,10 +112,11 @@ final class ProcessGroupTests: XCTestCase {
         try Self.fakeServer.write(to: server, atomically: true, encoding: .utf8)
         let initialize = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#
         // The server forks a sleep (as npm exec forks node), then runs the fake server. The
-        // subshell exits at once, so launchd adopts the proxy while `sleep 20` holds its stdin open.
+        // subshell exits once that runs, so launchd adopts the proxy while `sleep 20` holds its
+        // stdin open.
         let serverCommand = "sleep 300 & echo $! > \"$1\"; exec /usr/bin/python3 \"$2\""
         let script = """
-        ( (printf '%s\\n' '\(initialize)'; exec sleep 20) | HT_HOME="$1" "$2" mcp-lazy --name fake -- /bin/sh -c '\(serverCommand)' sh "$3" "$4" >/dev/null 2>&1 & echo $! > "$5" )
+        ( (printf '%s\\n' '\(initialize)'; exec sleep 20) | HT_HOME="$1" "$2" mcp-lazy --name fake -- /bin/sh -c '\(serverCommand)' sh "$3" "$4" >/dev/null 2>&1 & echo $! > "$5"; while [ ! -s "$3" ]; do sleep 0.1; done )
         """
         let launcher = Process()
         launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -126,8 +127,34 @@ final class ProcessGroupTests: XCTestCase {
         let sleeper = try XCTUnwrap(readPIDs(grandchild, count: 1).first, "the server never started")
         defer { kill(proxyPID, SIGKILL); kill(sleeper, SIGKILL) }
 
-        // Well before the 20 s EOF: the watch checks every 2 s.
-        XCTAssertTrue(waitUntil(10) { !alive(proxyPID) }, "the orphaned proxy kept running")
+        // Well before the 20 s EOF, and the watch's 60 s fallback: the kernel told it. Stopping
+        // the server takes up to a second.
+        XCTAssertTrue(waitUntil(5) { !alive(proxyPID) }, "the orphaned proxy kept running")
         XCTAssertTrue(waitUntil(5) { !alive(sleeper) }, "the server's child outlived the proxy")
+    }
+
+    /// The agent died before its helper had started: no exit is left to be told about.
+    func testAProxyWhoseParentIsAlreadyGoneLeavesAtOnce() throws {
+        let htBinary = try XCTUnwrap(Bundle.main.resourceURL?.appendingPathComponent("bin/ht").path)
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: htBinary))
+        let dir = try temporaryFolder()
+        let proxy = dir.appendingPathComponent("proxy"), errors = dir.appendingPathComponent("errors")
+        // By the time the shell becomes the proxy, its own parent has long exited. Opened for
+        // both ways, the fifo never ends its stdin.
+        let script = """
+        mkfifo "$1/in"
+        (sleep 1; HT_HOME="$1" exec "$2" mcp-lazy --name fake -- /bin/cat 0<>"$1/in" >/dev/null 2>"$4") >/dev/null 2>&1 &
+        echo $! > "$3"
+        """
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
+        launcher.arguments = ["-c", script, "sh", dir.path, htBinary, proxy.path, errors.path]
+        try launcher.run()
+        launcher.waitUntilExit()
+        let pid = try XCTUnwrap(readPIDs(proxy, count: 1).first)
+        defer { kill(pid, SIGKILL) }
+        XCTAssertTrue(alive(pid))
+        XCTAssertTrue(waitUntil(6) { !alive(pid) }, "it waited for an exit that had already happened")
+        XCTAssertEqual(try String(contentsOf: errors, encoding: .utf8), "", "it never ran")
     }
 }
