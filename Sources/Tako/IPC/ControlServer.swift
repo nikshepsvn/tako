@@ -16,7 +16,7 @@ final class ControlServer: @unchecked Sendable {
 
     private static let maxRequestBytes = 1_000_000
     /// Commands whose reply can wait on the user or on another terminal.
-    private static let held: Set<ControlCommand> = [.new, .wait]
+    private static let held: Set<ControlCommand> = [.new, .wait, .close]
 
     private let path: String
     private let handler: Handler

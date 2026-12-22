@@ -129,6 +129,17 @@ enum SessionReaper {
         }
     }
 
+    /// Runs `body` (on the reaper's queue) once none of `processes` runs any more. If some still do
+    /// after `limit`, it never runs.
+    static func whenGone(_ processes: [TrackedProcess], limit: TimeInterval = 15, _ body: @escaping @Sendable () -> Void) {
+        queue.async {
+            let left = processes.filter(isRunning)
+            guard !left.isEmpty else { return body() }
+            guard limit > 0 else { return }
+            queue.asyncAfter(deadline: .now() + 0.1) { whenGone(left, limit: limit - 0.1, body) }
+        }
+    }
+
     /// Each signal re-checks the start time first, so a pid reused since is never touched.
     private static func signal(_ processes: [TrackedProcess], _ signal: Int32) {
         let mine = getpid()

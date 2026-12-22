@@ -49,8 +49,7 @@ extension SessionStore {
     }
 
     /// Quitting: the last write. The agents stopping next would otherwise count as having exited,
-    /// and take what is queued for them with them. Quitting before the saved messages were read
-    /// back leaves the file as it is.
+    /// and take what is queued for them with them.
     func flushMessages() {
         guard mayPersist, !messagesFrozen else { return }
         let saved = messagesInFlight(), url = messagesFile
@@ -70,28 +69,53 @@ extension SessionStore {
         }
     }
 
-    /// Once the sessions are back. Nothing is written to the file from `loadSavedState` until here.
-    func restoreMessages() {
-        guard persists else { return }
-        messagesFrozen = false
-        guard let data = try? Data(contentsOf: messagesFile) else { return }
+    /// With the saved sessions, before anything writes: held until those are back, the last run's
+    /// messages are in every write meanwhile, beside the new ones. In a run that saves nothing they
+    /// stay in the file: sent now, they would be sent again by the next run.
+    func readSavedMessages() {
+        guard mayPersist, let data = try? Data(contentsOf: messagesFile) else { return }
         do {
-            applyRestored(try JSONDecoder().decode(SavedMessages.self, from: data))
+            let saved = try JSONDecoder().decode(SavedMessages.self, from: data)
+            AgentMessage.issued = max(AgentMessage.issued, saved.issued)
+            messagesHeld = saved.items
         } catch {
             EventLog.record("message", "couldn't read the saved messages: \(error)")
         }
+    }
+
+    /// Once the sessions are back: what was held for them goes on.
+    func restoreMessages() {
+        let items = messagesHeld
+        guard !items.isEmpty else { return }
+        messagesHeld = []
+        applyRestored(SavedMessages(issued: 0, items: items))
+    }
+
+    /// Not here, but not known to be gone: still to be recreated, or maybe one of the saved
+    /// sessions this build can't read.
+    func mayComeBack(_ id: UUID) -> Bool {
+        guard !sessions.contains(where: { $0.id == id }) else { return false }
+        return restoration.waiting[id] != nil || restoration.hidesSessions
+    }
+
+    /// Keeps `message` for a session that may come back.
+    func holdMessage(_ message: AgentMessage, for target: UUID, label: String) {
+        messagesHeld.append(.init(target: target, targetLabel: label, message: message, handedOver: false))
+        EventLog.record("message", session: label, "\(message.id) held until @\(label) is back",
+                        fields: ["id": message.id, "from": message.sender ?? "-", "to_session": target.uuidString, "outcome": "queued", "final": false])
+        messagesChanged()
     }
 
     /// Queues the saved messages again. One that may have arrived is not sent twice, and one whose
     /// terminal is gone, or that is too old, ends here; the sender hears of both.
     func applyRestored(_ saved: SavedMessages, now: Date = Date()) {
         AgentMessage.issued = max(AgentMessage.issued, saved.issued)
-        // One write at the end, not one per terminal while the rest are still unread.
+        // One write at the end, not one per terminal while the rest are in no list.
         messagesFrozen = true
         var waiting: [UUID: [AgentMessage]] = [:]
         var ended: [(SavedMessages.Item, MessageOutcome)] = []
         for item in saved.items {
-            if restoration.waiting[item.target] != nil {
+            if mayComeBack(item.target) {
                 messagesHeld.append(item)
             } else if !sessions.contains(where: { $0.id == item.target }) {
                 ended.append((item, .targetGone("@\(item.targetLabel) didn't come back when Tako restarted")))

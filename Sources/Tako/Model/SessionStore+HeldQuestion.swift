@@ -8,7 +8,7 @@ final class HeldQuestion {
     struct Waiter {
         let id = UUID()
         let call: String?
-        let reply: ControlServer.Reply
+        let reply: @MainActor (ControlResponse) -> Void
     }
 
     fileprivate(set) var waiters: [Waiter] = []
@@ -22,24 +22,32 @@ extension SessionStore {
     static let questionLimit: TimeInterval = 540
 
     /// Asks the user, then runs `action` if they allow it; every caller asking with the same `key`
-    /// meanwhile gets the one reply it produces.
+    /// meanwhile gets the one reply it produces. `unanswered` is what holds if nobody answers in
+    /// time. `onlyUser`: Phone Mode is no yes to it.
     func askUser(_ title: String, _ message: String, key: String, call: String?, declined: String,
-                 limit: TimeInterval = SessionStore.questionLimit, reply: @escaping ControlServer.Reply,
+                 unanswered: String = "Nothing was started", onlyUser: Bool = false,
+                 limit: TimeInterval = SessionStore.questionLimit, reply: @escaping @MainActor (ControlResponse) -> Void,
                  action: @escaping (@escaping (ControlResponse) -> Void) -> Void) {
         let waiter = HeldQuestion.Waiter(call: call, reply: reply)
         let joined = agentTools.questions[key]
         let question = joined ?? HeldQuestion()
         question.waiters.append(waiter)
-        HeldCalls.ifCallerLeaves(call) { [weak self] in self?.callerLeft(waiter.id, question: question, key: key) }
-        guard joined == nil else { return }
+        HeldCalls.ifCallerLeaves(call, id: waiter.id) { [weak self] in self?.callerLeft(waiter.id, question: question, key: key) }
+        // Settled already: the caller left before it got here, and there is nothing to ask.
+        guard joined == nil, !question.isSettled else { return }
 
         agentTools.questions[key] = question
         agentTools.dismissQuestion = nil
-        confirmUnlessPhoneMode(title, message) { [weak self] approved in
+        let answered: (Bool) -> Void = { [weak self] approved in
             guard let self, !question.isSettled else { return }
             question.isSettled = true
             guard approved else { return self.answer(question, key: key, .failure(declined)) }
             action { [weak self] response in self?.answer(question, key: key, response) }
+        }
+        if onlyUser {
+            confirm(title, message, completion: answered)
+        } else {
+            confirmUnlessPhoneMode(title, message, completion: answered)
         }
         question.dismiss = agentTools.dismissQuestion
         agentTools.dismissQuestion = nil
@@ -47,9 +55,18 @@ extension SessionStore {
         DispatchQueue.main.asyncAfter(deadline: .now() + limit) { [weak self] in
             MainActor.assumeIsolated {
                 self?.takeBack(question, key: key, .failure("the user hasn't answered in \(max(1, Int(limit / 60))) minutes, so Tako took the "
-                    + "question down. Nothing was started. Tell them what you need, or go on without it"))
+                    + "question down. \(unanswered). Tell them what you need, or go on without it"))
             }
         }
+    }
+
+    /// A yes several calls may be waiting for, each to go on by itself. Only the user gives it.
+    /// `then` gets why not, or nil on a yes.
+    func askUserForEach(_ title: String, _ message: String, key: String, call: String?, declined: String,
+                        unanswered: String = "Nothing was started", then: @escaping @MainActor (DelegationError?) -> Void) {
+        askUser(title, message, key: key, call: call, declined: declined, unanswered: unanswered, onlyUser: true,
+                reply: { response in then(response.ok ? nil : DelegationError(response.error ?? declined)) },
+                action: { respond in respond(.success()) })
     }
 
     private func callerLeft(_ id: UUID, question: HeldQuestion, key: String) {
@@ -71,7 +88,7 @@ extension SessionStore {
         let waiters = question.waiters
         question.waiters = []
         for waiter in waiters {
-            HeldCalls.finished(waiter.call)
+            HeldCalls.finished(waiter.call, id: waiter.id)
             waiter.reply(response)
         }
     }

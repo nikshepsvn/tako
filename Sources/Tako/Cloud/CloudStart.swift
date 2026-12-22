@@ -64,34 +64,29 @@ struct StartPermit: Equatable {
     }
 }
 
-/// The Mac's open questions about boxes.
-@MainActor
-enum BoxQuestions {
-    /// Starts waiting on the dialog for a project's box: one question however many ask.
-    static var waiting: [String: [(Bool) -> Void]] = [:]
-}
-
 extension SessionStore {
     /// An agent asks to start another. In Phone Mode it starts unasked as before, except when
-    /// that would start a paid box: nobody at the Mac can say yes to that.
-    func askToStartAgent(_ title: String, place: String, task: String, folder: String,
-                         completion: @escaping @MainActor (Result<StartPermit, DelegationError>) -> Void) {
+    /// that would start a paid box: nobody at the Mac can say yes to that. `key` names the exact
+    /// request: the same one again joins the open question, and one `start` answers both.
+    func askToStartAgent(_ title: String, place: String, task: String, folder: String, key: String, call: String?,
+                         reply: @escaping @MainActor (ControlResponse) -> Void,
+                         start: @escaping @MainActor (StartPermit, @escaping (ControlResponse) -> Void) -> Void) {
         CloudStart.look(folder) { [self] cloud in
             if let cloud, !cloud.boxRuns, isPhoneModeOn {
-                return completion(.failure(DelegationError("this project's agents run on a cloud box that isn't running, and starting it costs money "
-                    + "(\(cloud.price)). The user has to say yes to that and is away from the Mac. Do the task yourself, or ask Sumi to ask them")))
+                return reply(.failure("this project's agents run on a cloud box that isn't running, and starting it costs money "
+                    + "(\(cloud.price)). The user has to say yes to that and is away from the Mac. Do the task yourself, or ask Sumi to ask them"))
             }
             let userIsAsked = !isPhoneModeOn
-            confirmUnlessPhoneMode(title, [place, cloud?.note].compactMap { $0 }.joined(separator: "\n") + "\n\n" + task) { approved in
-                completion(approved ? .success(StartPermit(cloud: cloud != nil, mayStartBox: userIsAsked))
-                    : .failure(DelegationError("the user declined to start that agent")))
+            askUser(title, [place, cloud?.note].compactMap { $0 }.joined(separator: "\n") + "\n\n" + task, key: key, call: call,
+                    declined: "the user declined to start that agent", reply: reply) { respond in
+                start(StartPermit(cloud: cloud != nil, mayStartBox: userIsAsked), respond)
             }
         }
     }
 
     /// Sumi starts agents because the user asked it to, but the user may not know that this
     /// starts a box: that takes a yes of its own, at the Mac or, in Phone Mode, through Sumi.
-    func permitSumiStart(in folder: String, userApproved: Bool,
+    func permitSumiStart(in folder: String, userApproved: Bool, call: String? = nil,
                          completion: @escaping @MainActor (Result<StartPermit, DelegationError>) -> Void) {
         CloudStart.look(folder) { [self] cloud in
             guard let cloud else { return completion(.success(.local)) }
@@ -107,8 +102,11 @@ extension SessionStore {
                 sumiConsent.forget(prefix: ask.key)
                 return completion(.success(yes))
             }
-            askAboutBox(cloud, folder: folder) { approved in
-                completion(approved ? .success(yes) : .failure(DelegationError("the user didn't want a cloud box started, so nothing was started")))
+            askUserForEach("Start a cloud box for Sumi's agents?", "Sumi is starting agents in \(abbreviateHome(folder)).\n\(cloud.note)",
+                           key: "box|\(cloud.project)", call: call,
+                           declined: "the user didn't want a cloud box started, so nothing was started") { refusal in
+                if let refusal { return completion(.failure(refusal)) }
+                completion(.success(yes))
             }
         }
     }
@@ -118,14 +116,5 @@ extension SessionStore {
                 question: "Start the cloud box for \(abbreviateHome(folder))? It costs about \(cloud.price), and "
                     + "\(cloud.left.map(CloudSettings.dollars) ?? "an unknown amount") of today's \(CloudSettings.dollars(cloud.limit)) limit is left.",
                 then: "start_agent again with user_approved true")
-    }
-
-    private func askAboutBox(_ cloud: CloudStart, folder: String, then: @escaping (Bool) -> Void) {
-        let key = cloud.project
-        if BoxQuestions.waiting[key] != nil { BoxQuestions.waiting[key]?.append(then); return }
-        BoxQuestions.waiting[key] = [then]
-        confirm("Start a cloud box for Sumi's agents?", "Sumi is starting agents in \(abbreviateHome(folder)).\n\(cloud.note)") { approved in
-            (BoxQuestions.waiting.removeValue(forKey: key) ?? []).forEach { $0(approved) }
-        }
     }
 }

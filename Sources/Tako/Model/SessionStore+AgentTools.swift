@@ -36,7 +36,7 @@ struct AgentWait {
     /// Output waits: the target's output when it was last checked.
     var seen: [String]
     /// Set for one target of a wait on several (SessionStore+WaitGroup), which counts once.
-    var group: UUID? = nil
+    var group: WaitGroup? = nil
     let reply: ControlServer.Reply
 }
 
@@ -78,14 +78,14 @@ extension SessionStore {
     /// The refusal for a caller already holding the most waits; a wait on several counts once.
     func waitCapRefusal(_ caller: UUID?) -> ControlResponse? {
         guard let caller else { return nil }
-        let open = Set(agentTools.waits.filter { $0.value.caller == caller }.map { $0.value.group ?? $0.key })
+        let open = Set(agentTools.waits.filter { $0.value.caller == caller }.map { $0.value.group?.id ?? $0.key })
         guard open.count >= Self.waitCapPerCaller else { return nil }
         return .failure("you already have \(Self.waitCapPerCaller) waits open; let one finish first")
     }
 
     /// Holds `reply` until the target's state or output answers it; the caller times it out.
     func registerWait(on target: TerminalSession, caller: UUID?, goal: AgentWait.Goal, regex: NSRegularExpression?,
-                      group: UUID?, reply: @escaping ControlServer.Reply) -> UUID {
+                      group: WaitGroup?, reply: @escaping ControlServer.Reply) -> UUID {
         let id = UUID()
         let seen = goal == .output ? LogTail.lines(recentOutput(of: target, lines: Self.outputWindow)) : []
         agentTools.waits[id] = AgentWait(target: target.id, caller: caller, goal: goal, regex: regex, seen: seen, group: group, reply: reply)

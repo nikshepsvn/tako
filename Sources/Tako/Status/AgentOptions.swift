@@ -32,6 +32,13 @@ enum PermissionMode: String, Codable, CaseIterable, Identifiable {
         }
     }
 
+    /// Whether it lets an agent do more than `other` does before it has to ask.
+    func allowsMore(than other: PermissionMode) -> Bool {
+        let fromStrictest: [PermissionMode] = [.plan, .supervised, .acceptEdits, .fullAccess]
+        guard let mine = fromStrictest.firstIndex(of: self), let theirs = fromStrictest.firstIndex(of: other) else { return true }
+        return mine > theirs
+    }
+
     var symbol: String {
         switch self {
         case .supervised: return "hand.raised"

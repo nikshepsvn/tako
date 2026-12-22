@@ -445,7 +445,7 @@ final class AgentToolsTests: XCTestCase {
         request.target = "remote"
         let replies = Replies()
         handler(store, me).handle(request, reply: replies.add)
-        XCTAssertEqual(replies.errors, ["@remote works on a cloud box, so its files aren't on this Mac. Ask it with send_message what it changed"])
+        XCTAssertEqual(replies.errors, ["@remote runs in a cloud box, so its files aren't on this Mac. Ask it with send_message, or read what it reported with read_terminal"])
     }
 
     // MARK: - Helpers

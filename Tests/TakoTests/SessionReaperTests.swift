@@ -214,6 +214,23 @@ final class SessionReaperTests: XCTestCase {
         XCTAssertTrue(pids.allSatisfy { SessionReaper.facts($0) == nil })
     }
 
+    func testWhenGoneWaitsForTheLastOne() throws {
+        let pids = try spawnOrphans()
+        defer { pids.forEach { kill($0, SIGKILL) } }
+        let early = expectation(description: "still running")
+        early.isInverted = true
+        SessionReaper.whenGone(tracked(pids), limit: 0.2) { early.fulfill() }
+        wait(for: [early], timeout: 0.6)
+        let gone = expectation(description: "gone")
+        let processes = tracked(pids)
+        SessionReaper.whenGone(processes) {
+            XCTAssertFalse(processes.contains(where: SessionReaper.isRunning))
+            gone.fulfill()
+        }
+        pids.forEach { kill($0, SIGKILL) }
+        wait(for: [gone], timeout: 5)
+    }
+
     func testStopAndWaitKillsWhatIgnoresTermAfterTheGrace() throws {
         let pids = try spawnOrphans()
         defer { pids.forEach { kill($0, SIGKILL) } }

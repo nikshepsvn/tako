@@ -37,18 +37,41 @@ final class AgentStartupTests: XCTestCase {
         XCTAssertFalse(FolderTrust.codexTrusts("/Users/me/Code/third", config: toml, home: home))
     }
 
-    func testOneQuestionPerFolderAnswersEveryStartWaitingOnIt() {
-        let gate = StartupGate()
+    func testOneQuestionAnswersEveryCallWaitingOnIt() {
+        let (store, _) = fixture()
         var asked = 0
         var finish: ((Bool) -> Void)?
-        var answers: [Bool] = []
+        var refusals: [String?] = []
+        store.confirmHandler = { _, _, done in asked += 1; finish = done }
         for _ in 0..<4 {
-            gate.whenAnswered("/tmp/game", ask: { done in asked += 1; finish = done }) { answers.append($0) }
+            store.askUserForEach("Trust it?", "", key: SessionStore.trustKey("/tmp/game"), call: nil, declined: "no") { refusals.append($0?.description) }
         }
         XCTAssertEqual(asked, 1)
         finish?(true)
-        XCTAssertEqual(answers, [true, true, true, true])
-        XCTAssertTrue(gate.isApproved("/tmp/game/"))
+        XCTAssertEqual(refusals, [nil, nil, nil, nil])
+        store.startupGate.approve("/tmp/game")
+        XCTAssertTrue(store.startupGate.isApproved("/tmp/game/"))
+    }
+
+    func testACancelledStartTakesItsTrustQuestionAlong() {
+        let (store, sumi) = fixture()
+        let folder = untrustedFolder()
+        var answer: ((Bool) -> Void)?, dismissed = 0
+        store.confirmHandler = { _, _, done in
+            answer = done
+            store.agentTools.dismissQuestion = { dismissed += 1 }
+        }
+        var request = start(folder)
+        request.call = "trust-1"
+        var response: ControlResponse?
+        ControlHandler(store: store, caller: .session(sumi.id.uuidString)).handle(request) { response = $0 }
+        XCTAssertNotNil(answer)
+        HeldCalls.callerLeft("trust-1")
+        XCTAssertEqual(response?.error, "cancelled")
+        XCTAssertEqual(dismissed, 1)
+        answer?(true)
+        XCTAssertFalse(store.startupGate.isApproved(folder), "a late yes trusts nothing")
+        XCTAssertEqual(store.sessions.count, 1)
     }
 
     func testTrustPromptIsAnsweredOnlyForApprovedAgentsAndNotTwiceInARow() {

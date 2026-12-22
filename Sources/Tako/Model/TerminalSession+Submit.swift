@@ -137,12 +137,21 @@ extension TerminalSession {
         resumeQueue()
     }
 
-    /// The text is no longer in the prompt and was never submitted: the message goes back to the
-    /// queue, a command of Tako's own is dropped.
+    /// The text is no longer in the prompt and was never submitted.
     private func lostFromPrompt(_ pending: PendingReturn) {
-        pendingReturn = nil
-        if let message = pending.message { requeueFront(message) }
+        putBack(pending, why: "it was cleared from @\(label)'s prompt before it went in; it is typed again once the prompt is free")
         resumeQueue()
+    }
+
+    /// The message goes back to the queue, a command of Tako's own is dropped. A sender still
+    /// waiting to hear is told why, and so hears again when it lands.
+    private func putBack(_ pending: PendingReturn, why: String) {
+        pendingReturn = nil
+        if var message = pending.message {
+            if pending.onReturn != nil, message.from != nil { message.toldWaiting = true }
+            requeueFront(message)
+        }
+        pending.onReturn?(why)
     }
 
     /// The user pressed Return themselves with the typed message in the prompt: it went with it.
@@ -156,9 +165,7 @@ extension TerminalSession {
     /// The process the text was typed into is gone, and the text with it.
     func requeueUnsubmitted() {
         guard let pending = pendingReturn else { return }
-        pendingReturn = nil
-        if let message = pending.message { requeueFront(message) }
-        pending.onReturn?("@\(label) stopped before it went in")
+        putBack(pending, why: "@\(label) stopped before it went in")
     }
 
     /// Gives up on a command of Tako's own without pressing Return.

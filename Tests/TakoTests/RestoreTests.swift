@@ -169,6 +169,44 @@ final class RestoreTests: XCTestCase {
         XCTAssertEqual(try savedTargets(), [api.id])
     }
 
+    func testAMessageAcceptedDuringTheRestoreSurvivesQuittingBeforeItsEnd() throws {
+        let api = spec("api")
+        try save([api])
+        try saveMessage("still queued", to: [api])
+        let store = loadedStore()
+        let early = store.create(spec("early"))
+        early.restoreQueue([AgentMessage(text: "accepted meanwhile", from: nil)])
+        store.flushPersist()
+        XCTAssertEqual(try savedTargets(), [api.id, early.id])
+    }
+
+    func testMessagesForASessionThatCouldntBeReadAreKept() async throws {
+        let api = spec("api"), unread = spec("web")
+        try save([api], unreadable: [Data(#"{"kind":"from-the-future"}"#.utf8)])
+        try saveMessage("still queued", to: [api, unread])
+        let store = loadedStore()
+        await store.restoreSessions()
+        XCTAssertEqual(store.sessions.first?.pendingMessages, ["still queued"])
+        XCTAssertEqual(store.messagesHeld.map(\.target), [unread.id])
+        store.flushPersist()
+        XCTAssertEqual(try savedTargets(), [api.id, unread.id])
+    }
+
+    func testARunThatSavesNothingLeavesTheMessagesForTheNext() async throws {
+        let api = spec("api")
+        try save([api], unreadable: [Data(#"{"kind":"from-the-future"}"#.utf8)])
+        try saveMessage("still queued", to: [api])
+        // No copy of the list can be made: a file is where the folder would go.
+        try Data().write(to: folder.appendingPathComponent("backups"))
+        let before = try Data(contentsOf: messagesFile)
+        let store = loadedStore()
+        XCTAssertTrue(store.restoration.savingHeld)
+        await store.restoreSessions()
+        XCTAssertEqual(store.sessions.first?.pendingMessages, [], "sent now, it would be sent again by the next run")
+        store.flushPersist()
+        XCTAssertEqual(try Data(contentsOf: messagesFile), before)
+    }
+
     func testAHeldSessionsMessagesWaitWithIt() async throws {
         let held = spec("api"), free = spec("web")
         try save([held, free])

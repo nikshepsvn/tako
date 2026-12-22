@@ -2,6 +2,8 @@ import Darwin
 import Foundation
 
 struct ProcessSnapshot: Equatable {
+    /// When this look at the processes began: what had ended by then isn't in it.
+    var takenAt = Date.distantPast
     var ports: [Int] = []
     var foreground: String?
     /// Program names (process name and argv[0]) of every process in the session's tree.
@@ -164,6 +166,7 @@ final class ProcessInspector: @unchecked Sendable {
 
     /// Nil when the process table couldn't be read.
     func snapshot() -> [String: ProcessSnapshot]? {
+        let began = Date()
         guard let processes = listProcesses() else { return nil }
         let children = Dictionary(grouping: processes, by: \.ppid)
         let trees = sessionTrees(children: children)
@@ -177,7 +180,7 @@ final class ProcessInspector: @unchecked Sendable {
         for (sessionID, tree) in trees where !sessionID.hasPrefix(Self.unclaimedPrefix) {
             var pids: Set<pid_t> = []
             var ports: Set<Int> = []
-            var snapshot = ProcessSnapshot()
+            var snapshot = ProcessSnapshot(takenAt: began)
             // Claude's binary is named after its version (…/claude/versions/2.1.287), so the
             // process name alone isn't enough; include argv[0].
             for entry in tree {

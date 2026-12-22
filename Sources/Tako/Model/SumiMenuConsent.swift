@@ -152,7 +152,30 @@ extension SessionStore {
         return oneTimeRefusal(ask, userApproved: userApproved, session: session)
     }
 
-    /// One yes, one choice, as for set_mode's Full Access: the same menu later is a new question.
+    /// set_mode: a mode that lets the agent do more unasked is the user's call, here as in a dialog.
+    /// Going to a stricter one is free. Full Access is asked about each time, whatever it is in now.
+    func modeRefusal(_ session: TerminalSession, to mode: PermissionMode, userApproved: Bool) -> DelegationError? {
+        let now = modeNow(session)
+        guard mode == .fullAccess || mode.allowsMore(than: now) else { return nil }
+        let question = mode == .fullAccess ? "Give @\(session.label) Full Access? It would never ask before running anything."
+            : "Switch @\(session.label) from \(now.title) to \(mode.title)? \(mode.detail)"
+        let ask = SumiAsk(key: "\(session.id)|mode|\(mode.rawValue)", what: "\(mode.title) for @\(session.label)",
+                          question: question, then: "set_mode again with user_approved true")
+        return oneTimeRefusal(ask, userApproved: userApproved, session: session)
+    }
+
+    /// What Claude's footer shows, as the user may have changed it with Shift-Tab, else the mode it
+    /// was launched in. With neither it is on the CLI's default, taken to be the one that asks first.
+    private func modeNow(_ session: TerminalSession) -> PermissionMode {
+        let launched = session.spec.options?.mode ?? .supervised
+        guard session.kind == .claude, !session.isAsleep, !session.dialogOnScreen else { return launched }
+        let screen = session.surface.readViewport()
+        guard PromptScreen.showsClaudePrompt(screen) else { return launched }
+        // The footer only: the conversation above it may say the same words.
+        return PromptScreen.claudeMode(screen.split(separator: "\n").suffix(5).joined(separator: "\n")) ?? launched
+    }
+
+    /// One yes, one choice, as for set_mode: the same menu later is a new question.
     private func oneTimeRefusal(_ ask: SumiAsk, userApproved: Bool, session: TerminalSession) -> DelegationError? {
         if let refusal = consentRefusal(ask, userApproved: userApproved, session: session) { return refusal }
         sumiConsent.forget(prefix: ask.key)

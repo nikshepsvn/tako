@@ -32,27 +32,31 @@ final class CallerWatch: @unchecked Sendable {
 /// What to undo when the caller of a held call goes away.
 @MainActor
 enum HeldCalls {
-    private static var undo: [String: () -> Void] = [:]
-    /// Callers that left before anything was registered for them.
-    private static var gone: Set<String> = []
+    /// By call, then by what is held: one close_terminal can wait on a question per terminal.
+    private static var undo: [String: [UUID: () -> Void]] = [:]
+    /// The latest callers to leave. A call may get to its question, or to its next one, only after
+    /// that (it looks things up off the main thread first), and must find out then.
+    private static var gone: [String] = []
 
-    /// Runs `action` if the caller of `call` hangs up before `finished(call)`.
-    static func ifCallerLeaves(_ call: String?, _ action: @escaping () -> Void) {
+    /// Runs `action` if the caller of `call` hangs up before `finished`, or at once if it has.
+    static func ifCallerLeaves(_ call: String?, id: UUID = UUID(), _ action: @escaping () -> Void) {
         guard let call else { return }
-        if gone.remove(call) != nil { return action() }
-        undo[call] = action
+        if gone.contains(call) { return action() }
+        undo[call, default: [:]][id] = action
     }
 
-    static func finished(_ call: String?) {
+    /// `id` alone is over, or without one everything held for `call`.
+    static func finished(_ call: String?, id: UUID? = nil) {
         guard let call else { return }
-        undo[call] = nil
+        guard let id else { undo[call] = nil; return }
+        undo[call]?[id] = nil
+        if undo[call]?.isEmpty == true { undo[call] = nil }
     }
 
     static func callerLeft(_ call: String) {
-        if let action = undo.removeValue(forKey: call) { return action() }
-        // Most of these never register anything; only the newest can still be on their way.
-        if gone.count > 100 { gone.removeAll() }
-        gone.insert(call)
+        gone.append(call)
+        if gone.count > 100 { gone.removeFirst() }
+        for action in (undo.removeValue(forKey: call) ?? [:]).values { action() }
     }
 }
 

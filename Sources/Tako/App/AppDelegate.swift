@@ -324,6 +324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if session.kind.isAgent { trackAgentProcess(session, snapshots[session.id.uuidString]) }
             guard let snapshot = snapshots[session.id.uuidString] else { continue }
             if session.ports != snapshot.ports { session.ports = snapshot.ports }
+            session.portsSeen.looked(at: snapshot.takenAt)
             if session.foregroundProcess != snapshot.foreground { session.foregroundProcess = snapshot.foreground }
             session.backgroundShells = snapshot.backgroundShells
             session.nestedShells = snapshot.nestedShells

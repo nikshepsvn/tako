@@ -81,7 +81,6 @@ extension SessionStore {
     /// come back later, in `restoreSessions`. Only small files are read: no Git, no processes.
     func loadSavedState() {
         guard persists, !restoration.isLoaded else { return }
-        messagesFrozen = true
         let saved = SavedListFile.read(stateFile, as: LaunchSpec.self)
         let closed = SavedListFile.read(recentlyClosedFile, as: LaunchSpec.self)
         recentlyClosed = closed.entries
@@ -92,6 +91,7 @@ extension SessionStore {
         restoration.hidesSessions = saved.missing + closed.missing > 0
         reserveSavedLabels()
         keepBackups(sessionsMissing: saved.missing, closedMissing: closed.missing)
+        readSavedMessages()
     }
 
     private func prepareToRestore(_ saved: SavedList<LaunchSpec>) -> [LaunchSpec] {

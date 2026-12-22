@@ -23,6 +23,8 @@ struct DelegatedReport {
     /// How often it finished on a message of its own. That may be the result or a question whose
     /// answer brings more work, so a few of these leave the task open.
     var ownEndings = 0
+    /// The turn whose result closed the task.
+    var finalTurn: Int?
     static let ownEndingsAllowed = 3
 
     mutating func messagedParent(_ id: String) { ownMessage = id }
@@ -79,12 +81,27 @@ extension SessionStore {
         guard let result = child.turnLog.last, isWorthReporting(result.status, of: child), child.runningSubagents.isEmpty else { return }
         if case .exited = child.state { return }
         let interrupted = result.status == .interrupted
-        // Not while interrupted: that long a hold would keep the parent's wait open for nothing.
-        child.delegatedReport.isDue = !interrupted
+        // Not while interrupted: that long a hold would keep the parent's wait open for nothing. One
+        // being moved to another account comes back idle, which isn't an answer to that wait.
+        child.delegatedReport.isDue = !interrupted || child.stateSource == "move"
         DispatchQueue.main.asyncAfter(deadline: .now() + (interrupted ? Self.interruptedDelay : Self.resultSettleDelay)) { [weak self, weak child] in
             guard let self, let child else { return }
             self.delegatedResultDue(child, turn: result.number)
         }
+    }
+
+    /// The child's last turn ended otherwise than it said at first. When the parent already has it
+    /// as the task's result the task is open again: it hears this, and what comes after.
+    func delegatedTurnCorrected(_ child: TerminalSession) {
+        // Not settled yet: it is reported once it is.
+        guard child.turnLog.settling == nil else { return }
+        if let final = child.delegatedReport.finalTurn, final == child.turnLog.last?.number {
+            child.spec.delegatedBy?.reported = nil
+            child.delegatedReport.finalTurn = nil
+            child.delegatedReport.lastSetback = nil
+            persist()
+        }
+        delegatedTurnSettled(child)
     }
 
     private func isWorthReporting(_ status: TurnResult.Status, of child: TerminalSession) -> Bool {
@@ -153,7 +170,12 @@ extension SessionStore {
             child.delegatedReport.ownEndings += 1
         } else {
             child.spec.delegatedBy?.reported = true
+            child.delegatedReport.finalTurn = result.number
             persist()
+        }
+        let framed = agentMessagePrefix + "\(child.label) (\(child.kind.displayName), via Tako): " + singleLine(sanitizeMessage(text))
+        if mayComeBack(parent.session) {
+            return holdMessage(AgentMessage(text: framed, from: MessageSender(child)), for: parent.session, label: parent.label)
         }
         guard let session = sessions.first(where: { $0.id == parent.session }), session.id != child.id else {
             EventLog.record("message", session: child.label, "result not sent: @\(parent.label), which asked for it, has closed",
@@ -164,16 +186,22 @@ extension SessionStore {
         // the wait's answer, so the message goes too.
         let answered = answerDelegatorWaits(on: child, by: session, text)
         if answered, session.turnLog.running { return }
-        let framed = agentMessagePrefix + "\(child.label) (\(child.kind.displayName), via Tako): " + singleLine(sanitizeMessage(text))
         let delivery = session.post(framed, from: MessageSender(child))
         if !delivery.accepted { child.record(.note, "Its result didn't reach @\(session.label): \(delivery.reply)") }
     }
 
-    /// Answers the parent's open waits for the child to be done. False when it has none.
+    /// Answers the parent's open waits for the child to be done. True when a reply went out with
+    /// `text`. A wait still open for other agents only notes that this one is done: it may yet be
+    /// cancelled, and the result would go with it.
     private func answerDelegatorWaits(on child: TerminalSession, by parent: TerminalSession, _ text: String) -> Bool {
-        let ids = agentTools.waits.filter { $0.value.target == child.id && $0.value.caller == parent.id && $0.value.goal == .done }.map(\.key)
-        ids.forEach { finishWait($0, "@\(child.label): " + text) }
-        return !ids.isEmpty
+        let waits = agentTools.waits.filter { $0.value.target == child.id && $0.value.caller == parent.id && $0.value.goal == .done }
+        var answered = false
+        for (id, wait) in waits {
+            let replies = wait.group?.isOneShort ?? true
+            finishWait(id, replies ? "@\(child.label): " + text : describeForWait(child) + " · its result comes as a message")
+            answered = answered || replies
+        }
+        return answered
     }
 
     /// Whether `caller`'s wait on `child` is about to be answered with the child's result.

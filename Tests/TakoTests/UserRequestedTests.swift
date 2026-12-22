@@ -179,6 +179,28 @@ final class UserRequestedTests: XCTestCase {
         XCTAssertTrue(why.contains("1 file isn't committed"), why)
     }
 
+    func testACancelledCloseTakesEveryQuestionDownAndALateYesClosesNothing() {
+        let (_, _, sumi) = fixture([])
+        let shells = ["one", "two"].map { AgentToolFixture.session($0, .shell, state: .running) }
+        let store = SessionStore(previewSessions: shells + [sumi], previewLayout: .grid)
+        var answers: [(Bool) -> Void] = [], dismissed = 0
+        store.confirmHandler = { _, _, done in
+            answers.append(done)
+            store.agentTools.dismissQuestion = { dismissed += 1 }
+        }
+        var request = ControlRequest(cmd: .close)
+        request.targets = ["one", "two"]
+        request.call = "close-1"
+        let replies = ReplyBox()
+        ControlHandler(store: store, caller: .session(sumi.id.uuidString)).handle(request, reply: replies.add)
+        XCTAssertEqual(answers.count, 2, "one question per terminal")
+        HeldCalls.callerLeft("close-1")
+        XCTAssertEqual(dismissed, 2)
+        XCTAssertEqual(replies.all.count, 1)
+        answers.forEach { $0(true) }
+        XCTAssertTrue(shells.allSatisfy { shell in store.sessions.contains { $0 === shell } })
+    }
+
     func testPhoneModeIsNoYesToAClose() throws {
         let (store, sessions, sumi) = fixture(["api"], cwd: try plainFolder())
         sessions[0].apply(.processStarted, source: "test", force: .idle)

@@ -11,6 +11,8 @@ final class AgentConfirmation: NSObject {
     let message: String
     private let alert = NSAlert()
     private(set) var buttons: (allow: NSButton, deny: NSButton)?
+    /// False while a press on Allow could still be meant for the question this one replaced.
+    fileprivate var takesAllow: () -> Bool = { true }
     private var completion: ((Bool) -> Void)?
 
     var panel: NSWindow { alert.window }
@@ -61,7 +63,12 @@ final class AgentConfirmation: NSObject {
         ])
     }
 
-    @objc private func allowed() { finish(true) }
+    /// Every way to press Allow ends here: a click, the keyboard, VoiceOver.
+    @objc private func allowed() {
+        guard takesAllow() else { return }
+        finish(true)
+    }
+
     @objc private func denied() { finish(false) }
 
     /// The agent that asked gave up, so there is nothing left to answer.
@@ -93,6 +100,14 @@ final class AgentConfirmations {
     private(set) var waiting: [AgentConfirmation] = []
     private let notifier: AttentionNotifier
     private let window: () -> NSWindow?
+    /// Seconds on a clock that only goes forward; tests set their own.
+    var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// When the question last on screen went away.
+    private var lastGone: TimeInterval?
+
+    /// A question that takes another's place ignores Allow this long: the press may have been under
+    /// way for the one before, which the agent took back or a first click just answered.
+    static let settleTime: TimeInterval = 0.5
 
     init(notifier: AttentionNotifier, window: @escaping () -> NSWindow?) {
         self.notifier = notifier
@@ -109,7 +124,7 @@ final class AgentConfirmations {
         }
         id = confirmation.id
         waiting.append(confirmation)
-        if waiting.count == 1 { confirmation.show(over: window()) }
+        if waiting.count == 1 { present(confirmation) }
         let takeBack: () -> Void = { [weak confirmation] in confirmation?.takeBack() }
         guard !NSApp.isActive else { return takeBack }
         notifier.postConfirmation(id: confirmation.id, title: title, body: message)
@@ -130,8 +145,20 @@ final class AgentConfirmations {
     }
 
     private func answered(_ id: UUID) {
+        let wasShown = waiting.first?.id == id
         waiting.removeAll { $0.id == id }
         notifier.clearConfirmation(id: id)
-        waiting.first?.show(over: window())
+        // One taken back further down the line leaves the question on screen as it is.
+        guard wasShown else { return }
+        lastGone = clock()
+        if let next = waiting.first { present(next) }
+    }
+
+    private func present(_ confirmation: AgentConfirmation) {
+        let shown = clock()
+        if let lastGone, shown - lastGone < Self.settleTime {
+            confirmation.takesAllow = { [clock] in clock() - shown >= Self.settleTime }
+        }
+        confirmation.show(over: window())
     }
 }

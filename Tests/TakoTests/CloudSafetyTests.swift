@@ -446,7 +446,12 @@ final class CloudSafetyTests: XCTestCase {
 
     private func agentAsks(_ store: SessionStore) async -> Result<StartPermit, DelegationError> {
         await withCheckedContinuation { done in
-            store.askToStartAgent("@api wants to start an agent", place: "~/atlas", task: "fix it", folder: home.path) { done.resume(returning: $0) }
+            store.askToStartAgent("@api wants to start an agent", place: "~/atlas", task: "fix it", folder: home.path, key: "agent|api", call: nil,
+                                  reply: { if let error = $0.error { done.resume(returning: .failure(DelegationError(error))) } },
+                                  start: { permit, respond in
+                done.resume(returning: .success(permit))
+                respond(.success())
+            })
         }
     }
 
@@ -509,6 +514,34 @@ final class CloudSafetyTests: XCTestCase {
         XCTAssertEqual(response.error, "the user declined to start that agent")
         XCTAssertTrue(shown.contains("paid cloud box"), shown)
         XCTAssertEqual(store.sessions.count, 1)
+    }
+
+    /// Several starts share the box question: it stays while any of them still waits, and a yes
+    /// after the last has gone starts nothing.
+    func testTheBoxQuestionGoesOnlyWhenEveryStartHasGone() async throws {
+        let sumi = session("sumi", project: nil, sumi: true)
+        let store = SessionStore(previewSessions: [sumi], previewLayout: .grid)
+        CloudSettings.setCloud(true, projectRoot: home.path)
+        var answer: ((Bool) -> Void)?, dismissed = 0, outcomes: [String] = []
+        store.confirmHandler = { _, _, done in
+            answer = done
+            store.agentTools.dismissQuestion = { dismissed += 1 }
+        }
+        for call in ["box-1", "box-2"] {
+            store.permitSumiStart(in: home.path, userApproved: false, call: call) { result in
+                outcomes.append(self.refusal(result) ?? "started")
+            }
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while store.agentTools.questions.values.first?.waiters.count != 2, Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        HeldCalls.callerLeft("box-1")
+        XCTAssertEqual(outcomes, ["cancelled"])
+        XCTAssertEqual(dismissed, 0, "the other start still waits for it")
+        HeldCalls.callerLeft("box-2")
+        XCTAssertEqual(outcomes, ["cancelled", "cancelled"])
+        XCTAssertEqual(dismissed, 1)
+        answer?(true)
+        XCTAssertEqual(outcomes.count, 2, "a late yes permits nothing")
     }
 
     func testSumiNeedsTheUsersOwnYesForABox() async throws {
