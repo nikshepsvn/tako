@@ -101,6 +101,17 @@ final class BoxSignInTests: XCTestCase {
         XCTAssertEqual(try run(BoxSignIn.release("two"), [:]).status, 0, "nothing left to do is fine")
     }
 
+    func testABoxIsClearedBeforeItStopsAndItsAgentGetsTheNextToken() throws {
+        XCTAssertEqual(try setup(codex(), session: "one").status, 0)
+        live("one")
+        XCTAssertEqual(try run(BoxSignIn.clearScript, [:]).status, 0)
+        XCTAssertEqual(try filesHolding("aa.bb.cc"), [])
+        XCTAssertEqual(try run(BoxSignIn.renewScript, codex(token: "nn.nn.nn").environment).output, "sent\n")
+        XCTAssertEqual(try filesHolding("nn.nn.nn").count, 1)
+        XCTAssertEqual(try run(BoxSignIn.clearScript, [:]).status, 0)
+        XCTAssertEqual(try run(BoxSignIn.clearScript, [:]).status, 0, "nothing there is fine")
+    }
+
     func testWithoutASentSignInTheBoxAsksOnce() throws {
         stub(home.appendingPathComponent(".tako/bin/codex"), #"""
         echo "codex $*" >> "$ROOT/calls"
