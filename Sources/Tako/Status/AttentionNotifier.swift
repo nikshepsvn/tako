@@ -193,9 +193,8 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// Belongs to every box, not to one agent, and replaces the earlier warning of the day.
-    func postCloudLimit(_ ahead: LimitAhead) {
-        deliver(identifier: "cloud-limit", session: nil, title: ahead.title, body: ahead.body, category: Self.cloudLimitCategory,
-                cloudLimit: ahead.limit)
+    func postCloudLimit(title: String, body: String, limit: Double) {
+        deliver(identifier: "cloud-limit", session: nil, title: title, body: body, category: Self.cloudLimitCategory, cloudLimit: limit)
     }
 
     func clearConfirmation(id: UUID) { sink.removeDelivered(["confirm-" + id.uuidString]) }

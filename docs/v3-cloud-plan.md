@@ -349,6 +349,22 @@ the others wait, then run the short script. `git worktree add` holds the lock on
 the worktree, and files are checked out side by side. There is one ssh link and one poll per box. The
 box's sshd takes 40 sessions per connection instead of 10.
 
+**boat's limit on starts.** When boat refuses a start because there were too many (12 a minute on the $20
+plan), Tako waits as long as boat says and the panes show it: "boat allows 12 starts a minute; next try in
+20 s". It waits 3 minutes at most, so an hour's or a day's limit ends the start with that sentence. By default
+boat doesn't refuse at 12: it takes $0.03 or more per extra start from the account's wallet. Tako doesn't
+count that.
+
+**A pane closed while its agent starts.** Tako looks before the box, the files, the link and each setup
+script, and starts or sends nothing more for it. A setup that is already on its way runs to its end, and its agent is
+ended then. Until that is certain the box's record keeps the note (`ended`), and a poll that sees such an
+agent ends it. A box others wait for goes on.
+
+**Questions don't keep a box on.** A start counts as work only once its questions are answered.
+
+**After a stop** boat may bring a box back with its agents still running. The setup looks for the agent's
+tmux session first, and again under the agent's own lock, and attaches to it instead of starting a second one.
+
 **The prepared box** (`GoldenBox`) is a stopped box with mosh, the firewall rule and Tako's wrappers, which
 new boxes are copied from. Nobody waits for it: while there is none, or it is being made, boxes start from scratch.
 
@@ -374,7 +390,7 @@ a twelfth of a box's memory is free, its cards say so with the numbers. Tako nev
 
 **The daily limit** (`DailyLimit`). Tako warns when about 60 and about 10 minutes are left at the current
 number of boxes. "Raise for Today" on the notification, or the Run menu, adds one more daily limit until
-midnight. No tool, `ht` command or agent can do it.
+midnight. When the limit stops boxes, one notification says so for all of them, with the same button. No tool, `ht` command or agent can do it.
 
 **Times** (`StartTimes`). `cloud/timings.json` keeps the last 50 starts: step names, milliseconds, and
 whether the box was running, stopped, copied or new. `ht doctor` shows the last start with its slowest
