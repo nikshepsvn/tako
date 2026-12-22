@@ -153,7 +153,9 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Relaunched from sleep and not yet at its prompt; keystrokes wait in `wakeDraft`.
     @Published private(set) var isWaking = false
     /// What the user typed while it slept or woke, put in the agent's prompt once it is ready.
-    private var wakeDraft = ""
+    private var wakeDraft = "" {
+        didSet { if wakeDraft != oldValue { store?.keepTyped(wakeDraft, of: self) } }
+    }
     /// The screen text when it fell asleep, for readers (the terminal itself now holds a shell).
     private(set) var asleepScreen: String?
 
@@ -503,14 +505,22 @@ final class TerminalSession: ObservableObject, Identifiable {
                 return
             }
             let draft = self.wakeDraft
-            self.wakeDraft = ""
             terminal.sendText(draft)
+            self.wakeDraft = ""
             self.typedWords.note(.put(draft))
         }
     }
 
     private var mayTypeWakeDraft: Bool {
         !wakeDraft.isEmpty && !isAsleep && !isWaking && cloudMove == nil && reachable && (state == .idle || state == .working)
+            // What was queued for it isn't back yet, and goes first.
+            && store?.restoration.isUnderWay != true
+    }
+
+    /// Kept by the run of Tako before this one.
+    func restoreTyped(_ text: String) {
+        wakeDraft = text + wakeDraft
+        draftFollowsQueue = true
     }
     private var wakeDraftIsDue = false
     private var draftFollowsQueue = false

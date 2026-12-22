@@ -209,6 +209,7 @@ extension SessionStore {
         restoration.arrived(id)
         let session = createRestored(prepared)
         marks?.apply(to: session)
+        restoreTyped(session)
         if marks?.midTurn == true, Self.canBeInterrupted(session.spec) { interrupted.insert(id) }
         // The first one is what the user sees while the rest come; their own choice stands.
         if selectedID == nil, !session.isSumi { select(session) }

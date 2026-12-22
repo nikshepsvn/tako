@@ -79,6 +79,45 @@ final class CloudMoveCardTests: XCTestCase {
         XCTAssertEqual(old.typed, [])
     }
 
+    /// Tako crashes in the middle of a move: the next run types it, and only then lets go of it.
+    func testWhatWasTypedOutlivesACrash() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("move-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let spec = LaunchSpec(label: "alpha", kind: .claude, cwd: folder.path), file = folder.appendingPathComponent("typed/\(spec.id.uuidString).txt")
+        try SavedListFile.encode([spec], unreadable: [], pretty: true).write(to: folder.appendingPathComponent("sessions.json"))
+        SessionLaunchPreparation.loadConfig = { _ in nil }
+        TerminalSessionFactory.surfaceOverride = { _ in FakeSurface() }
+        defer {
+            SessionLaunchPreparation.loadConfig = { ProjectConfig.load(for: $0) }
+            TerminalSessionFactory.surfaceOverride = nil
+        }
+        func run() async throws -> (SessionStore, TerminalSession) {
+            let store = SessionStore(savedIn: folder)
+            store.loadSavedState()
+            await store.restoreSessions()
+            return (store, try XCTUnwrap(store.sessions.first))
+        }
+        let (first, alpha) = try await run()
+        alpha.cloudMove = CloudMoveProgress(text: "Sending", holdsKeys: true)
+        XCTAssertTrue(alpha.surfaceTakesText("mi"))
+        XCTAssertTrue(alpha.surfaceTakesText("ne"))
+        SessionStore.persistQueue.sync {}
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "mine")
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, 0o600)
+
+        // The first run just ends here, without a word.
+        let (second, again) = try await run(), surface = try XCTUnwrap(again.surface as? FakeSurface)
+        XCTAssertFalse(again === alpha)
+        XCTAssertFalse(surface.typed.contains("mine"), "not into a shell that starts Claude")
+        again.apply(.processStarted, source: "test", force: .idle)
+        again.retryPendingMessages()
+        try await eventually("it is in the prompt") { surface.typed.contains("mine") }
+        SessionStore.persistQueue.sync {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual([first, second].map(\.sessions.count), [1, 1])
+    }
+
     /// Pasted text in the prompt is a draft: a move that starts now would lose it.
     func testAMoveWaitsForPastedText() throws {
         let fixture = MessagingFixture([("alpha", .idle)])

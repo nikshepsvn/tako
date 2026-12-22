@@ -563,6 +563,7 @@ final class SessionStore: ObservableObject {
             if sumiHears { addToSumiDigest(SumiEvent(label: session.label, kind: .stoppedHandling("it was closed"))) }
         }
         session.terminate()
+        keepTyped("", of: session)
         // A sign-in terminal, done with.
         if session.spec.accountKind != nil { checkOwners() }
         CloudSessions.active?.sessionClosed(session.spec)
