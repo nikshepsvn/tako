@@ -95,8 +95,8 @@ final class TurnResultTests: XCTestCase {
 
     // MARK: - Delegated results
 
-    private func delegated(child state: AgentState = .working) -> MessagingFixture {
-        let f = MessagingFixture([("parent", .working), ("child", state)])
+    private func delegated(child state: AgentState = .working, kind: SessionKind = .claude) -> MessagingFixture {
+        let f = MessagingFixture([("parent", .working), ("child", state), ("other", .working)], kind: kind)
         f["child"].spec.delegatedBy = Delegator(session: f["parent"].id, label: "parent")
         f["child"].spec.cwd = "/nonexistent-\(UUID().uuidString)"
         return f
@@ -192,6 +192,139 @@ final class TurnResultTests: XCTestCase {
         f.hook("Stop", f["child"], ["last_assistant_message": "Done after all"])
         try await eventually("so is the end") { self.results(f).count == 2 }
         XCTAssertTrue(results(f)[1].contains("Done after all") || results(f)[0].contains("Done after all"))
+    }
+
+    // MARK: - Codex: its app-server and its Stop hook both end a failed turn
+
+    private func codexStop(_ f: MessagingFixture, _ reply: String? = nil) {
+        var json: [String: Any] = ["hook_event_name": "Stop"]
+        json["last_assistant_message"] = reply
+        f.store.applyHook(source: "codex", session: f["child"], json: json, sentAt: nil)
+    }
+
+    func testAStopAfterTheAppServersFailureIsNotAnotherTurn() async throws {
+        let f = delegated(kind: .codex)
+        f.store.codexTurnFailed(f["child"], kind: "usageLimitExceeded", message: "You've hit your usage limit.")
+        codexStop(f)
+        XCTAssertEqual(f["child"].turnLog.results.map(\.status), [.limited])
+        try await eventually("the limit is reported") { !self.results(f).isEmpty }
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(results(f).count, 1)
+        XCTAssertTrue(results(f)[0].contains("stopped by a limit"), results(f)[0])
+    }
+
+    func testAStopBeforeTheAppServersFailureIsCorrected() async throws {
+        let f = delegated(kind: .codex)
+        codexStop(f, "Half of it")
+        XCTAssertEqual(f["child"].turnLog.last?.status, .finished)
+        f.store.codexTurnFailed(f["child"], kind: "usageLimitExceeded", message: "You've hit your usage limit.")
+        XCTAssertEqual(f["child"].turnLog.results.map(\.status), [.limited])
+        try await eventually("the limit is reported") { !self.results(f).isEmpty }
+        XCTAssertTrue(results(f)[0].contains("stopped by a limit"), results(f)[0])
+        XCTAssertNil(f["child"].spec.delegatedBy?.reported, "the task isn't done")
+    }
+
+    func testAFailureAfterTheResultWentBackOpensTheTaskAgain() async throws {
+        let f = delegated(kind: .codex)
+        codexStop(f, "Half of it")
+        try await eventually("it looked finished") { f["child"].spec.delegatedBy?.reported == true }
+        f.store.codexTurnFailed(f["child"], kind: "usageLimitExceeded", message: "You've hit your usage limit.")
+        XCTAssertNil(f["child"].spec.delegatedBy?.reported)
+        try await eventually("the parent hears otherwise") { self.results(f).count == 2 }
+        XCTAssertTrue(results(f).contains { $0.contains("stopped by a limit") })
+    }
+
+    func testATurnThatUsedUpTheQuotaStaysFinishedWhenTheAppServerIsFollowed() async throws {
+        let whole = SessionStore.readUsage
+        defer { SessionStore.readUsage = whole }
+        SessionStore.readUsage = { _, _, _ in
+            CodexUsage.Reading(contextPercent: 40, limits: RateLimits(sevenDayPercent: 100), limitReached: true, at: Date())
+        }
+        for followed in [true, false] {
+            let f = delegated(kind: .codex), child = f["child"]
+            child.spec.agentSessionId = "t-1234"
+            let server = CodexAppServer(url: URL(string: "ws://127.0.0.1:9")!, token: "t")
+            defer { server.close() }
+            if followed {
+                f.store.codexServers[child.id] = server
+                server.follow("t-1234")
+                server.handle(Data(#"{"id":1,"result":{"thread":{"id":"t-1234"}}}"#.utf8))
+            }
+            codexStop(f, "All done")
+            f.store.refreshUsage(child)
+            try await eventually("the card shows the limit") { child.limitStop != nil }
+            XCTAssertEqual(child.turnLog.last?.status, followed ? .finished : .limited)
+        }
+    }
+
+    // MARK: - Moved to another account
+
+    func testMovingAChildMidTurnDoesNotFinishItsTask() async throws {
+        let f = delegated(), child = f["child"]
+        let wait = f.wait(for: "child", as: f["parent"])
+        child.apply(.processStarted, source: "move", force: .starting)
+        XCTAssertFalse(child.turnLog.running)
+        XCTAssertEqual(child.turnLog.last?.status, .interrupted)
+        // Back at its prompt on the other account.
+        f.hook("SessionStart", child, ["source": "resume"])
+        child.apply(.processStarted, source: "claude", force: .idle)
+        try await Task.sleep(for: .seconds(3))
+        XCTAssertNil(wait.response, "idle after a move is not an answer")
+        XCTAssertTrue(results(f).isEmpty)
+        XCTAssertNil(child.spec.delegatedBy?.reported)
+
+        child.apply(.processStarted, source: "test", force: .working)
+        f.hook("Stop", child, ["last_assistant_message": "Added /orders"])
+        try await eventually("the real result arrives") { wait.response != nil }
+        XCTAssertTrue(wait.text?.contains("the task you gave me: finished.") == true, wait.text ?? "")
+        XCTAssertTrue(wait.text?.contains("Added /orders") == true, wait.text ?? "")
+    }
+
+    // MARK: - Waits on several agents
+
+    private func groupWait(_ f: MessagingFixture) -> Answer {
+        let answer = Answer()
+        f.store.startGroupWait(on: [f["child"], f["other"]], caller: f["parent"].id, goal: .done, regex: nil, mode: .all, timeout: 60) {
+            answer.response = $0
+        }
+        return answer
+    }
+
+    func testACancelledGroupWaitDoesNotTakeAFinishedChildsResultWithIt() async throws {
+        let f = delegated()
+        let wait = groupWait(f)
+        f.hook("Stop", f["child"], ["last_assistant_message": "Added /orders"])
+        try await eventually("the result goes as a message") { !self.results(f).isEmpty }
+        XCTAssertTrue(results(f)[0].contains("Added /orders"), results(f)[0])
+        XCTAssertNil(wait.response, "@other still works")
+        f.store.dropWaits(Set(f.store.agentTools.waits.keys))
+        XCTAssertEqual(results(f).count, 1)
+    }
+
+    func testAGroupWaitTheChildCompletesCarriesItsResult() async throws {
+        let f = delegated()
+        let wait = groupWait(f)
+        f.hook("Stop", f["other"], ["last_assistant_message": "Me too"])
+        f.hook("Stop", f["child"], ["last_assistant_message": "Added /orders"])
+        try await eventually("answered") { wait.response != nil }
+        XCTAssertTrue(wait.text?.contains("the task you gave me: finished.") == true, wait.text ?? "")
+        XCTAssertTrue(results(f).isEmpty, "not said twice")
+    }
+
+    // MARK: - A parent that isn't back yet
+
+    func testAResultForAParentStillComingBackIsHeld() async throws {
+        let f = delegated()
+        let parent = LaunchSpec(label: "boss", kind: .claude, cwd: "/workspace/atlas")
+        f.store.restoration.load([parent], unreadable: [])
+        f["child"].spec.delegatedBy = Delegator(session: parent.id, label: "boss")
+        f.hook("Stop", f["child"], ["last_assistant_message": "Added /orders"])
+        try await eventually("held") { !f.store.messagesHeld.isEmpty }
+        let held = f.store.messagesHeld[0]
+        XCTAssertEqual(held.target, parent.id)
+        XCTAssertEqual(held.message.from?.id, f["child"].id)
+        XCTAssertTrue(held.message.text.contains("Added /orders"), held.message.text)
+        XCTAssertFalse(held.handedOver)
     }
 
     func testAChildThatExitsOrIsClosedIsReportedAtOnce() {
