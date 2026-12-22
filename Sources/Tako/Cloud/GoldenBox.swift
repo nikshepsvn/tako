@@ -2,9 +2,10 @@ import CryptoKit
 import Foundation
 
 /// The prepared ("golden") box: a stopped box with everything that is the same for every project
-/// on it, which new projects' boxes are copied from. It is made in the open, as a step of a start
-/// the user asked for, and from the second project on, so nobody with one project waits for it.
-/// `BoxManager` makes it, counts what it costs like any other box and stops it.
+/// on it, which new boxes are copied from. Nobody waits for it: the start that finds it missing
+/// makes its own box from scratch, and `BoxManager.prepareBase` makes this one after that, in the
+/// background, if the question before that start named it and its cost (`offer`). What it costs
+/// counts towards today's limit like any other box, and the Boxes list shows it.
 ///
 /// Nothing on it belongs to anyone: no sign-in, token, ssh key, project or conversation. `check`
 /// looks for those before it is stopped, and a box that fails is never copied.
@@ -19,7 +20,14 @@ enum GoldenBox {
     static let unfitFor: TimeInterval = 7 * 86_400
     /// Minutes, not hours, if Tako dies in the middle.
     static let ttlSeconds = 900
-    static let step = "Preparing a base box for new projects (once, about a minute)"
+    /// In the Boxes list.
+    static let title = "Base box for new boxes"
+    /// For the question that allows it: about two minutes of a default box.
+    static let offer = "With it Tako prepares a base box once, in the background, so that later boxes start faster: about $0.001. Nothing of yours is on it."
+
+    /// The one switch for all of this: off, every box is made from scratch and nothing is prepared.
+    /// `defaults write` with `cloudPreparedBox -bool NO` turns it off.
+    static var isOn: Bool { UserDefaults.standard.object(forKey: "cloudPreparedBox") as? Bool ?? true }
 
     /// What Tako remembers of it, in its `BoxRecord`.
     struct State: Codable, Equatable {
@@ -32,15 +40,16 @@ enum GoldenBox {
 
     /// Changes when what is installed does, which makes the box anew on the next new project.
     static var tools: String {
-        SHA256.hash(data: Data(install(files: []).utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+        SHA256.hash(data: Data((install(files: []) + scrub + check).utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
     }
 
     enum Use: Equatable { case copy, prepare, skip }
 
-    /// What to do about the prepared box when a project needs a new one. `projects`: how many
-    /// others have a box.
-    static func use(_ record: BoxRecord?, projects: Int, now: Date) -> Use {
-        guard let record, let state = record.golden else { return projects > 0 ? .prepare : .skip }
+    /// What to do about the prepared box, by all of Tako's records. One is worth making once there
+    /// is another box, of whichever project.
+    static func use(_ records: [String: BoxRecord], now: Date) -> Use {
+        guard isOn else { return .skip }
+        guard let record = records[project.key], let state = record.golden else { return records.contains { $0.key != project.key } ? .prepare : .skip }
         if state.tools == tools {
             if state.unfit != nil { return now.timeIntervalSince(state.since ?? .distantPast) < unfitFor ? .skip : .prepare }
             if record.expired != true, let stopped = record.stoppedAt, now.timeIntervalSince(stopped) < refreshAfter { return .copy }
@@ -65,6 +74,29 @@ enum GoldenBox {
 
     // MARK: - Nothing of the user's
 
+    /// Conversations, by where the CLIs keep them.
+    static let conversations = [
+        ".claude/projects", ".claude/todos", ".claude/file-history", ".claude/shell-snapshots", ".claude/history.jsonl",
+        ".codex/sessions", ".codex/archived_sessions", ".codex/history.jsonl", ".gemini/tmp", ".gemini/antigravity-cli",
+    ]
+
+    /// Runs before `check`. No agent ever starts on this box and nothing is carried to it, so there
+    /// should be nothing to remove; a change elsewhere that puts something here must not spread.
+    static let scrub = """
+    #!/bin/sh
+    shm="${TAKO_SHM_DIR:-/dev/shm}"
+    # The user's agent setup, by the list of what was sent.
+    if [ -f "$HOME/.tako/carry/setup/index" ]; then
+      cut -d' ' -f3- "$HOME/.tako/carry/setup/index" | while IFS= read -r path; do
+        case "/$path/" in *"/../"*) ;; *) rm -f "$HOME/$path" ;; esac
+      done
+    fi
+    # Clones with their env files, launchers, hook tokens, and what was on its way.
+    rm -rf "$HOME/work" "$HOME/.tako/sessions" "$HOME/.tako/carry" "$shm/tako-carry" "$shm"/tako-*.env
+    for kept in \(conversations.joined(separator: " ")) .bash_history .zsh_history; do rm -rf "$HOME/$kept"; done
+    \(BoxSignIn.scrubScript)
+    """
+
     /// Sign-ins and keys by where their tools keep them.
     static let signIns = [
         ".claude/.credentials.json", ".codex/auth.json", ".gemini/oauth_creds.json", ".gemini/google_accounts.json", ".config/gh/hosts.yml",
@@ -88,7 +120,7 @@ enum GoldenBox {
     #!/bin/sh
     shm="${TAKO_SHM_DIR:-/dev/shm}"
     for f in \(signIns.joined(separator: " ")); do [ -s "$HOME/$f" ] && echo "found ~/$f"; done
-    for d in work .tako/sessions .tako/carry .claude/projects .codex/sessions; do
+    for d in work .tako/sessions .tako/carry .tako/accounts \(conversations.joined(separator: " ")); do
       [ -z "$(ls -A "$HOME/$d" 2>/dev/null)" ] || echo "found files in ~/$d"
     done
     for f in "$shm"/tako-*.env; do [ -e "$f" ] && echo "found $f"; done

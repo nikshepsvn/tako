@@ -7,9 +7,14 @@ struct CloudProject: Hashable, Sendable {
     var root: String
     /// The repository's folder name; the clone lives at ~/work/<name> on the box.
     var name: String
+    /// Which of the project's boxes, from 1 (`BoxPlaces`).
+    var box = 1
+
+    /// The box's key in Tako's files and boat's labels: the project's own for its first box.
+    var key: String { Self.key(projectKey, box: box) }
 
     /// Stable across renames of the label and safe in boat labels and file names.
-    var key: String {
+    var projectKey: String {
         let digest = SHA256.hash(data: Data(root.utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
@@ -27,7 +32,7 @@ struct BoxEndpoint: Equatable, Sendable {
     var knownHostsPath: String
 }
 
-/// What Tako remembers per project in `cloud/boxes.json`.
+/// What Tako remembers per box in `cloud/boxes.json`, by `CloudProject.key`.
 struct BoxRecord: Codable, Equatable {
     var boxID: String
     /// The `BoxBootstrap.version` last run on this box; nil until it has run.
@@ -106,15 +111,17 @@ struct BoxLimits: Equatable, Sendable {
     var dailyDollars = 1.0
     /// The machine the user chose, by project key: it sets what a box costs, so it belongs here.
     var sizes: [String: BoxSize] = [:]
+    /// What the user allowed for cloud helpers, by project key, below today's limit.
+    var caps: [String: SpendCap] = [:]
 
     static var current: BoxLimits {
         BoxLimits(idleMinutes: CloudSettings.idleMinutes, silentMinutes: CloudSettings.silentMinutes, dailyDollars: CloudSettings.todaysDollars,
-                  sizes: CloudSettings.boxSizes)
+                  sizes: CloudSettings.boxSizes, caps: SwarmCaps.current)
     }
 }
 
-/// One box per project: resumes or creates it on demand, keeps it alive while its agents work,
-/// and stops it when they don't, when they go silent, or when the day's limit is reached. Every
+/// A project's boxes, each by its own key: resumes or creates one on demand, keeps it alive while its
+/// agents work, and stops it when they don't, when they go silent, or when the day's limit is reached. Every
 /// decision to stop is taken from Tako's own clock and ledger, never from an answer of boat's,
 /// and boat is never asked for more time than today's limit has left.
 actor BoxManager {
@@ -159,8 +166,8 @@ actor BoxManager {
     /// Boxes as boat last described them, by project key, and when each last answered for itself.
     private var lastUp: [String: BoxInfo] = [:]
     private var seenUp: [String: Date] = [:]
-    /// The prepared box is being made; its id, or nil when it couldn't be.
-    private var preparing: Task<String?, Never>?
+    /// The prepared box is being made, in the background: nobody waits for it.
+    private(set) var isPreparing = false
     /// Boxes copied from it that haven't come up yet.
     private var copies: Set<String> = []
     /// What the last start of each project found, for the timings.
@@ -183,7 +190,7 @@ actor BoxManager {
          now: @escaping @Sendable () -> Date = { Date() },
          pause: @escaping @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
          limits: @escaping @Sendable () -> BoxLimits = { .current },
-         publicKey: @escaping @Sendable () -> String? = { CloudTransport.publicKey() },
+         publicKey: @escaping @Sendable () -> String? = { BoxSSHKey().publicKey },
          upTimeout: TimeInterval = 300, macID: String = CloudSettings.macID,
          tell: @escaping @Sendable (String, BoxProgress) -> Void = { _, _ in }) {
         self.provider = provider
@@ -225,6 +232,20 @@ actor BoxManager {
 
     func record(for project: CloudProject) -> BoxRecord? { records[project.key] }
     var allRecords: [String: BoxRecord] { records }
+
+    /// Every box Tako has or is starting, by key, for choosing where an agent goes.
+    var machines: [String: BoxMachine] {
+        let starting = inFlight.keys.filter { $0.hasSuffix("+start") }.map { String($0.dropLast("+start".count)) }
+        let keys = Set(records.keys).union(running).union(starting)
+        return Dictionary(uniqueKeysWithValues: keys.map { key in
+            let record = records[key], last = ledger.runs.last { $0.box == record?.boxID }?.multiplier
+            // A size chosen while the box runs counts from its next start.
+            let chosen = running.contains(key) ? nil : limits().sizes[CloudProject.projectKey(of: key)]?.multiplier
+            return (key, BoxMachine(id: record?.boxID, runs: (running.contains(key) && stopping[key] == nil) || starting.contains(key),
+                                    isGone: record?.expired == true,
+                                    multiplier: chosen ?? last ?? 1))
+        })
+    }
 
     func markBootstrapped(_ project: CloudProject, version: Int) {
         guard var record = records[project.key] else { return }
@@ -318,10 +339,12 @@ actor BoxManager {
         return endpoint
     }
 
-    private static let noKey = BoxError.command("No SSH key at \(CloudTransport.keyPath): Tako connects to boxes with it")
+    private static var noKey: BoxError {
+        .command("No SSH key pair at \(abbreviateHome(CloudTransport.keyPath)): Tako connects to boxes with it. " + CloudSettings.setupHint)
+    }
 
     private func isStarting(_ key: String) -> Bool {
-        inFlight[key] != nil || inFlight[key + "+start"] != nil || (preparing != nil && key == GoldenBox.project.key)
+        inFlight[key] != nil || inFlight[key + "+start"] != nil || (isPreparing && key == GoldenBox.project.key)
     }
 
     private func bringUp(_ project: CloudProject, _ ask: Ask) async throws -> BoxInfo {
@@ -436,13 +459,13 @@ actor BoxManager {
     /// answer never leaves a second box running.
     private func create(for project: CloudProject, copying: Bool = true) async throws -> BoxInfo {
         var source: String?
-        if copying, openRequest(project.key) == nil { source = await goldenBox(for: project) }
+        if copying, openRequest(project.key) == nil { source = preparedBox(for: project) }
         let pending = copying ? openRequest(project.key) : nil
-        let size = pending == nil ? limits().sizes[project.key] : pending?.request.size
+        let size = pending == nil ? size(for: project) : pending?.request.size
         let ttl = try allowance(project.key, box: pending?.request.idempotencyKey, multiplier: size?.multiplier,
                                 wanted: pending?.request.ttlSeconds ?? ttl(for: project.key))
         let request = pending?.request ?? BoxCreateRequest(
-            name: "tako-\(project.name)", ttlSeconds: ttl,
+            name: project.boxName, ttlSeconds: ttl,
             labels: [Self.labelKey: project.key, Self.macKey: macID, "tako": "1"], size: size, forkOf: source)
         // A repeated request asks for the same time as before; there must still be room for it.
         guard ttl >= request.ttlSeconds else { throw BoxError.dailyLimit(spent: ledger.spentToday(now: now()), limit: limits().dailyDollars) }
@@ -484,6 +507,9 @@ actor BoxManager {
         ledger.creating[key].flatMap { now().timeIntervalSince($0.at) > 23 * 3600 ? nil : $0 }
     }
 
+    /// Chosen per project, for all of its boxes.
+    private func size(for project: CloudProject) -> BoxSize? { limits().sizes[CloudProject.projectKey(of: project.key)] }
+
     private func ttl(for key: String) -> Int { key == GoldenBox.project.key ? GoldenBox.ttlSeconds : ttlSeconds }
 
     /// boat's refusal of a size the user chose, with where to choose another.
@@ -494,32 +520,26 @@ actor BoxManager {
 
     // MARK: - The prepared box
 
-    /// The stopped box a new one is copied from, or nil to start from nothing. Makes or refreshes
-    /// it when that is due, here in the start the user agreed to, and never at another time.
-    private func goldenBox(for project: CloudProject) async -> String? {
+    /// The stopped box a new one is copied from, or nil to start from nothing. Never waits: while
+    /// the prepared box is being made, others start without it.
+    private func preparedBox(for project: CloudProject) -> String? {
         let golden = GoldenBox.project.key
-        guard project.key != golden else { return nil }
-        if let preparing {
-            tell(project.key, .step(GoldenBox.step))
-            return await preparing.value
-        }
-        let others = records.keys.filter { $0 != golden && $0 != project.key }.count
-        switch GoldenBox.use(records[golden], projects: others, now: now()) {
-        case .skip: return nil
-        case .copy: return records[golden]?.boxID
-        case .prepare:
-            // The project's own box comes first when today's limit is nearly used.
-            guard ledger.secondsLeft(for: nil, limit: limits().dailyDollars, now: now()) >= Double(GoldenBox.ttlSeconds + ttlSeconds) else { return nil }
-            let task = Task { await self.prepareGolden(for: project.key) }
-            preparing = task
-            defer { preparing = nil }
-            return await task.value
-        }
+        guard !isPreparing, project.key != golden, GoldenBox.use(records, now: now()) == .copy else { return nil }
+        return records[golden]?.boxID
     }
 
-    private func prepareGolden(for key: String) async -> String? {
+    /// Makes or refreshes the prepared box when that is due. Called once a start is over whose
+    /// question named it and its cost (`GoldenBox.offer`), and by nothing else. One at a time.
+    func prepareBase() async {
         let golden = GoldenBox.project
-        tell(key, .step(GoldenBox.step))
+        guard !isPreparing, unreadable == nil, GoldenBox.use(records, now: now()) == .prepare,
+              // The projects' own boxes come first when today's limit is nearly used.
+              ledger.secondsLeft(for: nil, limit: limits().dailyDollars, now: now()) >= Double(GoldenBox.ttlSeconds + ttlSeconds) else { return }
+        isPreparing = true
+        defer { isPreparing = false }
+        // Until it is finished it isn't one to copy, also for the next launch if Tako ends here.
+        records[golden.key]?.golden = nil
+        saveRecords()
         do {
             let box = try await bringUp(golden, .start)
             try await fillGolden(box.id)
@@ -527,12 +547,10 @@ actor BoxManager {
             try await waitUntilStopped(box.id)
             records[golden.key]?.golden = GoldenBox.State(tools: GoldenBox.tools)
             saveRecords()
-            return box.id
         } catch {
+            NSLog("Tako cloud: the base box couldn't be prepared: \(error)")
             if let id = records[golden.key]?.boxID, running.contains(golden.key) { _ = await stop(golden.key, box: id) }
             if case BoxError.command(let reason) = error { markUnfit(reason) }
-            tell(key, .note("The base box for new projects couldn't be prepared (\(error)), so this box is set up from scratch."))
-            return nil
         }
     }
 
@@ -541,6 +559,8 @@ actor BoxManager {
         let files = RemoteAgentConfig(port: ControlLink.boxPort, home: BoxStart.home).files()
         let setup = BoxSetup(provider: provider, boxID: id, pause: pause, limit: Double(GoldenBox.ttlSeconds) / 2)
         _ = try await setup.run(GoldenBox.install(files: files), env: [:], stdin: "", isSetUp: false)
+        let scrubbed = try await retry { [provider] in try await provider.run(id, command: GoldenBox.scrub, env: [:], stdin: nil, timeoutSeconds: 120) }
+        guard scrubbed.succeeded else { throw BoxError.command("it couldn't be cleaned: " + scrubbed.stderr.trimmingCharacters(in: .whitespacesAndNewlines).suffix(200)) }
         let look = try await retry { [provider] in try await provider.run(id, command: GoldenBox.check, env: [:], stdin: nil, timeoutSeconds: 120) }
         if let problem = GoldenBox.problem(in: look) { throw BoxError.command(problem) }
     }
@@ -623,7 +643,7 @@ actor BoxManager {
 
     private func resume(_ box: BoxInfo, project: CloudProject) async throws {
         ledger.close(box: box.id, now: now())
-        let chosen = limits().sizes[project.key]
+        let chosen = size(for: project)
         let size = chosen == box.size ? nil : chosen
         let multiplier = chosen?.multiplier ?? box.billingMultiplier
         let ttl = try allowance(project.key, box: box.id, multiplier: multiplier, wanted: ttl(for: project.key))
@@ -681,7 +701,10 @@ actor BoxManager {
         let left = Int(ledger.secondsLeft(for: box, multiplier: multiplier, limit: limit, now: now()) + 0.001)
         if left < wanted { cut.insert(key) } else { cut.remove(key) }
         guard left >= least else { throw BoxError.dailyLimit(spent: ledger.spentToday(now: now()), limit: limit) }
-        return min(wanted, left)
+        guard let cap = limits().caps[CloudProject.projectKey(of: key)] else { return min(wanted, left) }
+        let capLeft = Int(ledger.secondsLeft(for: box, under: cap, project: CloudProject.projectKey(of: key), multiplier: multiplier, now: now()) + 0.001)
+        guard capLeft >= least else { throw BoxError.command(cap.usedUp) }
+        return min(wanted, left, capLeft)
     }
 
     /// Writes the time down before boat is asked for it. Throws when it can't be saved: a box
@@ -797,8 +820,12 @@ actor BoxManager {
         var report = BoxReport()
         let limit = limits().dailyDollars
         for key in running.sorted() where !isStarting(key) && stopping[key] == nil {
-            guard let id = records[key]?.boxID, secondsUntilLimit(limit) <= Self.limitMargin else { continue }
-            if await stop(key, box: id) { report.stopped[key] = .dailyLimit(dollars: limit) }
+            guard let id = records[key]?.boxID else { continue }
+            if secondsUntilLimit(limit) <= Self.limitMargin {
+                if await stop(key, box: id) { report.stopped[key] = .dailyLimit(dollars: limit) }
+            } else if let cap = limits().caps[CloudProject.projectKey(of: key)], ledger.secondsUntil(cap, project: CloudProject.projectKey(of: key), now: now()) <= Self.limitMargin {
+                if await stop(key, box: id) { report.stopped[key] = .swarmLimit(dollars: cap.dollars) }
+            }
         }
         return report
     }
@@ -818,6 +845,9 @@ actor BoxManager {
                 : (.idle(minutes: limits.idleMinutes), Double(limits.idleMinutes) * 60 - quiet),
             (.dailyLimit(dollars: limits.dailyDollars), secondsUntilLimit(limits.dailyDollars) - Self.limitMargin),
         ]
+        if let cap = limits.caps[CloudProject.projectKey(of: key)] {
+            candidates.append((.swarmLimit(dollars: cap.dollars), ledger.secondsUntil(cap, project: CloudProject.projectKey(of: key), now: now()) - Self.limitMargin))
+        }
         if let since = paneless[key] { candidates.append((.noPanes, Self.noPaneGrace - now().timeIntervalSince(since))) }
         return candidates.min { $0.1 < $1.1 }!
     }
@@ -833,8 +863,8 @@ actor BoxManager {
         let ahead: TimeInterval
         switch reason {
         case .idle: ahead = 300
-        case .silent, .dailyLimit: ahead = 600
-        case .noPanes, .itself: return nil
+        case .silent, .dailyLimit, .swarmLimit: ahead = 600
+        case .noPanes, .byUser, .itself: return nil
         }
         guard left <= ahead else { warned[key] = nil; return nil }
         guard warned[key] != reason else { return nil }
@@ -895,9 +925,40 @@ actor BoxManager {
     }
 
     /// Stops a project's box now (the user asked, or Tako is cleaning up).
-    func stop(_ project: CloudProject) async throws {
-        guard let id = records[project.key]?.boxID else { return }
-        guard await stop(project.key, box: id) else { throw BoxError.command("Box \(id) couldn't be stopped. Tako keeps trying") }
+    func stop(_ project: CloudProject) async throws { try await stop(key: project.key) }
+
+    func stop(key: String) async throws {
+        guard let id = records[key]?.boxID else { return }
+        guard !isStarting(key) else { throw BoxError.command("Box \(id) is starting. Stop it once it is up") }
+        guard await stop(key, box: id) else { throw BoxError.command("Box \(id) couldn't be stopped. Tako keeps trying") }
+    }
+
+    /// Deletes a stopped box and its disk, for good. `accepting`: what the user was told would be
+    /// lost; when that is no longer what Tako knows, nothing is deleted.
+    func delete(key: String, accepting: BoxLoss) async throws {
+        guard let record = records[key] else { return }
+        guard !running.contains(key), !isStarting(key), stopping[key] == nil else { throw BoxError.command("Box \(record.boxID) runs. Stop it first") }
+        guard BoxLoss(record) == accepting else { throw BoxError.command("What is on box \(record.boxID) has changed since you were asked. Look again") }
+        // A start meanwhile waits for this and then finds no box, rather than one being deleted.
+        let task = Task { () -> Error? in
+            defer { self.stopping[key] = nil }
+            do { try await self.deleteStopped(record.boxID) } catch { return error }
+            if self.records[key]?.boxID == record.boxID {
+                self.records[key] = nil
+                self.saveRecords()
+            }
+            return nil
+        }
+        stopping[key] = Task { await task.value == nil }
+        if let failure = await task.value { throw failure }
+    }
+
+    /// boat is asked first: a box that runs after all, or another Mac's, is left alone.
+    private func deleteStopped(_ id: String) async throws {
+        guard let info = try await lookUp(id) else { return }
+        if let mac = info.labels[Self.macKey], mac != macID { throw BoxError.command("Box \(id) belongs to another Mac") }
+        guard info.hasStopped || info.state.isStopped else { throw BoxError.command("boat says box \(id) is \(info.state.rawValue), not stopped. Nothing was deleted") }
+        try await retry { [provider] in try await provider.delete(id) }
     }
 
     /// Whether boat took the stop. Until it does, the box stays watched and is tried again.
@@ -939,11 +1000,11 @@ actor BoxManager {
     /// answer, a moved project, a duplicate) is stopped. Its disk stays.
     private func sweep(panes: Bool) async {
         guard panes || !running.isEmpty || ledger.hasOpenRun(at: now()), unreadable == nil,
-              now().timeIntervalSince(lastSweep) >= Self.sweepEvery, inFlight.isEmpty else { return }
+              now().timeIntervalSince(lastSweep) >= Self.sweepEvery, inFlight.isEmpty, !isPreparing else { return }
         guard let boxes = try? await provider.list(label: Self.macKey, value: macID) else { return }
         lastSweep = now()
         // A box being created meanwhile is not a stray.
-        guard inFlight.isEmpty else { return }
+        guard inFlight.isEmpty, !isPreparing else { return }
         let known = Dictionary(records.map { ($0.value.boxID, $0.key) }, uniquingKeysWith: { first, _ in first })
         for box in boxes where box.labels[Self.macKey] == macID && !box.hasStopped && box.state != .archiving {
             if let key = known[box.id] {

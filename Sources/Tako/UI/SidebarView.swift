@@ -12,7 +12,8 @@ struct SidebarView: View {
     var body: some View {
         VStack(spacing: 0) {
             SidebarTopBar(toggle: actions.toggleSidebar)
-            Composer(store: store, actions: actions)
+            Composer(place: ComposerPlace(store), actions: actions)
+                .equatable()
                 .padding(.horizontal, Space.m)
                 .padding(.bottom, Space.m)
             Hairline()
@@ -33,6 +34,9 @@ struct SidebarView: View {
                             ForEach(project.agents) { session in
                                 AgentRow(session: session, store: store, actions: actions)
                                     .id(session.id)
+                                ForEach(store.chromeHelpers(ownedBy: session)) { helper in
+                                    AgentRow(session: helper, store: store, actions: actions).id(helper.id).padding(.leading, Space.l)
+                                }
                                 ForEach(store.browsers(ownedBy: session)) { browser in
                                     UtilityRow(session: browser, store: store, actions: actions, nested: true).id(browser.id)
                                 }
@@ -66,7 +70,8 @@ struct SidebarView: View {
                     withAnimation(Motion.animation(reduceMotion)) { proxy.scrollTo(id) }
                 }
             }
-            SidebarFooter(store: store, actions: actions)
+            SidebarFooter(facts: FooterFacts(store), store: store, actions: actions)
+                .equatable()
         }
         // The top bar takes the titlebar band itself; the fill is the AppKit backing's (the theme's).
         .ignoresSafeArea(.container, edges: .top)
@@ -119,13 +124,28 @@ struct SidebarView: View {
 @MainActor
 enum SidebarRenderCounter {
     static var agentRows = 0
+    /// The composer's and the footer's together.
+    static var chrome = 0
+}
+
+/// What pressing a row does. The session and store rather than a closure over them: a closure is
+/// new every time its row redraws, and would rebuild everything `RowChrome` puts around it.
+private struct RowPress {
+    var session: TerminalSession?
+    var store: SessionStore?
+    var other: (() -> Void)?
+
+    @MainActor func perform() {
+        if let session { store?.select(session) }
+        other?()
+    }
 }
 
 /// The row behind a session: selection fill, hover, click, context menu.
 private struct RowChrome: ViewModifier {
     let selected: Bool
     var waiting = false
-    let action: () -> Void
+    let press: RowPress
     @State private var hovering = false
     @FocusState private var focused: Bool
 
@@ -146,7 +166,7 @@ private struct RowChrome: ViewModifier {
             .zIndex(waiting ? 1 : 0)
             .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
             .onHover { hovering = $0 }
-            .onTapGesture(perform: action)
+            .onTapGesture { press.perform() }
             // Reached with Tab like a button, when macOS has keyboard navigation on. A click never
             // takes the focus, which belongs to the terminal.
             .focusable(interactions: .activate)
@@ -154,11 +174,23 @@ private struct RowChrome: ViewModifier {
             .focusEffectDisabled()
             .overlay(shape.strokeBorder(focused ? Tone.focus : .clear))
             .onKeyPress(keys: [.return, .space], phases: .down) { _ in
-                action()
+                press.perform()
                 return .handled
             }
             .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-            .accessibilityAction(.default, action)
+            .accessibilityAction(.default) { press.perform() }
+    }
+}
+
+/// The model an agent runs. The name and state matter more: without room for all of it, it goes.
+private struct ModelTag: View {
+    let model: String
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            Text(model).font(Typeface.micro).foregroundStyle(Tone.faint).lineLimit(1).fixedSize()
+            Color.clear.frame(width: 0, height: 0)
+        }
     }
 }
 
@@ -189,13 +221,7 @@ struct AgentRow: View {
                         .accessibilityLabel("Has work that isn't merged")
                 }
                 Spacer(minLength: Space.xs)
-                if let model = session.modelInUse {
-                    // The name and state matter more: without room for all of it, it goes.
-                    ViewThatFits(in: .horizontal) {
-                        Text(model).font(Typeface.micro).foregroundStyle(Tone.faint).lineLimit(1).fixedSize()
-                        Color.clear.frame(width: 0, height: 0)
-                    }
-                }
+                if let model = session.modelInUse { ModelTag(model: model) }
                 if session.unread {
                     Circle().fill(Palette.accent).frame(width: 6, height: 6).accessibilityLabel("Unread")
                 }
@@ -221,12 +247,15 @@ struct AgentRow: View {
                 }
                 if session.limitStop != nil || session.signInNeeded { LimitActions(session: session, store: store) }
                 badges
+                ChromeHelperStrip(session: session, helpers: store.chromeHelpers)
             }
             .padding(.leading, Size.avatar + Space.s)
             HelpersLine(session: session)
         }
-        .modifier(RowChrome(selected: selected, waiting: session.state.needsAttention) { store.select(session) })
-        .contextMenu { SessionMenu(session: session, actions: actions) }
+        .modifier(RowChrome(selected: selected, waiting: session.state.needsAttention, press: RowPress(session: session, store: store)))
+        .contextMenu {
+            if session.isChromeHelper { ChromeHelperMenu(session: session) } else { SessionMenu(session: session, actions: actions) }
+        }
         .opacity(session.isMinimized ? 0.6 : 1)
         .help(tooltip)
         .accessibilityElement(children: .combine)
@@ -781,7 +810,7 @@ private struct UtilityRow: View {
             }
         }
         .padding(.leading, nested ? Size.avatar + Space.s : 0)
-        .modifier(RowChrome(selected: store.selectedID == session.id) { store.select(session) })
+        .modifier(RowChrome(selected: store.selectedID == session.id, press: RowPress(session: session, store: store)))
         .contextMenu { SessionMenu(session: session, actions: actions) }
         .opacity(session.isMinimized ? 0.6 : 1)
         .help(session.foregroundProcess ?? session.spec.command ?? session.spec.url ?? abbreviateHome(session.spec.cwd))
@@ -804,7 +833,7 @@ private struct ClosedRow: View {
             Spacer(minLength: Space.xs)
             Text("Reopen").font(Typeface.caption.weight(.medium)).foregroundStyle(Palette.accent)
         }
-        .modifier(RowChrome(selected: false, action: reopen))
+        .modifier(RowChrome(selected: false, press: RowPress(other: reopen)))
         .help(spec.canResume ? "Reopen @\(spec.label) and resume its conversation"
                              : "Reopen @\(spec.label) as a new conversation in its folder")
     }
@@ -830,10 +859,26 @@ private struct SidebarTopBar: View {
 
 // MARK: - Composer
 
+/// What the composer shows of the store.
+private struct ComposerPlace: Equatable {
+    let launching: Bool
+    /// The selected terminal's project.
+    let selected: String?
+    let folders: [String]
+
+    @MainActor init(_ store: SessionStore) {
+        launching = store.launchingCount > 0
+        selected = store.selected.map { $0.git?.mainRoot ?? $0.spec.cwd }
+        let roots = store.sessions.map { $0.git?.mainRoot ?? $0.spec.cwd }
+        folders = Array(NSOrderedSet(array: roots).array as? [String] ?? [])
+    }
+}
+
 /// Types a task straight to new agents, no sumi in between. Several agents on one task race,
-/// each in its own worktree.
-private struct Composer: View {
-    @ObservedObject var store: SessionStore
+/// each in its own worktree. Given what it shows rather than the store, which changes many times a
+/// second while agents work: its menus are costly to rebuild.
+private struct Composer: View, Equatable {
+    let place: ComposerPlace
     let actions: SessionActions
     @State private var text = ""
     @State private var agents = ComposerAgents()
@@ -843,21 +888,20 @@ private struct Composer: View {
     @FocusState private var focused: Bool
 
     private var targetFolder: String {
-        folder ?? store.selected.map { $0.git?.mainRoot ?? $0.spec.cwd } ?? NSHomeDirectory()
+        folder ?? place.selected ?? NSHomeDirectory()
     }
 
-    private var folders: [String] {
-        let roots = store.sessions.map { $0.git?.mainRoot ?? $0.spec.cwd }
-        return Array(NSOrderedSet(array: roots).array as? [String] ?? [])
-    }
+    /// `actions` are the window's, the same for its whole life.
+    nonisolated static func == (a: Composer, b: Composer) -> Bool { a.place == b.place }
 
     private var kinds: [SessionKind] { agents.kinds }
 
     private var canSend: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !kinds.isEmpty }
 
     var body: some View {
+        let _ = SidebarRenderCounter.chrome += 1
         VStack(alignment: .leading, spacing: Space.s) {
-            TextField(store.launchingCount > 0 ? "Starting…" : "Ask a new agent…", text: $text, axis: .vertical)
+            TextField(place.launching ? "Starting…" : "Ask a new agent…", text: $text, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(Typeface.body)
                 .lineLimit(1...6)
@@ -896,8 +940,8 @@ private struct Composer: View {
                 .accessibilityLabel("Permissions: " + (mode?.title ?? "as configured"))
                 if !kinds.isEmpty { ModelMenu(picker: models, kinds: modelKinds) }
                 Menu {
-                    ForEach(folders, id: \.self) { dir in Button(abbreviateHome(dir)) { folder = dir } }
-                    if !folders.isEmpty { Divider() }
+                    ForEach(place.folders, id: \.self) { dir in Button(abbreviateHome(dir)) { folder = dir } }
+                    if !place.folders.isEmpty { Divider() }
                     Button("Choose Folder…") { chooseFolder() }
                 } label: {
                     Text(URL(fileURLWithPath: targetFolder).lastPathComponent)
@@ -909,7 +953,7 @@ private struct Composer: View {
                 .fixedSize()
                 .help("Project: " + abbreviateHome(targetFolder))
                 Spacer(minLength: 0)
-                if store.launchingCount > 0 { ProgressView().controlSize(.mini) }
+                if place.launching { ProgressView().controlSize(.mini) }
                 Button(action: submit) {
                     Image(systemName: "arrow.up")
                         .font(Typeface.caption.weight(.bold))
@@ -970,21 +1014,53 @@ private struct Composer: View {
 
 // MARK: - Footer
 
-private struct SidebarFooter: View {
-    @ObservedObject var store: SessionStore
+/// What the footer shows of the store.
+private struct FooterFacts: Equatable {
+    struct Meter: Equatable {
+        let name: String
+        let limits: RateLimits
+    }
+
+    let layout: LayoutMode
+    let phoneMode: Bool
+    let waitingCount: Int
+    /// Who is waiting, longest first.
+    let waiting: [String]
+    let meters: [Meter]
+    /// The room Sumi's mark takes on this screen.
+    let markSize: CGFloat
+
+    @MainActor init(_ store: SessionStore) {
+        layout = store.layout
+        phoneMode = store.phoneModeAvailable || store.isPhoneModeOn
+        waitingCount = store.attentionCount
+        waiting = waitingCount > 0 ? store.waitingSessions.map(\.label) : []
+        meters = store.usageMeters.map { Meter(name: $0.name, limits: $0.limits) }
+        markSize = SumiDock.markSize(for: NSScreen.main) + Space.s
+    }
+}
+
+/// Given what it shows rather than the store, for the reason the composer is.
+private struct SidebarFooter: View, Equatable {
+    let facts: FooterFacts
+    let store: SessionStore
     let actions: SessionActions
 
+    /// The store and `actions` are the window's, the same for its whole life.
+    nonisolated static func == (a: SidebarFooter, b: SidebarFooter) -> Bool { a.facts == b.facts }
+
     var body: some View {
+        let _ = SidebarRenderCounter.chrome += 1
         VStack(spacing: Space.s) {
             Hairline()
-            WindowControls(store: store, actions: actions)
+            WindowControls(facts: facts, store: store, actions: actions)
                 .padding(.horizontal, Space.m)
             // The meters stack when several CLIs are in use; each is labeled then. A lone Codex or
             // Antigravity meter is labeled too: an unlabeled one reads as Claude's. The machine
             // button sits at the row's end, where there's room at any sidebar width.
             HStack(alignment: .center, spacing: Space.s) {
                 VStack(alignment: .leading, spacing: Space.s) {
-                    let meters = store.usageMeters
+                    let meters = facts.meters
                     ForEach(meters, id: \.name) { meter in
                         UsageMeter(limits: meter.limits, label: meters.count > 1 || meter.name != "Claude" ? meter.name : nil)
                     }
@@ -995,23 +1071,23 @@ private struct SidebarFooter: View {
             }
             // Sumi's mark floats in this corner (SumiDock), so the row starts past it
             // and is as tall as its button.
-            .frame(minHeight: buttonSize)
-            .padding(.leading, Space.m + buttonSize + Space.s)
+            .frame(minHeight: facts.markSize)
+            .padding(.leading, Space.m + facts.markSize + Space.s)
             .padding(.trailing, Space.m)
             .padding(.bottom, Space.m)
         }
     }
-
-    private var buttonSize: CGFloat { SumiDock.markSize(for: NSScreen.main) + Space.s }
 }
 
 /// The window's actions (there is no toolbar): search, run, editor, layout, inspector, and new.
 /// Every one also has its menu item and shortcut.
 private struct WindowControls: View {
-    @ObservedObject var store: SessionStore
+    let facts: FooterFacts
+    let store: SessionStore
     let actions: SessionActions
-    /// Looked up once: finding installed editors asks Launch Services about each.
-    @State private var editorName = Editors.preferred?.name ?? "your editor"
+    /// Looked up when the controls appear, not as a default, which is worked out again every time
+    /// they are drawn: finding installed editors asks Launch Services about each.
+    @State private var editorName: String?
 
     var body: some View {
         HStack(spacing: Space.xs) {
@@ -1019,16 +1095,15 @@ private struct WindowControls: View {
                 NSApp.sendAction(#selector(AppDelegate.showSwitcher(_:)), to: nil, from: nil)
             }
             IconButton(symbol: "play", help: "Run a project action: tests, dev server, build", action: actions.showProjectActions)
-            IconButton(symbol: "chevron.left.forwardslash.chevron.right", help: "Open in \(editorName) (⌥⌘O)") {
+            IconButton(symbol: "chevron.left.forwardslash.chevron.right", help: "Open in \(editorName ?? "your editor") (⌥⌘O)") {
                 NSApp.sendAction(#selector(AppDelegate.openInEditor(_:)), to: nil, from: nil)
             }
-            LayoutPicker(selection: store.layout, choose: store.setLayout)
+            LayoutPicker(selection: facts.layout, choose: store.setLayout)
             IconButton(symbol: "sidebar.right", help: "Show or hide the inspector (⌥⌘I)", action: actions.toggleInspector)
-            if store.phoneModeAvailable || store.isPhoneModeOn { PhoneModeButton(store: store) }
+            if facts.phoneMode { PhoneModeButton(store: store) }
             Spacer(minLength: Space.xs)
-            let waiting = store.attentionCount
-            if waiting > 0 {
-                WaitingBadge(count: waiting, labels: store.waitingSessions.map(\.label), store: store,
+            if facts.waitingCount > 0 {
+                WaitingBadge(count: facts.waitingCount, labels: facts.waiting, store: store,
                              action: store.selectNextNeedingAttention)
             }
             Menu {
@@ -1053,6 +1128,7 @@ private struct WindowControls: View {
             .accessibilityLabel("New terminal")
         }
         .frame(height: Size.iconButton)
+        .onAppear { editorName = Editors.preferred?.name }
     }
 }
 
@@ -1259,17 +1335,14 @@ struct PortChips: View {
     var body: some View {
         HStack(spacing: Space.xs) {
             ForEach(ports.prefix(compact ? 2 : 4), id: \.self) { port in
-                Button {
-                    if let url = URL(string: "http://localhost:" + String(port)) { NSWorkspace.shared.open(url) }
-                } label: {
-                    Tag(text: ":" + String(port), tint: Palette.running, mono: true)
+                let server = DevServer(port: port)
+                Button { server.openOutside() } label: {
+                    Tag(text: server.label, tint: Palette.running, mono: true)
                 }
                 .buttonStyle(.plain)
-                .help("Open http://localhost:" + String(port))
+                .help(server.help)
                 .contextMenu {
-                    Button("Open in Browser") {
-                        if let url = URL(string: "http://localhost:" + String(port)) { NSWorkspace.shared.open(url) }
-                    }
+                    Button("Open in Browser") { server.openOutside() }
                     Button("Open in Tako") {
                         NSApp.sendAction(#selector(AppDelegate.openPreview(_:)), to: nil, from: PortSender(port: port))
                     }
@@ -1307,6 +1380,9 @@ struct SessionMenu: View {
             if session.resumeAt != nil {
                 Button("Cancel Scheduled Continue") { session.store?.cancelContinue(session) }
             }
+            if session.spec.isCloud, let helpers = session.store?.chromeHelpers {
+                ChromeHelperMenuItem(session: session, helpers: helpers)
+            }
         }
         if session.kind != .browser {
             Button("Open in \(Editors.preferred?.name ?? "Editor")") { Editors.open(session.spec.workPath) }
@@ -1330,7 +1406,7 @@ struct SessionMenu: View {
                 .disabled(session.store?.canSleep(session) != true)
                 .help("Quit the agent to free its memory; its next message resumes the conversation")
         }
-        if session.kind.isAgent, !session.spec.isCloud, AccountStore.shared.accounts(for: session.kind).count > 1 {
+        if session.kind.isAgent, AccountStore.shared.accounts(for: session.kind).count > 1 {
             Menu("Move to Account") {
                 ForEach(AccountStore.shared.accounts(for: session.kind)) { account in
                     let current = (session.spec.account ?? AgentAccount.defaultID) == account.id

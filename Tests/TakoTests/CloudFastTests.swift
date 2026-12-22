@@ -85,8 +85,9 @@ final class CloudFastTests: XCTestCase {
     /// Sign-ins begin before the box is up, and the setup doesn't wait for the ssh key or the link.
     func testStepsThatDoNotNeedEachOtherOverlap() async throws {
         let trail = Trail(), setupRuns = Door(), boxAsked = Door()
-        provider.onRun = { _, _, _ in
+        provider.onRun = { _, env, _ in
             trail.add("setup")
+            XCTAssertEqual(env["TAKO_CARRY"], "env:abc:1", "the setup puts in place what was sent")
             await setupRuns.open()
             return Self.result("box-ready\ncreated\n")
         }
@@ -101,7 +102,10 @@ final class CloudFastTests: XCTestCase {
             trail.add("signed in")
             return BoxStart.SignIns(token: "t", secrets: [:])
         }
-        one.carry = { _ in trail.add("carry") }
+        one.carry = { _ in
+            trail.add("carry")
+            return ["TAKO_CARRY": "env:abc:1"]
+        }
         one.tell = { progress in if progress == .step("Setting up the agent on the box") { Task { await boxAsked.open() } } }
         let boxes = manager()
         let ready = try await BoxStart(boxes: boxes, provider: provider, gate: SetupGate(), pause: { _ in }).run(one)
@@ -204,6 +208,27 @@ final class CloudFastTests: XCTestCase {
         XCTAssertEqual(trail.all, ["full", "full", "light"])
     }
 
+    /// One account that may not start agents on boxes says nothing about the box.
+    func testAnAgentRefusedForItsSignInHoldsNobodyElseBack() async throws {
+        let gate = SetupGate(), first = Door(), ready = Trail()
+        async let refused = gate.run(box: "b", stamp: "s", known: false, light: { Self.result("", BoxBootstrap.refused) }, full: {
+            await first.open()
+            try await Task.sleep(nanoseconds: 50_000_000)
+            return Self.result("", BoxBootstrap.refused)
+        })
+        await first.pass()
+        let other = try await gate.run(box: "b", stamp: "s", known: false, light: {
+            Self.result("", ready.all.isEmpty ? BoxBootstrap.notReady : 0)
+        }, full: {
+            ready.add("full")
+            return Self.result("box-ready\ncreated\n")
+        })
+        XCTAssertTrue(other.succeeded)
+        XCTAssertEqual(ready.all, ["full"])
+        let code = try await refused.exitCode
+        XCTAssertEqual(code, BoxBootstrap.refused)
+    }
+
     func testABoxThatForgotItsSetupGetsItAgain() async throws {
         let gate = SetupGate(), trail = Trail()
         let forgets = Trail()
@@ -256,47 +281,157 @@ final class CloudFastTests: XCTestCase {
         }
     }
 
-    func testTheSecondProjectMakesThePreparedBoxAndIsCopiedFromIt() async throws {
+    /// Project "one" has a box, and the base box was made after it.
+    private func prepared(_ boxes: BoxManager) async throws -> BoxRecord {
+        _ = try await boxes.ensureRunning(project("one"), .start)
+        await boxes.prepareBase()
+        let record = await boxes.record(for: GoldenBox.project)
+        return try XCTUnwrap(record)
+    }
+
+    func testThePreparedBoxIsMadeCleanedStoppedAndThenCopied() async throws {
         answerGolden()
         let boxes = manager()
-        _ = try await boxes.ensureRunning(project("one"), .start)
-        XCTAssertEqual(provider.created, 1, "a single project never waits for it")
-        let second = try await boxes.ensureRunning(project("two"), .start)
-        let record = await boxes.record(for: GoldenBox.project)
-        let golden = try XCTUnwrap(record)
+        await boxes.prepareBase()
+        XCTAssertEqual(provider.created, 0, "with no other box there is nothing to speed up")
+        let golden = try await prepared(boxes)
         XCTAssertEqual(golden.golden?.tools, GoldenBox.tools)
         XCTAssertEqual(provider.boxes[golden.boxID]?.state, .archived)
-        XCTAssertTrue(told.steps.contains(GoldenBox.step))
+        XCTAssertFalse(provider.calls.contains("sshkey \(golden.boxID)"), "nobody signs in to it")
+        // Paid for and counted like any box, and over.
+        let run = await boxes.ledger.runs.first { $0.project == GoldenBox.project.key }
+        XCTAssertNotNil(run?.end)
+
+        let before = provider.calls.count
+        let two = try await boxes.ensureRunning(project("two"), .start)
+        XCTAssertEqual(provider.calls.dropFirst(before).filter { $0.hasPrefix("fork") || $0.hasPrefix("start") || $0.hasPrefix("resume") }, ["fork \(golden.boxID)"])
+        XCTAssertEqual(provider.boxes[two.boxID]?.labels["tako-project"], project("two").key)
         let kind = await boxes.startKind(project("two"))
         XCTAssertEqual(kind, .copied)
+        // A project's second box is a copy too.
+        var second = project("one")
+        second.box = 2
+        _ = try await boxes.ensureRunning(second, .start)
+        XCTAssertEqual(provider.count("fork"), 2)
+        let calls = provider.calls.count
+        await boxes.prepareBase()
+        XCTAssertEqual(provider.calls.count, calls, "it is there already")
+    }
 
-        let calls = provider.calls
-        let order = ["start \(golden.boxID)", "run \(golden.boxID)", "stop \(golden.boxID)", "fork \(golden.boxID)", "sshkey \(second.boxID)"]
-        XCTAssertEqual(order.compactMap { calls.firstIndex(of: $0) }, order.compactMap { calls.firstIndex(of: $0) }.sorted(), "\(calls)")
-        XCTAssertEqual(order.filter(calls.contains), order)
-        XCTAssertFalse(calls.contains("sshkey \(golden.boxID)"), "nobody signs in to it")
-        XCTAssertEqual(provider.boxes[second.boxID]?.labels["tako-project"], project("two").key)
+    func testNobodyWaitsWhileItIsBeingPrepared() async throws {
+        let begun = Door(), mayFinish = Door()
+        provider.onRun = { script, _, _ in
+            if script == GoldenBox.check { return Self.result("checked\n") }
+            if script != GoldenBox.scrub {
+                await begun.open()
+                await mayFinish.pass()
+            }
+            return Self.result("prepared\n")
+        }
+        let boxes = manager()
+        _ = try await boxes.ensureRunning(project("one"), .start)
+        let preparing = Task { await boxes.prepareBase() }
+        await begun.pass()
+        // Were this to wait for the base box, it would wait forever.
+        _ = try await boxes.ensureRunning(project("two"), .start)
+        let kind = await boxes.startKind(project("two")), isPreparing = await boxes.isPreparing
+        XCTAssertEqual(kind, .created)
+        XCTAssertTrue(isPreparing)
+        // Nor does the minute's look, or the sweep, take it for a box nobody uses.
+        clock.advance(minutes: 5)
+        _ = await boxes.heartbeat([project("one").key: BoxActivity(working: true, lastSign: clock.now)])
+        XCTAssertEqual(provider.count("stop"), 0)
+        await mayFinish.open()
+        await preparing.value
+        XCTAssertEqual(provider.count("fork"), 0)
+        let golden = await boxes.record(for: GoldenBox.project)?.golden
+        XCTAssertEqual(golden?.tools, GoldenBox.tools)
+    }
 
-        // It is paid for and counted like any box, and the third project only copies it.
-        let runs = await boxes.ledger.runs
-        XCTAssertEqual(Set(runs.map(\.project)), [project("one").key, project("two").key, GoldenBox.project.key])
-        XCTAssertNotNil(runs.first { $0.project == GoldenBox.project.key }?.end)
-        let before = provider.calls.count
-        _ = try await boxes.ensureRunning(project("three"), .start)
-        XCTAssertEqual(provider.calls.dropFirst(before).filter { $0.hasPrefix("fork") || $0.hasPrefix("start") || $0.hasPrefix("resume") }, ["fork \(golden.boxID)"])
+    func testFiveBoxesStartedTogetherAreMadeFromScratchAndOneIsPrepared() async throws {
+        let install = Self.install
+        provider.onRun = { script, _, _ in
+            Self.result(script == GoldenBox.check ? "checked\n" : script == install || script == GoldenBox.scrub ? "prepared\n" : "box-ready\ncreated\n")
+        }
+        let boxes = manager(), start = BoxStart(boxes: boxes, provider: provider, gate: SetupGate(), pause: { _ in })
+        try await withThrowingTaskGroup(of: StartKind.self) { group in
+            for agent in 1...5 {
+                var one = request(agent, "web\(agent)")
+                one.mayPrepareBase = true
+                let request = one
+                group.addTask { try await start.run(request).kind }
+            }
+            for try await kind in group { XCTAssertEqual(kind, .created) }
+        }
+        for _ in 0..<500 {
+            if await boxes.record(for: GoldenBox.project)?.golden != nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(provider.created, 6, "\(provider.calls)")
+        XCTAssertEqual(provider.count("fork"), 0)
+    }
+
+    private static let install = GoldenBox.install(files: RemoteAgentConfig(port: ControlLink.boxPort, home: BoxStart.home).files())
+
+    func testAStartWhoseQuestionDidNotNameItPreparesNothing() async throws {
+        provider.onRun = { _, _, _ in Self.result("box-ready\ncreated\n") }
+        let boxes = manager(), start = BoxStart(boxes: boxes, provider: provider, gate: SetupGate(), pause: { _ in })
+        for agent in 1...3 { _ = try await start.run(request(agent, "web\(agent)")) }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let record = await boxes.record(for: GoldenBox.project)
+        XCTAssertNil(record)
+        XCTAssertEqual(provider.created, 3)
+    }
+
+    func testItIsNotMadeWhenTodaysLimitIsNearlyUsed() async throws {
+        answerGolden()
+        // Room for the project's own box and a few minutes.
+        let boxes = manager(dollars: 0.02)
+        _ = try await boxes.ensureRunning(project("one"), .start)
+        await boxes.prepareBase()
+        XCTAssertEqual(provider.created, 1)
+    }
+
+    /// Tako ended in the middle: the next one neither copies nor keeps what is there.
+    func testAHalfMadeOneIsNotUsedAfterARestart() async throws {
+        let stuck = Door(), begun = Door()
+        provider.onRun = { script, _, _ in
+            if script == GoldenBox.check { return Self.result("checked\n") }
+            await begun.open()
+            await stuck.pass()
+            return Self.result("prepared\n")
+        }
+        let before = manager()
+        _ = try await before.ensureRunning(project("one"), .start)
+        let task = Task { await before.prepareBase() }
+        await begun.pass()
+
+        let after = manager()
+        _ = try await after.ensureRunning(project("two"), .start)
+        XCTAssertEqual(provider.count("fork"), 0)
+        let kind = await after.startKind(project("two"))
+        XCTAssertEqual(kind, .created)
+        let half = await after.record(for: GoldenBox.project)
+        XCTAssertNil(half?.golden)
+        // No agent is on it, so it is stopped like any box without panes.
+        _ = await after.heartbeat([:])
+        clock.advance(minutes: 3)
+        _ = await after.heartbeat([:])
+        XCTAssertEqual(provider.boxes[half?.boxID ?? ""]?.state, .archived)
+        await stuck.open()
+        await task.value
     }
 
     func testABoxWithSomethingOnItIsNeverCopied() async throws {
         answerGolden("found ~/.netrc\nchecked\n")
         let boxes = manager()
-        _ = try await boxes.ensureRunning(project("one"), .start)
+        let golden = try await prepared(boxes)
+        XCTAssertTrue(golden.golden?.unfit?.contains("~/.netrc") == true)
+        XCTAssertEqual(provider.boxes[golden.boxID]?.state, .archived, "and it doesn't stay on")
         _ = try await boxes.ensureRunning(project("two"), .start)
-        _ = try await boxes.ensureRunning(project("three"), .start)
         XCTAssertEqual(provider.count("fork"), 0)
-        XCTAssertTrue(told.notes.first?.contains("~/.netrc") == true, "\(told.notes)")
-        XCTAssertEqual(told.notes.count, 1, "it isn't tried again for a week")
-        let golden = await boxes.record(for: GoldenBox.project)
-        XCTAssertEqual(provider.boxes[golden?.boxID ?? ""]?.state, .archived, "and it doesn't stay on")
+        await boxes.prepareBase()
+        XCTAssertEqual(provider.created, 3, "it isn't tried again for a week")
         // A look that didn't finish is no clean bill.
         XCTAssertNotNil(GoldenBox.problem(in: Self.result("")))
         XCTAssertNotNil(GoldenBox.problem(in: Self.result("checked\n", 1)))
@@ -306,7 +441,7 @@ final class CloudFastTests: XCTestCase {
     func testACopyThatFailsBecomesANormalBoxAndSaysSo() async throws {
         answerGolden()
         let boxes = manager()
-        _ = try await boxes.ensureRunning(project("one"), .start)
+        _ = try await prepared(boxes)
         provider.failures["fork"] = [.http(status: 400, code: "bad_fork", message: "no")]
         let two = try await boxes.ensureRunning(project("two"), .start)
         XCTAssertEqual(provider.count("fork"), 1)
@@ -322,8 +457,7 @@ final class CloudFastTests: XCTestCase {
     func testALimitOfBoatsIsNotTriedAroundWithAnotherBox() async throws {
         answerGolden()
         let boxes = manager()
-        _ = try await boxes.ensureRunning(project("one"), .start)
-        _ = try await boxes.ensureRunning(project("two"), .start)
+        _ = try await prepared(boxes)
         let created = provider.created
         provider.failures["fork"] = [.limit(code: "rate_limited", message: "slow down", retryAfter: 60)]
         do {
@@ -339,14 +473,22 @@ final class CloudFastTests: XCTestCase {
             BoxRecord(boxID: "bx_abcd2345", stoppedAt: now.addingTimeInterval(-age * day), expired: expired,
                       golden: GoldenBox.State(tools: tools, unfit: unfit, since: unfit == nil ? nil : now.addingTimeInterval(-age * day)))
         }
-        XCTAssertEqual(GoldenBox.use(nil, projects: 0, now: now), .skip)
-        XCTAssertEqual(GoldenBox.use(nil, projects: 1, now: now), .prepare)
-        XCTAssertEqual(GoldenBox.use(record(), projects: 1, now: now), .copy)
-        XCTAssertEqual(GoldenBox.use(record("older"), projects: 1, now: now), .prepare, "the tools changed")
-        XCTAssertEqual(GoldenBox.use(record(age: 13), projects: 1, now: now), .prepare, "boat deletes its disk after 14 days")
-        XCTAssertEqual(GoldenBox.use(record(expired: true), projects: 1, now: now), .prepare)
-        XCTAssertEqual(GoldenBox.use(record(unfit: "x"), projects: 1, now: now), .skip)
-        XCTAssertEqual(GoldenBox.use(record(unfit: "x", age: 8), projects: 1, now: now), .prepare)
+        func use(_ golden: BoxRecord?, others: Int = 1) -> GoldenBox.Use {
+            var records = Dictionary(uniqueKeysWithValues: (0..<others).map { ("p\($0)", BoxRecord(boxID: "bx_other\($0)")) })
+            records[GoldenBox.project.key] = golden
+            return GoldenBox.use(records, now: now)
+        }
+        XCTAssertEqual(use(nil, others: 0), .skip)
+        XCTAssertEqual(use(nil), .prepare)
+        XCTAssertEqual(use(record()), .copy)
+        XCTAssertEqual(use(record("older")), .prepare, "the tools changed")
+        XCTAssertEqual(use(record(age: 13)), .prepare, "boat deletes its disk after 14 days")
+        XCTAssertEqual(use(record(expired: true)), .prepare)
+        XCTAssertEqual(use(record(unfit: "x")), .skip)
+        XCTAssertEqual(use(record(unfit: "x", age: 8)), .prepare)
+        UserDefaults.standard.set(false, forKey: "cloudPreparedBox")
+        defer { UserDefaults.standard.removeObject(forKey: "cloudPreparedBox") }
+        XCTAssertEqual([use(nil), use(record()), use(record("older"))], [.skip, .skip, .skip], "the one switch")
     }
 
     /// The real check, in a fake home.
@@ -389,6 +531,65 @@ final class CloudFastTests: XCTestCase {
         }
         XCTAssertFalse(found.contains(token), "names only")
         XCTAssertFalse(GoldenBox.install(files: []).contains("TOKEN"), "and nothing brings one")
+    }
+
+    /// Everything a project's box may hold is put in a fake home; after the clean-up only Tako's own
+    /// files and what boat has there are left, and the check agrees.
+    func testWhatIsLeftOnThePreparedBox() throws {
+        let home = directory.appendingPathComponent("home"), shm = directory.appendingPathComponent("shm")
+        try FileManager.default.createDirectory(at: shm, withIntermediateDirectories: true)
+        func put(_ path: String, _ text: String = "x", in root: URL? = nil) throws {
+            let url = (root ?? home).appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        }
+        func files(_ root: URL) -> [String] {
+            (FileManager.default.enumerator(atPath: root.path)?.allObjects as? [String] ?? []).filter {
+                var isFolder: ObjCBool = false
+                return FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path, isDirectory: &isFolder) && !isFolder.boolValue
+            }.sorted()
+        }
+        func sh(_ script: String) throws -> BoxCommandResult {
+            let process = Process(), out = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", script]
+            process.environment = ["HOME": home.path, "TAKO_SHM_DIR": shm.path, "PATH": "/usr/bin:/bin"]
+            process.standardOutput = out
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return BoxCommandResult(exitCode: Int(process.terminationStatus), stdout: String(decoding: data, as: UTF8.self), stderr: "", timedOut: false)
+        }
+        let own = RemoteAgentConfig(port: 47_830, home: home.path).files().map { String($0.path.dropFirst(home.path.count + 1)) } + [".tmux.conf", ".ascii/a.json"]
+        for path in own { try put(path) }
+        // Agent setup, as carried.
+        try put(".tako/carry/setup/index", "h1 644 .claude/CLAUDE.md\nh2 644 .claude/skills/my skill/SKILL.md\nh3 644 ../outside\n")
+        try put(".claude/CLAUDE.md")
+        try put(".claude/skills/my skill/SKILL.md")
+        try put("outside", in: directory)
+        // Env files, launchers with hook tokens, sign-ins in memory, and conversations.
+        for path in ["work/web/.env", "work/web/.git/config", ".tako/sessions/tako-1.sh", ".tako/carry/env-web/f/h4", ".tako/accounts/codex/a/config.toml",
+                     ".claude/projects/web/1.jsonl", ".claude/history.jsonl", ".codex/sessions/1.jsonl", ".codex/history.jsonl", ".bash_history"] { try put(path) }
+        for path in ["tako-tako-1.env", "tako-carry/tako-1/env/part.1", "tako-signin/codex-a.json"] { try put(path, in: shm) }
+
+        XCTAssertEqual(try sh(GoldenBox.scrub).exitCode, 0)
+        XCTAssertEqual(files(home), own.sorted())
+        XCTAssertEqual(files(shm), [])
+        XCTAssertEqual(files(directory).filter { $0 == "outside" }, ["outside"], "a list can't reach out of the home")
+        XCTAssertNil(GoldenBox.problem(in: try sh(GoldenBox.check)))
+
+        // A sign-in made on the box itself isn't tidied away: such a box is given up.
+        try put(".codex/auth.json", "{}")
+        XCTAssertNotEqual(try sh(GoldenBox.scrub).exitCode, 0)
+    }
+
+    func testTheBoxesListNamesIt() {
+        let record = BoxRecord(boxID: "bx_abcd2345", golden: GoldenBox.State(tools: GoldenBox.tools)), key = GoldenBox.project.key
+        let rows = BoxRow.rows(records: [key: record], running: [key], ledger: BoxLedger(), names: [:], agents: [:], now: clock.now)
+        XCTAssertEqual(rows.map(\.project), [GoldenBox.title])
+        XCTAssertEqual(rows.map(\.stateText), ["Being prepared"])
+        XCTAssertEqual(rows.map(\.workText), ["Nothing of yours"])
     }
 
     // MARK: - Sizes and the daily limit

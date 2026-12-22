@@ -39,6 +39,9 @@ public func XCTAssertNil(_ v: @autoclosure () throws -> Any?, _ message: @autocl
 public func XCTAssertNotNil(_ v: @autoclosure () throws -> Any?, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
     if (try? v()) == nil { XCTestShim.fail("XCTAssertNotNil \(message())", file, line) }
 }
+public func XCTAssertThrowsError<T>(_ v: @autoclosure () throws -> T, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
+    if (try? v()) != nil { XCTestShim.fail("expected an error \(message())", file, line) }
+}
 public func XCTAssertNoThrow<T>(_ v: @autoclosure () throws -> T, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
     do { _ = try v() } catch { XCTestShim.fail("XCTAssertNoThrow: \(error) \(message())", file, line) }
 }

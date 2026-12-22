@@ -18,6 +18,8 @@ struct BoxStart: Sendable {
     struct SignIns: Sendable {
         var token: String
         var secrets: [String: String]
+        /// The agent's own account.
+        var account: BoxSignIn?
     }
 
     struct Request: Sendable {
@@ -26,8 +28,9 @@ struct BoxStart: Sendable {
         /// The attempt before this one failed, so what Tako remembers of the box may be old.
         var fresh = false
         var signIns: @Sendable () async -> SignIns
-        /// Sends what the project carries to the box; started with the box up, over before the setup.
-        var carry: @Sendable (BoxInfo) async throws -> Void = { _ in }
+        /// Sends what travels to the box, once it is up; the setup then puts it in place, told by
+        /// the variables this returns. It never fails a start.
+        var carry: @Sendable (BoxInfo) async -> [String: String] = { _ in [:] }
         /// Writes the ssh config and dials the bridge, so it is up when the agent's first hooks fire.
         var link: @Sendable (BoxEndpoint) async throws -> Void
         /// For this agent's pane.
@@ -35,6 +38,8 @@ struct BoxStart: Sendable {
         /// For the panes of all agents waiting for the same box.
         var tellAll: @Sendable (BoxProgress) -> Void = { _ in }
         var clock = StartClock()
+        /// The question before this start named the base box and its cost.
+        var mayPrepareBase = false
     }
 
     struct Ready: Sendable {
@@ -61,35 +66,38 @@ struct BoxStart: Sendable {
             try await request.link(endpoint)
             return endpoint
         }
-        async let first = attempt(request, box: box, signIns: signIns, home: Self.home)
+        let carried = Task { await clock.time(.files) { await request.carry(box) } }
+        async let first = attempt(request, box: box, signIns: signIns, carried: carried, home: Self.home)
         let endpoint = try await reached
         let home = "/home/\(endpoint.user)"
         var setup = await first
-        if home != Self.home { setup = await attempt(request, box: box, signIns: signIns, home: home) }
+        if home != Self.home { setup = await attempt(request, box: box, signIns: signIns, carried: carried, home: home) }
         let output = try setup.get()
         for note in BoxBootstrap.notes(in: output) { request.tell(.note(note)) }
         request.tell(.step("Opening the agent"))
+        // After this start, and beside everything that follows.
+        if request.mayPrepareBase { Task { [boxes] in await boxes.prepareBase() } }
         return Ready(endpoint: endpoint, output: output, kind: kind)
     }
 
-    private func attempt(_ request: Request, box: BoxInfo, signIns: Task<SignIns, Never>, home: String) async -> Result<String, Error> {
+    private func attempt(_ request: Request, box: BoxInfo, signIns: Task<SignIns, Never>, carried: Task<[String: String], Never>,
+                         home: String) async -> Result<String, Error> {
         do {
-            let signIns = await signIns.value
-            if home == Self.home { try await request.clock.time(.files) { try await request.carry(box) } }
-            return .success(try await request.clock.time(.setup) { try await setUp(request, box: box.id, signIns: signIns, home: home) })
+            let signIns = await signIns.value, carried = await carried.value
+            return .success(try await request.clock.time(.setup) { try await setUp(request, box: box.id, signIns: signIns, carried: carried, home: home) })
         } catch { return .failure(error) }
     }
 
     /// Everything on the box in one command: its own part once for all agents that start together,
     /// and this agent's worktree and tmux session.
-    private func setUp(_ request: Request, box: String, signIns: SignIns, home: String) async throws -> String {
+    private func setUp(_ request: Request, box: String, signIns: SignIns, carried: [String: String], home: String) async throws -> String {
         let plan = request.plan, project = plan.project
         let record = await boxes.record(for: project)
         let known = record?.bootstrapVersion == BoxBootstrap.version
         let files = RemoteAgentConfig(port: ControlLink.boxPort, home: home).files()
-        let env = BoxBootstrap.environment(for: plan, secrets: signIns.secrets,
+        let env = BoxBootstrap.environment(for: plan, secrets: signIns.secrets, signIn: signIns.account,
                                            bridge: BoxBootstrap.bridgeEnvironment(for: plan, token: signIns.token, port: ControlLink.boxPort),
-                                           home: home, ended: record?.ended ?? [])
+                                           home: home, ended: record?.ended ?? []).merging(carried) { $1 }
         let launcher = BoxBootstrap.launcher(for: plan)
         let setup = BoxSetup(provider: provider, boxID: box, pause: pause, onStep: { request.tellAll(.step($0)) })
         let result = try await gate.run(

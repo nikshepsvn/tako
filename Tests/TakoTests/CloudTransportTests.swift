@@ -73,7 +73,8 @@ final class CloudTransportTests: XCTestCase {
           [ -d .claude/worktrees/'api' ] && cd .claude/worktrees/'api'
           exec "$HOME"/.tako/bin/claude --name 'api' --resume '0b7e7c1e-1111-4222-8333-444455556666'
         else
-          exec "$HOME"/.tako/bin/claude --name 'api' --session-id '0b7e7c1e-1111-4222-8333-444455556666' --worktree 'api' -- 'fix it'\\''s tests'
+          [ -d .claude/worktrees/'api' ] && cd .claude/worktrees/'api' || set -- --worktree 'api'
+          exec "$HOME"/.tako/bin/claude --name 'api' --session-id '0b7e7c1e-1111-4222-8333-444455556666' "$@" -- 'fix it'\\''s tests'
         fi
         """)
     }
@@ -123,6 +124,11 @@ final class CloudTransportTests: XCTestCase {
             var plan = try CloudTransport.plan(for: spec, resume: false, task: "go").get()
             spec.agentSessionId = "thread-1"
             XCTAssertEqual(plan.again(for: spec), plan, "a first start that failed half way is still the first")
+            var moved = spec, old = plan
+            moved.account = "work"
+            XCTAssertEqual(plan.again(for: moved).account, "work", "moved before it ever ran")
+            old.kind = nil
+            XCTAssertEqual(old.again(for: spec).kind, kind, "saved before plans named the kind")
             // What `prepare` saves once the agent has run.
             plan.firstCommand = nil
             plan.firstStart = false
@@ -153,16 +159,20 @@ final class CloudTransportTests: XCTestCase {
             XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: repo).sorted(), before)
             XCTAssertEqual(runGit(["-C", repo, "worktree", "list"])?.split(separator: "\n").count, 1)
 
-            let name = "site-" + spec.id.uuidString.lowercased().prefix(4)
+            let name = "site-" + spec.id.uuidString.lowercased().prefix(8)
             let plan = try CloudTransport.plan(for: prepared.spec, resume: false, task: nil).get()
+            XCTAssertEqual(plan.worktreeBase, branch)
+            XCTAssertEqual(plan.localRoot, info.root)
+            XCTAssertNil(plan.byUser, "only what starts it knows")
             if kind == .codex {
                 XCTAssertEqual(plan.worktreePath, ".tako/worktrees/" + name)
                 XCTAssertEqual(plan.worktreeBranch, "ht/" + name)
-                XCTAssertEqual(plan.worktreeBase, branch)
                 XCTAssertEqual(plan.remoteDir, ".tako/worktrees/" + name)
             } else {
-                XCTAssertNil(plan.worktreePath, "Claude makes its own")
-                XCTAssertTrue(plan.command.contains("--worktree '\(name)'"), plan.command)
+                XCTAssertEqual(plan.worktreePath, ".claude/worktrees/" + name, "where Claude would make it")
+                XCTAssertEqual(plan.worktreeBranch, prepared.spec.worktreeBranch)
+                XCTAssertEqual(plan.remoteDir, "", "the command goes in by itself")
+                XCTAssertTrue(plan.command.contains("set -- --worktree '\(name)'"), plan.command)
             }
         }
     }

@@ -209,9 +209,11 @@ struct RemoteAgentConfig: Equatable {
 
     // MARK: - Claude Code
 
-    /// `--mcp-config` for Tako's tools over HTTP.
+    /// `--mcp-config` for Tako's tools over HTTP. The timeout is Codex's (below): Claude gives up on a
+    /// silent HTTP call after five minutes, and wait_for and ask_chrome can take longer.
     func claudeMCPConfig(credentials: Credentials = .environment) -> String {
-        AgentIntegration.json(["mcpServers": ["tako": ["type": "http", "url": mcpURL, "headers": headers(credentials)]]])
+        AgentIntegration.json(["mcpServers": ["tako": ["type": "http", "url": mcpURL, "headers": headers(credentials),
+                                                     "timeout": 1_600_000]]])
     }
 
     /// `--settings`: the same hooks as on the Mac (ClaudeAdapter.settings), sent to the bridge.
@@ -267,7 +269,9 @@ struct RemoteAgentConfig: Equatable {
     /// app-server: Tako follows Codex's app-server only on the Mac; here approvals come through
     /// the PermissionRequest hook.
     func codexWrapper(credentials: Credentials = .environment) -> String {
+        // The config that came along may say "keyring", which a box doesn't have.
         let overrides = CodexAdapter.hookOverrides(ht: htPath)
+            + ["-c", "cli_auth_credentials_store=\"file\""]
             + ["-c", "notify=[\(LazyMCP.tomlString(htPath)),\"hook\",\"codex-notify\"]"]
             + codexMCPOverrides(credentials: credentials)
             + ["-c", "tui.notification_method=\"osc9\"", "-c", "tui.notification_condition=\"always\""]

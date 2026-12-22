@@ -70,9 +70,29 @@ extension SessionStore {
         return sessions.first { $0.id == id }
     }
 
-    /// Why nobody but the user may allow this request: the agent didn't say what it is about, or
-    /// `RiskyRequest` objects to it.
+    private static let inUsersChrome = "an action in the user's own Chrome"
+
+    /// Why nobody but the user may allow this request: it is a Chrome helper's, the agent didn't say
+    /// what it is about, or `RiskyRequest` objects to it.
     func whyLeftToUser(_ session: TerminalSession, _ approval: PendingApproval) -> String? {
-        approval.unnamed ?? RiskyRequest.reason(tool: approval.toolName, request: approval.request, workspace: session.spec.workPath)
+        if session.isChromeHelper { return Self.inUsersChrome }
+        return approval.unnamed ?? RiskyRequest.reason(tool: approval.toolName, request: approval.request, workspace: session.spec.workPath)
+    }
+
+    /// The same for whatever `session` waits on, its hook held or let go to the agent's own dialog.
+    /// The call behind the wait outlives the hook and carries its tool and every line; the one-line
+    /// summary has neither.
+    func whyLeftToUser(_ session: TerminalSession, waiting: String) -> String? {
+        if session.isChromeHelper { return Self.inUsersChrome }
+        if let approval = approvals[session.id] { return whyLeftToUser(session, approval) }
+        // Claude names the request it waits on, so any other words are a dialog of another kind
+        // (a question, an MCP server's form) and not about the last call.
+        guard session.pendingQuestion == nil, let detail = session.pendingDetail,
+              session.kind != .claude || detail.summary == waiting else {
+            return RiskyRequest.reason(tool: nil, request: session.pendingRequest ?? waiting, workspace: session.spec.workPath)
+        }
+        if let risk = detail.risk { return risk }
+        // With no hook the answer goes to the dialog on screen, which another call may have opened.
+        return PromptScreen.shows(detail, on: session.surface.readViewport()) ? nil : "something that may not be what its screen shows"
     }
 }

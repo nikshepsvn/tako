@@ -79,7 +79,7 @@ extension SessionStore {
     func currentDesk() -> SumiDesk {
         // Agents still on their way back keep the seat they had.
         var seats = sumiBrain.returning?.seats ?? [:]
-        for session in sessions where session.kind.isAgent && !session.isSumi {
+        for session in sessions where session.kind.isAgent && !session.isSumi && !session.isChromeHelper {
             let seat = SumiDesk.Seat(watch: sumiWatches[session.id], repeatWatch: sumiBrain.repeatWatches[session.id],
                                      delegation: session.delegation, facts: session.facts == AgentFacts() ? nil : session.facts,
                                      working: session.state == .working ? true : nil)

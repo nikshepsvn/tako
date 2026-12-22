@@ -12,6 +12,7 @@ enum CloudDoctor {
         var hasBoatKey = false
         var hasSSHKey = false
         var hasClaudeToken = false
+        var sharesCodex = false
         var sharesGitHub = false
         var hasMosh = false
         var times = StartTimes()
@@ -26,9 +27,10 @@ enum CloudDoctor {
         facts.records = try? CloudFile.read(directory.appendingPathComponent(CloudFile.boxes), empty: [:])
         facts.ledger = try? CloudFile.read(directory.appendingPathComponent(CloudFile.usage), empty: BoxLedger())
         facts.times = (try? CloudFile.read(directory.appendingPathComponent(StartTimes.file), empty: StartTimes())) ?? StartTimes()
-        facts.hasSSHKey = CloudTransport.publicKey() != nil
+        facts.hasSSHKey = BoxSSHKey().state == .ready
         facts.hasClaudeToken = Vault.has(Vault.claudeTokenService)
         facts.sharesGitHub = CloudSettings.sharesGitHub
+        facts.sharesCodex = SignInGrants().sharesAny(.codex)
         facts.hasMosh = ["/opt/homebrew/bin/mosh", "/usr/local/bin/mosh"].contains { FileManager.default.isExecutableFile(atPath: $0) }
         return facts
     }
@@ -41,14 +43,15 @@ enum CloudDoctor {
 
     private static func setup(_ facts: Facts) -> String {
         var missing: [String] = []
-        if !facts.hasBoatKey { missing.append("no boat API key in the Keychain (service \(Vault.boatService))") }
-        if !facts.hasSSHKey { missing.append("no SSH key at \(abbreviateHome(CloudTransport.keyPath))") }
-        guard missing.isEmpty else { return line(false, missing.joined(separator: "; ") + ". No box can start") }
+        if !facts.hasBoatKey { missing.append("no boat API key") }
+        if !facts.hasSSHKey { missing.append("no SSH key pair at \(abbreviateHome(CloudTransport.keyPath))") }
+        guard missing.isEmpty else { return line(false, missing.joined(separator: "; ") + ". No box can start. " + CloudSettings.setupHint) }
         return line(true, facts.hasMosh ? "boat key, SSH key and mosh are there" : "boat key and SSH key are there; no mosh on this Mac, so panes use ssh (brew install mosh)")
     }
 
     private static func signIns(_ facts: Facts) -> String {
         line(true, "boxes get " + (facts.hasClaudeToken ? "your Claude token" : "no Claude token, so Claude asks to sign in on each box")
+            + (facts.sharesCodex ? ", a short-lived Codex token" : "")
             + (facts.sharesGitHub ? " and your GitHub sign-in" : "; not your GitHub sign-in"))
     }
 
