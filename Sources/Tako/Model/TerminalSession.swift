@@ -499,6 +499,8 @@ final class TerminalSession: ObservableObject, Identifiable {
             // The link dropped or it was restarted since: the text is kept for the next time.
             guard self.surface === terminal, self.mayTypeWakeDraft else {
                 if self.surface === terminal, self.userEdits == edits { self.userDraftInProgress = false }
+                // A new terminal may have been ready already, and was turned away while this was due.
+                self.deliverWakeDraft()
                 return
             }
             let draft = self.wakeDraft
