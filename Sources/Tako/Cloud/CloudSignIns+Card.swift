@@ -5,7 +5,7 @@ import AppKit
 extension CloudSignIns {
     enum Fix: Equatable {
         /// The box waits for a sign-in in a browser: opens the page, with its code copied.
-        case openPage(BoxLogin)
+        case openPage(BoxLogin, others: Int)
         /// The account is signed out here, which one sign-in fixes for every box.
         case signInOnMac
         case sendAgain
@@ -16,7 +16,7 @@ extension CloudSignIns {
 
         var title: String {
             switch self {
-            case .openPage: return "Open Sign-In Page"
+            case .openPage(_, let others): return others == 0 ? "Open Sign-In Page" : "Sign In to \(others + 1) Boxes"
             case .signInOnMac: return "Sign In on This Mac"
             case .sendAgain: return "Send Sign-In Again"
             case .share: return "Use This Mac's Sign-In"
@@ -27,8 +27,10 @@ extension CloudSignIns {
 
         var help: String {
             switch self {
-            case .openPage(let login) where login.code != nil: return "Opens the page in your browser and copies the code \(login.code ?? "") to paste there"
-            case .openPage: return "Opens the page in your browser. Paste the code it gives you in this agent's pane"
+            case .openPage(let login, let others):
+                let next = others == 0 ? "" : ". The next box's page opens when this one is done"
+                guard let code = login.code else { return "Opens the page in your browser. Paste the code it gives you in this agent's pane" + next }
+                return "Opens the page in your browser and copies the code \(code) to paste there" + next
             case .signInOnMac: return "Opens a terminal that signs the account in here. Tako then sends it to your boxes"
             case .sendAgain: return "Gets a new token from this Mac's Codex and sends it to the box"
             case .share: return "Asks what you agree to, then starts the agent again on the same conversation"
@@ -39,9 +41,10 @@ extension CloudSignIns {
     }
 
     func fix(for id: UUID, kind: SessionKind, account: AgentAccount) -> Fix {
-        if let login = logins[id] { return .openPage(login) }
+        if let login = logins[id] { return .openPage(login, others: queue.others(than: id)) }
         let sent = isOnAccount(id)
         switch kind {
+        case .claude where !sources.usesClaudeToken: return .signInOnBox
         case .claude where sent: return .addToken
         case .claude: return claudeTokens.contains(account.key) && grants[account] != .declined ? .share : .signInOnBox
         case .codex where sent: return trouble[account.key] == nil ? .sendAgain : .signInOnMac
@@ -52,13 +55,7 @@ extension CloudSignIns {
 
     func perform(_ fix: Fix, for session: TerminalSession, account: AgentAccount, store: SessionStore) {
         switch fix {
-        case .openPage(let login):
-            if let code = login.code {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(code, forType: .string)
-            }
-            store.select(session)
-            NSWorkspace.shared.open(login.page)
+        case .openPage(let login, _): open(login, for: session, store: store)
         case .signInOnMac: store.signIn(account)
         case .sendAgain: Task { await sendAgain(session, account: account) }
         case .share:
@@ -70,7 +67,20 @@ extension CloudSignIns {
         case .signInOnBox:
             signingInAgain.insert(session.id)
             startAgain(session)
+            queue.want(session.id)
         }
+    }
+
+    /// The page in the browser, its code copied, and the pane in front: Claude's page gives a code
+    /// to paste there.
+    private func open(_ login: BoxLogin, for session: TerminalSession, store: SessionStore) {
+        if let code = login.code {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(code, forType: .string)
+        }
+        queue.opened(session.id)
+        store.select(session)
+        NSWorkspace.shared.open(login.page)
     }
 
     private func sendAgain(_ session: TerminalSession, account: AgentAccount) async {
@@ -97,6 +107,9 @@ extension CloudSignIns {
         logins[session.id] = nil
         // Only this: a usage limit on the same card is still one.
         if session.signInNeeded { session.signInNeeded = false }
+        guard queue.waiting.contains(session.id) else { return }
+        if let next = queue.done(session.id), let login = logins[next], let store = session.store,
+           let waiting = store.sessions.first(where: { $0.id == next }) { open(login, for: waiting, store: store) }
     }
 
     // MARK: - Noticing
@@ -126,8 +139,8 @@ extension CloudSignIns {
         let screen = session.surface.readViewport()
         let login = BoxLogin(screen)
         if logins[session.id] != login { logins[session.id] = login }
-        if login != nil {
-            flag(session, .waiting, "\(session.kind.displayName) needs you to sign in on its box, once")
+        if let login {
+            waits(session, login)
         } else if use.way == .sent, PromptScreen.hasSignIn(screen, kind: session.kind) {
             let trouble = trouble[use.account.key]
             // Signed in again here: at this screen Codex doesn't look for it by itself.
@@ -138,10 +151,22 @@ extension CloudSignIns {
         }
     }
 
-    private func flag(_ session: TerminalSession, _ problem: Problem, _ reason: String) {
+    /// Boxes that start together make one notification, and one more that says there are others.
+    private func waits(_ session: TerminalSession, _ login: BoxLogin) {
+        let news = queue.add(session.id)
+        flag(session, .waiting, "\(session.kind.displayName) needs you to sign in on its box, once", isTold: news != .first)
+        if news == .second {
+            session.store?.notifier.postLink(identifier: "cloud-sign-ins", title: "More boxes need a sign-in",
+                                             body: "Press Sign In on any of their cards. The other pages follow, one at a time")
+        }
+        if queue.isWanted(session.id), let store = session.store { open(login, for: session, store: store) }
+    }
+
+    private func flag(_ session: TerminalSession, _ problem: Problem, _ reason: String, isTold: Bool = false) {
         if !session.signInNeeded { session.signInNeeded = true }
         guard flagged.updateValue(problem, forKey: session.id) != problem else { return }
         session.record(.failure, reason)
+        guard !isTold else { return }
         session.store?.notifier.post(session: session, title: "@\(session.label)", body: reason, foreground: true, kind: .note)
     }
 

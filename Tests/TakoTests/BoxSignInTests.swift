@@ -149,6 +149,36 @@ final class BoxSignInTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(".tako/accounts").path), "none in a box others are made from")
     }
 
+    /// Agents that start together on a new box: one signs in, the others wait and find it done.
+    func testOneSignInServesEveryAgentThatStartsWithIt() throws {
+        stub(bin.appendingPathComponent("flock"), #"""
+        # Enough of flock for one lock: held while the folder is there.
+        [ "$1" = -n ] && { mkdir "$ROOT/held" 2>/dev/null; exit; }
+        while ! mkdir "$ROOT/held" 2>/dev/null; do sleep 0.1; done
+        """#)
+        stub(home.appendingPathComponent(".tako/bin/claude"), #"""
+        case "$*" in
+          "auth status") [ -f "$ROOT/signed-in" ] || exit 1; rmdir "$ROOT/held" ;;
+          "auth login --claudeai") echo in >> "$ROOT/logins"; sleep 1; touch "$ROOT/signed-in"; rmdir "$ROOT/held" ;;
+        esac
+        """#)
+        let env = BoxSignIn(kind: .claude, account: "default", way: .box).environment
+        let group = DispatchGroup(), lock = NSLock()
+        nonisolated(unsafe) var outputs: [String] = []
+        for name in ["one", "two", "three"] {
+            group.enter()
+            DispatchQueue.global().async { [self] in
+                let output = (try? launch(name, env, kind: .claude))?.output ?? "failed"
+                lock.withLock { outputs.append(output) }
+                group.leave()
+            }
+        }
+        group.wait()
+        XCTAssertEqual(outputs.filter { $0.contains(BoxSignIn.loginMarker) }.count, 1, "\(outputs)")
+        XCTAssertEqual(outputs.filter { $0.contains("[tako] Waiting") }.count, 2, "\(outputs)")
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("logins"), encoding: .utf8), "in\n")
+    }
+
     func testTheAgentIsReplacedOncePerRequest() throws {
         live("one")
         var env = codex().environment

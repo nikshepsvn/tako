@@ -60,7 +60,10 @@ private struct AccountSection: View {
                                signIn: { signIn(account) },
                                remove: account.isDefault ? nil : {
                                    accounts.remove(account)
-                                   Task { await CloudSignIns.shared.accountRemoved(account) }
+                                   Task {
+                                       guard let problem = await CloudSignIns.shared.accountRemoved(account) else { return }
+                                       TerminalSessionFactory.store?.report(UserFacingError(headline: "“\(account.name)” was removed from Tako.", detail: problem))
+                                   }
                                })
                     if canAdd { Divider().opacity(0.5) }
                 }

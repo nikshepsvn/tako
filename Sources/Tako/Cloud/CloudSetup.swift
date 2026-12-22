@@ -5,6 +5,7 @@ struct CloudSetupFacts: Equatable, Sendable {
     var hasBoatKey = false
     var sshKey = BoxSSHKey.State.missing
     var hasClaudeToken = false
+    var usesClaudeToken = CloudSettings.usesClaudeToken
     /// The user agreed that boxes may use this Mac's Codex sign-in (CloudSignIns).
     var sharesCodex = false
     var hasGitHubCLI = false
@@ -72,6 +73,10 @@ struct CloudSetupRow: Equatable {
             case .noPrivateKey: detail = "\(path).pub is there without its private key. Tako doesn't replace it: move it away, then make a new pair."
             }
             return CloudSetupRow(item: item, state: facts.sshKey == .ready ? .done : .missing, title: "SSH key", detail: detail)
+        case .claude where !facts.usesClaudeToken:
+            return CloudSetupRow(item: item, state: .onBox, title: "Claude",
+                                 detail: "Nothing to set up. It signs in once on each box: its card opens the page, and the box keeps the sign-in."
+                                     + (facts.hasClaudeToken ? " " + SignInWords.oldToken : ""))
         case .claude:
             return CloudSetupRow(item: item, state: facts.hasClaudeToken ? .done : .optional, title: "Claude", detail: facts.hasClaudeToken
                 ? "Its token is in your Keychain and goes to each cloud agent as it starts. Code on a box can use it."

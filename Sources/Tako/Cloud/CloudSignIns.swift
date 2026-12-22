@@ -14,6 +14,8 @@ final class CloudSignIns: ObservableObject {
         var changedAt: @Sendable (AgentAccount) -> Date? = { CodexSignIn.changedAt($0) }
         var claudeToken: @Sendable (AgentAccount) -> String? = { Vault.read(CloudSignIns.service($0)) }
         var hasClaudeToken: @Sendable (AgentAccount) -> Bool = { Vault.has(CloudSignIns.service($0)) }
+        var removeClaudeToken: @Sendable (AgentAccount) throws -> Void = { try Vault.remove(CloudSignIns.service($0)) }
+        var usesClaudeToken = CloudSettings.usesClaudeToken
         var now: @Sendable () -> Date = { Date() }
     }
 
@@ -36,6 +38,7 @@ final class CloudSignIns: ObservableObject {
     @Published private(set) var claudeTokens: Set<String> = []
     /// Sign-ins waiting for the user on a box, by session.
     @Published var logins: [UUID: BoxLogin] = [:]
+    @Published var queue = SignInQueue()
     /// The account whose token field is open in Settings › Accounts.
     @Published var addingToken: String?
 
@@ -112,6 +115,7 @@ final class CloudSignIns: ObservableObject {
     /// Never this Mac's own Claude login: Anthropic doesn't let other apps pass that on.
     private func claude(_ account: AgentAccount, ask: Ask?, note: Note) async -> BoxSignIn? {
         let sources = sources
+        guard sources.usesClaudeToken else { return nil }
         let has = await Task.detached { sources.hasClaudeToken(account) }.value
         if has { claudeTokens.insert(account.key) } else { claudeTokens.remove(account.key) }
         var why = "it has no token for cloud boxes"
@@ -157,6 +161,7 @@ final class CloudSignIns: ObservableObject {
     func ended(_ id: UUID) {
         uses[id] = nil
         logins[id] = nil
+        queue.drop(id)
         looked[id] = nil
         flagged[id] = nil
         signingInAgain.remove(id)
@@ -253,6 +258,7 @@ final class CloudSignIns: ObservableObject {
         guard !renewing else { return }
         renewing = true
         defer { renewing = false }
+        await takeOffLeft(reachable)
         let sent = uses.values.filter { $0.account.kind == .codex && $0.way == .sent && reachable.contains($0.box) }
         for account in Set(sent.map(\.account)) { await renew(account, reachable: reachable) }
     }
@@ -310,25 +316,56 @@ final class CloudSignIns: ObservableObject {
         await refresh()
     }
 
-    func stopSharing(_ account: AgentAccount) async {
+    /// What didn't work of it, in words for the user; from here on nothing is sent either way.
+    @discardableResult
+    func stopSharing(_ account: AgentAccount) async -> String? {
+        grants[account] = .declined
+        var problem: String?
         if account.kind == .claude {
-            let service = Self.service(account)
-            try? await Task.detached { try Vault.remove(service) }.value
-            grants[account] = nil
+            let sources = sources
+            if await Task.detached(operation: { (try? sources.removeClaudeToken(account)) != nil }).value { grants[account] = nil } else {
+                problem = SignInWords.notRemoved(account, Self.service(account))
+            }
         } else {
-            grants[account] = .declined
-            let env = BoxSignIn(kind: account.kind, account: account.id, way: .sent).environment
-            for box in Set(uses.values.filter { $0.account == account && $0.way == .sent }.map(\.box)) { _ = await send(box, BoxSignIn.forgetScript, env) }
+            let boxes = Set(uses.values.filter { $0.account == account && $0.way == .sent }.map(\.box)).union(grants.left[account.key] ?? [])
+            let left = await takeOff(account, boxes)
+            grants.left[account.key] = left.sorted()
+            if !left.isEmpty { problem = SignInWords.notTaken(from: left.count) }
         }
         trouble[account.key] = nil
         held[account.key] = nil
         await refresh()
+        return problem
+    }
+
+    /// The boxes that didn't take it.
+    private func takeOff(_ account: AgentAccount, _ boxes: Set<String>) async -> Set<String> {
+        let env = BoxSignIn(kind: account.kind, account: account.id, way: .sent).environment
+        var left: Set<String> = []
+        for box in boxes where !(await send(box, BoxSignIn.forgetScript, env)) { left.insert(box) }
+        return left
+    }
+
+    /// Boxes that were out of reach when sharing ended, now that they answer.
+    private func takeOffLeft(_ reachable: Set<String>) async {
+        for (key, boxes) in grants.left {
+            let parts = key.split(separator: "/", maxSplits: 1).map(String.init)
+            guard parts.count == 2, let kind = SessionKind(rawValue: parts[0]) else { continue }
+            let account = AgentAccount(id: parts[1], kind: kind, name: parts[1])
+            // Agreed to again since: the box may have it.
+            if case .shared? = grants[account] { grants.left[key] = nil; continue }
+            let now = reachable.intersection(boxes)
+            guard !now.isEmpty else { continue }
+            let still = await takeOff(account, now)
+            grants.left[key] = boxes.filter { !now.contains($0) || still.contains($0) }
+        }
     }
 
     /// The account was removed from Tako: another by its name must not find its sign-in here.
-    func accountRemoved(_ account: AgentAccount) async {
-        await stopSharing(account)
+    func accountRemoved(_ account: AgentAccount) async -> String? {
+        let problem = await stopSharing(account)
         grants[account] = nil
+        return problem
     }
 
     /// Its token went from the Keychain: the next one is agreed to when it is saved.
@@ -362,6 +399,10 @@ final class CloudSignIns: ObservableObject {
         let name = account.kind.displayName
         guard account.kind != .agy else {
             return CloudSignInStatus(title: "Signs in on each box", detail: "agy keeps its sign-in in the Mac's Keychain and has no way to pass it on. A box asks once, and keeps it.")
+        }
+        if account.kind == .claude, !sources.usesClaudeToken {
+            return CloudSignInStatus(title: "Signs in on each box", detail: "Its card opens the page, once per box, and the box keeps the sign-in."
+                + (claudeTokens.contains(account.key) ? " " + SignInWords.oldToken : ""))
         }
         if account.kind == .claude, !claudeTokens.contains(account.key) {
             return CloudSignInStatus(title: "Signs in on each box", detail: "A box asks once, and keeps it. With a token from claude setup-token no box asks, for up to a year; it takes a Claude subscription.")

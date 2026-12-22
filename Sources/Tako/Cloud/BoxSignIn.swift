@@ -117,7 +117,7 @@ struct BoxSignIn: Equatable, Sendable {
       CODEX_HOME="$HOME/$TAKO_CODEX_HOME"
       export CODEX_HOME
       mkdir -p "$CODEX_HOME" || fail "can't create $CODEX_HOME"
-      for item in prompts skills rules sessions archived_sessions config.toml AGENTS.md history.jsonl; do
+      for item in prompts skills rules sessions archived_sessions config.toml AGENTS.md AGENTS.override.md history.jsonl; do
         case "$item" in *.*) ;; *) mkdir -p "$HOME/.codex/$item" ;; esac
         [ -e "$CODEX_HOME/$item" ] || [ -L "$CODEX_HOME/$item" ] || ln -s "$HOME/.codex/$item" "$CODEX_HOME/$item"
       done
@@ -186,7 +186,7 @@ struct BoxSignIn: Equatable, Sendable {
     #!/bin/sh
     \(prelude)
     sign_lock
-    rm -f "$sign_dir/$TAKO_SIGNIN.json"
+    rm -f "$sign_dir/$TAKO_SIGNIN.json" || exit 1
     echo forgotten
     """
 
@@ -220,6 +220,17 @@ struct BoxSignIn: Equatable, Sendable {
           echo; echo "\(loginMarker)"; echo "It is asked for once: this box keeps it, also while it is stopped."; echo
           "$@" || echo "[tako] That didn't sign you in."
         }
+        # What the user's CLAUDE.md names came to the box after this account's folder was made.
+        for item in ${CLAUDE_CONFIG_DIR:+"$HOME/.claude"/*.md}; do
+          [ ! -e "$item" ] || [ -e "$CLAUDE_CONFIG_DIR/${item##*/}" ] || ln -s "$item" "$CLAUDE_CONFIG_DIR/${item##*/}"
+        done
+        # One sign-in per account and box: agents that start together wait for the first one's.
+        if [ -n "${TAKO_LOGIN:-}" ]; then
+          sign_home="${CLAUDE_CONFIG_DIR:-${CODEX_HOME:-default}}"
+          ( umask 077; mkdir -p "$sign_dir" )
+          exec 8>"$sign_dir/login-${TAKO_LOGIN%-again}-${sign_home##*/}"
+          flock -n 8 || { echo "[tako] Waiting: another agent on this box is signing in to the same account."; flock 8; }
+        fi
         # Exit 1 is "not signed in"; anything else is no answer to that question.
         case "${TAKO_LOGIN:-}" in
           claude-again) sign_in "$HOME/.tako/bin/claude" auth login --claudeai ;;
@@ -229,6 +240,7 @@ struct BoxSignIn: Equatable, Sendable {
           agy-again) sign_in env -u HT_SESSION_ID "$HOME/.tako/bin/agy" login --no-browser ;;
           agy) env -u HT_SESSION_ID "$HOME/.tako/bin/agy" login --status >/dev/null 2>&1; [ $? -eq 1 ] && sign_in env -u HT_SESSION_ID "$HOME/.tako/bin/agy" login --no-browser ;;
         esac
+        exec 8>&-
         [ -n "${TAKO_SIGNIN:-}" ] || agent
         trap 'sign_release \(session); exit 129' HUP TERM
         trap : INT

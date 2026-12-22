@@ -46,6 +46,8 @@ final class CloudSignInsTests: XCTestCase {
     private var defaults: UserDefaults!
     private nonisolated let suite = "signin-tests-\(UUID().uuidString)"
     private var sent: [Sent] = []
+    /// Boxes that don't answer.
+    private var silent: Set<String> = []
     private var notes: [String] = []
     private var questions: [String] = []
 
@@ -62,12 +64,14 @@ final class CloudSignInsTests: XCTestCase {
         super.tearDown()
     }
 
-    private func make(claude tokens: [String: String] = [:]) -> CloudSignIns {
+    private func make(claude tokens: [String: String] = [:], usesClaudeToken: Bool = true) -> CloudSignIns {
         let mac = mac!
         let signIns = CloudSignIns(sources: CloudSignIns.Sources(
             codex: { mac.ask($0, $1) }, changedAt: { mac.changedAt($0) }, claudeToken: { tokens[$0.id] },
-            hasClaudeToken: { tokens[$0.id] != nil }, now: { mac.now }), grants: SignInGrants(defaults: defaults))
+            hasClaudeToken: { tokens[$0.id] != nil },
+            removeClaudeToken: { _ in throw CocoaError(.fileWriteNoPermission) }, usesClaudeToken: usesClaudeToken, now: { mac.now }), grants: SignInGrants(defaults: defaults))
         signIns.send = { [weak self] box, script, env in
+            guard self?.silent.contains(box) == false else { return false }
             self?.sent.append(Sent(box: box, token: env["TAKO_CODEX_TOKEN"], forgets: script == BoxSignIn.forgetScript))
             return true
         }
@@ -240,7 +244,60 @@ final class CloudSignInsTests: XCTestCase {
         XCTAssertEqual(next.way, .box)
     }
 
+    func testABoxThatDidntAnswerIsSaidAndToldLater() async throws {
+        mac.has(try access(token("a", hours: 240)), codex)
+        let signIns = make()
+        for box in ["box-1", "box-2"] { signIns.started(UUID(), await signIn(signIns, codex, answer(true)), account: codex, box: box) }
+        silent = ["box-2"]
+        let problem = await signIns.stopSharing(codex)
+        XCTAssertTrue(problem?.contains("1 box didn't answer") == true, problem ?? "nothing said")
+        // Also after Tako was started again.
+        let later = make()
+        await later.renew(reachable: ["box-1"])
+        XCTAssertEqual(sent.map(\.box), ["box-1"])
+        silent = []
+        await later.renew(reachable: ["box-1", "box-2"])
+        await later.renew(reachable: ["box-1", "box-2"])
+        XCTAssertEqual(sent, [Sent(box: "box-1", token: nil, forgets: true), Sent(box: "box-2", token: nil, forgets: true)])
+    }
+
+    func testATokenTheKeychainKeepsIsSaidAndNotSent() async {
+        let main = AgentAccount(id: "default", kind: .claude, name: "Default")
+        let signIns = make(claude: ["default": "sk-ant-oat01-main"])
+        _ = await signIn(signIns, main, answer(true))
+        let problem = await signIns.stopSharing(main)
+        XCTAssertTrue(problem?.contains(CloudSignIns.service(main)) == true, problem ?? "nothing said")
+        let next = await signIn(signIns, main, answer(true))
+        XCTAssertNil(next.secret)
+    }
+
     // MARK: - Claude
+
+    func testWithoutTheTokenPathClaudeAlwaysSignsInOnTheBox() async {
+        let main = AgentAccount(id: "default", kind: .claude, name: "Default")
+        let signIns = make(claude: ["default": "sk-ant-oat01-main"], usesClaudeToken: false)
+        let own = await signIn(signIns, main, answer(true))
+        XCTAssertEqual(own.environment, ["TAKO_LOGIN": "claude"])
+        XCTAssertEqual(questions, [])
+        XCTAssertEqual(signIns.fix(for: UUID(), kind: .claude, account: main), .signInOnBox)
+        XCTAssertEqual(signIns.status(main).title, "Signs in on each box")
+    }
+
+    func testBoxesThatStartTogetherAskOneAfterAnother() {
+        let (a, b, c) = (UUID(), UUID(), UUID())
+        var queue = SignInQueue()
+        XCTAssertEqual([a, a, b, c].map { queue.add($0) }, [.first, .known, .second, .more])
+        XCTAssertEqual(queue.others(than: b), 2)
+        queue.opened(b)
+        XCTAssertNil(queue.done(c), "signed in without the button")
+        XCTAssertEqual(queue.done(b), a, "the next page follows")
+        queue.opened(a)
+        queue.drop(a)
+        XCTAssertEqual(queue.waiting, [])
+        queue.want(a)
+        XCTAssertTrue(queue.isWanted(a))
+        XCTAssertFalse(queue.isWanted(a), "opened once")
+    }
 
     func testAClaudeAccountRunsOnItsOwnTokenOrSignsInOnTheBox() async {
         let main = AgentAccount(id: "default", kind: .claude, name: "Default"), other = AgentAccount(id: "work", kind: .claude, name: "Work")
