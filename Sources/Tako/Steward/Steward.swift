@@ -232,9 +232,10 @@ final class Steward: ObservableObject {
         if disk.warning == nil { reclaimable = nil }
         showDiskWarning()
         guard raised != nil else { return }
-        store.measureReclaimable { [weak self] found in
-            guard let self, self.disk.warning != nil else { return }
-            self.reclaimable = found
+        store.measureReclaimable { [weak self, weak store] found in
+            guard let self, let store, self.disk.warning != nil else { return }
+            // What looks unused may be a saved session's that couldn't be read.
+            self.reclaimable = store.restoration.hidesSessions ? found.withoutWorktrees() : found
             self.showDiskWarning()
             if let told = self.diskWarning { self.onEscalation?(told) }
         }
