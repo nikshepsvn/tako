@@ -1,11 +1,14 @@
 import Foundation
 
-/// Tako's own DevTools connection to the browsers of cloud agents: finds each one's page, and
-/// sets on it what must hold before its first site loads and as long as it is open.
+/// Tako's own DevTools connection for one page of a cloud agent: finds it, and sets on it what must
+/// hold before its first site loads and as long as it is open.
 ///
 /// Telling pages apart by what they say (`window.__tako`) is fine for the user's own agents, but a
 /// page a box chose could say anything. So a new browser first opens an empty page whose address
 /// holds a random word only Tako knows, and is known by Chromium's own ids from then on.
+///
+/// One each, because a page chooses how long some messages about it are (a worker's name), and one
+/// too long ends the connection: then that page closes, and no other's.
 final class CloudPageGuard: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.tako.cloud-browser.guard", qos: .userInitiated)
     // On `queue`.
@@ -14,7 +17,10 @@ final class CloudPageGuard: @unchecked Sendable {
     /// The tag of the browser each session belongs to.
     private var tags: [String: String] = [:]
     private var waiting: [Int: CheckedContinuation<[String: Any]?, Never>] = [:]
-    /// Called when the connection is lost, and with it what was set on every page.
+    /// The address looked for, the ids of what shows it by type, and who waits for them.
+    private var search: (address: String, found: [String: String], answer: CheckedContinuation<DevToolsGate.Tab?, Never>)?
+    private var closed = false
+    /// Called when the connection is lost, and with it what was set on the page.
     private let onLost: @Sendable () -> Void
 
     init(onLost: @escaping @Sendable () -> Void) { self.onLost = onLost }
@@ -23,9 +29,9 @@ final class CloudPageGuard: @unchecked Sendable {
     static func address(nonce: String) -> URL { URL(string: "about:blank#tako-" + nonce.lowercased())! }
 
     /// The browser showing `address(nonce:)`, with `tag` and the rules set on its page; nil when
-    /// it isn't there in time or a rule can't be set.
-    func adopt(nonce: String, tag: String, port: Int) async -> DevToolsGate.Tab? {
-        guard await connect(port: port) else { return nil }
+    /// it isn't there in time or a rule can't be set. `browser` is Chromium's DevTools address.
+    func adopt(nonce: String, tag: String, browser: URL) async -> DevToolsGate.Tab? {
+        connect(browser)
         guard let tab = await find(Self.address(nonce: nonce).absoluteString) else { return nil }
         guard let session = (await call("Target.attachToTarget", ["targetId": tab.page, "flatten": true]))?["sessionId"] as? String,
               await setRules(tag: tag, session) else { return nil }
@@ -81,32 +87,52 @@ final class CloudPageGuard: @unchecked Sendable {
         return String(decoding: data, as: UTF8.self)
     }
 
+    /// Chromium tells of its pages one by one. A list of them all would hold every page's address,
+    /// and a few very long ones would make it too long to take.
     private func find(_ address: String) async -> DevToolsGate.Tab? {
-        for _ in 0..<60 {
-            let infos = (await call("Target.getTargets", ["filter": [[String: Any]()]]))?["targetInfos"] as? [[String: Any]] ?? []
-            func id(_ type: String) -> String? {
-                let found = infos.filter { $0["type"] as? String == type && $0["url"] as? String == address }
-                return found.count == 1 ? found[0]["targetId"] as? String : nil
+        let filter = [["type": "tab"], ["type": "page"]]
+        let tab = await withCheckedContinuation { (continuation: CheckedContinuation<DevToolsGate.Tab?, Never>) in
+            queue.async { [self] in
+                guard socket != nil else { return continuation.resume(returning: nil) }
+                search = (address, [:], continuation)
+                Task { _ = await call("Target.setDiscoverTargets", ["discover": true, "filter": filter]) }
+                queue.asyncAfter(deadline: .now() + 6) { [weak self] in self?.found(nil) }
             }
-            if let tab = id("tab"), let page = id("page") { return DevToolsGate.Tab(tab: tab, page: page) }
-            try? await Task.sleep(for: .milliseconds(100))
         }
-        return nil
+        _ = await call("Target.setDiscoverTargets", ["discover": false])
+        return tab
+    }
+
+    private func found(_ tab: DevToolsGate.Tab?) {
+        let answer = search?.answer
+        search = nil
+        answer?.resume(returning: tab)
+    }
+
+    private func noticed(_ info: [String: Any]) {
+        guard info["url"] as? String == search?.address, let type = info["type"] as? String, let id = info["targetId"] as? String else { return }
+        search?.found[type] = id
+        if let tab = search?.found["tab"], let page = search?.found["page"] { found(DevToolsGate.Tab(tab: tab, page: page)) }
     }
 
     // MARK: - Connection
 
-    private func connect(port: Int) async -> Bool {
-        if queue.sync(execute: { socket != nil }) { return true }
-        guard let url = await DevToolsSocket.browserAddress(port: port) else { return false }
-        return queue.sync {
-            if self.socket != nil { return true }
+    private func connect(_ url: URL) {
+        queue.sync {
+            guard socket == nil, !closed else { return }
             let socket = DevToolsSocket(url: url, queue: queue)
             socket.onText = { [weak self] in self?.received($0) }
             socket.onClose = { [weak self] in self?.lost() }
             self.socket = socket
             socket.start()
-            return true
+        }
+    }
+
+    /// The page closed.
+    func close() {
+        queue.async { [self] in
+            closed = true
+            socket?.close()
         }
     }
 
@@ -134,6 +160,10 @@ final class CloudPageGuard: @unchecked Sendable {
            let params = message["params"] as? [String: Any], let session = params["sessionId"] as? String {
             return attached(session, type: (params["targetInfo"] as? [String: Any])?["type"] as? String, tag: tag)
         }
+        if message["sessionId"] == nil, ["Target.targetCreated", "Target.targetInfoChanged"].contains(message["method"] as? String),
+           let info = (message["params"] as? [String: Any])?["targetInfo"] as? [String: Any] {
+            return noticed(info)
+        }
         if message["method"] as? String == "Target.detachedFromTarget", let session = (message["params"] as? [String: Any])?["sessionId"] as? String {
             tags[session] = nil
         }
@@ -148,6 +178,7 @@ final class CloudPageGuard: @unchecked Sendable {
         let left = waiting.values
         waiting = [:]
         left.forEach { $0.resume(returning: nil) }
-        onLost()
+        found(nil)
+        if !closed { onLost() }
     }
 }

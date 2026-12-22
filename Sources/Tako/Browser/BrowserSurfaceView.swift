@@ -185,6 +185,7 @@ final class BrowserSurfaceView: NSView, SessionSurface {
         // Drop the Chromium view now rather than whenever SwiftUI gets to it, so its page closes
         // with the tile (BrowserJanitor sweeps up any that linger anyway).
         isLive = false
+        cloudPage?.closed()
         host?.rootView = pane()
         if cloudPage != nil { CloudBrowsers.shared.browserClosed() }
     }

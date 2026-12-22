@@ -1,6 +1,7 @@
 import CoreGraphics
 import ImageIO
 import JavaScriptCore
+import Network
 import XCTest
 @testable import Tako
 
@@ -193,6 +194,29 @@ final class CloudBrowserToolTests: XCTestCase {
         XCTAssertEqual(page.evaluateScript("ran.join()")?.toString(), "bold,foreColorred")
         XCTAssertEqual(page.evaluateScript("typeof real")?.toString(), "undefined")
         XCTAssertEqual(page.evaluateScript("window.__tako = 'alpha'; window.__tako")?.toString(), "cloud:x")
+    }
+
+    /// A worker with a name of 70 MB, on one box: Chromium tells of it in one message, past what a
+    /// connection takes.
+    func testAPageThatBreaksItsGuardBreaksNoOther() async throws {
+        let chromium = try StubChromium()
+        defer { chromium.stop() }
+        let browser = try await chromium.start()
+        let oneLost = OnceFlag(), otherLost = OnceFlag()
+        let one = CloudPageGuard { _ = oneLost.take() }, other = CloudPageGuard { _ = otherLost.take() }
+        let first = await one.adopt(nonce: "a", tag: "cloud:a", browser: browser), second = await other.adopt(nonce: "b", tag: "cloud:b", browser: browser)
+        XCTAssertEqual(first, .init(tab: "tab-a", page: "page-a"))
+        XCTAssertEqual(second, .init(tab: "tab-b", page: "page-b"))
+        XCTAssertFalse(chromium.methods.contains("Target.getTargets"), "a list of every page's address has no limit")
+
+        chromium.announceWorker(named: String(repeating: "x", count: 70_000_000), on: "page-a")
+        for _ in 0..<200 where chromium.openCount > 1 { try await Task.sleep(nanoseconds: 50_000_000) }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertFalse(oneLost.take(), "its own page closes")
+        XCTAssertTrue(otherLost.take(), "the other box's stays")
+        other.close()
+        for _ in 0..<100 where chromium.openCount > 0 { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(chromium.openCount, 0, "a closed page keeps no connection")
     }
 
     func testASandboxedHelperReachesItsGateAlone() {
@@ -424,4 +448,85 @@ private final class StubHelper: CloudBrowserTooling, @unchecked Sendable {
     func watch(for text: String) { word = text; marked = nil }
     func takeDialogs() -> [String] { navigated ? ["alert \"hi\""] : [] }
     func stop() { isRunning = false }
+}
+
+/// As much of Chromium's DevTools as a guard speaks to: a tab and a page at each address asked for.
+private final class StubChromium: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "stub-chromium")
+    private let lock = NSLock()
+    private var connections: [ObjectIdentifier: (connection: NWConnection, page: String?)] = [:]
+    private var asked: [String] = []
+    var openCount: Int { lock.withLock { connections.count } }
+    var methods: [String] { lock.withLock { asked } }
+
+    init() throws {
+        let parameters = DevToolsSocket.parameters()
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        listener = try NWListener(using: parameters)
+    }
+
+    func start() async throws -> URL {
+        listener.newConnectionHandler = { [self] connection in
+            let id = ObjectIdentifier(connection)
+            lock.withLock { connections[id] = (connection, nil) }
+            connection.stateUpdateHandler = { [self] state in
+                switch state {
+                case .failed, .cancelled: lock.withLock { connections[id] = nil }
+                default: break
+                }
+            }
+            connection.start(queue: queue)
+            receive(connection)
+        }
+        listener.start(queue: queue)
+        for _ in 0..<100 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(nanoseconds: 20_000_000) }
+        return try XCTUnwrap(URL(string: "ws://127.0.0.1:\(listener.port?.rawValue ?? 0)/"))
+    }
+
+    func stop() {
+        listener.cancel()
+        lock.withLock { connections.values.map(\.connection) }.forEach { $0.cancel() }
+    }
+
+    func announceWorker(named name: String, on page: String) {
+        guard let connection = lock.withLock({ connections.values.first { $0.page == page }?.connection }) else { return XCTFail("nobody is on \(page)") }
+        send(["method": "Target.attachedToTarget", "sessionId": "on-" + page,
+              "params": ["sessionId": "worker", "targetInfo": ["targetId": "w", "type": "worker", "title": name, "url": "blob:x"]]], connection)
+    }
+
+    private func receive(_ connection: NWConnection) {
+        connection.receiveMessage { [self] data, context, _, error in
+            let frame = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
+            guard error == nil, let frame, frame.opcode != .close else { return connection.cancel() }
+            if let data, let message = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] { answer(message, connection) }
+            receive(connection)
+        }
+    }
+
+    private func answer(_ message: [String: Any], _ connection: NWConnection) {
+        let method = message["method"] as? String ?? "", params = message["params"] as? [String: Any] ?? [:]
+        lock.withLock { asked.append(method) }
+        var result: [String: Any] = [:]
+        if method == "Target.setDiscoverTargets", params["discover"] as? Bool == true {
+            for name in ["a", "b"] {
+                for type in ["tab", "page"] {
+                    // Chromium tells of a page before it has its address.
+                    send(["method": "Target.targetCreated", "params": ["targetInfo": ["targetId": "\(type)-\(name)", "type": type, "url": ""]]], connection)
+                    send(["method": "Target.targetInfoChanged", "params": ["targetInfo": ["targetId": "\(type)-\(name)", "type": type, "url": "about:blank#tako-" + name]]], connection)
+                }
+            }
+        }
+        if method == "Target.attachToTarget", let page = params["targetId"] as? String {
+            lock.withLock { connections[ObjectIdentifier(connection)]?.page = page }
+            result["sessionId"] = "on-" + page
+        }
+        send(["id": message["id"] ?? 0, "result": result], connection)
+    }
+
+    private func send(_ message: [String: Any], _ connection: NWConnection) {
+        let data = try? JSONSerialization.data(withJSONObject: message)
+        let context = NWConnection.ContentContext(identifier: "text", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
+        connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
+    }
 }

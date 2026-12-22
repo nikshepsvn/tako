@@ -20,6 +20,8 @@ final class CloudBrowserPage {
     private(set) var wanted: URL?
     @ObservationIgnored private weak var surface: BrowserSurfaceView?
     @ObservationIgnored private var opening: Task<Bool, Never>?
+    /// Holds the page's rules for as long as it is open.
+    @ObservationIgnored private var pageGuard: (nonce: String, connection: CloudPageGuard)?
 
     init(session: UUID, owner: UUID?, url: URL?) {
         self.owner = owner
@@ -73,7 +75,10 @@ final class CloudBrowserPage {
         surface.model.options.profile = profile
         surface.model.url = CloudPageGuard.address(nonce: nonce)
         surface.showPage()
-        guard let tab = await CloudBrowsers.shared.pageGuard.adopt(nonce: nonce, tag: tag, port: AgentBrowser.port) else {
+        let pageGuard = CloudPageGuard { [weak self] in DispatchQueue.main.async { MainActor.assumeIsolated { self?.unguarded(nonce) } } }
+        self.pageGuard = (nonce, pageGuard)
+        guard let browser = await DevToolsSocket.browserAddress(port: AgentBrowser.port),
+              let tab = await pageGuard.adopt(nonce: nonce, tag: tag, browser: browser) else {
             surface.goDormant()
             return fail("Chromium didn't open the page in time. Try again.")
         }
@@ -91,9 +96,17 @@ final class CloudBrowserPage {
         return false
     }
 
+    /// The connection that holds the page's rules is gone, so the page goes too.
+    private func unguarded(_ nonce: String) {
+        guard pageGuard?.nonce == nonce else { return }
+        surface?.goDormant()
+    }
+
     /// The page went: closed to save memory, or its session did. It reopens where it was.
     func closed() {
         if let url = surface?.model.url, tab != nil { wanted = Self.isOwn(url) ? nil : url }
         tab = nil
+        pageGuard?.connection.close()
+        pageGuard = nil
     }
 }

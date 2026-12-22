@@ -35,10 +35,6 @@ final class CloudBrowsers {
     @ObservationIgnored private var preparing: [String: Task<Fence?, Never>] = [:]
     @ObservationIgnored weak var store: SessionStore?
 
-    @ObservationIgnored private(set) lazy var pageGuard = CloudPageGuard { [weak self] in
-        DispatchQueue.main.async { MainActor.assumeIsolated { self?.closeAll() } }
-    }
-
     /// The box an agent runs on. Agents on one box share its browsers' profile: whatever one has
     /// there, the others can take anyway.
     func box(of agent: UUID?) -> String? { agent.flatMap { CloudSessions.active?.boxID(of: $0) } }
@@ -91,11 +87,6 @@ final class CloudBrowsers {
             fence.proxy.stop()
             fences[key] = nil
         }
-    }
-
-    /// The connection that holds the pages' rules is gone, so the pages go too.
-    private func closeAll() {
-        for session in store?.sessions ?? [] where session.cloudPage != nil { (session.surface as? BrowserSurfaceView)?.goDormant() }
     }
 
     // MARK: - What the user may open
