@@ -455,6 +455,30 @@ final class BoxBootstrapTests: XCTestCase {
         try waitForMosh()
     }
 
+    /// Claude calls the channel's server unknown unless its own config names it.
+    func testClaudeIsToldOnceOfTheServerItsChannelUses() throws {
+        let config = RemoteAgentConfig(port: 47_830, home: home.path)
+        stub("claude", #"echo "claude $*" >> "$LOG"; [ "$2" = add ] && echo "{\"url\": \"$8\"}" > "$HOME/.claude.json"; exit 0"#)
+        let wrapper = root.appendingPathComponent("claude-wrapper")
+        try config.claudeWrapper().write(to: wrapper, atomically: true, encoding: .utf8)
+        func claude(_ channels: Bool) throws -> [String] {
+            try? FileManager.default.removeItem(at: log)
+            var env = ["HOME": home.path, "LOG": log.path, "HT_HOOK_TOKEN": "secret-1", "HT_SESSION_ID": "S"]
+            if channels { env["HT_CHANNELS"] = "1" }
+            let result = try execute(["/bin/sh", wrapper.path, "--resume", "x"], env: env, stdin: "")
+            XCTAssertEqual(result.status, 0, result.output)
+            return try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map(String.init)
+        }
+        XCTAssertEqual(try claude(false).count, 1, "without channels it has nothing to know")
+        let first = try claude(true)
+        XCTAssertEqual(first.count, 3, "\(first)")
+        XCTAssertEqual(first.dropFirst().first, "claude mcp add --scope user --transport http tako http://127.0.0.1:47830/mcp "
+            + "--header Authorization: Bearer ${HT_HOOK_TOKEN} --header X-HT-Session: ${HT_SESSION_ID}", "names, no token")
+        let second = try claude(true)
+        XCTAssertEqual(second.count, 1)
+        XCTAssertEqual(second.first?.contains("--dangerously-load-development-channels server:tako --resume x"), true, "\(second)")
+    }
+
     /// With the real git: the checkout happens outside the lock, and one that was cut off is
     /// finished by the next start instead of leaving the agent an empty folder.
     func testWorktreesAreCheckedOutWholeByRealGit() throws {
