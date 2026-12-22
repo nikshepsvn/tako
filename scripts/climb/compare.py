@@ -9,6 +9,8 @@ A change is called real ("better", "worse") only when all of these hold:
   - the medians differ by more than the runs of either side differ among themselves (their full
     range, times 1.5 with three runs, 1 with four, 0.5 with five or more: with few runs a small
     range is often luck);
+    with eight runs or more, each side's highest and lowest run are left out of its range, so
+    one launch that macOS held up doesn't hide a change;
   - the difference is over 2%, and over what two copies of the same app once differed by
     (noise.json, written from an A/A run with --write-noise).
 A difference over 2% that passes the first but not the rest is "maybe": run it again. Sizes don't vary between runs,
@@ -25,6 +27,11 @@ def load(path):
         return json.load(f)
 
 
+def run_range(samples):
+    ordered = sorted(samples)
+    return (ordered[1], ordered[-2]) if len(ordered) >= 8 else (ordered[0], ordered[-1])
+
+
 def verdict(name, a, b, noise):
     old, new = a["median"], b["median"]
     if name.startswith(EXACT):
@@ -33,11 +40,12 @@ def verdict(name, a, b, noise):
     if runs < 3:
         return "too few runs"
     change = abs(new - old)
-    apart = a["max"] < b["min"] or b["max"] < a["min"]
+    (low, high), (other_low, other_high) = run_range(a["samples"]), run_range(b["samples"])
+    apart = high < other_low or other_high < low
     if not apart or change <= MINIMUM * abs(old):
         return "no difference shown"
     factor = 1.5 if runs == 3 else 1 if runs == 4 else 0.5
-    needed = max(factor * max(a["spread"], b["spread"]), noise.get(name, 0))
+    needed = max(factor * max(high - low, other_high - other_low), noise.get(name, 0))
     if change <= needed:
         return "maybe"
     return "better" if new < old else "worse"
@@ -99,7 +107,7 @@ def main(argv):
         widths = [max(len(r[i]) for r in [header, *table]) for i in range(len(header))]
         for row in [header, *table]:
             print("  ".join(c.ljust(w) if i in (0, 1, 9) else c.rjust(w) for i, (c, w) in enumerate(zip(row, widths))).rstrip())
-    print("\nLower is better for every metric. Spread is the full range of a side's runs.")
+    print("\nLower is better for every metric. Spread is the full range of a side's runs, outliers included.")
     context = [f"{n}: {base['context'][n]['median']} / {head['context'][n]['median']}"
                for n in ("busy_hooks_per_s", "machine_busy_idle_pct", "machine_busy_load_pct")
                if n in base["context"] and n in head["context"]]
