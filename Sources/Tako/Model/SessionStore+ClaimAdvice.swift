@@ -47,7 +47,7 @@ extension SessionStore {
             let what = mine.map { "\($0.path) (your claim \($0.claim.path))" }.joined(separator: ", ")
             let message = agentMessagePrefix + "\(editing.label) (via Tako's team board): heads-up, I'm editing \(what). "
                 + "If that clashes with your work, send_message me."
-            _ = holder.send(message, now: false)
+            holder.postLater(message, from: MessageSender(editing))
             editing.record(.note, "Edited inside @\(holder.label)'s claim: " + mine.map(\.path).joined(separator: ", "))
         }
     }

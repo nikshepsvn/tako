@@ -186,20 +186,24 @@ case "agy-launch":
     }
 
 case "hook" where args.first == "agy":
-    // agy's events, translated into the names Tako reads (AgyHooks); it always gets `{}` back.
-    if callerSession != nil {
+    // agy's events, translated into the names Tako reads (AgyHooks). It gets `{}` back, or Tako's
+    // heads-up about its last edit (AgyAdvice).
+    var output = AgyHooks.reply
+    if let session = callerSession {
         let payload = FileHandle.standardInput.readDataToEndOfFile()
-        if let json = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
-           let event = AgyHooks.translate(json),
+        let json = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] ?? [:]
+        let advice = AgyAdvice(session: session)
+        if json["hookEventName"] as? String == "PreInvocation", let kept = advice.take() { output = kept }
+        if let event = AgyHooks.translate(json),
            let data = try? JSONSerialization.data(withJSONObject: event) {
             var req = ControlRequest(cmd: .hook)
             req.source = "agy"
             req.payload = String(decoding: data, as: UTF8.self)
             req.sentAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            _ = try? sendControlRequest(req, timeout: 5)
+            if let reply = (try? sendControlRequest(req, timeout: 5))?.text, !reply.isEmpty { advice.keep(reply: reply) }
         }
     }
-    print(AgyHooks.reply)
+    print(output)
     exit(0)
 
 case "hook":

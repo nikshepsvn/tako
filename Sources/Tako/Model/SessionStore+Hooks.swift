@@ -110,6 +110,9 @@ extension SessionStore {
         let event = json["hook_event_name"] as? String ?? ""
         let cwd = json["cwd"] as? String
         var question: PendingQuestion?
+        /// Tako never saw this turn working, so no state change will close it.
+        var stoppedUnseen = false
+        noteTurnEnding(session, event: event, error: json["error"] as? String)
         // Only conversations with at least one prompt can be resumed.
         if ["UserPromptSubmit", "Stop", "PostToolUse"].contains(event) {
             session.recordAgentSessionId(json["session_id"] as? String)
@@ -150,8 +153,10 @@ extension SessionStore {
             }
             session.readyForReview = false
             session.agentStatus = nil
+            if let prompt { messagesSeen(in: prompt, by: session) }
         case "PreToolUse":
             if let tool = json["tool_name"] as? String {
+                session.delegatedReport.usedTool(tool)
                 let input = json["tool_input"] as? [String: Any] ?? [:]
                 let text = AgentText.describeTool(name: tool, input: input, cwd: cwd)
                 session.activity = text
@@ -167,6 +172,7 @@ extension SessionStore {
             recordTestEvidence(session, json, failed: event == "PostToolUseFailure")
         case "Stop":
             session.activity = nil
+            stoppedUnseen = !session.turns.running
             if !session.turnIsMessage { checkpoint(session, phase: .end, prompt: "") }
             if let last = json["last_assistant_message"] as? String {
                 session.lastReply = last
@@ -207,6 +213,7 @@ extension SessionStore {
             if session.runningSubagents.isEmpty, session.state == .idle {
                 reportToSumi(session, from: .working)
                 markFinished(session)
+                delegatedTurnSettled(session)
                 agentToolsStateChanged(session)
                 onStatusChange?()
             }
@@ -226,6 +233,7 @@ extension SessionStore {
         let keepRequest = session.pendingRequest
         session.apply(.claudeHook(event: event, notificationType: notificationType, message: detail), source: source)
         if session.state.needsAttention { session.pendingRequest = keepRequest }
+        if stoppedUnseen { turnStoppedUnseen(session) }
         // A state change away from the wait clears the question; this one is still being asked.
         if let question { session.pendingQuestion = question }
     }
@@ -352,6 +360,7 @@ extension SessionStore {
                     + " · Move to Account to continue"
                 session.summary = text
                 session.record(.failure, text)
+                session.turns.markLimited(text)
             }
         }
         if session.usage != usage { session.usage = usage }

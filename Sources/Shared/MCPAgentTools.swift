@@ -8,7 +8,7 @@ import Foundation
 let agentToolDefinitions: [[String: Any]] = [
     [
         "name": "wait_for",
-        "description": "Wait for another terminal instead of polling read_terminal. until done (default): its turn ends (idle, failed, exited) or it waits on the user; returns at once if already at rest. pattern: instead wait for a new output line matching this regex (e.g. \"ready|error\"). Returns its state and summary, or the line. terminals: wait on several, until all (default) or any is done; returns each one's outcome.",
+        "description": "Wait for another terminal instead of polling read_terminal. until done (default): it has answered everything sent to it (idle, failed, exited) or waits on the user; at once if already at rest. pattern: instead wait for a new output line matching this regex (e.g. \"ready|error\"). Returns its state and final reply, or the line. terminals: wait on several, until all (default) or any is done; returns each one's outcome.",
         "inputSchema": [
             "type": "object",
             "properties": [

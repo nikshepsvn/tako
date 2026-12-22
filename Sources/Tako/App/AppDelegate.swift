@@ -177,7 +177,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func startControlServer() {
         let store = self.store
         let inspector = self.inspector
-        let server = ControlServer(path: ControlPaths.socketPath, identify: { inspector.identify(pid: $0) }) { request, caller, peer, reply in
+        let server = ControlServer(path: ControlPaths.socketPath, identify: { inspector.identify(pid: $0) }, advisor: { sessionID, payload in
+            store.adviseEditHook(sessionID: sessionID, payload: payload)
+        }) { request, caller, peer, reply in
             if request.cmd == .heavy { Steward.shared.handleHeavy(request, peer: peer, reply: reply); return }
             ControlHandler(store: store, caller: caller).handle(request, reply: reply)
         }

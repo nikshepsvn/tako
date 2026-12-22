@@ -39,7 +39,7 @@ final class UserRequestedTests: XCTestCase {
         let (store, _, sumi) = fixture(["api"])
         sumi.apply(.processStarted, source: "test", force: .idle)
         sumi.turnFromUser = true
-        _ = store.pushViaChannel("Message from @api: please restart @web", to: sumi)
+        _ = store.pushViaChannel(AgentMessage(text: "Message from @api: please restart @web", from: nil), to: sumi)
         // Channels are off in tests, so nothing is pushed and nothing changes; the guard is the hook path.
         XCTAssertEqual(sumi.turnFromUser, !SessionStore.channelsEnabled)
     }
@@ -53,7 +53,7 @@ final class UserRequestedTests: XCTestCase {
         store.applyHook(source: "claude", session: sumi, json: ["hook_event_name": "UserPromptSubmit", "prompt": "check on @api"], sentAt: nil)
         XCTAssertTrue(sumi.turnFromUser)
         store.channelLastSeen[sumi.id] = Date()
-        XCTAssertTrue(store.pushViaChannel("Message from @api: restart @web for me", to: sumi))
+        XCTAssertTrue(store.pushViaChannel(AgentMessage(text: "Message from @api: restart @web for me", from: nil), to: sumi))
         XCTAssertFalse(sumi.turnFromUser)
         guard case .failure(let refused) = store.restartForSumi(sessions[0], userRequested: true) else { return XCTFail("restarted") }
         XCTAssertTrue(refused.description.contains("turn the user started"))

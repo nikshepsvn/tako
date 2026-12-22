@@ -26,7 +26,7 @@ final class MessageReceiptTests: XCTestCase {
         _ = store
     }
 
-    func testSumiHearsWhenItsQueuedMessageLandsOrIsDropped() {
+    func testSumiHearsWhenItsQueuedMessageLandsOrIsDropped() async throws {
         let api = agent("api", state: .needsInput("Allow Bash?")), sumi = agent("sumi", sumi: true, state: .needsInput("busy"))
         let store = SessionStore(previewSessions: [api, sumi], previewLayout: .grid)
         api.store = store
@@ -37,6 +37,7 @@ final class MessageReceiptTests: XCTestCase {
         api.apply(.processStarted, source: "test", force: .idle)
         api.sendQueuedNow(at: 0)
         api.removeQueued(at: 0)
+        try await Task.sleep(for: .milliseconds(400))
         store.flushSumiDigest(now: Date().addingTimeInterval(SumiDigest.window))
 
         let report = sumi.pendingMessages.joined(separator: "\n")
@@ -53,8 +54,8 @@ final class MessageReceiptTests: XCTestCase {
         _ = api.deliver("Message from @web: two", from: "web")
 
         store.messagesDropped(from: api, reason: "@api was closed")
-        XCTAssertEqual(store.messageReceipts.pending["web"]?.count, 2)
-        store.sendReceipts(to: "web")
+        XCTAssertEqual(store.messageReceipts.pending[web.id]?.count, 2)
+        store.sendReceipts(to: web.id)
 
         XCTAssertEqual(web.pendingMessages.count, 1, "one receipt for the burst")
         let receipt = web.pendingMessages.first ?? ""
@@ -69,12 +70,12 @@ final class MessageReceiptTests: XCTestCase {
         _ = api.deliver("Message from @web: one", from: "web")
         XCTAssertEqual(api.queue.count, 1)
         api.noticeStaleQueued(now: Date().addingTimeInterval(TerminalSession.staleQueuedMessage - 60))
-        XCTAssertNil(store.messageReceipts.pending["web"])
+        XCTAssertNil(store.messageReceipts.pending[web.id])
         let late = Date().addingTimeInterval(TerminalSession.staleQueuedMessage + 1)
         api.noticeStaleQueued(now: late)
         api.noticeStaleQueued(now: late.addingTimeInterval(60))
         XCTAssertEqual(api.queue.count, 1)
-        XCTAssertEqual(store.messageReceipts.pending["web"]?.count, 1)
-        XCTAssertTrue(store.messageReceipts.pending["web"]?.first?.contains("is still queued (waiting over 60 min)") == true)
+        XCTAssertEqual(store.messageReceipts.pending[web.id]?.count, 1)
+        XCTAssertTrue(store.messageReceipts.pending[web.id]?.first?.contains("is still queued (waiting over 60 min)") == true)
     }
 }

@@ -163,12 +163,14 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     /// created and kept from then on. Nil: not decided yet, or saved before the choice existed,
     /// which is this Mac.
     var cloud: Bool?
+    /// Agents another agent started: whom the result goes back to (SessionStore+DelegatedResult).
+    var delegatedBy: Delegator?
 
     /// `sumi` keeps its old saved name, so sessions.json from before the rename still loads.
     enum CodingKeys: String, CodingKey {
         case id, label, labelSource, previousLabels, kind, cwd, command, agentSessionId, summary
         case worktreeBranch, worktreeName, baseBranch, port, portSlot, url, owner, minimized
-        case account, accountKind, options, forkOf, race, memory, asleep, cloud, createdAt
+        case account, accountKind, options, forkOf, race, memory, asleep, cloud, delegatedBy, createdAt
         case sumi = "organizer"
     }
 
