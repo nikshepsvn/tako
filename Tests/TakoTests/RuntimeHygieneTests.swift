@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import XCTest
 @testable import Tako
 
@@ -144,6 +145,26 @@ final class RuntimeHygieneTests: XCTestCase {
         _ = ledger.conclude([], labels: [], addresses: [])
         XCTAssertTrue(ledger.pages.isEmpty)
     }
+
+    /// A server that takes the connection and says nothing, as a page in an endless loop.
+    @MainActor
+    func testJanitorWaitsForNoPageForLong() async throws {
+        let listener = try NWListener(using: .tcp, on: .any), queue = DispatchQueue(label: "silent-page"), kept = Kept()
+        listener.newConnectionHandler = { connection in
+            kept.connections.append(connection)
+            connection.start(queue: queue)
+        }
+        listener.start(queue: queue)
+        for _ in 0..<200 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        defer { listener.cancel() }
+        let target = BrowserJanitor.Target(id: "D", type: "page", url: "about:blank", webSocketDebuggerUrl: "ws://127.0.0.1:\(listener.port?.rawValue ?? 0)/")
+        let asked = Date()
+        let answer = await BrowserJanitor.devTools(target, #"{"id":1,"method":"Runtime.evaluate"}"#)
+        XCTAssertNil(answer)
+        XCTAssertLessThan(Date().timeIntervalSince(asked), BrowserJanitor.answerSeconds + 3)
+    }
+
+    private final class Kept: @unchecked Sendable { var connections: [NWConnection] = [] }
 
     // MARK: - Chromium profile
 
