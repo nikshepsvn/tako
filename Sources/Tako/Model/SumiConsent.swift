@@ -107,7 +107,7 @@ extension SessionStore {
             EventLog.record("consent", session: session?.label, "no yes from the user: \(ask.what)",
                             fields: ["user_said_at": sumiConsent.userSpokeAt.map(HookLog.stamp) ?? "-", "outcome": "refused"])
         }
-        let early = userApproved ? "user_approved doesn't count yet: the user hasn't written to you since you learned of this. " : ""
+        let early = userApproved ? "that yes doesn't count yet: the user hasn't written to you since you learned of this. " : ""
         return DelegationError(early + "Ask the user: \"\(ask.question)\" Then end your turn, so their answer reaches you. "
             + "If they say yes, call \(ask.then)")
     }

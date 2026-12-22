@@ -64,7 +64,9 @@ final class OrphansTests: XCTestCase {
         let sumi = TerminalSession(spec: spec, resume: false)
         let store = SessionStore(previewSessions: [sumi], previewLayout: .focus)
         let handler = ControlHandler(store: store, caller: .session(sumi.id.uuidString))
-        OrphanList.listed = [60: OrphanProcess(pid: 60, pgid: 60, start: 1, command: "node", why: "x")]
+        let vite = OrphanProcess(pid: 60, pgid: 60, start: 1, command: "node vite", why: "x")
+        let chrome = OrphanProcess(pid: 62, pgid: 62, start: 2, command: "chrome", why: "x")
+        OrphanList.listed = [:]
         defer { OrphanList.listed = [:] }
         var request = ControlRequest(cmd: .orphans)
         request.text = "kill"
@@ -77,14 +79,25 @@ final class OrphansTests: XCTestCase {
         guard case .failure(let agentTurn) = handler.orphansToKill(request) else { return XCTFail() }
         XCTAssertTrue(agentTurn.description.contains("turn the user started"))
 
+        // "any strays?": the user began this turn, but hasn't heard what there is.
         sumi.turnFromUser = true
+        store.sumiConsent.userTyped()
+        handler.sumiSawOrphans([vite])
+        guard case .failure(let unheard) = handler.orphansToKill(request) else { return XCTFail("listed and killed in one breath") }
+        XCTAssertTrue(unheard.description.contains("Stop pid 60 (node vite)?"), unheard.description)
+
+        store.sumiConsent.userTyped()
+        handler.sumiSawOrphans([vite, chrome])
         request.targets = ["60", "61"]
         guard case .failure(let unlisted) = handler.orphansToKill(request) else { return XCTFail() }
         XCTAssertTrue(unlisted.description.hasPrefix("61 wasn't in the last orphans list"))
 
+        request.targets = ["60", "62"]
+        guard case .failure = handler.orphansToKill(request) else { return XCTFail("one of them turned up after the yes") }
         request.targets = ["pid 60"]
         guard case .success(let chosen) = handler.orphansToKill(request) else { return XCTFail() }
         XCTAssertEqual(chosen.map(\.pid), [60])
+        guard case .failure = handler.orphansToKill(request) else { return XCTFail("one yes, one kill") }
     }
 
     func testOnlySumiAsks() {
