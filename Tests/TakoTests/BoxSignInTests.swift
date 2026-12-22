@@ -212,7 +212,7 @@ final class BoxSignInTests: XCTestCase {
     /// The whole setup script: an agent that runs gets a newer token on a reattach, and no token
     /// is in the launcher's file, tmux's environment or what the script says.
     func testTheSetupScriptSignsTheAgentInAndKeepsItSignedIn() throws {
-        for tool in ["sudo", "ufw", "sleep"] { stub(bin.appendingPathComponent(tool), "exit 0") }
+        for tool in ["sudo", "ufw", "sleep", "mosh-server"] { stub(bin.appendingPathComponent(tool), "exit 0") }
         stub(bin.appendingPathComponent("git"), #"case "$1" in clone) mkdir -p "$4/.git" ;; esac; exit 0"#)
         stub(bin.appendingPathComponent("tmux"), #"""
         case "$1" in

@@ -292,6 +292,46 @@ final class CloudTransportTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file("pid").path), "the pid file goes with the loop")
     }
 
+    /// A pane that had to use ssh once, because the box had no mosh yet, takes mosh as soon as it is offered.
+    func testAPaneWithoutMoshOnceUsesItTheNextTime() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mosh-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for name in ["requests", "sessions"] {
+            try FileManager.default.createDirectory(at: dir.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        let script = dir.appendingPathComponent("tako-cloud-attach"), marks = dir.appendingPathComponent("marks")
+        try CloudTransport.attachScript.write(to: script, atomically: true, encoding: .utf8)
+        let id = UUID().uuidString
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [script.path, id, "start"]
+        let input = Pipe()
+        process.standardInput = input
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        func link(_ name: String, _ code: Int) -> String { shellQuote("sh -c " + shellQuote("echo \(name) >> \"\(marks.path)\"; exit \(code)")) }
+        // No mosh twice, then mosh: each ssh drops at once, and mosh ends well.
+        var answers = ["''", "''", link("mosh", 0)]
+        let request = dir.appendingPathComponent("requests/\(id)"), deadline = Date().addingTimeInterval(30)
+        while !answers.isEmpty, process.isRunning, Date() < deadline {
+            if let line = try? String(contentsOf: request, encoding: .utf8) {
+                try? FileManager.default.removeItem(at: request)
+                try "TAKO_BOX='bx_t'\nTAKO_MOSH=\(answers.removeFirst())\nTAKO_SSH=\(link("ssh", 255))\n"
+                    .write(to: dir.appendingPathComponent("sessions/\(id).ready.\(CloudSessions.attachRequest(line).nonce)"), atomically: true, encoding: .utf8)
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        func links() -> [String] { ((try? String(contentsOf: marks, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init) }
+        while links().count < 3, process.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
+        try input.fileHandleForWriting.close()
+        let closing = Date().addingTimeInterval(10)
+        while process.isRunning, Date() < closing { Thread.sleep(forTimeInterval: 0.1) }
+        if process.isRunning { process.terminate() }
+        process.waitUntilExit()
+        XCTAssertEqual(links(), ["ssh", "ssh", "mosh"])
+    }
+
     /// A box that is gone: notes are shown, and only Return after the question asks for a new one.
     func testAGoneBoxIsReplacedOnlyAfterReturn() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lost-\(UUID().uuidString)")
