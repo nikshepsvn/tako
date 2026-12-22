@@ -94,7 +94,7 @@ extension Scenario {
     // MARK: - Before the crash
 
     func link() async throws {
-        say("-- an agent on a new box, over mosh")
+        say("-- an agent on a new box")
         let a = try await start("live-a")
         let came = try await arrival(a, 240)
         guard cameUp(a, came) else { throw Stop("without the agent there is nothing to look at") }
@@ -103,7 +103,7 @@ extension Scenario {
         say("     box 1 is \(box)")
         try await part("approvals and MCP calls through the tunnel") { try await self.throughTheTunnel(a, box) }
         try await part("the Mac goes to sleep") { try await self.sleep(box) }
-        try await part("mosh") { try await self.mosh(a, box, since: came.attached ?? a.clicked) }
+        try await part("mosh") { try await self.mosh(a, box) }
         try await part("the link dies") { try await self.linkDies(a, box) }
         try await part("Tako crashes and starts again") { try await self.crash(a, box) }
     }
@@ -157,15 +157,21 @@ extension Scenario {
         say("     time limit \(before.map { "\($0) s" } ?? "unknown") before, \(ttl.map { "\($0) s" } ?? "unknown") after")
     }
 
-    private func mosh(_ a: Agent, _ box: String, since attached: Date) async throws {
-        let first = moshes(a)
-        check("mosh: it holds the pane", !first.isEmpty, "the pane runs \(processes(a).map(\.name))\n" + paneLines(a))
+    /// A new box gets mosh while its first agent already runs, so that pane starts over ssh and
+    /// changes to mosh when it attaches again.
+    private func mosh(_ a: Agent, _ box: String) async throws {
         let loop = try? String(contentsOf: cloud.appendingPathComponent("sessions/\(a.id).pid"), encoding: .utf8)
         check("no shell of this Mac is left behind the pane", loop?.trimmingCharacters(in: .whitespacesAndNewlines) == "\(a.pane.pid)", loop ?? "no loop")
-        guard !first.isEmpty else { return }
+        if moshes(a).isEmpty {
+            guard try await changeToMosh(a, box) else { return }
+        } else {
+            say("     the box had mosh from the start, so there was no change from ssh to see")
+        }
+        let first = moshes(a)
         // One that ends sooner than 20 s counts as never connected, and ssh takes over.
-        let rest = 22 - Date().timeIntervalSince(attached)
-        if rest > 0 { try await Task.sleep(for: .seconds(rest)) }
+        try await Task.sleep(for: .seconds(22))
+        check("mosh: it still holds the pane after 22 s", !first.isEmpty && moshes(a) == first, "the pane runs \(processes(a).map(\.name))\n" + paneLines(a))
+        guard !first.isEmpty, moshes(a) == first else { return }
         let old = try await life(a, box), mark = a.pane.mark, killed = Date()
         first.forEach { kill($0, SIGKILL) }
         let isTold = try await wait(20) { a.pane.shows("Connection lost (exit", since: mark) }
@@ -177,6 +183,39 @@ extension Scenario {
         try await typeInto(a)
         let new = try await life(a, box)
         check("mosh: the agent is the same process", new["agent"] == old["agent"], "\(new["agent"] ?? "none"), not \(old["agent"] ?? "none")")
+    }
+
+    /// False when the pane isn't on mosh at the end.
+    private func changeToMosh(_ a: Agent, _ box: String) async throws -> Bool {
+        let shells = processes(a).filter { $0.name == "ssh" }.map(\.pid)
+        check("mosh: on a new box the pane starts over ssh", !shells.isEmpty, "the pane runs \(processes(a).map(\.name))\n" + paneLines(a))
+        check("mosh: the pane says that mosh comes with the next connection", a.pane.shows("It uses mosh the next time it connects"), "\n" + paneLines(a))
+        guard !shells.isEmpty else { return false }
+        let asked = Date()
+        var answer = ""
+        // The second file is there once the install is over, however it went.
+        _ = try await wait(60) {
+            answer = (try? await onBox(box, "command -v mosh-server; ls /dev/shm/tako-mosh-tried 2>/dev/null")) ?? ""
+            return answer.contains("tako-mosh-tried")
+        }
+        let isInstalled = answer.contains("mosh-server") && answer.contains("tako-mosh-tried")
+        check("mosh: it gets installed on the box", isInstalled, answer.contains("tako-mosh-tried") ? "the install ended without a mosh-server" : "not done after 60 s more")
+        guard isInstalled else { return false }
+        say("     installed \(seconds(asked, Date())) after the first look")
+
+        let old = try await life(a, box), mark = a.pane.mark, killed = Date()
+        shells.forEach { kill($0, SIGKILL) }
+        let isTold = try await wait(20) { a.pane.shows("Connection lost (exit", since: mark) }
+        check("ssh dies: the pane says that the connection was lost", isTold, "\n" + paneLines(a))
+        let isBack = try await wait(60) {
+            CloudSessions.attached(a.session.id) && !moshes(a).isEmpty && a.pane.shows("\(StandIn.ready) new \(a.talk)", since: mark)
+        }
+        check("ssh dies: the pane attaches again by itself, now over mosh", isBack, "the pane runs \(processes(a).map(\.name))\n" + paneLines(a))
+        guard isBack else { return false }
+        say("     over mosh \(seconds(killed, Date())) after ssh was killed")
+        let new = try await life(a, box)
+        check("ssh dies: the agent is the same process", new["agent"] == old["agent"], "\(new["agent"] ?? "none"), not \(old["agent"] ?? "none")")
+        return true
     }
 
     private func linkDies(_ a: Agent, _ box: String) async throws {
