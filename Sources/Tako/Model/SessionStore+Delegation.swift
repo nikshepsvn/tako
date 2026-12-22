@@ -289,6 +289,11 @@ extension SessionStore {
                 return completion(.failure(DelegationError("option must be 1–\(options.count)")))
             }
             let label = options[first - 1].label
+            // Read off a startup screen, it isn't the agent's question: it may offer to skip permissions.
+            if question.selectsByNumber {
+                let menu = ScreenMenu(session.surface.readViewport(), kind: session.kind)
+                if let refusal = choiceRefusal(session, menu: menu, numbers: numbers, userApproved: userApproved) { return completion(.failure(refusal)) }
+            }
             return answerQuestion(session, option: first - 1) { result in
                 switch result {
                 case .success:
@@ -307,7 +312,8 @@ extension SessionStore {
         guard let option = menu.first(where: { $0.number == first }) else {
             return completion(.failure(DelegationError("option must be one of \(menu.map { String($0.number) }.joined(separator: ", "))")))
         }
-        if let refusal = riskyOnScreen(session, approving: !option.text.lowercased().hasPrefix("no"), userApproved: userApproved) {
+        if let refusal = riskyOnScreen(session, approving: !OptionGrant.isRefusal(option.text), userApproved: userApproved)
+            ?? choiceRefusal(session, menu: ScreenMenu(screen, kind: session.kind), numbers: numbers, userApproved: userApproved) {
             return completion(.failure(refusal))
         }
         let keys = numbers.flatMap { PromptScreen.keys(toOption: $0, screen: screen, kind: session.kind) }
@@ -365,7 +371,8 @@ extension SessionStore {
     // MARK: - Sumi at the keyboard
 
     /// press_keys: any keys, as the user would press them, then what the screen shows. A risky
-    /// permission request on screen still needs the user's yes, as answer_prompt does.
+    /// permission request on screen still needs the user's yes, as answer_prompt does, and so does
+    /// changing the permission mode or choosing what choose_option would ask about.
     func pressKeysForSumi(_ session: TerminalSession, keys: [String], userApproved: Bool,
                           completion: @escaping (Result<String, DelegationError>) -> Void) {
         if let refusal = sumiMayAct(on: session) { return completion(.failure(refusal)) }
@@ -374,7 +381,8 @@ extension SessionStore {
         guard unknown.isEmpty else {
             return completion(.failure(DelegationError("unknown key names: \(unknown.joined(separator: ", ")). Use enter, esc, tab, shift-tab, space, backspace, up, down, left, right, home, end, pageup, pagedown, a letter or digit, or ctrl-/shift-/alt- with one of those")))
         }
-        if let refusal = riskyOnScreen(session, approving: true, userApproved: userApproved) { return completion(.failure(refusal)) }
+        if let refusal = riskyOnScreen(session, approving: true, userApproved: userApproved)
+            ?? keysRefusal(session, keys: keys, userApproved: userApproved) { return completion(.failure(refusal)) }
         pressAsUser(session, keys) { after in
             session.record(.note, "Sumi pressed " + keys.joined(separator: " "))
             completion(.success("pressed \(keys.joined(separator: " ")) on @\(session.label)\n\(after)"))
@@ -404,6 +412,7 @@ extension SessionStore {
         if session.isAsleep || session.state == .starting {
             return completion(.success(session.deliver(text, submit: submit, from: nil)))
         }
+        if let refusal = typedRefusal(session, text: text, userApproved: userApproved) { return completion(.failure(refusal)) }
         session.typeAsUser(text, submit: submit)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             session.record(.note, "Sumi typed: " + String(text.prefix(80)))
