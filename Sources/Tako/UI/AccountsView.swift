@@ -239,7 +239,9 @@ final class AccountsController: NSObject, NSMenuDelegate {
     func show(_ pane: SettingsView.Pane = .accounts) {
         guard let store = TerminalSessionFactory.store else { return }
         // A fresh view each time, so it opens on the pane that was asked for.
-        let host = NSHostingController(rootView: SettingsView(pane: pane, signIn: { store.signIn($0) }))
+        let host = NSHostingController(rootView: SettingsView(pane: pane, signIn: { store.signIn($0) }, newCloudAgent: {
+            NSApp.sendAction(#selector(AppDelegate.newCloudSession(_:)), to: nil, from: nil)
+        }))
         host.sizingOptions = [.preferredContentSize]
         if let window {
             window.contentViewController = host
@@ -258,6 +260,7 @@ final class AccountsController: NSObject, NSMenuDelegate {
     }
 
     @objc func showSettings(_ sender: Any?) { show(.general) }
+    @objc func showCloud(_ sender: Any?) { show(.cloud) }
 
     /// "Move to Account" lists the selected agent's other accounts.
     func menuNeedsUpdate(_ menu: NSMenu) {

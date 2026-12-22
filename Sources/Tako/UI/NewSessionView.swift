@@ -37,6 +37,8 @@ struct NewSessionView: View {
     let onCancel: () -> Void
     /// Opens a terminal that signs the account in.
     var onSignIn: (AgentAccount) -> Void = { _ in }
+    /// Opens Settings › Cloud; the draft is what to come back to.
+    var onSetUpCloud: (NewSessionDraft) -> Void = { _ in }
     /// Which agents are installed, for previews; nil asks the PATH.
     var installedKinds: Set<SessionKind>? = nil
     @ObservedObject private var installed = InstalledAgents.shared
@@ -51,7 +53,13 @@ struct NewSessionView: View {
     private enum Field { case label, command }
 
     private var canCreate: Bool {
-        launchBlock?.preventsLaunch != true && !(draft.kind == .server && draft.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        launchBlock?.preventsLaunch != true && !needsCloudSetup && !(draft.kind == .server && draft.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    /// The project or the user says Cloud, and it can't start a box. The agent isn't started on this
+    /// Mac instead.
+    private var needsCloudSetup: Bool {
+        draft.kind.isAgent && draft.runsInCloud(project: projectInCloud) && cloud.isKnown && !cloud.isReady
     }
 
     /// The account the agent will start on: the one picked, else the one new agents use.
@@ -121,7 +129,9 @@ struct NewSessionView: View {
                 }
             }
 
-            if let launchBlock {
+            if needsCloudSetup {
+                CloudSetupNeededRow { onSetUpCloud(draft) }
+            } else if let launchBlock {
                 LaunchBlockRow(block: launchBlock) { launchBlock.perform(signIn: onSignIn, account: account) }
             } else {
                 Text(hint)
@@ -192,19 +202,20 @@ struct NewSessionView: View {
                 .accessibilityLabel("Account")
             }
         }
-        if cloud.hasKey {
-            FieldRow(title: "Runs On") {
-                Picker("Runs On", selection: Binding(
-                    get: { draft.runsInCloud(project: projectInCloud) },
-                    set: { draft.cloud = $0 })) {
-                    Text("This Mac").tag(false)
-                    Text("Cloud").tag(true)
+        FieldRow(title: "Runs On") {
+            Picker("Runs On", selection: placeChoice) {
+                Text("This Mac").tag(PlaceChoice.mac)
+                // Without setup it can only be there because the project is set to it.
+                if cloud.isReady || draft.runsInCloud(project: projectInCloud) { Text("Cloud").tag(PlaceChoice.cloud) }
+                if cloud.isKnown, !cloud.isReady {
+                    Divider()
+                    Text("Set Up Cloud…").tag(PlaceChoice.setUp)
                 }
-                .labelsHidden()
-                .frame(width: Size.picker, alignment: .leading)
-                .help("Where this agent runs. The project's own setting is in the Run menu.")
-                .accessibilityLabel("Runs on")
             }
+            .labelsHidden()
+            .frame(width: Size.picker, alignment: .leading)
+            .help("Where this agent runs. The project's own setting is in the Run menu.")
+            .accessibilityLabel("Runs on")
         }
         FieldRow(title: "Permissions") {
             Picker("Permissions", selection: $draft.options.mode) {
@@ -226,6 +237,18 @@ struct NewSessionView: View {
                 .toggleStyle(.checkbox)
                 .font(Typeface.callout)
         }
+    }
+
+    private enum PlaceChoice { case mac, cloud, setUp }
+
+    private var placeChoice: Binding<PlaceChoice> {
+        Binding(get: { draft.runsInCloud(project: projectInCloud) ? .cloud : .mac }, set: { choice in
+            switch choice {
+            case .mac: draft.cloud = false
+            case .cloud: draft.cloud = true
+            case .setUp: onSetUpCloud(draft)
+            }
+        })
     }
 
     private static let chooseFolderTag = "\u{0}choose"
@@ -286,6 +309,28 @@ struct NewSessionView: View {
         panel.canChooseFiles = false
         panel.directoryURL = URL(fileURLWithPath: expandTilde(draft.cwd))
         if panel.runModal() == .OK, let url = panel.url { draft.cwd = url.path }
+    }
+}
+
+/// Why an agent meant for a box can't start yet, with the way to change that.
+private struct CloudSetupNeededRow: View {
+    let setUp: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(Typeface.caption)
+                .foregroundStyle(Palette.attention)
+                .accessibilityHidden(true)
+            Text("This agent would run in the cloud, which isn't set up yet.")
+                .font(Typeface.callout)
+                .foregroundStyle(Tone.text)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: Space.xs)
+            Button("Set Up Cloud…", action: setUp).buttonStyle(.secondaryAction)
+        }
+        .padding(Space.s)
+        .background(Palette.attention.opacity(0.1), in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
     }
 }
 

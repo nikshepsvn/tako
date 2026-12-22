@@ -66,6 +66,11 @@ final class InterfaceSnapshotTests: XCTestCase {
 
         try capture(SettingsView(pane: .general, signIn: { _ in }), size: NSSize(width: 560, height: 360),
                     name: "settings", output: output)
+        for (name, facts) in [("settings-cloud", CloudSetupFacts()),
+                              ("settings-cloud-ready", CloudSetupFacts(hasBoatKey: true, sshKey: .ready, hasClaudeToken: true, hasGitHubCLI: true, spentToday: 0.12))] {
+            let cloud = CloudSettingsView(setup: CloudSetup(preview: facts), connectClaude: {}, newCloudAgent: {}).background(Tone.floor)
+            try capture(cloud, size: NSSize(width: 560, height: fittingHeight(cloud, width: 560, max: 1000)), name: name, output: output)
+        }
         try capture(PhoneModePopover(since: Date(timeIntervalSinceReferenceDate: 813_402_000), turnOff: {}),
                     size: NSSize(width: 300, height: 170), name: "phone-mode", output: output)
 
