@@ -587,11 +587,11 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
 
     override func otherMouseDown(with event: NSEvent) {
         lastKeyWasAt = false
-        // The middle button pastes what was last selected in a terminal.
-        let text = pasteboardText(.takoSelection)
-        if text != nil, events?.surfaceTakesText(text) == true { return }
-        sendMouseButton(GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_MIDDLE, event)
-        if text != nil { events?.surfaceUserEdited(clearsDraft: false) }
+        // The middle button pastes what was last selected in a terminal, unless the program takes
+        // the mouse: then it is a click for the program.
+        let isTaken = surface.map { ghostty_surface_mouse_captured($0) } == true && !event.modifierFlags.contains(.shift)
+        if !isTaken, let text = pasteboardText(.takoSelection), events?.surfaceTakesText(text) == true { return }
+        pasting { sendMouseButton(GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_MIDDLE, event) }
     }
 
     override func otherMouseUp(with event: NSEvent) {
@@ -786,10 +786,18 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     @objc func copy(_ sender: Any?) { performBinding("copy_to_clipboard") }
     @objc func paste(_ sender: Any?) {
         lastKeyWasAt = false
-        let text = pasteboardText(.general)
-        if events?.surfaceTakesText(text) == true { return }
-        performBinding("paste_from_clipboard")
-        if text != nil { events?.surfaceUserEdited(clearsDraft: false) }
+        if events?.surfaceTakesText(pasteboardText(.general)) == true { return }
+        pasting { performBinding("paste_from_clipboard") }
+    }
+
+    /// Set by libghostty's clipboard callback, which runs inside the call that pastes.
+    var clipboardWasRead = false
+
+    /// What the user pastes is a draft in the prompt, once text really went in.
+    private func pasting(_ action: () -> Void) {
+        clipboardWasRead = false
+        action()
+        if clipboardWasRead { events?.surfaceUserEdited(clearsDraft: false) }
     }
 
     /// Text of the user's that doesn't come from keys. It is a draft in the prompt, like typed text.

@@ -127,6 +127,37 @@ final class CloudMoveCardTests: XCTestCase {
         XCTAssertEqual(without, MoveSettled(project: project), "nothing was agreed to, so only a box that runs is used")
     }
 
+    private func makeSumi() -> (store: SessionStore, sumi: TerminalSession, surface: FakeSurface) {
+        let surface = FakeSurface()
+        TerminalSessionFactory.surfaceOverride = { _ in surface }
+        defer { TerminalSessionFactory.surfaceOverride = nil }
+        var spec = LaunchSpec(label: "sumi", kind: .claude, cwd: "/workspace")
+        spec.sumi = true
+        let sumi = TerminalSession(spec: spec, resume: false), store = SessionStore(previewSessions: [sumi], previewLayout: .grid)
+        sumi.store = store
+        sumi.apply(.processStarted, source: "test", force: .idle)
+        return (store, sumi, surface)
+    }
+
+    /// Such a Return counted as the user's own words, and so as a yes to what Sumi had asked.
+    func testAnEmptyReturnInSumisPaneIsNoConsent() {
+        for screen in [nil, "────\n❯ Try \"fix the build\"\n────"] as [String?] {
+            let (store, sumi, surface) = makeSumi()
+            surface.screen = screen
+            sumi.surfaceUserSubmitted()
+            XCTAssertNil(store.sumiBrain.userWords.last, "nothing was touched")
+            // An arrow key, or a middle click that the program took.
+            sumi.surfaceUserEdited(clearsDraft: false)
+            sumi.surfaceUserSubmitted()
+            XCTAssertNil(store.sumiBrain.userWords.last, "the prompt is as empty as before")
+        }
+        let (store, sumi, _) = makeSumi()
+        sumi.surface.sendText("yes, do it")
+        sumi.surfaceUserEdited(clearsDraft: false)
+        sumi.surfaceUserSubmitted()
+        XCTAssertNotNil(store.sumiBrain.userWords.last)
+    }
+
     func testOnlyTheMoveStartsItsTerminalAgain() {
         let fixture = MessagingFixture([("alpha", .idle)])
         let alpha = fixture["alpha"], surface = alpha.surface

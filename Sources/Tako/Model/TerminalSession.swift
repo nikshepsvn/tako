@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Combine
 
 /// A running Claude subagent.
@@ -776,6 +777,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// The user typed into this terminal since their last submit. Screen text can't separate a
     /// draft from Claude's dimmed prompt suggestion, so keystrokes decide.
     private(set) var userDraftInProgress = false
+    /// Whether they had put words in Sumi's prompt, at the Return that is being sent.
+    private var promptHadWords: Bool?
     /// Until when a pasted picture may still be on its way into the prompt.
     private var pictureDue: Date?
     private static let pictureTakes: TimeInterval = 5
@@ -1275,7 +1278,9 @@ extension TerminalSession: TerminalSurfaceEvents {
 
     func surfaceUserSubmitted() {
         // Typed while Sumi works, a prompt may join its turn without a hook reporting it.
-        if isSumi, userDraftInProgress { store?.userTypedToSumi() }
+        // Words, not only keys: this counts as the user's yes to what Sumi asked (SumiConsent).
+        if isSumi, promptHadWords ?? promptHasWords { store?.userTypedToSumi() }
+        promptHadWords = nil
         userEdits += 1
         userSubmittedPending()
         userDraftInProgress = false
@@ -1305,7 +1310,15 @@ extension TerminalSession: TerminalSurfaceEvents {
     }
 
     func surfaceInterceptsKey(_ event: NSEvent) -> Bool {
-        interceptWhileAsleep(event)
+        // Looked at before Return reaches the CLI, which clears its prompt.
+        promptHadWords = isSumi && event.type == .keyDown && event.keyCode == UInt16(kVK_Return) ? promptHasWords : nil
+        return interceptWhileAsleep(event)
+    }
+
+    /// The user put something in the prompt and it is still there. A key or a click that left the
+    /// prompt blank, or only with the CLI's own hint in it, doesn't count.
+    private var promptHasWords: Bool {
+        userDraftInProgress && !PromptScreen.inputIsEmpty(surface.readViewport(), kind: kind)
     }
 
     func surfaceTakesText(_ text: String?) -> Bool { keepWhileAway(text) }

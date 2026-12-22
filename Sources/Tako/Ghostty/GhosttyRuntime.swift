@@ -277,6 +277,7 @@ private func ghosttyReadClipboard(_ userdata: UnsafeMutableRawPointer?, _ locati
             ? NSPasteboard.takoSelection
             : NSPasteboard.general
         guard let text = pasteboardText(pasteboard) else { return false }
+        view.clipboardWasRead = !text.isEmpty
         text.withCString { ghostty_surface_complete_clipboard_request(surface, $0, st, false) }
         return true
     }
