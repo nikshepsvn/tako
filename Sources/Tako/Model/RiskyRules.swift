@@ -7,14 +7,16 @@ extension RiskyCommand {
         static let deletesData = "deleting data from a database", unreadSQL = "running SQL from a file nobody has read"
 
         static func reason(_ program: String, _ args: [String], command: ShellCommand, place: Place) -> String? {
-            if asksForHelp(args) { return nil }
+            if asksForHelp(args) || (args.last == "--help" && explains(program)) { return nil }
             switch program {
             case "sudo", "doas": return "sudo"
+            // The name it is run by afterwards says nothing.
+            case "alias": return args.allSatisfy(isPlainAlias) ? nil : "an alias, which hides what it runs"
             case "git": return git(args, place: place)
             case "gh": return gh(args)
             case "curl", "wget": return transfer(program, args)
             case "scp", "sftp", "rsync": return copy(program, args)
-            case "find": return find(args)
+            case "find", "fd": return find(args)
             case "vercel", "vc": return vercel(args)
             case "aws": return aws(args)
             case "docker", "podman", "docker-compose": return docker(program, args)
@@ -42,12 +44,21 @@ extension RiskyCommand {
             "dropdb", "rm", "rimraf", "chmod", "chown", "kill", "killall", "pkill", "security",
         ]).union(runners)
 
-        /// Asking for help or a version runs nothing.
-        static func asksForHelp(_ args: [String]) -> Bool { args.contains("--help") || args == ["-h"] || args.contains("--version") }
+        /// Asking for help or a version runs nothing. With anything else beside it, `--version 1.4.2` is
+        /// what to deploy, and `--help` is up to the script.
+        static func asksForHelp(_ args: [String]) -> Bool { [["--help"], ["-h"], ["--version"]].contains(args) }
+
+        /// These print help for a subcommand instead of running it. `rm -rf src --help` deletes src.
+        static func explains(_ program: String) -> Bool {
+            !runners.contains(program) && (subcommands[program] != nil || ["git", "vercel", "vc", "docker-compose"].contains(program))
+        }
 
         /// A rehearsal changes nothing.
         static func isRehearsal(_ args: [String]) -> Bool {
-            args.contains { $0 == "--dry-run" || ($0.hasPrefix("--dry-run=") && !["none", "false"].contains($0.dropFirst(10))) }
+            args.indices.contains { at in
+                if args[at] == "--dry-run" { return at + 1 == args.count || !["none", "false"].contains(args[at + 1]) }
+                return args[at].hasPrefix("--dry-run=") && !["none", "false"].contains(args[at].dropFirst(10))
+            }
         }
 
         // MARK: - Reading arguments
@@ -93,6 +104,8 @@ extension RiskyCommand {
             let files = args.filter { !$0.hasPrefix("-") }
             let isRecursive = program == "rimraf" || has(args, "--recursive") || hasShort(args, "rR")
             if isRecursive, files.isEmpty || !files.allSatisfy({ isRebuildable($0, place: place) }) { return "a recursive delete" }
+            // A whole list, which can hold `-rf` too: `rm "${args[@]}"`.
+            if args.contains(where: { $0.contains("[@]") || $0.contains("[*]") || $0 == "$@" || $0 == "$*" }) { return "a delete of files that can't be read" }
             return startupFile("rm", args) ?? databaseFile(files)
         }
 
@@ -118,7 +131,7 @@ extension RiskyCommand {
         // MARK: - git and GitHub
 
         /// Where git's subcommand is, past the flags before it and their values.
-        private static func gitAction(_ args: [String]) -> Int? {
+        static func gitAction(_ args: [String]) -> Int? {
             var index = 0
             while index < args.count, args[index].hasPrefix("-") {
                 index += ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"].contains(args[index]) ? 2 : 1
@@ -133,6 +146,11 @@ extension RiskyCommand {
             switch (args[at], rest.first) {
             case ("submodule", "foreach"), ("bisect", "run"): return [rest.dropFirst().filter { $0 != "--recursive" }.joined(separator: " ")]
             case ("rebase", _): return rest.indices.dropLast().filter { ["-x", "--exec"].contains(rest[$0]) }.map { rest[$0 + 1] }
+                + rest.filter { $0.hasPrefix("--exec=") }.map { String($0.dropFirst(7)) }
+            // An alias is judged when it is made: nothing shows what it runs later.
+            case ("config", _):
+                guard let name = rest.firstIndex(where: { $0.lowercased().hasPrefix("alias.") }), name + 1 < rest.count else { return [] }
+                return [rest[name + 1].hasPrefix("!") ? String(rest[name + 1].dropFirst()) : "git " + rest[name + 1]]
             default: return []
             }
         }
@@ -147,7 +165,7 @@ extension RiskyCommand {
             case "push", "send-pack": return "a git push"
             case "lfs", "subtree": return names.first == "push" ? "a git push" : nil
             case "svn": return names.first == "dcommit" ? "a git push" : nil
-            case "clean": return has(rest, "--dry-run") || hasShort(rest, "n") ? nil : "git clean"
+            case "clean": return has(rest, "--dry-run") || hasShort(rest.map { String($0.prefix { $0 != "e" }) }, "n") ? nil : "git clean"
             case "rm": return !has(rest, "--cached") && (has(rest, "--force") || hasShort(rest, "f")) ? discards : nil
             case "credential": return Secrets.why
             case "reset": return has(rest, "--hard", "--merge", "--keep") ? "git reset --hard" : nil
@@ -165,6 +183,11 @@ extension RiskyCommand {
             // An alias of the user's own: `git ship`.
             default: return action.contains("$") ? "a git command under another name" : ScriptName.reason(action)
             }
+        }
+
+        /// `env -C ..`, `pnpm --dir ../web`: where the wrapper runs its command.
+        static func moved(_ place: Place, by args: [String]) -> Place {
+            ["--chdir", "--dir", "--cwd", "--prefix"].lazy.compactMap { value(args, "-C", $0) }.first.map { moved(place, to: $0) } ?? place
         }
 
         private static func moved(_ place: Place, to folder: String) -> Place {
@@ -251,11 +274,11 @@ extension RiskyCommand {
         }
 
         private static func isLocal(_ address: String) -> Bool {
-            guard let host = address.range(of: #"^(https?://)?(localhost|[a-z0-9.-]+\.localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])([:/?]|$)"#,
-                                           options: [.regularExpression, .caseInsensitive]) else { return false }
-            guard address[host].hasSuffix(":") else { return true }
+            guard let found = address.range(of: #"^(https?://)?(localhost|[a-z0-9.-]+\.localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?([/?]|$)"#,
+                                            options: [.regularExpression, .caseInsensitive]) else { return false }
             // A cloud box's port opened on this Mac: what is sent there leaves it.
-            return Int(address[host.upperBound...].prefix(while: \.isNumber)).map { ForwardedPorts.entry($0) == nil } ?? true
+            guard let port = address[found].range(of: #":\d+(?=[/?]?$)"#, options: .regularExpression) else { return true }
+            return Int(address[port].dropFirst()).map { ForwardedPorts.entry($0) == nil } ?? false
         }
 
         private static func copy(_ program: String, _ args: [String]) -> String? {
@@ -268,13 +291,27 @@ extension RiskyCommand {
 
         private static func find(_ args: [String]) -> String? {
             if args.contains("-delete") { return "a recursive delete" }
-            return commandInFind(args).map { programName($0[0]) == "rm" } == true ? "a recursive delete" : nil
+            return commandsInFind(args).contains { programName($0[0]) == "rm" } ? "a recursive delete" : nil
         }
 
-        /// What `find -exec` runs on each file.
-        static func commandInFind(_ args: [String]) -> [String]? {
-            guard let exec = args.firstIndex(where: { ["-exec", "-execdir", "-ok", "-okdir"].contains($0) }), exec + 1 < args.count else { return nil }
-            return Array(args[(exec + 1)...].prefix { $0 != ";" && $0 != "+" })
+        /// `ll='ls -la'`: a program that can only open the files it is given.
+        private static func isPlainAlias(_ arg: String) -> Bool {
+            guard let equals = arg.firstIndex(of: "=") else { return true }
+            let body = arg[arg.index(after: equals)...], first = body.split(separator: " ").first.map(String.init) ?? ""
+            return !body.contains { ";|&$`(\n".contains($0) } && ["ls", "cat", "bat", "grep", "rg", "head", "tail", "cd"].contains(first)
+        }
+
+        /// `-exec`, `-X`, and fd's short flags in one word, as in `-HIx`.
+        private static func runsFiles(_ arg: String) -> Bool {
+            if ["-exec", "-execdir", "-ok", "-okdir", "--exec", "--exec-batch"].contains(arg) { return true }
+            guard arg.hasPrefix("-"), !arg.hasPrefix("--"), arg.last == "x" || arg.last == "X" else { return false }
+            return arg != "-regex" && arg != "-iregex" && arg.dropFirst().allSatisfy { $0.isLetter || $0.isNumber }
+        }
+
+        /// What `find -exec` and `fd -x` run on each file.
+        static func commandsInFind(_ args: [String]) -> [[String]] {
+            args.indices.filter { runsFiles(args[$0]) }
+                .map { Array(args[($0 + 1)...].prefix { $0 != ";" && $0 != "+" }) }.filter { !$0.isEmpty }
         }
 
         // MARK: - Secrets, SQL files and containers
@@ -389,7 +426,7 @@ extension RiskyCommand {
                 "helmfile": [("apply|sync|destroy|delete", infrastructure)],
                 "gcloud": [("** delete|create|update|set-iam-policy|add-iam-policy-binding|reset|resize|patch", infrastructure),
                            ("storage cp|mv|rm|rsync", "an upload"), ("builds submit", "an upload")],
-                "az": [("** delete|create|update|purge|up", infrastructure), ("storage ** upload|upload-batch", "an upload")],
+                "az": [("** config-zip", deploy), ("** delete|create|update|purge|up", infrastructure), ("storage ** upload|upload-batch", "an upload")],
                 "doctl": [("** delete|create|update|rm", infrastructure)],
                 "supabase": [("db push|reset", infrastructure), ("migration repair", infrastructure), ("projects delete", infrastructure)],
                 "prisma": [("migrate reset", deletesData), ("db push", "changing a database")],
@@ -457,7 +494,8 @@ extension RiskyCommand {
         /// `go run ./cmd/deploy`, `swift run release`, `cargo run --bin deploy`, `cargo xtask release`.
         private static func builtTarget(_ program: String, _ args: [String]) -> String? {
             let words = positional(args, valueFlags: ["--package-path", "-p", "--package", "--manifest-path", "--features", "-c"])
-            guard let action = words.first, action == "run" || action == "xtask", !isRehearsal(args) else { return nil }
+            if program == "swift", words.first == "package" { return ScriptName.reason(ofSubcommands: Array(words.dropFirst())) }
+            guard let action = words.first, ["run", "xtask", "make"].contains(action), !isRehearsal(args) else { return nil }
             let target = program == "cargo" && action == "run" ? value(args, "--bin", "--bin") : words.dropFirst().first
             return target.flatMap(ScriptName.reason(ofFile:))
         }
@@ -471,9 +509,18 @@ extension RiskyCommand {
             "npm-run-all2", "run-s", "run-p", "rushx",
         ]
 
+        /// `make -n`, `make -kn`, but not `make -Cinfra`: after such a letter comes its value.
+        static func onlyPrints(_ args: [String]) -> Bool {
+            args.contains { arg in
+                arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.dropFirst().prefix { !"CdfIjloWE".contains($0) }.contains("n")
+            }
+        }
+
         static func runner(_ program: String, _ args: [String]) -> String? {
             // `make -n deploy` prints what it would do.
-            if isRehearsal(args) || (["make", "gmake", "just"].contains(program) && (has(args, "--just-print") || hasShort(args, "n"))) { return nil }
+            let makes = ["make", "gmake", "just"].contains(program)
+            if isRehearsal(args), makes || ["turbo", "nx", "rake", "gradle", "gradlew"].contains(program) { return nil }
+            if makes, has(args, "--just-print") || onlyPrints(args) { return nil }
             var words = withoutFlags(args).filter { !isAssignment($0) }
             if program == "bazel", words.first != "run" { return nil }
             if program == "composer", ["require", "remove", "update", "install"].contains(words.first ?? "") { return nil }
@@ -484,7 +531,7 @@ extension RiskyCommand {
             }
             // `:app:bundleRelease`
             if program.hasPrefix("gradle") { words = words.map { programName($0.replacingOccurrences(of: ":", with: "/")) } }
-            return words.lazy.compactMap { ScriptName.reason($0) }.first
+            return words.firstReason { ScriptName.reason($0) }
         }
     }
 }
@@ -530,10 +577,18 @@ extension RiskyCommand {
             return releaseReason(words)
         }
 
+        static func isTest(_ file: String) -> Bool { file.contains(".test.") || file.contains(".spec.") || file.hasPrefix("test_") || file.contains("_test.") }
+
+        /// `test:deploy`, `build:release`: a name that says it only looks or builds.
+        static func isOrdinaryKind(_ name: String) -> Bool {
+            let words = split(name)
+            return words.first.map { looks.contains($0) || builds.contains($0) } == true && reason(name) == nil
+        }
+
         /// The file's name without its extension, or its folder's when the name says nothing: `deploy/run.sh`.
         static func reason(ofFile path: String) -> String? {
             let name = programName(path)
-            if name.contains(".test.") || name.contains(".spec.") || name.hasPrefix("test_") || name.contains("_test.") { return nil }
+            if isTest(name) { return nil }
             var base = (name as NSString).deletingPathExtension
             if ["run", "main", "index", "start", "all", "cli", "__main__"].contains(base) {
                 base = programName((path as NSString).deletingLastPathComponent)
@@ -577,11 +632,11 @@ extension RiskyCommand {
             guard let first = words.first, Set(words).isDisjoint(with: harmless) else { return nil }
             let goesOn = words.contains("and") || words.contains("then")
             if !goesOn, looks.contains(first) { return nil }
-            return words.lazy.compactMap { word -> String? in
+            return words.firstReason { word in
                 if word == "release", builds.contains(first), !goesOn { return nil }
                 if word == "publish", words.contains("local") { return nil }
                 return releases[word]
-            }.first
+            }
         }
     }
 }
@@ -589,25 +644,31 @@ extension RiskyCommand {
 // MARK: - Secrets
 
 extension RiskyCommand {
+    /// A pattern read once, for checks made on every word.
+    struct Pattern {
+        private let regex: NSRegularExpression?
+        init(_ pattern: String) { regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) }
+        func matches(_ text: String) -> Bool { regex?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil }
+    }
+
     enum Secrets {
         static let why = "secrets or credentials"
 
-        /// They only name a file, or print what they are given.
-        private static let namesOnly: Set<String> = [
-            "echo", "printf", "ls", "stat", "test", "[", "[[", "touch", "basename", "dirname", "realpath", "du", "wc", "mkdir", "cd", "which", "export",
-        ]
-        private static let searches: Set<String> = ["grep", "egrep", "fgrep", "rg", "ag", "ack"]
         private static let readers: Set<String> = ["cat", "bat", "head", "tail", "less", "more", "cp", "mv", "rm", "source", ".", "open", "base64", "strings", "pbcopy", "jq", "yq"]
         /// Their values are text for people.
         private static let textFlags: Set<String> = ["--message", "--title", "--body", "--notes", "--subject", "--search", "--grep", "--description", "-t", "-b", "-S", "-n"]
 
         static func reason(_ program: String, _ args: [String], source: ShellCommand?) -> String? {
             // `echo $CLIENT_SECRET` prints it, whichever program the word is given to.
-            if args.contains(where: { $0.range(of: #"\$\{?\w*(secret|credential)"#, options: [.regularExpression, .caseInsensitive]) != nil }) { return why }
+            if args.contains(where: { isExpanded(in: $0) }) { return why }
             if program == "printenv", args.contains(where: isNamed) { return why }
-            if searches.contains(program), prints(source), args.contains(where: isNamed) { return why }
-            if namesOnly.contains(program) { return nil }
+            if Programs.searches.contains(program), prints(source), args.contains(where: isNamed) { return why }
+            if Programs.namesOnly.contains(program) || ["echo", "printf", "export"].contains(program) { return nil }
             return files(program, args).contains { isFile($0, isPath: readers.contains(program)) } ? why : nil
+        }
+
+        static func isExpanded(in text: String) -> Bool {
+            text.contains("$") && expanded.matches(text)
         }
 
         /// `env | grep SECRET`
@@ -616,46 +677,62 @@ extension RiskyCommand {
             return words.count == 1 && ["env", "printenv", "set", "export"].contains(first)
         }
 
-        private static func isNamed(_ word: String) -> Bool { word.range(of: "secret|credential", options: [.regularExpression, .caseInsensitive]) != nil }
+        private static func isNamed(_ word: String) -> Bool { named.matches(word) }
 
         /// The words that could be files the program opens.
         private static func files(_ program: String, _ args: [String]) -> [String] {
             var args = args
             if program == "git" || program == "gh" || program == "glab" { args = withoutText(program, args) }
             if program == "git", args.first(where: { !$0.hasPrefix("-") }).map(opensFiles) == false { return [] }
-            if searches.contains(program), !args.contains("-e"), let pattern = args.firstIndex(where: { !$0.hasPrefix("-") }) { args.remove(at: pattern) }
+            if program == "git", let grep = args.firstIndex(of: "grep"), let pattern = args[(grep + 1)...].firstIndex(where: { !$0.hasPrefix("-") }) { args.remove(at: pattern) }
+            if Programs.searches.contains(program), !args.contains("-e"), let pattern = args.firstIndex(where: { !$0.hasPrefix("-") }) { args.remove(at: pattern) }
             var previous = ""
             return args.filter { arg in
                 defer { previous = arg }
-                let excludes = ["--exclude", "--ignore", "--glob", "-g", "--iglob"]
-                return !arg.hasPrefix("!") && !excludes.contains(previous) && !excludes.contains { $0.count > 2 && arg.hasPrefix($0) }
+                let excludes = ["--exclude", "--ignore"]
+                return !arg.hasPrefix("!") && !excludes.contains(previous) && !excludes.contains { arg.hasPrefix($0) } && !arg.contains("=!")
             }
         }
 
         private static func opensFiles(_ action: String) -> Bool {
-            ["add", "show", "diff", "commit", "rm", "mv", "checkout", "restore", "cat-file", "blame", "stage", "-C"].contains(action)
+            ["add", "show", "diff", "commit", "rm", "mv", "checkout", "restore", "cat-file", "blame", "stage", "log", "grep"].contains(action)
         }
 
         private static func withoutText(_ program: String, _ args: [String]) -> [String] {
-            var skip = false
-            return args.filter { arg in
-                if skip { skip = false; return false }
+            let texts = textValues(program, args)
+            return args.indices.filter { index in
+                let isSetting = program == "git" && (["-C", "-c"].contains(args[index]) || (index > 0 && ["-C", "-c"].contains(args[index - 1])))
+                return !texts.contains(index) && !isSetting
+            }.map { args[$0] }
+        }
+
+        /// Where the messages, titles and searches are: `-m "…"`, `--title=…`.
+        static func textValues(_ program: String, _ args: [String]) -> Set<Int> {
+            var texts: Set<Int> = [], skip = false
+            for (index, arg) in args.enumerated() {
+                if skip { skip = false; texts.insert(index); continue }
                 // `git commit -am "…"`
                 skip = arg.hasPrefix("--") || program != "git" ? textFlags.contains(arg) : arg.hasPrefix("-") && arg.hasSuffix("m")
-                if program == "git", arg == "-C" || arg == "-c" { skip = true; return false }
-                return !textFlags.contains { arg.hasPrefix($0 + "=") }
+                if textFlags.contains(where: { arg.hasPrefix($0 + "=") }) { texts.insert(index) }
             }
+            return texts
         }
 
         /// A file that holds secrets, by its name. `isPath` when the word is known to be a file.
         static func isFile(_ word: String, isPath: Bool = false) -> Bool {
             guard !word.contains("://"), isPath || !word.contains(where: \.isWhitespace) || word.hasPrefix("/") || word.hasPrefix("~") else { return false }
-            if word.range(of: known, options: [.regularExpression, .caseInsensitive]) != nil { return true }
+            if known.matches(word) { return true }
             // `KEY=secrets.json`, `HEAD:config/secrets.yml`, `@credentials.json`
             return word.split(whereSeparator: { "=:@,".contains($0) }).contains { isNamedFile(String($0), isPath: isPath) }
         }
 
-        private static let known = #"(^|[^a-z0-9_])\.env(?!\.(example|sample|template|dist|defaults?)\b)\b|\.ssh/|\.aws/|\.gnupg/|\.kube/config|/keychains/|\.netrc\b|\bid_(rsa|ed25519)\b"#
+        private static let known = Pattern(#"(^|[^a-z0-9_])\.env(?!\.(example|sample|template|dist|defaults?)\b)\b|\.ssh/|\.aws/|\.gnupg/|\.kube/config|/keychains/|\.netrc\b|\bid_(rsa|ed25519)\b"#)
+        private static let named = Pattern("secret|credential"), expanded = Pattern(#"\$\{?\w*(secret|credential)"#)
+
+        private static let readable: Set<String> = [
+            "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "swift", "go", "rs", "java", "kt", "rb", "php", "c", "h", "cpp", "hpp", "m", "mm", "cs", "vue", "svelte",
+            "sh", "sql", "sol", "tf", "proto", "graphql", "snap", "md", "mdx", "rst", "html", "css", "scss", "png", "jpg", "svg", "log",
+        ]
 
         /// Code and documents about secrets aren't secrets: `src/secret.ts`, `docs/credentials.md`.
         private static func isNamedFile(_ path: String, isPath: Bool) -> Bool {
@@ -664,9 +741,9 @@ extension RiskyCommand {
             let kind = (name as NSString).pathExtension
             if kind == "env", name != "process.env", !name.hasSuffix("meta.env"), !name.contains("(") { return true }
             let stores: Set = ["secret", "secrets", ".secrets", "credentials", ".credentials"]
-            let holdsData = ["", "json", "yml", "yaml", "toml", "txt", "ini", "conf", "cfg", "plist", "enc", "gpg", "age", "tfvars", "csv", "xml", "properties", "pem", "key", "p12"]
-            guard holdsData.contains(kind), isPath || path.contains("/") || !kind.isEmpty else { return false }
-            if kind.isEmpty { return stores.contains(name) || (parts.dropLast().contains { [".secrets", "secrets"].contains($0) } && isPath) }
+            if stores.contains(kind) { return true }
+            guard !readable.contains(kind), isPath || path.contains("/") || !kind.isEmpty else { return false }
+            if kind.isEmpty { return (isPath ? isNamed(name) : stores.contains(name)) || (parts.dropLast().contains { [".secrets", "secrets"].contains($0) } && isPath) }
             return isNamed(name) || !stores.isDisjoint(with: parts.dropLast())
         }
     }
@@ -677,39 +754,38 @@ extension RiskyCommand {
 extension RiskyCommand {
     /// Python, JavaScript and the like: nothing here parses them, so only words give them away.
     enum Code {
-        private static let deletes = #"\brmtree\b|\brm(Sync)?\([^)\n]*recursive|\brimraf\b"#
-        private static let documents = #"\bdropDatabase\b|\.drop\(|\bdelete(Many|One)\(|\.(delete|destroy)_all\b"#
-        private static let environment = #"(environ|getenv|\benv)\W{1,3}\w*(secret|credential)"#
-        private static let launches = #"system|subprocess|popen|exec|spawn|child_process|shell script|\$`"#
+        private static let deletes = Pattern(#"\brmtree\b|\brm(Sync)?\([^;\n]{0,100}recursive|\brimraf\b"#)
+        private static let documents = Pattern(#"\bdropDatabase\b|\.drop\(|\bdelete(Many|One)\(|\.(delete|destroy)_all\b"#)
+        private static let environment = Pattern(#"(environ|getenv|\benv)\W{1,3}\w*(secret|credential)"#)
+        private static let deploys = Pattern(#"\bdeploy\w*\("#)
+        private static let quoted = try? NSRegularExpression(pattern: #""([^"\n]+)"|'([^'\n]+)'|`([^`]+)`"#)
+        private static let launches = Pattern(#"system|subprocess|popen|exec|spawn|child_process|shell script|\$`"#)
 
         static func reason(_ text: String) -> String? {
             // Words like "deploy" and "secret" are in too much ordinary code to count alone.
             if let why = RiskyRequest.textReason(text), why != "a deploy", why != Secrets.why { return why }
-            if matches(text, deletes) { return "a recursive delete" }
+            if deletes.matches(text) { return "a recursive delete" }
             if deletesDocuments(text) { return Rules.deletesData }
-            if matches(text, #"\bdeploy\w*\("#) { return "a deploy" }
+            if deploys.matches(text) { return "a deploy" }
             let opens = strings(in: text).contains { Secrets.isFile($0) }
-            return opens || matches(text, environment) ? Secrets.why : nil
+            return opens || environment.matches(text) ? Secrets.why : nil
         }
 
-        static func deletesDocuments(_ text: String) -> Bool { matches(text, documents) }
+        static func deletesDocuments(_ text: String) -> Bool { documents.matches(text) }
 
         /// The strings it could be handing to a shell, when it starts other programs at all.
         static func commands(in text: String) -> [String] {
-            guard matches(text, launches) else { return [] }
+            guard launches.matches(text) else { return [] }
             // `["gh", "pr", "merge"]`
             return strings(in: text.replacingOccurrences(of: #"["']\s*,\s*\[?\s*["']"#, with: " ", options: .regularExpression))
         }
 
-        private static func matches(_ text: String, _ pattern: String) -> Bool {
-            text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
-        }
-
         private static func strings(in text: String) -> [String] {
-            guard let quoted = try? NSRegularExpression(pattern: #""([^"\n]+)"|'([^'\n]+)'|`([^`]+)`"#) else { return [] }
+            guard let quoted else { return [] }
+            var seen: Set<String> = []
             return quoted.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
                 (1...3).lazy.compactMap { Range(match.range(at: $0), in: text) }.first.map { String(text[$0]) }
-            }
+            }.filter { seen.insert($0).inserted }
         }
     }
 }
@@ -718,6 +794,29 @@ extension RiskyCommand {
 
 extension RiskyCommand {
     enum Programs {
+        /// The program a word names: `npx vercel@latest` runs vercel, `python3.12` python, and a Mac's
+        /// disk doesn't tell RM from rm.
+        static func name(of word: String) -> String {
+            let name = programName(word).split(separator: "@").first.map(String.init) ?? ""
+            if name.hasPrefix("python"), name.dropFirst(6).allSatisfy({ $0.isNumber || $0 == "." }) { return "python" }
+            let lower = name.lowercased()
+            return !isKnown(name) && isKnown(lower) ? lower : name
+        }
+
+        /// They only name a file: nothing in it is read.
+        static let namesOnly: Set<String> = ["ls", "stat", "test", "[", "[[", "touch", "basename", "dirname", "realpath", "du", "wc", "mkdir", "cd", "which"]
+        static let searches: Set<String> = ["grep", "egrep", "fgrep", "rg", "ag", "ack"]
+        /// Wrappers whose first plain word is the program.
+        static let plainWrappers: Set<String> = [
+            "npx", "pnpx", "bunx", "uvx", "time", "nohup", "command", "xargs", "nice", "caffeinate", "stdbuf", "env", "timeout", "gtimeout", "corepack", "ht",
+        ]
+        /// Programs that open, build or test the files they are given, and do nothing else with a name.
+        static let fileTools: Set<String> = ordinary.subtracting(Rules.runners).subtracting(wrappers).subtracting([
+            "swift", "cargo", "go", "docker", "podman", "docker-compose", "kubectl", "oc", "k", "helm", "helmfile", "aws", "vercel", "vc", "security", "git", "gh",
+            "glab", "xcrun", "dotnet", "tako", "xcodebuild", "cmake", "ninja", "java", "find", "fd", "curl", "wget", "rm", "echo", "printf", "vim", "vi",
+            "open", "brew", "dotnet", "for", "case", "select", "in", "export", "read", "set", "local", "declare", "typeset", "readonly", "return", "kill", "history", "done", "fi", "esac",
+        ])
+
         static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "fish"]
         static let interpreters: Set<String> = [
             "python", "pypy", "node", "nodejs", "tsx", "ts-node", "deno", "ruby", "perl", "php", "osascript", "lua", "Rscript",
@@ -729,7 +828,8 @@ extension RiskyCommand {
             "xargs", "parallel", "watch", "entr", "ht", "npx", "pnpx", "bunx", "uvx", "dotenv", "cross-env", "corepack", "ssh",
         ])
         /// They run something only after `run` or `exec`; `uv add`, `poetry install` don't.
-        static let needsRun: Set<String> = ["uv", "poetry", "bundle", "mise", "asdf", "direnv", "doppler", "op", "infisical", "pipx", "nvm", "fnm", "railway", "heroku", "pdm", "hatch"]
+        static let needsRun: Set<String> = ["uv", "poetry", "bundle", "mise", "asdf", "direnv", "doppler", "op", "infisical", "pipx", "nvm", "fnm", "railway", "heroku", "pdm", "hatch",
+                                             "conda", "mamba", "micromamba", "rbenv", "pyenv", "nodenv", "goenv", "jenv", "rustup", "rvm", "volta", "pixi"]
         /// Words of the wrapper's own before the command.
         static let wrapperWords: Set<String> = ["run", "exec", "x", "tool", "compose", "heavy", ".", "{}"]
 
@@ -775,11 +875,23 @@ extension RiskyCommand {
         cursor vim vi nano emacs tree file hash ulimit umask jobs fg bg disown history kill ps lsof pgrep top printenv \
         cat bat head tail less more grep egrep fgrep rg ag ack sed awk gawk cut sort uniq wc tr jq yq diff cmp comm paste column fold nl tee cp mv ln rm install \
         chmod chown tar zip unzip gzip gunzip base64 md5 md5sum shasum sha256sum xxd od strings hexdump split shuf rev cksum pbcopy pbpaste fzf delta find fd rsync \
-        scp curl wget git gh glab docker podman docker-compose kubectl oc k helm helmfile aws vercel vc security openssl \
+        scp curl wget git gh glab docker podman docker-compose kubectl oc k helm helmfile aws vercel vc security openssl
+        """.split(separator: " ").map(String.init)).union(devTools).union(Rules.runners)
+
+        /// They build, test or check code; a bare word is the name of a test or a target.
+        static let devTools: Set<String> = Set("""
         eslint prettier tsc vitest jest mocha ava playwright cypress pytest mypy ruff black isort flake8 pylint pyright shellcheck shfmt swift swiftc swiftlint \
         swiftformat xcodebuild xcodegen xcrun codesign simctl clang gcc g++ cc cmake ninja meson cargo rustc rustup rustfmt go gofmt golangci-lint java javac kotlinc \
-        dotnet brew pip pip3 apt apt-get conda nvm fnm corepack rbenv lsb_release vite webpack rollup esbuild next nuxt astro storybook tailwindcss postcss biome \
+        dotnet brew pip pip3 apt apt-get conda nvm fnm corepack rbenv lsb_release vite webpack rollup esbuild storybook tailwindcss postcss biome \
         oxlint knip markdownlint actionlint hadolint yamllint gitleaks rspec rubocop phpunit phpstan ktlint detekt ffmpeg convert magick tako
-        """.split(separator: " ").map(String.init)).union(Rules.runners)
+        """.split(separator: " ").map(String.init))
+    }
+}
+
+extension Sequence {
+    /// The first reason any of them gives. Each is asked once, unlike with `lazy.compactMap`.
+    func firstReason(_ judge: (Element) -> String?) -> String? {
+        for element in self { if let why = judge(element) { return why } }
+        return nil
     }
 }
