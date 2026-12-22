@@ -15,6 +15,8 @@ struct UsageSnapshot: Equatable {
     var costUSD: Double?
     var contextPercent: Double?
     var model: String?
+    /// The model's id ("claude-opus-5-5"), which a relaunch can be given.
+    var modelID: String?
     var limits: RateLimits?
 }
 
@@ -24,6 +26,64 @@ struct RateLimits: Equatable, Codable {
     var fiveHourResets: Date?
     var sevenDayPercent: Double?
     var sevenDayResets: Date?
+    /// When the account said so. Nil in readings saved before Tako kept it.
+    var readAt: Date?
+
+    /// Whether these are the same numbers, whenever they were read.
+    func matches(_ other: RateLimits?) -> Bool {
+        guard var other else { return false }
+        other.readAt = readAt
+        return self == other
+    }
+
+    /// Worth showing over `known`: other numbers, or the same ones a minute or more later (an
+    /// agent's status line repeats them several times a second).
+    func isNews(over known: RateLimits?) -> Bool {
+        guard matches(known) else { return true }
+        guard let readAt else { return false }
+        return known?.readAt.map { readAt.timeIntervalSince($0) >= 60 } ?? true
+    }
+
+    func read(at date: Date) -> RateLimits {
+        var limits = self
+        limits.readAt = date
+        return limits
+    }
+
+    /// This reading, with windows it says nothing about kept from `known`: Codex sends only what
+    /// changed.
+    func filling(from known: RateLimits?) -> RateLimits {
+        guard let known else { return self }
+        var limits = self
+        if fiveHourPercent == nil { limits.fiveHourPercent = known.fiveHourPercent; limits.fiveHourResets = known.fiveHourResets }
+        if sevenDayPercent == nil { limits.sevenDayPercent = known.sevenDayPercent; limits.sevenDayResets = known.sevenDayResets }
+        return limits
+    }
+
+    /// "read 3 h ago". A percentage without its age is worse than none.
+    func age(now: Date = Date()) -> String {
+        guard let readAt else { return "age unknown" }
+        let seconds = max(0, now.timeIntervalSince(readAt))
+        switch seconds {
+        case ..<60: return "read just now"
+        case ..<3600: return "read \(Int(seconds / 60)) min ago"
+        case ..<86400: return "read \(Int(seconds / 3600)) h ago"
+        default: return "read \(Int(seconds / 86400)) d ago"
+        }
+    }
+
+    /// "5h 12% · week 40% · read 2 min ago". A window that has reset since says so, not 0%:
+    /// what was used after the reset, nobody has read.
+    func summary(now: Date = Date()) -> String {
+        func window(_ name: String, _ percent: Double?, _ reset: Date?) -> String? {
+            percent.map { reset.map { $0 <= now } == true ? "\(name) reset since" : "\(name) \(Int($0))%" }
+        }
+        return [window("5h", fiveHourPercent, fiveHourResets), window("week", sevenDayPercent, sevenDayResets), age(now: now)]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// Too old to plan by, so drawn dimmer.
+    func isStale(now: Date = Date()) -> Bool { readAt.map { now.timeIntervalSince($0) > 15 * 60 } ?? true }
 
     var highest: Double { max(fiveHourPercent ?? 0, sevenDayPercent ?? 0) }
 

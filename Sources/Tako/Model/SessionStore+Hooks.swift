@@ -49,6 +49,8 @@ extension SessionStore {
         var json = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] ?? [:]
         _ = dropUnusedToolOutput(&json)
         HookLog.append(source: source, sessionID: sessionID, json: json, bytes: payload.count)
+        // Read here, off the main thread, so the stop is shown once with the right reset.
+        if source == "claude", let record = LimitStop.record(forHook: json) { json["quota_limits"] = record }
         return json
     }
 
@@ -129,6 +131,7 @@ extension SessionStore {
 
         switch event {
         case "UserPromptSubmit":
+            session.forgetFailure()
             let prompt = json["prompt"] as? String
             // Another agent's message, or a wrapper the harness injected (a channel push, a task
             // notification), isn't the user's turn: no checkpoint, and the card keeps its summary.
@@ -151,6 +154,8 @@ extension SessionStore {
             session.readyForReview = false
             session.agentStatus = nil
         case "PreToolUse":
+            // Claude's own wait for the reset can go on without a new prompt.
+            session.forgetFailure()
             if let tool = json["tool_name"] as? String {
                 let input = json["tool_input"] as? [String: Any] ?? [:]
                 let text = AgentText.describeTool(name: tool, input: input, cwd: cwd)
@@ -176,10 +181,21 @@ extension SessionStore {
             refreshReview(session)
         case "StopFailure":
             session.activity = nil
-            let reason = failureReason(type: json["error"] as? String, details: json["error_details"] as? String, limits: limits(for: session))
+            let failure = json["error"] as? String
+            var reason = failureReason(type: failure, details: json["error_details"] as? String)
+            if failure == "rate_limit", let stop = LimitStop.claude(
+                record: json["quota_limits"] as? [String: Any], message: json["last_assistant_message"] as? String,
+                limits: limits(for: session)) {
+                session.limitStop = stop
+                reason = stop.text()
+            }
+            session.signInNeeded = ["authentication_failed", "oauth_org_not_allowed"].contains(failure ?? "")
             session.record(.failure, reason)
             session.apply(.claudeHook(event: event, notificationType: nil, message: reason), source: source)
             return
+        case "SessionStart":
+            // A cleared conversation has nothing left to continue.
+            if json["source"] as? String == "clear" { session.forgetFailure() }
         case "SessionEnd":
             session.activity = nil
             // /clear and resume end one conversation but keep the agent running; the process
@@ -218,6 +234,8 @@ extension SessionStore {
             break
         }
 
+        // Claude finished a turn, so it has gone on since. Codex's Stop also follows a failed turn.
+        if event == "Stop", session.kind != .codex { session.forgetFailure() }
         // The held request keeps the session waiting on the user.
         if parallelTool { return }
         let notificationType = json["notification_type"] as? String
@@ -243,17 +261,13 @@ extension SessionStore {
         session.record(.test, (failed ? "Tests failing: " : "Tests passed: ") + summary)
     }
 
-    /// StopFailure's error type, in words, with the reset time when it's a rate limit.
-    private func failureReason(type: String?, details: String?, limits: RateLimits?) -> String {
+    /// StopFailure's error type, in words. A plan limit is worded by `LimitStop` instead.
+    private func failureReason(type: String?, details: String?) -> String {
         switch type {
-        case "rate_limit":
-            if let resets = limits?.fiveHourResets ?? limits?.sevenDayResets {
-                return "Rate-limited · resets \(resets.formatted(date: .omitted, time: .shortened))"
-            }
-            return "Rate-limited"
+        case "rate_limit": return "The server is limiting requests · try again shortly"
         case "overloaded": return "API overloaded · try again shortly"
         case "billing_error": return "Billing error · check your plan"
-        case "authentication_failed", "oauth_org_not_allowed": return "Authentication failed · run /login"
+        case "authentication_failed", "oauth_org_not_allowed": return "Signed out · sign in to carry on"
         case "max_output_tokens": return "Hit the output token limit"
         case "server_error": return "API server error"
         default: return summarize(details ?? type ?? "") ?? "Turn ended with an error"
@@ -290,6 +304,7 @@ extension SessionStore {
         usage.costUSD = (json["cost"] as? [String: Any])?["total_cost_usd"] as? Double
         usage.contextPercent = (json["context_window"] as? [String: Any])?["used_percentage"] as? Double
         usage.model = (json["model"] as? [String: Any])?["display_name"] as? String
+        usage.modelID = (json["model"] as? [String: Any])?["id"] as? String
         if let limits = json["rate_limits"] as? [String: Any] {
             func window(_ key: String) -> (Double?, Date?) {
                 let entry = limits[key] as? [String: Any]
@@ -301,19 +316,24 @@ extension SessionStore {
             usage.limits = parsed
             // A box's word stays on its own card: the account's limits steer the other agents.
             if !session.spec.isCloud {
-                if rateLimits != parsed { rateLimits = parsed }
-                recordLimits(parsed, for: session)
+                recordLimits(parsed.read(at: Date()), for: session)
             }
         }
         if session.usage != usage { session.usage = usage }
     }
 
-    private func recordLimits(_ limits: RateLimits, for session: TerminalSession) {
+    /// The word of the account `session` runs on, kept under that account and no other.
+    func recordLimits(_ limits: RateLimits, for session: TerminalSession) {
         let key = limitsKey(for: session)
-        if accountLimits[key] != limits {
-            accountLimits[key] = limits
-            saveUsage()
+        guard limits.isNews(over: accountLimits[key]) else { return }
+        accountLimits[key] = limits
+        switch session.kind {
+        case .claude: rateLimits = limits
+        case .codex: codexRateLimits = limits
+        case .agy: agyRateLimits = limits
+        case .shell, .server, .browser: break
         }
+        saveUsage()
     }
 
     // MARK: - Usage from the session log
@@ -322,8 +342,7 @@ extension SessionStore {
     func refreshUsage(_ session: TerminalSession) {
         // A cloud agent's thread id comes from its box: never looked up on this Mac's disk.
         guard !session.spec.isCloud, let adapter = session.kind.adapter, let thread = session.spec.agentSessionId else { return }
-        let root = (AccountStore.shared.account(session.spec.account, kind: session.kind)
-            ?? AgentAccount(id: AgentAccount.defaultID, kind: session.kind, name: "Default")).homeDirectory
+        let root = AccountStore.shared.given(session.spec.account, kind: session.kind).homeDirectory
         Self.parseQueue.async {
             let reading = adapter.usage(id: thread, root: root)
             DispatchQueue.main.async {
@@ -340,18 +359,13 @@ extension SessionStore {
         usage.contextPercent = reading.contextPercent ?? usage.contextPercent
         if let limits = reading.limits {
             usage.limits = limits
-            if session.kind == .agy {
-                if agyRateLimits != limits { agyRateLimits = limits }
-            } else if codexRateLimits != limits {
-                codexRateLimits = limits
-            }
-            recordLimits(limits, for: session)
-            if reading.limitReached {
-                let resets = [limits.fiveHourResets, limits.sevenDayResets].compactMap { $0 }.filter { $0 > Date() }.min()
-                let text = "Rate-limited" + (resets.map { " · resets \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "")
-                    + " · Move to Account to continue"
-                session.summary = text
-                session.record(.failure, text)
+            recordLimits(limits.read(at: Date()), for: session)
+            // The log says the account is at its limit, not that this turn failed on it: the card
+            // offers what to do, and the reply stays readable. The app-server says when a turn did.
+            if reading.limitReached, session.limitStop == nil, session.state != .working {
+                let stop = LimitStop.reached(limits) ?? LimitStop(scope: .unknown)
+                session.limitStop = stop
+                session.record(.failure, stop.text())
             }
         }
         if session.usage != usage { session.usage = usage }
