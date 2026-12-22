@@ -560,9 +560,12 @@ Mac's side), `MoveScripts` (the box's) and `SessionStore+CloudMove` (card, quest
 
 1. **Ask.** The sheet names the branch, unpushed commits, changed and new files, what stays because it
    looks like a secret or is too big, that the conversation can hold secrets the agent has read, what
-   the move ends, who shares the folder, and the price.
+   the move ends, who shares the folder, and the price. The place on a box is settled first, so the
+   price is that box's.
 2. **Rest.** Waits for the turn to end, or presses Esc if the user picks that. Messages queue from the
-   yes on; keys are kept from the packing on.
+   yes on; keys are kept from the packing on. The yes (`MoveYes`) holds for 10 minutes and for its price:
+   if the turn ends later, the box costs more or has stopped since, the same question comes again. In
+   Phone Mode, where nobody can answer it, the move ends instead.
 3. **Pack.** `LocalWork` for commits and changes, plus what was staged, plus the transcript with its
    subagent files, file history and tasks.
 4. **Send and prove.** The work goes the way a new agent's does (`BoxCarry`), with the setup script held
@@ -575,7 +578,10 @@ Mac's side), `MoveScripts` (the box's) and `SessionStore+CloudMove` (card, quest
    Only after it does the old process end. Every earlier failure ends the copy instead.
 7. **Tell it.** One message with the new folder and branch and what was left out, ahead of the queue.
 
-The way back is the same in reverse, always into a new worktree on a new branch. The folder an agent
+The way back is the same in reverse, always into a new worktree on a new branch. A box's clone is shared
+by its agents, so stashes and other local branches with commits GitHub lacks come too, each as a branch
+here under a name that is free; never as stashes, where the user's own next `git stash pop` would take
+one. Those of a branch that another folder on the box has checked out stay there and are named. The folder an agent
 left here is locked in git with the reason, so nothing cleans it up. An earlier copy of the conversation
 is renamed, not deleted: with two under one id, Claude resumes neither.
 
@@ -590,6 +596,13 @@ only lends it connections, so the tests run it as it is, on the real `BoxManager
   (`BoxSignIn.claudeHome`). The box is asked whether the account is signed in there before the
   conversation is sent. If not, the move ends and says where to sign in: nobody would see a sign-in
   page during a move.
+- *Whose start.* A move asks for its box under an id of its own, and only that keeps the start going:
+  an idle pane on the same box doesn't, nor does the moving agent's own on the way home.
+- *Nothing left over.* What a move packs lies in `~/.tako/moves/<tmux session>` on the box. It goes once it
+  is here, after a failure, with the copy that is ended, and at the agent's next start there after a crash.
+- *How much comes home.* At most 200 MB zipped and 1 GB unpacked, and it must fit on this Mac's disk with
+  500 MB to spare (`MoveLimits`). What the box says is checked before anything is fetched; the limits are
+  then kept here too, whatever it said.
 - *Ending copies.* A copy to be ended is written down first. It is off the list only after a run that
   was asked to end it and worked. When the box never answered a start, the copy may still appear: it
   stays on the list, and `endStragglers` ends it when it shows.
@@ -597,16 +610,21 @@ only lends it connections, so the tests run it as it is, on the real `BoxManager
 
 **What may run on this Mac** (`MoveTrust`). On the way back, before anything starts, all of `.claude`,
 `.mcp.json`, every `CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md` with what they take in by `@path`, and the
-files that hooks and helper commands name are compared by content with GitHub's default
+files that settings name, and the folder of git's hooks if `core.hooksPath` puts it in the project, are compared by content with GitHub's default
 branch as this Mac had it before the move, and with the commit the agent left with. Anything else is named
-and asked about; a no leaves the agent on its box. What such a script calls in turn isn't followed:
+and asked about; a no leaves the agent on its box. Commands of hooks, helpers and MCP servers, in the project's
+settings and in the user's own, are followed to the files they run (`MoveCommands`) only when each is one
+plain call of a script by its full name. With any file of the project changed, every other command is named
+and asked about: `npm run lint`, `node ./server`, `npx`, anything with `&&`. There is no list of dangerous
+ones to keep up. What a script calls in turn isn't followed, nor what skills and plugins do:
 both questions say that, and the first also that code from the box will run here. The permission mode never comes home wider than the agent had
 here or the user's own new agents get, and it is always passed: a resumed conversation would otherwise take up
 the mode it had on the box.
 
 **Meanwhile, on the card.** Once its work is being packed, what the user types, pastes, drops or dictates is kept
 and goes into the prompt after the move; the card says so. A picture is refused with a beep. Text pasted
-before that counts as a draft, and the move waits for it. A crash of Tako loses text that is kept. When boat
+before that counts as a draft, and the move waits for it; so does a picture pasted with Control-V, for the
+seconds until Claude shows it. Kept text is let go of only once it is typed, also over a lost link or a restart. A crash of Tako loses text that is kept. When boat
 makes the box's start wait, the card says which limit and for how long, and "Stop Moving" then starts no box.
 A start that costs extra at boat is asked about, as for a new agent, and a no leaves the agent where it is.
 
@@ -614,18 +632,21 @@ After a crash the record decides before any session starts: earlier than `switch
 was, from it on where it was going. The other copy is ended on the box, at its next setup if it is off.
 
 Not offered: Codex (it finds a copied rollout, but asks which folder to use) and agy (unknown). Refused in
-words: a merge or rebase in progress, changed submodules, files under a git filter such as LFS, a secret in
-an unpushed commit, work over the limits of `LocalWork`.
+words, by the same script on both sides (`MoveScripts.refusals`): a repository inside the project, a submodule
+with changes or commits that aren't pushed, files under a git filter such as LFS, also in unpushed commits.
+Besides these a merge or rebase in progress, a secret in an unpushed commit, and work over the limits of
+`LocalWork`. A move to the box leaves stashes and other branches on this Mac, and says so.
 
-Tested offline with real repositories, scripts and files, ssh and tmux played by stand-ins. Open: one
-signed-in round trip on a real box.
+Tested offline with real repositories, scripts and files, ssh and tmux played by stand-ins. Open: a round
+trip with Claude itself, signed in, on a real box.
 
 `LIVE_MOVE=1 Tests/CloudHarness/run.sh features <repo>` is that round trip with a stand-in for Claude on both
-sides, for at most one box and $0.25; it hasn't been run yet. An agent on this Mac with an unpushed commit and
+sides, for at most one box and $0.25. An agent on this Mac with an unpushed commit and
 staged, unstaged and new files first fails to move twice (signed out on the box; a copy that never reports in)
 and has to be the same process with the same files and conversation, with nothing left on the box. Then it
-moves, works there, is refused once on the way back over a file Claude would load by itself, and comes back
-into a new folder. Commit, files, what is staged and the conversation are compared each time, and every turn
+moves, works there, is refused on the way back over a repository inside its folder and once more over a file
+Claude would load by itself, and comes back into a new folder with its stash, its second branch and an
+ignored file that was staged. Commit, files, what is staged and the conversation are compared each time, and every turn
 has to be in the conversation once. Until a move counts, both copies exist for some seconds, the new one with
 nothing to do; the check doesn't claim otherwise. Not covered: Claude itself, the menu and its question,
 moving in the middle of a turn, and a crash of Tako on a real box.
