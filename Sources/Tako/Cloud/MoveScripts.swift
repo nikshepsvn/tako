@@ -74,6 +74,9 @@ enum MoveScripts {
     look() {
       commit=$(git rev-parse -q --verify 'HEAD^{commit}') || fail "the agent's folder on the box has no commit"
       aside read-tree "$commit" && aside add -A . 2>/dev/null || fail "git on the box couldn't read the agent's folder"
+      # What is staged counts although git ignores it, as it is on the disk now.
+      git diff-index --cached --name-only --no-renames -z "$commit" > "$scratch/staged" && aside update-index --add --remove --replace -z --stdin < "$scratch/staged" \
+        || fail "git on the box couldn't read what is staged"
       # A worktree of the same project in here, such as a helper's, is no part of this agent.
       aside diff-index --cached --no-renames -z --diff-filter=A "$commit" | records | awk 'NR % 2 { new = /^:[0-7]* 160000/ } NR % 2 == 0 && new' > "$scratch/links"
       while IFS= read -r path; do is_own_worktree "$path" && aside update-index --force-remove -- "$path"; done < "$scratch/links"

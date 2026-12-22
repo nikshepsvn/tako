@@ -106,4 +106,32 @@ final class MoveHomeTests: XCTestCase {
         await refused(scene, from: cloud, "art.psd goes through a git filter")
     }
 
+    // MARK: - Staged although git ignores it
+
+    func testAnIgnoredFileThatWasStagedArrivesAsItIsNow() async throws {
+        let scene = try MoveScene()
+        scene.mac.commit(scene.folder, ".gitignore", "gen.txt\nold.txt\n")
+        scene.mac.write(scene.folder, "old.txt", "tracked once\n")
+        scene.mac.git(scene.folder, "add", "-f", "old.txt")
+        scene.mac.git(scene.folder, "commit", "-q", "-m", "old")
+        func change(_ folder: String, _ text: String) {
+            scene.mac.write(folder, "gen.txt", text + " staged\n")
+            scene.mac.git(folder, "add", "-f", "gen.txt")
+            scene.mac.write(folder, "gen.txt", text + " edited again\n")
+            scene.mac.git(folder, "rm", "-q", "--cached", "--ignore-unmatch", "old.txt")
+        }
+        func check(_ folder: String, _ text: String) {
+            XCTAssertEqual(try? String(contentsOfFile: folder + "/gen.txt", encoding: .utf8), text + " edited again\n")
+            XCTAssertEqual(scene.mac.git(folder, "show", ":gen.txt"), text + " staged")
+            XCTAssertEqual(try? String(contentsOfFile: folder + "/old.txt", encoding: .utf8), "tracked once\n")
+            XCTAssertEqual(scene.mac.git(folder, "ls-files", "old.txt"), "")
+        }
+        change(scene.folder, "here")
+        let (cloud, place) = try await moved(scene)
+        check(place, "here")
+        change(place, "there")
+        let home = try await scene.move(from: cloud)
+        check(home.workPath, "there")
+    }
+
 }
