@@ -102,19 +102,6 @@ final class ClaimAdviceTests: XCTestCase {
         XCTAssertNil(try sendControlRequest(request, socketPath: path, timeout: 5).text, "other events print nothing, as before")
     }
 
-    /// agy reads no context from PreToolUse; the hook of its next model call hands it over, once.
-    func testAgyGetsTheHeadsUpWithItsNextModelCall() throws {
-        let folder = FileManager.default.temporaryDirectory
-        let advice = AgyAdvice(session: UUID().uuidString, folder: folder)
-        XCTAssertNil(advice.take())
-        advice.keep(reply: String(decoding: EditHook.reply("src/a.ts is claimed"), as: UTF8.self))
-        let output = try decode(Data(XCTUnwrap(advice.take()).utf8))
-        XCTAssertEqual(Array(output.keys), ["injectSteps"], "agy drops the whole reply over an unknown key")
-        let steps = try XCTUnwrap(output["injectSteps"] as? [[String: [String: String]]])
-        XCTAssertEqual(steps, [["systemMessage": ["systemMessage": "src/a.ts is claimed"]]])
-        XCTAssertNil(advice.take(), "said once")
-    }
-
     func testEditPathsFromEachTool() {
         func paths(_ tool: String, _ input: [String: Any], event: String = "PreToolUse") -> [String] {
             EditHook.paths(["hook_event_name": event, "tool_name": tool, "tool_input": input])

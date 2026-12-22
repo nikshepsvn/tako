@@ -114,6 +114,7 @@ final class ReleaseFixesStatusTests: XCTestCase {
         for session in [api, other] {
             store.applyHook(source: "claude", session: session, json: ["hook_event_name": "StopFailure", "error": "rate_limit"], sentAt: nil)
         }
+        XCTAssertEqual(api.turnLog.last?.status, .limited, "a turn stopped by a limit, not a failed one")
         XCTAssertEqual(store.rateLimitReset(for: api), mine)
         XCTAssertEqual(store.rateLimitReset(for: other), global, "no reading for its account yet: the last one")
     }

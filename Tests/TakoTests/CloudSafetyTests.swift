@@ -94,6 +94,7 @@ final class CloudSafetyTests: XCTestCase {
         XCTAssertEqual(terminal?.acceptsTyping(), false)
         XCTAssertTrue(api.deliver("rm -rf x", from: "web").contains("NOT delivered yet"))
         XCTAssertEqual(api.queue.count, 1)
+        XCTAssertEqual(api.queue.first?.sender, "web")
         XCTAssertFalse(api.atRest)
         try write("pid", getpid())
         XCTAssertFalse(api.reachable, "the loop runs, but no link holds the pane")

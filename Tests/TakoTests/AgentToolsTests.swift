@@ -162,6 +162,16 @@ final class AgentToolsTests: XCTestCase {
         ])
     }
 
+    func testATaskOverTheLimitIsRefusedNotCut() {
+        let (store, me, _) = fixture()
+        var request = ControlRequest(cmd: .new)
+        request.kind = "claude"
+        request.text = String(repeating: "a", count: MessageLimit.characters + 1)
+        let answer = response(store, me, request)
+        XCTAssertEqual(answer.error, "not sent: the task is 8001 characters and the limit is 8000. Write it to a file and send the path instead")
+        XCTAssertEqual(store.sessions.count, 2)
+    }
+
     // MARK: - wait_for on several
 
     func testWaitForManyMapsItsArguments() throws {

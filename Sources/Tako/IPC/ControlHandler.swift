@@ -410,7 +410,7 @@ struct ControlHandler {
 
     /// An agent delegating a subtask. Each new agent costs usage and works outside its parent's
     /// view, so the user confirms it. The child inherits the parent's account and permission
-    /// choices (never more), gets its own worktree by default, and is asked to report back.
+    /// choices (never more), gets its own worktree by default, and its result goes back by itself.
     private func startAgentForAgent(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         guard let parent = callerAgent, let kind = SessionKind(rawValue: request.kind ?? ""), kind.isAgent else {
             reply(.failure("kind must be claude, codex or agy"))

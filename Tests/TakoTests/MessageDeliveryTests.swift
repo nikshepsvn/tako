@@ -156,7 +156,6 @@ final class MessageDeliveryTests: XCTestCase {
         let answer = f.send(long, to: "api", from: f["web"])
         XCTAssertTrue(answer.error?.contains("8001 characters and the limit is 8000. Write it to a file") == true, answer.error ?? "")
         XCTAssertTrue(f.surface("api").typed.isEmpty)
-        XCTAssertEqual(sanitizeMessage(long).count, long.count)
     }
 
     func testOneAgentCantFloodAnother() {

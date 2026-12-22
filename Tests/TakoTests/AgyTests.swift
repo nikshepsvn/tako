@@ -19,6 +19,19 @@ final class AgyTests: XCTestCase {
         common.merging(extra) { _, new in new }.merging(["hookEventName": event]) { _, new in new }
     }
 
+    /// agy reads no context from PreToolUse; the hook of its next model call hands it over, once.
+    func testAgyGetsTheHeadsUpWithItsNextModelCall() throws {
+        let folder = FileManager.default.temporaryDirectory
+        let advice = AgyAdvice(session: UUID().uuidString, folder: folder)
+        XCTAssertNil(advice.take())
+        advice.keep(reply: String(decoding: EditHook.reply("src/a.ts is claimed"), as: UTF8.self))
+        let output = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(XCTUnwrap(advice.take()).utf8)) as? [String: Any])
+        XCTAssertEqual(Array(output.keys), ["injectSteps"], "agy drops the whole reply over an unknown key")
+        let steps = try XCTUnwrap(output["injectSteps"] as? [[String: [String: String]]])
+        XCTAssertEqual(steps, [["systemMessage": ["systemMessage": "src/a.ts is claimed"]]])
+        XCTAssertNil(advice.take(), "said once")
+    }
+
     // MARK: - Hook payloads → Tako's events
 
     func testSessionStartAndTheTurnsFirstModelCallAreStartAndPrompt() throws {
