@@ -77,8 +77,15 @@ enum AgyCLI {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let command = json["command"] as? [String: Any], let body = command["data"] as? [String: Any],
               let groups = body["groups"] as? [[String: Any]] else { return nil }
-        let readings = groups.map(groupLimits).filter { $0.fiveHourPercent != nil || $0.sevenDayPercent != nil }
-        return readings.max { $0.highest < $1.highest }
+        let readings = groups.map { (name: $0["name"] as? String ?? "Models", limits: groupLimits($0)) }
+            .filter { $0.limits.fiveHourPercent != nil || $0.limits.sevenDayPercent != nil }
+        var tightest = readings.max { $0.limits.highest < $1.limits.highest }?.limits
+        // The accounts list shows every group.
+        tightest?.scoped = readings.flatMap { name, limits in
+            [limits.fiveHourPercent.map { ScopedLimit(name: name, isWeekly: false, percent: $0, resets: limits.fiveHourResets) },
+             limits.sevenDayPercent.map { ScopedLimit(name: name, isWeekly: true, percent: $0, resets: limits.sevenDayResets) }].compactMap { $0 }
+        }
+        return tightest
     }
 
     private static func groupLimits(_ group: [String: Any]) -> RateLimits {

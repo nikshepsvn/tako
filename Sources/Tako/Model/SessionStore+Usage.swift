@@ -20,8 +20,24 @@ extension SessionStore {
     /// The limits of the account `session` runs on; nil until that account has reported. Another
     /// account's numbers are never shown for it.
     func limits(for session: TerminalSession) -> RateLimits? {
-        if let limits = accountLimits[limitsKey(for: session)] { return limits }
-        return session.spec.account ?? AgentAccount.defaultID == AgentAccount.defaultID ? onlyAccountsLimits(session.kind) : nil
+        reading(of: AccountStore.shared.given(session.spec.account, kind: session.kind))
+    }
+
+    /// An account's last reading, its own only.
+    func reading(of account: AgentAccount) -> RateLimits? {
+        accountLimits[account.key] ?? (account.isDefault ? onlyAccountsLimits(account.kind) : nil)
+    }
+
+    /// Another person's sign-in replaced the one these numbers were for.
+    func forgetLimits(of account: AgentAccount) {
+        accountLimits[account.key] = nil
+        switch account.kind {
+        case .claude: rateLimits = nil
+        case .codex: codexRateLimits = nil
+        case .agy: agyRateLimits = nil
+        case .shell, .server, .browser: break
+        }
+        saveUsage()
     }
 
     /// The CLI's last reading, when it has one account, so there is no question whose it is.
@@ -40,7 +56,7 @@ extension SessionStore {
         FirstRun.agentKinds.compactMap { kind in
             let accounts = AccountStore.shared
             let account = accounts.given(accounts.preferredID(for: kind), kind: kind)
-            guard let limits = accountLimits["\(kind.rawValue)/\(account.id)"] ?? onlyAccountsLimits(kind) else { return nil }
+            guard let limits = reading(of: account) else { return nil }
             let name = kind == .agy ? "Antigravity" : kind == .codex ? "Codex" : "Claude"
             return (accounts.accounts(for: kind).count > 1 ? "\(name) · \(account.name)" : name, limits)
         }

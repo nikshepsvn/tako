@@ -42,6 +42,14 @@ enum CodexUsage {
         return windows(snapshot, percent: "usedPercent", resets: "resetsAt", minutes: "windowDurationMins")
     }
 
+    /// The windows of a limit kept apart from the account's own.
+    static func scoped(_ snapshot: [String: Any], name: String) -> [ScopedLimit] {
+        guard let limits = windows(snapshot, percent: "usedPercent", resets: "resetsAt", minutes: "windowDurationMins") else { return [] }
+        return [limits.fiveHourPercent.map { ScopedLimit(name: name, isWeekly: false, percent: $0, resets: limits.fiveHourResets) },
+                limits.sevenDayPercent.map { ScopedLimit(name: name, isWeekly: true, percent: $0, resets: limits.sevenDayResets) }]
+            .compactMap { $0 }
+    }
+
     /// Windows come as primary/secondary; which is which depends on the plan, so sort them by
     /// length: up to a day is the short window, longer is the weekly one.
     private static func windows(_ limits: [String: Any], percent: String, resets: String, minutes: String) -> RateLimits? {

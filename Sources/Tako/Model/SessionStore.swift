@@ -94,6 +94,8 @@ final class SessionStore: ObservableObject {
     /// Usage windows per account ("claude/work", "codex/default"), so the Accounts window can
     /// show which account still has room.
     @Published var accountLimits: [String: RateLimits] = [:]
+    /// Every account with its usage, for an accounts screen.
+    lazy var accountUsages = AccountUsages(store: self)
     /// Set while Phone Mode is on (SessionStore+PhoneMode). Never persisted: quitting turns it off.
     @Published var phoneModeSince: Date?
     /// Labels of closed user-named terminals, kept from agents for an hour so messages meant for

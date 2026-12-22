@@ -205,11 +205,14 @@ struct CodexAdapter: AgentAdapter {
         for shared in sharedItems { AccountStore.link(shared, from: home, into: directory) }
     }
 
+    /// What an account signed in with a key is called, having no email.
+    static let apiKeyIdentity = "API key"
+
     func signedInEmail(home: URL, isDefault: Bool) -> String? {
         guard let data = try? Data(contentsOf: home.appendingPathComponent("auth.json")),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         if let token = (json["tokens"] as? [String: Any])?["id_token"] as? String, let email = AccountStore.jwtEmail(token) { return email }
-        return json["OPENAI_API_KEY"] is String ? "API key" : nil
+        return json["OPENAI_API_KEY"] is String ? Self.apiKeyIdentity : nil
     }
 
     // MARK: - Screen and processes

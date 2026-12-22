@@ -20,6 +20,16 @@ struct UsageSnapshot: Equatable {
     var limits: RateLimits?
 }
 
+/// A limit on part of an account: one model's week, or one of agy's model groups.
+struct ScopedLimit: Equatable, Codable {
+    var name: String
+    /// Else the 5-hour window.
+    var isWeekly: Bool
+    var percent: Double
+    var resets: Date?
+    var readAt: Date?
+}
+
 /// Account-wide rate-limit windows (shared by every agent on the account).
 struct RateLimits: Equatable, Codable {
     var fiveHourPercent: Double?
@@ -28,12 +38,18 @@ struct RateLimits: Equatable, Codable {
     var sevenDayResets: Date?
     /// When the account said so. Nil in readings saved before Tako kept it.
     var readAt: Date?
+    /// Limits on one model or group. Nil when the source doesn't say (an agent's status line),
+    /// empty when the account has none.
+    var scoped: [ScopedLimit]?
 
     /// Whether these are the same numbers, whenever they were read.
-    func matches(_ other: RateLimits?) -> Bool {
-        guard var other else { return false }
-        other.readAt = readAt
-        return self == other
+    func matches(_ other: RateLimits?) -> Bool { undated == other?.undated }
+
+    private var undated: RateLimits {
+        var limits = self
+        limits.readAt = nil
+        for index in (limits.scoped ?? []).indices { limits.scoped?[index].readAt = nil }
+        return limits
     }
 
     /// Worth showing over `known`: other numbers, or the same ones a minute or more later (an
@@ -47,6 +63,7 @@ struct RateLimits: Equatable, Codable {
     func read(at date: Date) -> RateLimits {
         var limits = self
         limits.readAt = date
+        for index in (limits.scoped ?? []).indices where limits.scoped?[index].readAt == nil { limits.scoped?[index].readAt = date }
         return limits
     }
 
