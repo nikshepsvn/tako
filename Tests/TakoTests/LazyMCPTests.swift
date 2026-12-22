@@ -113,7 +113,53 @@ final class LazyMCPTests: XCTestCase {
         elif method == "tools/call":
             r = {"content": [{"type": "text", "text": "called " + m["params"]["name"]}]}
         print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+        if method == "tools/call" and m["params"]["name"] == "quit": sys.exit(0)
     """
+
+    // MARK: - Stopping and saying so
+
+    func testAServerThatMayHoldStateIsStoppedOnlyWhenMemoryIsShort() {
+        let long = LazyMCP.idleLimit + 1
+        XCTAssertFalse(LazyMCP.mayStop(idleFor: long * 10, usedByAgent: true, memoryShort: false))
+        XCTAssertTrue(LazyMCP.mayStop(idleFor: long, usedByAgent: true, memoryShort: true))
+        XCTAssertTrue(LazyMCP.mayStop(idleFor: long, usedByAgent: false, memoryShort: false), "it only listed its tools")
+        XCTAssertFalse(LazyMCP.mayStop(idleFor: 60, usedByAgent: false, memoryShort: true))
+    }
+
+    func testTheRestartNoteFitsResultsAndErrors() throws {
+        let note = LazyMCP.note(.idle(minutes: 12), server: "db")
+        XCTAssertTrue(note.contains("db") && note.contains("12 idle minutes"), note)
+        let result = try XCTUnwrap(LazyMCP.adding(note, to: ["id": 1, "result": ["content": [["type": "text", "text": "ok"]], "isError": false]]))
+        let content = try XCTUnwrap((result["result"] as? [String: Any])?["content"] as? [[String: Any]])
+        XCTAssertEqual(content.compactMap { $0["text"] as? String }, ["ok", note])
+        let error = try XCTUnwrap(LazyMCP.adding(note, to: ["id": 1, "error": ["code": -1, "message": "no such page"]]))
+        XCTAssertEqual((error["error"] as? [String: Any])?["message"] as? String, "no such page\n" + note)
+        XCTAssertNil(LazyMCP.adding(note, to: ["id": 1, "result": [String: Any]()]))
+    }
+
+    /// The server ends between calls: the next call gets a new one, whose first reply says so.
+    func testTheNextCallSaysTheServerWasStartedAgain() throws {
+        let htBinary = try XCTUnwrap(Bundle.main.resourceURL?.appendingPathComponent("bin/ht").path)
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: htBinary) && FileManager.default.isExecutableFile(atPath: "/usr/bin/python3"))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lazy-mcp-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let script = dir.appendingPathComponent("server.py"), log = dir.appendingPathComponent("starts.log"), tools = dir.appendingPathComponent("tools")
+        try Self.fakeServer.write(to: script, atomically: true, encoding: .utf8)
+        try "probe quit".write(to: tools, atomically: true, encoding: .utf8)
+        let client = try MCPTestClient(ht: htBinary, arguments: ["mcp-lazy", "--name", "fake", "--", "/usr/bin/python3", script.path, log.path, tools.path], home: dir)
+        defer { client.close() }
+        _ = try client.handshake()
+        XCTAssertEqual(try client.texts("probe"), ["called probe"], "nothing was lost before the first call")
+        XCTAssertEqual(try client.texts("quit"), ["called quit"])
+        try waitUntil { client.children().isEmpty }
+        Thread.sleep(forTimeInterval: 0.5)
+        let told = try client.texts("probe")
+        XCTAssertEqual(told.count, 2)
+        XCTAssertEqual(told.first, "called probe")
+        XCTAssertTrue(told.last?.contains("fake MCP server had exited") == true, "\(told)")
+        XCTAssertEqual(try client.texts("probe"), ["called probe"], "said once")
+    }
 
     func testProxyAnswersFromCacheAndStartsTheServerOnFirstCall() throws {
         let htBinary = try XCTUnwrap(Bundle.main.resourceURL?.appendingPathComponent("bin/ht").path)
@@ -226,9 +272,12 @@ private final class MCPTestClient: @unchecked Sendable {
         return try XCTUnwrap(wait(timeout: 20) { $0["id"] as? Int == id }, "no reply to \(method)")
     }
 
-    func call(_ tool: String) throws -> String? {
+    func call(_ tool: String) throws -> String? { try texts(tool).first }
+
+    /// Every text item in a tool's result.
+    func texts(_ tool: String) throws -> [String] {
         let reply = try request("tools/call", ["name": tool, "arguments": [String: Any]()])
-        return ((reply["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String
+        return ((reply["result"] as? [String: Any])?["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String } ?? []
     }
 
     func notification(_ method: String, timeout: TimeInterval) -> [String: Any]? {
