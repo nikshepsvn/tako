@@ -202,6 +202,7 @@ You also need [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and/
 ```sh
 ht new claude --worktree --task "fix the flaky auth test"
 ht new codex @api --account work
+ht new claude --model opus --effort high --task "plan the migration"
 ht send @api "users.name is now display_name"
 ht approve @api
 ht ls
@@ -228,7 +229,7 @@ ht ls
 #### Start agents the way you want
 - **Quick Ask from anywhere.** ⌃⌥Space in any app opens a floating task field; Return starts an agent on it in its own worktree without leaving what you were doing. Drop files or images on any message field to attach them.
 - **Several agents on one task.** The sidebar composer can hand a task to Claude, Codex, or several of each at once. Each gets its own worktree and a *Racing* tag; compare their results side by side in the grid, then right-click the best one → *Pick This One* to commit and merge its branch and close the others (their branches stay).
-- **Permissions, model and effort per agent.** *Ask First*, *Accept Edits*, *Plan* or *Full Access*, translated to each CLI's own flags (`--permission-mode` for Claude; approval and sandbox flags for Codex). Pick a model (Claude's `opus`/`sonnet`/`haiku` aliases, or any name) and, for Codex, reasoning effort. Leave them alone and the agent's own config applies.
+- **Permissions, model and effort per agent.** *Ask First*, *Accept Edits*, *Plan* or *Full Access*, translated to each CLI's own flags (`--permission-mode` for Claude; approval and sandbox flags for Codex). Pick a model from the CLI's own list (or type a name) and, for Claude and Codex, one of the effort levels it takes; the choice is remembered per project. Leave them on *Default* and the agent's own config applies. The card shows the model an agent is on now, and right-click ▸ *Change Model…* opens the CLI's own picker.
 - **Plans you approve.** An agent in plan mode shows *Plan ready* on its card with *Approve Plan* and *Keep Planning*; the inspector's Plan tab shows the whole plan.
 - **Fork a conversation.** Right-click a Claude agent → *Fork Conversation* starts a new agent that continues from this point (`--resume --fork-session`); the original carries on unchanged.
 - **Or ask Sumi.** The Tako mark in the window's corner (⌃⌘O) opens Sumi: tell it what to start, arrange or watch ([below](#sumi)).

@@ -82,11 +82,12 @@ struct AgentOptions: Equatable {
     var isEmpty: Bool { mode == nil && (model ?? "").isEmpty && effort == nil }
 
     /// `options` with a model and effort picked for this agent; nil when nothing at all is chosen.
+    /// Another model doesn't take on the effort chosen for the one before.
     static func adding(_ choice: ModelChoice?, to options: AgentOptions?) -> AgentOptions? {
         guard let choice, !choice.isDefault else { return options }
         var options = options ?? AgentOptions()
-        options.model = choice.model ?? options.model
-        options.effort = choice.effort ?? options.effort
+        if let model = choice.model { (options.model, options.effort) = (model, nil) }
+        if let effort = choice.effort { options.effort = effort }
         return options
     }
 

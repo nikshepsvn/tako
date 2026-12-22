@@ -66,7 +66,7 @@ let agentToolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "notify_user",
-        "description": "Notify the user now (macOS notification, mark on your card) without ending your turn: a result to check, a decision you're blocked on. Not for progress.",
+        "description": "Notify the user now, without ending your turn: a result to check, a decision you're blocked on. Not for progress.",
         "inputSchema": [
             "type": "object",
             "properties": ["text": ["type": "string"]],
@@ -75,7 +75,7 @@ let agentToolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "task_result",
-        "description": "When a brief asks for it: say how your task ended, last thing before ending your turn. Tako adds branch and changed files.",
+        "description": "When a brief asks for it: say how your task ended, just before ending your turn. Tako adds branch and changed files.",
         "inputSchema": [
             "type": "object",
             "properties": [

@@ -34,6 +34,14 @@ extension SessionStore {
             guard let self, let session else { return }
             self.codexTurnFailed(session, kind: kind, message: message)
         }
+        server.onSettings = { [weak self, weak session] settings in
+            guard let self, let session else { return }
+            var usage = session.usage
+            usage.runs(on: settings.model)
+            // Settings are the whole truth: no level here means the model's own default.
+            usage.effort = settings.effort
+            self.setUsage(usage, of: session)
+        }
         server.onClose = { [weak self, weak session, weak server] in
             guard let self, let session, let server else { return }
             // Already out of the table when a new server is taking its place.

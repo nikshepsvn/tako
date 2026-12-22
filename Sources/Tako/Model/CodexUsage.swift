@@ -10,17 +10,34 @@ enum CodexUsage {
         var limitReached: Bool
         /// When the CLI said so. A log's file date won't do: a copy keeps it, and any line moves it.
         var at: Date?
+        /// The model and effort of the newest turn.
+        var model: String?
+        var effort: ReasoningEffort?
     }
 
     /// The newest reading in a session log's text, scanning from the end.
     static func latest(in text: Substring) -> Reading? {
-        for line in text.split(separator: "\n").reversed() where line.contains("\"token_count\"") {
+        let lines = text.split(separator: "\n")
+        for line in lines.reversed() where line.contains("\"token_count\"") {
             guard let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                   let payload = json["payload"] as? [String: Any],
                   payload["type"] as? String == "token_count" else { continue }
-            var found = reading(from: payload)
-            found.at = (json["timestamp"] as? String).flatMap(LimitStop.timestamp)
-            return found
+            var reading = reading(from: payload)
+            if let turn = turnContext(in: lines) { (reading.model, reading.effort) = (turn.model, turn.effort) }
+            reading.at = (json["timestamp"] as? String).flatMap(LimitStop.timestamp)
+            return reading
+        }
+        return nil
+    }
+
+    /// Codex writes a `turn_context` as each turn starts: the model and effort it runs with. Nil
+    /// when the newest turn is longer than the text.
+    private static func turnContext(in lines: [Substring]) -> (model: String, effort: ReasoningEffort?)? {
+        for line in lines.reversed() where line.contains("\"turn_context\"") {
+            guard let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  json["type"] as? String == "turn_context", let payload = json["payload"] as? [String: Any],
+                  let model = payload["model"] as? String else { continue }
+            return (model, (payload["effort"] as? String).map(ReasoningEffort.init(rawValue:)))
         }
         return nil
     }

@@ -87,7 +87,12 @@ struct QuickAskView: View {
         let task = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty, launchBlock == nil else { return }
         // Settings ▸ "New agents start with" covers agents started from here too.
-        store.dispatch(task, kinds: [kind], cwd: folder, options: AppSettings.defaultMode.map { AgentOptions(mode: $0) })
+        let options = AppSettings.defaultMode.map { AgentOptions(mode: $0) }
+        let (store, kind, folder) = (self.store, self.kind, self.folder)
+        Task { @MainActor in
+            let models = await Task.detached { ModelMemory.choices(folder: folder) }.value
+            store.dispatch(task, kinds: [kind], cwd: folder, options: options, models: models)
+        }
         text = ""
         dismiss()
     }

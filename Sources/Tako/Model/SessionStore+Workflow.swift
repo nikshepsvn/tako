@@ -89,7 +89,7 @@ extension SessionStore {
         var spec = LaunchSpec(label: session.label + "-fork", kind: .claude, cwd: session.spec.workPath)
         spec.labelSource = .auto
         spec.forkOf = conversation
-        spec.options = session.spec.options
+        spec.options = session.relaunchSpec.options
         // Named even when it is Default: the conversation it forks only exists there.
         spec.account = session.spec.account ?? AgentAccount.defaultID
         spec.baseBranch = session.spec.baseBranch
@@ -226,7 +226,7 @@ extension SessionStore {
     /// Every agent but Sumi is kept for reopening, with what it did and how it ended.
     func rememberClosed(_ session: TerminalSession) {
         guard session.kind.isAgent, !session.isSumi else { return }
-        var spec = session.spec
+        var spec = session.relaunchSpec
         spec.minimized = nil
         spec.asleep = nil
         var memory = spec.memory ?? SessionMemory()

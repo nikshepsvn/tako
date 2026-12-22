@@ -64,11 +64,9 @@ struct StartPermit: Equatable {
     }
 }
 
-/// Sumi's open questions about boxes.
+/// The Mac's open questions about boxes.
 @MainActor
 enum BoxQuestions {
-    /// When Sumi was told to ask the user about a project's box. Only a prompt after that answers it.
-    static var askedAt: [String: Date] = [:]
     /// Starts waiting on the dialog for a project's box: one question however many ask.
     static var waiting: [String: [(Bool) -> Void]] = [:]
 }
@@ -100,15 +98,14 @@ extension SessionStore {
             if cloud.boxRuns { return completion(.success(StartPermit(cloud: true, mayStartBox: false))) }
             let yes = StartPermit(cloud: true, mayStartBox: true)
             if isPhoneModeOn {
-                if userApproved, userAnsweredAboutBox(cloud.project) {
-                    BoxQuestions.askedAt[cloud.project] = nil
-                    return completion(.success(yes))
+                let ask = boxAsk(cloud, folder: folder)
+                if let refusal = consentRefusal(ask, userApproved: userApproved) {
+                    return completion(.failure(DelegationError("nothing was started: \(abbreviateHome(folder)) runs its agents on a paid cloud box "
+                        + "that isn't running. " + refusal.description)))
                 }
-                BoxQuestions.askedAt[cloud.project] = Date()
-                return completion(.failure(DelegationError("nothing was started: \(abbreviateHome(folder)) runs its agents on a paid cloud box that isn't running. "
-                    + "Tell the user it costs about \(cloud.price) (\(cloud.left.map(CloudSettings.dollars) ?? "an unknown amount") of today's "
-                    + "\(CloudSettings.dollars(cloud.limit)) limit is left) and ask whether to start it; "
-                    + "once they say yes, call start_agent again with user_approved true")))
+                // One yes, one start: the next time the box is stopped, it is asked about again.
+                sumiConsent.forget(prefix: ask.key)
+                return completion(.success(yes))
             }
             askAboutBox(cloud, folder: folder) { approved in
                 completion(approved ? .success(yes) : .failure(DelegationError("the user didn't want a cloud box started, so nothing was started")))
@@ -116,12 +113,11 @@ extension SessionStore {
         }
     }
 
-    /// The user wrote to Sumi after it was told to ask, and nothing else has since: a yes given
-    /// earlier in the same turn was to something else.
-    private func userAnsweredAboutBox(_ project: String) -> Bool {
-        guard userRequestRefusal(true) == nil, let asked = BoxQuestions.askedAt[project],
-              let prompt = sumi?.timeline.last(where: { $0.kind == .prompt }) else { return false }
-        return prompt.date > asked
+    private func boxAsk(_ cloud: CloudStart, folder: String) -> SumiAsk {
+        SumiAsk(key: "box|\(cloud.project)", what: "starting a paid cloud box for \(abbreviateHome(folder))",
+                question: "Start the cloud box for \(abbreviateHome(folder))? It costs about \(cloud.price), and "
+                    + "\(cloud.left.map(CloudSettings.dollars) ?? "an unknown amount") of today's \(CloudSettings.dollars(cloud.limit)) limit is left.",
+                then: "start_agent again with user_approved true")
     }
 
     private func askAboutBox(_ cloud: CloudStart, folder: String, then: @escaping (Bool) -> Void) {

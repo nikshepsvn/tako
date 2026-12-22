@@ -9,7 +9,7 @@ usage: ht <command>
   ls [--json]                      list terminals with status, summary, ports
   send @label <text> [--no-enter]  type a message into a terminal and submit it
   read @label [-n lines]           print a terminal's recent output (default 60 lines)
-  new <claude|codex|agy|shell|server|browser> [@label] [--cwd dir] [--worktree] [--account name] [--task "…"] [-- command…]
+  new <claude|codex|agy|shell|server|browser> [@label] [--cwd dir] [--worktree] [--account name] [--model name] [--effort level] [--task "…"] [-- command…]
   approve|always|deny @label        answer the prompt an agent is waiting on
   status <text>                    set this agent's card status (inside an agent terminal)
   key @label <key>…                press keys, e.g. `ht key @api down enter` (enter, esc, tab,
@@ -55,6 +55,14 @@ func request(_ cmd: ControlCommand, configure: (inout ControlRequest) -> Void = 
 func requireOK(_ response: ControlResponse) -> ControlResponse {
     if !response.ok { fail("ht: \(response.error ?? "failed")") }
     return response
+}
+
+/// `name value`, taken out of `arguments`; nil when it isn't there.
+func takeOption(_ name: String, from arguments: inout [String]) -> String? {
+    guard let index = arguments.firstIndex(of: name) else { return nil }
+    guard index + 1 < arguments.count else { fail("\(name) needs a value") }
+    defer { arguments.removeSubrange(index...(index + 1)) }
+    return arguments[index + 1]
 }
 
 func formatTable(_ sessions: [SessionInfo]) -> String {
@@ -106,7 +114,7 @@ case "read":
     print(requireOK(request(.read) { $0.target = target; $0.lines = lines }).text ?? "")
 
 case "new":
-    guard let kind = args.first else { fail("usage: ht new <claude|codex|agy|shell|server|browser> [@label] [--cwd dir] [--account name] [-- command…]") }
+    guard let kind = args.first else { fail("usage: ht new <claude|codex|agy|shell|server|browser> [@label] [--cwd dir] [--account name] [--model name] [--effort level] [-- command…]") }
     var rest = Array(args.dropFirst())
     var commandParts: [String] = []
     if let dash = rest.firstIndex(of: "--") {
@@ -125,6 +133,7 @@ case "new":
         account = rest[index + 1]
         rest.removeSubrange(index...(index + 1))
     }
+    let model = takeOption("--model", from: &rest), effort = takeOption("--effort", from: &rest)
     let task = rest.firstIndex(of: "--task").flatMap { $0 + 1 < rest.count ? rest[$0 + 1] : nil }
     if let index = rest.firstIndex(of: "--task") { rest.removeSubrange(index...min(index + 1, rest.count - 1)) }
     let response = requireOK(request(.new) {
@@ -136,6 +145,8 @@ case "new":
         $0.from = callerSession
         $0.worktree = worktree
         $0.account = account
+        $0.model = model
+        $0.effort = effort
     })
     print(response.text ?? "created")
 

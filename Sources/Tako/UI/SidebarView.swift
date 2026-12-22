@@ -189,6 +189,13 @@ struct AgentRow: View {
                         .accessibilityLabel("Has work that isn't merged")
                 }
                 Spacer(minLength: Space.xs)
+                if let model = session.modelInUse {
+                    // The name and state matter more: without room for all of it, it goes.
+                    ViewThatFits(in: .horizontal) {
+                        Text(model).font(Typeface.micro).foregroundStyle(Tone.faint).lineLimit(1).fixedSize()
+                        Color.clear.frame(width: 0, height: 0)
+                    }
+                }
                 if session.unread {
                     Circle().fill(Palette.accent).frame(width: 6, height: 6).accessibilityLabel("Unread")
                 }
@@ -347,6 +354,7 @@ struct AgentRow: View {
 
     private var tooltip: String {
         var lines = [session.kind.displayName + (session.spec.options?.summary.map { " · " + $0 } ?? "")]
+        if let model = session.modelInUse { lines.append("Now on: " + model) }
         if let branch = session.git?.branch { lines.append("Branch: " + branch) }
         let tasks = session.tasks
         if tasks.total > 0 { lines.append("Tasks: \(tasks.done)/\(tasks.total)" + (tasks.current.map { " · " + $0 } ?? "")) }
@@ -1286,6 +1294,12 @@ struct SessionMenu: View {
                 Button("Fork Conversation") { _ = session.store?.fork(session) }
                     .disabled(session.spec.agentSessionId == nil)
             }
+            Button("Change Model…") {
+                session.store?.select(session)
+                if !session.openModelPicker() { NSSound.beep() }
+            }
+            .disabled(!session.atRest)
+            .help("Opens the agent's own model picker, when its prompt is empty")
             if session.store?.rateLimitReset(for: session) != nil {
                 Button("Continue When the Limit Resets") { session.store?.continueAtReset(session) }
             }

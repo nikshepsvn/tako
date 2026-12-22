@@ -29,6 +29,11 @@ enum ModelMemory {
         return choices
     }
 
+    /// What agents started in `folder` run on, for a view with no model menu. Off the main thread.
+    static func choices(folder: String) -> [SessionKind: ModelChoice] {
+        saved.isEmpty ? [:] : choices(project: project(of: folder))
+    }
+
     static func remember(_ choice: ModelChoice, project: String, kind: SessionKind) {
         var values: [String: String] = [:]
         values["model"] = choice.model

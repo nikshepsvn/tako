@@ -27,6 +27,7 @@ enum AgyHooks {
         out["session_id"] = root
         out["cwd"] = json["cwd"]
         out["transcript_path"] = json["transcriptPath"]
+        out["model"] = json["modelName"]
         if let subagent { out["agent_id"] = subagent }
         switch event {
         case "SessionStart":

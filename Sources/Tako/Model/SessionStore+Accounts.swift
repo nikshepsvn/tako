@@ -56,12 +56,12 @@ extension SessionStore {
         return true
     }
 
-    /// The model and mode it is on now, which may not be the ones it was launched with: the
+    /// The model, effort and mode it is on now, which may not be the ones it was launched with: the
     /// relaunch passes these, and would otherwise undo what the user changed since.
     private func keepChosenModes(_ session: TerminalSession) {
+        session.spec = session.relaunchSpec
         guard session.kind == .claude, !session.isAsleep else { return }
         var options = session.spec.options ?? AgentOptions()
-        if options.model != nil, let model = session.usage.modelID.flatMap(AgentOptions.validModel) { options.model = model }
         // The footer only, so words in the conversation don't count; and never up to full access,
         // which is for the user to give.
         let footer = session.surface.readViewport().split(separator: "\n").suffix(5).joined(separator: "\n")

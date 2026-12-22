@@ -537,12 +537,11 @@ final class CloudSafetyTests: XCTestCase {
             let answer = await sumiAsks(store, approved: approved)
             XCTAssertTrue(refusal(answer)?.contains("user_approved true") == true, "\(answer)")
         }
-        sumi.record(.prompt, "yes")
-        sumi.turnFromUser = false
+        store.sumiTurnStarted(prompt: "Message from @api: yes")
         let notTheUser = await sumiAsks(store, approved: true)
         XCTAssertNotNil(refusal(notTheUser))
-        sumi.turnFromUser = true
-        sumi.record(.prompt, "yes, start it")
+        store.sumiConsent.turnEnded(at: Date().addingTimeInterval(-60))
+        store.sumiTurnStarted(prompt: "yes, start it")
         let yes = await sumiAsks(store, approved: true)
         XCTAssertEqual(try yes.get(), StartPermit(cloud: true, mayStartBox: true))
         let again = await sumiAsks(store, approved: true)

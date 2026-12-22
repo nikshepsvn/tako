@@ -115,7 +115,27 @@ final class CodexAppServer {
         case limits(RateLimits, isUpdate: Bool)
         /// A turn ended in an error, with Codex's name for it ("usageLimitExceeded") and its words.
         case turnFailed(thread: String, kind: String?, message: String)
+        /// A thread's model or effort changed, by `/model` for one.
+        case settings(thread: String, Settings)
         case other
+    }
+
+    /// What a thread runs on.
+    struct Settings: Equatable {
+        var model: String
+        var effort: ReasoningEffort?
+
+        init?(_ json: [String: Any]?, effortKey: String) {
+            guard let json, let model = json["model"] as? String else { return nil }
+            self.model = model
+            effort = (json[effortKey] as? String).map(ReasoningEffort.init(rawValue:))
+        }
+    }
+
+    /// The reply to `thread/resume` says what the thread runs on now.
+    static func settings(inResumeReply data: Data) -> Settings? {
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return Settings(json?["result"] as? [String: Any], effortKey: "reasoningEffort")
     }
 
     static func parse(_ data: Data) -> Message {
@@ -155,6 +175,10 @@ final class CodexAppServer {
             guard let snapshot = params["rateLimits"] as? [String: Any],
                   let limits = CodexUsage.limits(fromSnapshot: snapshot) else { return .other }
             return .limits(limits, isUpdate: true)
+        case "thread/settings/updated":
+            guard let thread = params["threadId"] as? String,
+                  let settings = Settings(params["threadSettings"] as? [String: Any], effortKey: "effort") else { return .other }
+            return .settings(thread: thread, settings)
         case "turn/completed":
             guard let thread = params["threadId"] as? String, let turn = params["turn"] as? [String: Any],
                   turn["status"] as? String == "failed" else { return .other }
@@ -182,13 +206,15 @@ final class CodexAppServer {
     var onLimits: ((_ limits: RateLimits, _ isUpdate: Bool) -> Void)?
     /// A followed thread's turn failed: Codex's name for the error, and its words.
     var onTurnFailed: ((_ kind: String?, _ message: String) -> Void)?
+    /// A followed thread's model and effort, on following it and at each change.
+    var onSettings: ((Settings) -> Void)?
     /// The connection ended (the session's Codex quit, or the server went away).
     var onClose: (() -> Void)?
 
     private let task: URLSessionWebSocketTask
     private var nextID = 1
     /// Threads whose events reach Tako, and those being asked for (by request id).
-    private var followed: Set<String> = []
+    private(set) var followed: Set<String> = []
     private var resuming: [Int: String] = [:]
     /// Threads seen starting or named by a hook, followed or not yet.
     private var known: Set<String> = []
@@ -283,7 +309,9 @@ final class CodexAppServer {
             if known.contains(thread) { follow(thread) }
         case .response(let id, let succeeded):
             guard let thread = resuming.removeValue(forKey: id) else { return }
-            if succeeded { followed.insert(thread) }
+            guard succeeded else { return }
+            followed.insert(thread)
+            if let settings = Self.settings(inResumeReply: data) { onSettings?(settings) }
         case .fileChange(let itemID, let paths):
             fileChanges[itemID] = paths
             fileChangeOrder.removeAll { $0 == itemID }
@@ -294,6 +322,8 @@ final class CodexAppServer {
             onLimits?(limits, isUpdate)
         case .turnFailed(let thread, let kind, let message):
             if followed.contains(thread) { onTurnFailed?(kind, message) }
+        case .settings(let thread, let settings):
+            if followed.contains(thread) { onSettings?(settings) }
         case .other:
             break
         }

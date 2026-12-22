@@ -257,6 +257,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     private func scheduleInitialInput(resume: Bool, task: String? = nil) {
         inputGeneration += 1
         let generation = inputGeneration
+        // A relaunch passes the model again, and would otherwise undo a /model since the launch.
+        if resume { spec = relaunchSpec }
         pendingInput = AgentIntegration.initialInput(for: spec, resume: resume, task: task)
         guard pendingInput != nil else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in

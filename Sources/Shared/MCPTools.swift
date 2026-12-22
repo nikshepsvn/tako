@@ -132,7 +132,7 @@ private let toolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "send_message",
-        "description": "Send a message to another agent terminal (Claude Code, Codex or agy) by label. It is typed into that agent's prompt and submitted. If it can't take it yet the message is queued, and you're told when it lands or that it can't. At most 8000 characters: for more, write a file and send its path. Keep it short and self-contained.",
+        "description": "Send a message to another agent terminal (Claude Code, Codex or agy) by label. It is typed into that agent's prompt and submitted. If it is busy the message is queued, and you're told when it lands or that it can't. Keep it short and self-contained, at most 8000 characters: for more, send the path of a file.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -157,7 +157,7 @@ private let toolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "set_status",
-        "description": "Post one line on your card in Tako's sidebar at milestones, so the user sees progress, e.g. \"Migrating auth tables · 2 of 4 done\" or \"Blocked: need the staging DB URL\". Empty text clears it.",
+        "description": "Post one line on your card in Tako's sidebar at milestones, e.g. \"Migrating auth tables · 2 of 4 done\". Empty text clears it.",
         "inputSchema": [
             "type": "object",
             "properties": ["text": ["type": "string", "description": "Up to 140 characters"]],
@@ -166,7 +166,7 @@ private let toolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "rename_terminal",
-        "description": "Rename your own terminal to a short kebab-case label for your current work (1–3 words, e.g. \"auth-refactor\"). The old label keeps working. Not allowed if the user named it.",
+        "description": "Rename your own terminal to a kebab-case label for your current work (1–3 words, e.g. \"auth-refactor\"). The old label keeps working. Not allowed if the user named it.",
         "inputSchema": [
             "type": "object",
             "properties": ["label": ["type": "string"]],
@@ -193,14 +193,16 @@ private let toolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "start_agent",
-        "description": "Delegate a self-contained subtask to a new Claude Code, Codex or Antigravity (agy) agent in its own Tako terminal and git worktree, so it works in parallel without touching your files. The user is asked to approve it first. Its result (status, final reply, branch, changed files) comes to you by itself when it's done. Use for independent work: a separate module, a migration, an investigation. Check on it with list_terminals or read_terminal, or wait_for it.",
+        "description": "Delegate an independent subtask (a separate module, a migration, an investigation) to a new Claude Code, Codex or Antigravity (agy) agent in its own Tako terminal and git worktree. The user approves it first. Its result (status, final reply, branch, changed files) comes to you by itself when it's done. Leave out model and effort for the user's defaults, or pick a smaller model for simple work; a wrong name lists the valid ones.",
         "inputSchema": [
             "type": "object",
             "properties": [
-                "task": ["type": "string", "description": "Everything the agent needs to know: goal, constraints, where to look, what done means"],
+                "task": ["type": "string", "description": "Everything it needs to know: goal, constraints, where to look, what done means"],
                 "kind": ["type": "string", "enum": ["claude", "codex", "agy"], "description": "Which agent (default: the same as you)"],
+                "model": ["type": "string"],
+                "effort": ["type": "string"],
                 "label": ["type": "string", "description": "Short kebab-case label, e.g. \"auth-migration\""],
-                "worktree": ["type": "boolean", "description": "Give it its own worktree and branch (default true)"],
+                "worktree": ["type": "boolean", "description": "Its own worktree and branch (default true)"],
             ],
             "required": ["task"],
         ],
@@ -236,13 +238,15 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
 } + [
     [
         "name": "start_agent",
-        "description": "Start Claude Code, Codex or Antigravity (agy) agents on a task in a project folder, without asking the user (they asked you). Each gets its own git worktree when the folder is a repo. count starts several on the same task (labels get -1, -2, …) in a grid; for different tasks, call once per task, side by side. In a folder the CLI doesn't trust yet, Tako asks the user once and then answers each agent's trust prompt; in Phone Mode, ask the user and pass user_approved. Replies once each agent is ready, waiting on a screen, or exited (with its last lines), or after wait seconds.",
+        "description": "Start Claude Code, Codex or Antigravity (agy) agents on a task in a project folder, without asking the user (they asked you). Each gets its own git worktree when the folder is a repo. count starts several on the same task (labels get -1, -2, …) in a grid; for different tasks, call once per task, side by side. In a folder the CLI doesn't trust yet, Tako asks the user once and then answers each agent's trust prompt; in Phone Mode, ask the user and pass user_approved. Replies once each agent is ready, waiting on a screen, or exited (with its last lines), or after wait seconds. Set model or effort only if the user asked; a wrong name lists the valid ones.",
         "inputSchema": [
             "type": "object",
             "properties": [
                 "task": ["type": "string", "description": "Everything the agent needs: goal, constraints, where to look, what done means"],
                 "folder": ["type": "string", "description": "Project folder, absolute or ~/…, e.g. \"~/Desktop/shop\""],
                 "kind": ["type": "string", "enum": ["claude", "codex", "agy"], "description": "Which agent (default: the same CLI you run on)"],
+                "model": ["type": "string"],
+                "effort": ["type": "string"],
                 "label": ["type": "string", "description": "Short kebab-case label, e.g. \"checkout-bug\""],
                 "worktree": ["type": "boolean", "description": "Own worktree and branch when the folder is a repo (default true)"],
                 "count": ["type": "integer", "description": "How many agents take this same task, 1–\(sumiStartCap) (default 1)"],
@@ -604,6 +608,8 @@ func mcpToolRequest(_ name: String, _ given: [String: Any], sessionID: String?, 
         req.count = arguments["count"] as? Int
         req.wait = arguments["wait"] as? Int
         req.userApproved = arguments["user_approved"] as? Bool
+        req.model = arguments["model"] as? String
+        req.effort = arguments["effort"] as? String
     case "arrange_view":
         req = ControlRequest(cmd: .arrange)
         req.text = arguments["layout"] as? String

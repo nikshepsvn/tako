@@ -407,8 +407,10 @@ struct ControlHandler {
             reply(response)
         }
         let (store, select) = (self.store, isUser)
-        Task { @MainActor in
-            respond(await store.launch(spec, select: select, worktree: request.worktree ?? false, task: request.text))
+        withModel(request, for: spec, reply: reply) { spec, _ in
+            Task { @MainActor in
+                respond(await store.launch(spec, select: select, worktree: request.worktree ?? false, task: request.text))
+            }
         }
     }
 
@@ -432,22 +434,25 @@ struct ControlHandler {
         if let refusal = MessageLimit.refusal(task, what: "task") { return reply(.failure(refusal)) }
         let cwd = request.cwd ?? parent.spec.workPath
         let worktree = request.worktree ?? true
-        store.askToStartAgent("@\(parent.label) wants to start a \(kind.displayName) agent",
-                              place: abbreviateHome(cwd) + (worktree ? " · own worktree" : ""), task: task, folder: cwd) { answer in
-            let permit: StartPermit
-            switch answer {
-            case .success(let given): permit = given
-            case .failure(let refusal): return reply(.failure(refusal.description))
+        var spec = LaunchSpec(label: request.label ?? "", kind: kind, cwd: cwd)
+        if spec.labelSource == .user { spec.labelSource = .agent }
+        if parent.kind == kind {
+            spec.account = parent.spec.account ?? AgentAccount.defaultID
+            spec.options = parent.spec.options
+        }
+        spec.delegatedBy = Delegator(session: parent.id, label: parent.label)
+        withModel(request, for: spec, reply: reply) { [store] spec, model in
+            let place = abbreviateHome(cwd) + (worktree ? " · own worktree" : "") + (model.map { " · " + $0 } ?? "")
+            store.askToStartAgent("@\(parent.label) wants to start a \(kind.displayName) agent",
+                                  place: place, task: task, folder: cwd) { answer in
+                switch answer {
+                case .success(let permit):
+                    var spec = spec
+                    permit.apply(to: &spec)
+                    launchForAgent(spec, task: Self.delegatedBrief(task, parent: parent.label), worktree: worktree, parent: parent, reply: reply)
+                case .failure(let refusal): reply(.failure(refusal.description))
+                }
             }
-            var spec = LaunchSpec(label: request.label ?? "", kind: kind, cwd: cwd)
-            permit.apply(to: &spec)
-            if spec.labelSource == .user { spec.labelSource = .agent }
-            if parent.kind == kind {
-                spec.account = parent.spec.account ?? AgentAccount.defaultID
-                spec.options = parent.spec.options
-            }
-            spec.delegatedBy = Delegator(session: parent.id, label: parent.label)
-            launchForAgent(spec, task: Self.delegatedBrief(task, parent: parent.label), worktree: worktree, parent: parent, reply: reply)
         }
     }
 
@@ -527,11 +532,21 @@ struct ControlHandler {
             return
         }
         let path = expandTilde(folder)
+        var spec = LaunchSpec(label: "", kind: kind, cwd: path)
+        spec.options = AppSettings.defaultMode.map { AgentOptions(mode: $0) }
+        withModel(request, for: spec, reply: reply) { spec, _ in
+            startForSumi(request, options: spec.options, kind: kind, task: task, path: path, count: count, reply: reply)
+        }
+    }
+
+    private func startForSumi(_ request: ControlRequest, options: AgentOptions?, kind: SessionKind, task: String, path: String,
+                              count: Int, reply: @escaping ControlServer.Reply) {
         let launch = { [self] (autoTrust: Bool) in
             store.permitSumiStart(in: path, userApproved: request.userApproved == true) { answer in
                 switch answer {
                 case .success(let permit):
-                    launchForSumi(request, kind: kind, task: task, folder: path, count: count, autoTrust: autoTrust, permit: permit, reply: reply)
+                    launchForSumi(request, options: options, kind: kind, task: task, folder: path, count: count,
+                                  autoTrust: autoTrust, permit: permit, reply: reply)
                 case .failure(let refusal): reply(.failure(refusal.description))
                 }
             }
@@ -571,7 +586,7 @@ struct ControlHandler {
     /// Starts the agents, then waits (bounded, `request.wait` seconds) until each reaches its
     /// prompt, stops on a screen, or exits, so Sumi hears "exited" now instead of finding the
     /// terminal gone later.
-    private func launchForSumi(_ request: ControlRequest, kind: SessionKind, task: String, folder: String, count: Int,
+    private func launchForSumi(_ request: ControlRequest, options: AgentOptions?, kind: SessionKind, task: String, folder: String, count: Int,
                                autoTrust: Bool, permit: StartPermit, reply: @escaping ControlServer.Reply) {
         let base = normalizeLabel(request.label ?? "")
         let isolate = request.worktree ?? true
@@ -586,7 +601,7 @@ struct ControlHandler {
                                       kind: kind, cwd: folder)
                 permit.apply(to: &spec)
                 if spec.labelSource == .user { spec.labelSource = .agent }
-                spec.options = AppSettings.defaultMode.map { AgentOptions(mode: $0) }
+                spec.options = options
                 let briefed = await store.withTeamBoard(task, folder: folder)
                 let child = await store.launch(spec, select: false, isolateIfPossible: isolate, task: briefed)
                 if autoTrust { store.startupGate.trustOnStart(child.id) }
