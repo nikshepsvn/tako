@@ -46,10 +46,6 @@ enum CloudTransport {
     static var keyPath: String { expandTilde("~/.ssh/ascii_box_ed25519") }
     static let moshPorts = BoxBootstrap.moshPorts
 
-    static func publicKey() -> String? {
-        (try? String(contentsOfFile: keyPath + ".pub", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     // MARK: - ssh config
 
     /// One Host block per route under the box's alias, so the commands carry no addresses and

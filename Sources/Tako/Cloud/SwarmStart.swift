@@ -284,7 +284,7 @@ extension CloudStart {
         guard left >= SwarmTerms.leastDollars else {
             return "today's limit for cloud boxes (\(CloudSettings.dollars(limit))) is used up. It starts again at midnight, and the user can raise it"
         }
-        return isSetUp ? nil : "cloud isn't set up on this Mac: there is no boat key. The user can add one; until then use where mac"
+        return isSetUp ? nil : "cloud isn't set up on this Mac. The user can do that in Settings › Cloud; until then use where mac"
     }
 
     /// For the question: the price, what the numbers mean, and what a yes adds to.

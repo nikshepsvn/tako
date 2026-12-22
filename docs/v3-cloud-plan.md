@@ -6,7 +6,7 @@ Status, 2026-12-22: **phases 1 and 2 are built, with limits on cost and loss (se
 |---|---|---|
 | 1 | Boxes, panes, reconnect, idle stop | Built |
 | 2 | Bridge: hooks, status, approvals, messages, Tako's tools | Built |
-| 3 | Signing agents in, golden box, syncing skills and `.env` | Not built |
+| 3 | Signing agents in, golden box, syncing skills and `.env` | The setup screen is built (see "Setting cloud up as built"); Codex and agy sign in on each box |
 | 4 | Dev ports in the browser, machine popover, `ht doctor` | `ht doctor` built, the rest not (agy's hooks and wrapper came with phase 2) |
 | 5 | Local composer, cost in the sidebar | Not built |
 | 6 | Move an agent to the cloud and back | Not built; design under "Moving an agent" |
@@ -85,7 +85,7 @@ Idempotent script pushed and run on create, fork and Tako update:
 - Transcripts and usage: read over the control link on demand (`cat` the transcript path the hook reported).
 
 ### 6. Signed in without asking (`Cloud/Vault.swift`, Accounts view)
-- Claude: `claude setup-token` once. Accounts → Cloud → "Connect Claude" opens a local pane running it, then a secure field takes the token into the Keychain. Tako passes `CLAUDE_CODE_OAUTH_TOKEN` in the env when it attaches. Nothing on disk.
+- Claude: `claude setup-token` once. Settings › Cloud → "Connect Claude" opens a local pane running it, then a secure field takes the token into the Keychain. Tako passes `CLAUDE_CODE_OAUTH_TOKEN` in the env when it attaches. Nothing on disk.
 - Codex: copy `~/.codex/auth.json` to the golden box once (or an `OPENAI_API_KEY`); forks inherit it.
 - agy: `boat ai sign-in` on the golden box once; forks inherit it.
 - GitHub (built): `gh auth token` from the Mac, passed as `GH_TOKEN` at attach, so agents can push and open PRs. Only when "Let Cloud Agents Use My GitHub Sign-In" is on (Run menu, off by default).
@@ -100,7 +100,7 @@ Idempotent script pushed and run on create, fork and Tako update:
 - Machine popover shows the box's CPU, memory and cost instead of the Mac's.
 
 ### 8. Local mode
-The default. Cloud is a per-project switch (Run menu, "Run New Agents in the Cloud") and a choice per agent in New Terminal ("Runs On"), which starts on the project's setting and doesn't change it. The choice is saved with the agent, so a restart or reattach keeps it. Both show only when a boat key is in the Keychain. Local is for offline work and for things that need the Mac (Claude in Chrome, computer use, iOS builds). Same code path below the transport.
+The default. Cloud is a per-project switch (Run menu, "Run New Agents in the Cloud") and a choice per agent in New Terminal ("Runs On"), which starts on the project's setting and doesn't change it. The choice is saved with the agent, so a restart or reattach keeps it. Until a boat key and an SSH key are there, both lead to Settings › Cloud ("Set Up Cloud…"). Local is for offline work and for things that need the Mac (Claude in Chrome, computer use, iOS builds). Same code path below the transport.
 
 ## Code map
 New: `Sources/Tako/Cloud/{BoxProvider,BoatProvider,BoxManager,BoxBootstrap,CloudTransport,ControlLink,Bridge,RemoteProcessInspector,Vault}.swift`, `Sources/ht` HTTP MCP transport.
@@ -191,13 +191,38 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
   minute and never fail the agent, so an agent that needs an approval waits for it on the box. Hooks
   are kept on the box and arrive in order after reconnect.
 
+## Setting cloud up as built
+
+Settings › Cloud (`UI/CloudSettingsView.swift`, logic in `Cloud/CloudSetup.swift`) takes a new user to
+a first cloud agent without a terminal command. Opening it reads no secret, only whether one is there.
+
+- **boat key.** A secure field. Tako asks boat for this Mac's boxes and the account's limits (two reads,
+  free) and saves the key only when boat takes it; otherwise boat's own answer is shown. Text that
+  doesn't look like a boat key is never sent. Removing it while a box runs says until when boat keeps
+  that box up, since Tako can no longer stop it.
+- **SSH key.** `Cloud/BoxSSHKey.swift` makes `~/.ssh/ascii_box_ed25519` (the pair boat's CLI also uses)
+  when it is missing, and writes a missing public half from the private one. It never replaces a file.
+  A box isn't started with half a pair.
+- **Claude.** "Connect Claude" opens a shell pane with `claude setup-token`; agents can't read shells, and
+  Tako doesn't look at the screen. The user pastes the token, which must be a plain token. It can't be
+  checked for free, and the screen says so.
+- **Codex and agy.** Nothing is sent. They sign in inside their pane, once per box.
+- **Limits.** Dollars a day ($0.10 to $50) and idle minutes (5 to 120, what boat's auto-stop can hold),
+  with today's cost from `usage.json`. The sentence on cost and stopping is built from `BoxLimits`.
+- **Keychain.** All reads and writes go through `SecretStore`. `Vault` remembers a value for the run and
+  forgets it when it is saved over or removed; `CloudAvailability` is looked up again after each change.
+  The unit-test host gets a store in memory.
+- **Until it is set up** New Terminal offers "Set Up Cloud…", and an agent whose project is set to Cloud
+  can't be created there; it is not started on the Mac instead. "New Cloud Agent…" on the screen brings
+  back what was being filled in.
+
 ## Limits and recovery as built
 
 **What a box may cost** (`BoxManager`, `BoxLedger`). Every decision to stop comes from Tako's own clock
 and `cloud/usage.json`, which is written before boat is asked for time, so it holds while boat's API
 is down. If that file or `boxes.json` can't be read, or can't be written, no box starts.
 
-| Limit | Default | Setting (`defaults write`) |
+| Limit | Default | Setting (the first two are in Settings › Cloud) |
 |---|---|---|
 | All boxes of this Mac together, per day | $1, about 27 hours of one box | `cloudDailyDollars` |
 | No agent working | 20 min | `cloudIdleMinutes` |

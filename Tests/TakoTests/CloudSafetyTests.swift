@@ -426,13 +426,21 @@ final class CloudSafetyTests: XCTestCase {
         XCTAssertFalse(SessionLaunchPreparation.synchronous(spec, resume: false, worktree: false).spec.isCloud)
     }
 
-    func testCloudShowsOnlyWithAKey() async {
-        let without = CloudAvailability(lookup: { false }), with = CloudAvailability(lookup: { !Thread.isMainThread })
-        XCTAssertFalse(with.hasKey, "hidden until it has been looked up")
+    func testCloudIsReadyOnlyWithAKeyAndAWayToReachABox() async {
+        let without = CloudAvailability(lookup: { false }, sshKey: { true })
+        let with = CloudAvailability(lookup: { !Thread.isMainThread }, sshKey: { true })
+        let unreachable = CloudAvailability(lookup: { true }, sshKey: { false })
+        XCTAssertFalse(with.isKnown)
+        XCTAssertFalse(with.isReady, "not before it has been looked up")
+        await unreachable.refresh()
+        XCTAssertTrue(unreachable.hasKey && unreachable.isKnown)
+        XCTAssertFalse(unreachable.isReady)
         await without.refresh()
         await with.refresh()
         XCTAssertFalse(without.hasKey)
-        XCTAssertTrue(with.hasKey, "looked up off the main thread")
+        XCTAssertTrue(without.isKnown)
+        XCTAssertFalse(without.isReady)
+        XCTAssertTrue(with.isReady, "looked up off the main thread")
     }
 
     // MARK: - Nobody but the user starts a paid box

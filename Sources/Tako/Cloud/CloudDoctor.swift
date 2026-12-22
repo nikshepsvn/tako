@@ -24,7 +24,7 @@ enum CloudDoctor {
         guard facts.hasBoatKey || used || CloudSettings.anyCloud else { return nil }
         facts.records = try? CloudFile.read(directory.appendingPathComponent(CloudFile.boxes), empty: [:])
         facts.ledger = try? CloudFile.read(directory.appendingPathComponent(CloudFile.usage), empty: BoxLedger())
-        facts.hasSSHKey = CloudTransport.publicKey() != nil
+        facts.hasSSHKey = BoxSSHKey().state == .ready
         facts.hasClaudeToken = Vault.has(Vault.claudeTokenService)
         facts.sharesGitHub = CloudSettings.sharesGitHub
         facts.hasMosh = ["/opt/homebrew/bin/mosh", "/usr/local/bin/mosh"].contains { FileManager.default.isExecutableFile(atPath: $0) }
@@ -39,9 +39,9 @@ enum CloudDoctor {
 
     private static func setup(_ facts: Facts) -> String {
         var missing: [String] = []
-        if !facts.hasBoatKey { missing.append("no boat API key in the Keychain (service \(Vault.boatService))") }
-        if !facts.hasSSHKey { missing.append("no SSH key at \(abbreviateHome(CloudTransport.keyPath))") }
-        guard missing.isEmpty else { return line(false, missing.joined(separator: "; ") + ". No box can start") }
+        if !facts.hasBoatKey { missing.append("no boat API key") }
+        if !facts.hasSSHKey { missing.append("no SSH key pair at \(abbreviateHome(CloudTransport.keyPath))") }
+        guard missing.isEmpty else { return line(false, missing.joined(separator: "; ") + ". No box can start. " + CloudSettings.setupHint) }
         return line(true, facts.hasMosh ? "boat key, SSH key and mosh are there" : "boat key and SSH key are there; no mosh on this Mac, so panes use ssh (brew install mosh)")
     }
 
