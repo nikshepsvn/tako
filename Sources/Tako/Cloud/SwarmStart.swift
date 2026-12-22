@@ -60,6 +60,7 @@ extension SessionStore {
     /// permit it falls under.
     func askToStartHelper(_ ask: HelperStart, reply: @escaping @MainActor (ControlResponse) -> Void,
                           start: @escaping @MainActor (StartPermit, @escaping (ControlResponse) -> Void) -> Void) {
+        let start = sayingWhatStays(ask, start)
         if ask.whereTo == .mac {
             guard !ask.isFromBox else { return reply(.failure("agents on a cloud box start no helpers on the user's Mac")) }
             return askUser(ask.title, ask.place + " · on this Mac\n\n" + ask.task, key: ask.key, call: ask.call,
@@ -71,6 +72,22 @@ extension SessionStore {
                                        reply: reply, start: start)
             }
             startInCloud(ask, cloud, reply: reply, start: start)
+        }
+    }
+
+    /// `start`, with a line in a cloud helper's reply about the work it doesn't get.
+    private func sayingWhatStays(_ ask: HelperStart, _ start: @escaping @MainActor (StartPermit, @escaping (ControlResponse) -> Void) -> Void)
+        -> @MainActor (StartPermit, @escaping (ControlResponse) -> Void) -> Void {
+        { permit, respond in
+            guard permit.cloud else { return start(permit, respond) }
+            let line = Task.detached { [folder = ask.folder, isFromBox = ask.isFromBox] in LocalState.reply(folder: folder, isFromBox: isFromBox) }
+            start(permit) { response in
+                Task { @MainActor in
+                    var response = response
+                    if response.ok, let line = await line.value { response.text = [response.text, line].compactMap { $0 }.joined(separator: "\n") }
+                    respond(response)
+                }
+            }
         }
     }
 

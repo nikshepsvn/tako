@@ -69,12 +69,26 @@ struct LocalState: Equatable, Sendable {
                           unpushed: unpushed, changed: files.count - untracked, untracked: untracked)
     }
 
+    /// For the reply to an agent or Sumi that started a cloud agent from `folder`: their starts
+    /// don't take this Mac's unpushed work along. One line, or nil when nothing stays behind.
+    /// An agent on a box has its work there, not here. Blocking.
+    static func reply(folder: String, isFromBox: Bool = false) -> String? {
+        if isFromBox { return "It starts from what is on GitHub: push what it needs from your work, then tell it to fetch." }
+        guard let state = read(expandTilde(folder)) else { return "It starts from what is on GitHub: Tako couldn't read what this Mac has besides." }
+        guard !state.left.isEmpty else { return nil }
+        return "It starts from what is on GitHub, without this Mac's \(state.left.joined(separator: ", "))"
+            + (state.branch.map { " on branch \($0)" } ?? "") + ": if it needs them, commit and push, then tell it to fetch."
+    }
+
+    private var left: [String] {
+        func count(_ number: Int, _ one: String, _ many: String) -> String? { number > 0 ? "\(number) \(number == 1 ? one : many)" : nil }
+        return [count(unpushed, "unpushed commit", "unpushed commits"), count(changed, "changed file", "changed files"),
+                count(untracked, "new file", "new files")].compactMap { $0 }
+    }
+
     /// What the agent starts without, for its pane; nil when that is nothing. `base` is the branch
     /// its worktree starts from; without one it starts from GitHub's default branch.
     func note(base: String?) -> String? {
-        func count(_ number: Int, _ one: String, _ many: String) -> String? { number > 0 ? "\(number) \(number == 1 ? one : many)" : nil }
-        let left = [count(unpushed, "unpushed commit", "unpushed commits"), count(changed, "changed file", "changed files"),
-                    count(untracked, "new file", "new files")].compactMap { $0 }
         var lines: [String] = []
         if !left.isEmpty {
             lines.append("Not on the box, only on this Mac: " + left.joined(separator: ", ") + (branch.map { " (branch \($0))" } ?? "") + ".")

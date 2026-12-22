@@ -326,7 +326,9 @@ final class CloudSessions {
     /// doesn't have. For one they did, that work goes along (CloudCarry).
     private func noteLocalState(_ plan: CloudSessionPlan, nonce: String) -> Task<Void, Never> {
         Task { [weak self] in
-            let state = await Task.detached { LocalState.read(plan.projectRoot) }.value
+            let state = await Task.detached {
+                LocalState.read(LocalWork.source(root: plan.localRoot ?? plan.projectRoot, base: plan.worktreePath == nil ? nil : plan.worktreeBase))
+            }.value
             let text = state.map { $0.note(base: plan.worktreeBase) }
                 ?? "Tako couldn't read this Mac's git state. The box has only what is on GitHub."
             if let text { self?.note(text, sessionID: plan.sessionID, nonce: nonce) }
