@@ -188,18 +188,23 @@ extension Scenario {
         say("-- to the box")
         _ = try await move(agent, patience: 90)
         let there = try await arrivedThere(agent, left, box)
+        try await noParcel(box)
         say("-- it works there")
         try await turn(there, "live do work")
+        let aside = try await workAside(there, box)
         let done = try await workThere(there, box)
         check("its work there is of every kind too", done.head != before.head && done.tree != before.tree
               && ["M  tako-live/staged.txt|", " M tako-live/unstaged.txt|", "?? tako-live/later.txt|"].allSatisfy(done.status.contains), done.description)
 
+        try await part("back to this Mac, with a repository of its own in the folder") { try await self.refusedForNested(there, box) }
         try await part("back to this Mac, with a no to a file Claude would load by itself") { try await self.refusedHere(there, box) }
 
         say("-- back to this Mac")
         let talk = try await talkThere(there, box)
         _ = try await move(there, patience: 60)
         try await arrivedHere(there, done, talk: talk, before: before, files: files, box)
+        try await part("what it had beside its folder") { try self.asideArrived(agent, aside) }
+        try await noParcel(box)
         let same = try await life(first, box)["agent"]
         check("the other agent on the box ran on", same != nil && same == neighbour, "\(same ?? "none"), not \(neighbour ?? "none")")
         check("only one question: whether that file may run here", questions.count == 1, "\(questions)")
@@ -208,6 +213,52 @@ extension Scenario {
         agent.session.surface.destroy()
         let isGone = try await wait(10) { last.map { kill($0, 0) != 0 } ?? true }
         check("nothing is left running on this Mac", isGone)
+    }
+
+    /// Git keeps these outside the agent's branch and folder, or doesn't show them.
+    private struct Aside {
+        var branch: String, stash: String
+    }
+
+    private func workAside(_ agent: Agent, _ box: String) async throws -> Aside {
+        let made = try await facts(box, """
+        cd "\(folder(agent))" || exit 1
+        g() { git -c user.name=live -c user.email=live@example.invalid "$@"; }
+        echo gen.txt > tako-live/.gitignore
+        echo staged > tako-live/gen.txt && git add -f tako-live/gen.txt && echo "edited again" > tako-live/gen.txt
+        g stash store -m "live stash" "$(g stash create)" && echo "stash=$(git rev-parse refs/stash)"
+        git branch live-second "$(g commit-tree -p HEAD -m second "HEAD^{tree}")" && echo "branch=$(git rev-parse live-second)"
+        """)
+        guard let branch = made["branch"], let stash = made["stash"], !branch.isEmpty, !stash.isEmpty else { throw Stop("the box made no stash or branch: \(made)") }
+        return Aside(branch: branch, stash: stash)
+    }
+
+    private func asideArrived(_ agent: Agent, _ aside: Aside) throws {
+        let folder = URL(fileURLWithPath: agent.session.spec.workPath)
+        func line(_ arguments: [String]) throws -> String { try git(arguments, at: folder).trimmingCharacters(in: .whitespacesAndNewlines) }
+        let branches = try line(["for-each-ref", "--format=%(objectname) %(refname:lstrip=2)", "refs/heads"]).split(separator: "\n").map(String.init)
+        check("its second branch came along", branches.contains(aside.branch + " live-second"), "\(branches)")
+        check("its stash came along, as a branch", branches.contains { $0.hasPrefix(aside.stash) && $0.hasSuffix("-stash-1") }, "\(branches)")
+        let stashes = try line(["stash", "list"]), refs = try line(["for-each-ref", "refs/tako/move"])
+        check("the user's own stashes are as they were, and nothing else of the move is in git", stashes.isEmpty && refs.isEmpty, stashes + refs)
+        let staged = try line(["show", ":tako-live/gen.txt"]), now = try String(contentsOf: folder.appendingPathComponent("tako-live/gen.txt"), encoding: .utf8)
+        check("a file git ignores, staged and edited again, is as it was on the box", staged == "staged" && now == "edited again\n", "\(staged), \(now)")
+    }
+
+    private func noParcel(_ box: String) async throws {
+        let left = try await onBox(box, "ls -A \"$HOME/.tako/moves\" 2>/dev/null").split(separator: "\n")
+        check("nothing that was packed is left on the box", left.isEmpty, "\(left)")
+    }
+
+    private func refusedForNested(_ agent: Agent, _ box: String) async throws {
+        let ran = try await life(agent, box)["agent"], nested = "\"\(folder(agent))/tako-live/nested\""
+        try await with(box, "git init -q \(nested) && git -C \(nested) -c user.name=live -c user.email=live@example.invalid commit -q --allow-empty -m inside", undo: "rm -rf \(nested)") {
+            _ = try await move(agent, patience: 20)
+        }
+        let said = store.lastError?.detail ?? "nothing", now = try await life(agent, box)["agent"]
+        check("the user is told which folder keeps it there", said.contains("tako-live/nested/ is a repository of its own"), said)
+        check("it goes on in the cloud, as the same process", agent.session.spec.isCloud && ran != nil && now == ran, "\(now ?? "none"), not \(ran ?? "none")")
+        try await noParcel(box)
     }
 
     /// The agent on this Mac before it moved.
