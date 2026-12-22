@@ -98,6 +98,10 @@ final class FinishActionsTests: XCTestCase {
         XCTAssertEqual(GitResult.lastLines(text), "Counting 100%\nfatal: unable to access 'https://example.invalid/a.git/': no")
         XCTAssertEqual(GitResult.lastLines("1\n2\n3\n4\n5\n6"), "3\n4\n5\n6")
         XCTAssertNil(GitResult.lastLines("\n \n"))
+        XCTAssertEqual(GitResult.lastLines("fatal: Unable to create 'index.lock'\n\nAnother\nprocess\nmay\nhave\ncrashed"),
+                       "fatal: Unable to create 'index.lock'\nmay\nhave\ncrashed", "the reason comes before the help")
+        XCTAssertEqual(GitResult.lastLines("To ../o.git\nTo get started with GitHub CLI, please run:  gh auth login"),
+                       "To get started with GitHub CLI, please run:  gh auth login")
     }
 
     // MARK: - Pull request

@@ -61,6 +61,8 @@ enum Overlaps {
         case 1?:
             // The merged tree's id, then one conflicted path per line.
             let lines = String(decoding: result.output, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
+            // It also exits 1, printing no tree, when it can't read one of the two.
+            guard let tree = lines.first, !tree.isEmpty else { return nil }
             return lines.dropFirst().prefix { !$0.isEmpty }.map(String.init)
         default: return nil
         }
