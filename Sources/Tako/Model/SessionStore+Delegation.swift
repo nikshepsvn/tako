@@ -102,13 +102,10 @@ enum RiskyRequest {
     static func reason(tool: String?, request: String, workspace: String?) -> String? {
         let range = NSRange(request.startIndex..., in: request)
         if let hit = compiled.first(where: { $0.0.firstMatch(in: request, range: range) != nil }) { return hit.1 }
-        if let tool, fileWriteTools.contains(tool), let workspace {
+        if let tool, fileWriteTools.contains(tool), let workspace, request.hasPrefix("/") {
+            let path = (request as NSString).standardizingPath
             let root = (expandTilde(workspace) as NSString).standardizingPath
-            // One path a line: a Codex change can cover several files.
-            for line in request.split(separator: "\n") where line.hasPrefix("/") {
-                let path = (String(line) as NSString).standardizingPath
-                if path != root && !path.hasPrefix(root.hasSuffix("/") ? root : root + "/") { return "a write outside its workspace" }
-            }
+            if path != root && !path.hasPrefix(root.hasSuffix("/") ? root : root + "/") { return "a write outside its workspace" }
         }
         return nil
     }
@@ -118,9 +115,7 @@ enum RiskyRequest {
     static func text(tool: String, input: [String: Any]) -> String {
         if let command = input["command"] as? String { return command }
         if let parts = input["command"] as? [String] { return parts.joined(separator: " ") }
-        if let path = (input["file_path"] ?? input["notebook_path"]) as? String {
-            return ([path] + (input["also_changes"] as? [String] ?? [])).joined(separator: "\n")
-        }
+        if let path = (input["file_path"] ?? input["notebook_path"]) as? String { return path }
         let data = (try? JSONSerialization.data(withJSONObject: input, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
         return tool + " " + String(decoding: data, as: UTF8.self)
     }

@@ -51,10 +51,10 @@ struct RequestDetail: Equatable, Identifiable {
         summary = AgentText.describeTool(name: tool, input: input, cwd: cwd)
         isComplete = !RiskyRequest.fileWriteTools.contains(tool) || input.keys.contains { Self.contentArguments.contains($0) }
         lines = Self.lines(tool: tool, input: input, cwd: cwd) + (isComplete ? [] : ["(what changes shows only in its terminal)"])
-        risk = RiskyRequest.reason(tool: tool, request: RiskyRequest.text(tool: tool, input: input), workspace: workspace)
+        risk = RiskyRequest.reason(tool: tool, request: Self.guarded(tool: tool, input: input, workspace: workspace), workspace: workspace)
         // For a file tool the flag is about the path, never the text being written.
         flagged = risk == nil ? [] : RiskyRequest.fileWriteTools.contains(tool)
-            ? (input["also_changes"] == nil ? [0] : []) : Self.flaggedLines(lines)
+            ? (input["also_changes"] == nil ? [0] : []) : Self.flaggedLines(lines, tool: tool, workspace: workspace)
     }
 
     /// A request known only by the line describing it.
@@ -160,25 +160,22 @@ struct RequestDetail: Equatable, Identifiable {
 
     // MARK: - What is flagged
 
-    private static let patterns: [NSRegularExpression] = RiskyRequest.patterns.compactMap {
-        try? NSRegularExpression(pattern: $0.pattern, options: [.caseInsensitive])
+    /// The text the risk check reads for a call. A Codex change can cover several files with one
+    /// yes, and the check takes one path, so a file it objects to stands for the whole change.
+    static func guarded(tool: String, input: [String: Any], workspace: String?) -> String {
+        let others = input["also_changes"] as? [String] ?? []
+        return others.first { RiskyRequest.reason(tool: tool, request: $0, workspace: workspace) != nil }
+            ?? RiskyRequest.text(tool: tool, input: input)
     }
 
-    private static func flaggedLines(_ lines: [String]) -> Set<Int> {
-        let text = lines.joined(separator: "\n")
-        var starts: [Int] = [], offset = 0
-        for line in lines { starts.append(offset); offset += line.utf16.count + 1 }
-        let whole = NSRange(location: 0, length: text.utf16.count)
-        var found: Set<Int> = []
-        for pattern in patterns {
-            for match in pattern.matches(in: text, range: whole) where match.range.length > 0 {
-                let end = match.range.location + match.range.length
-                let last = (starts.lastIndex { $0 < end }) ?? 0
-                let first = (starts.lastIndex { $0 <= match.range.location }) ?? 0
-                found.formUnion(first...max(first, last))
-            }
-        }
-        return found
+    /// The lines the check objects to when it reads them one at a time. Empty when the risk is
+    /// only in the request as a whole.
+    private static func flaggedLines(_ lines: [String], tool: String, workspace: String?) -> Set<Int> {
+        let label = AgentText.toolLabel(tool) + ": "
+        return Set(lines.indices.filter { index in
+            let line = index == 0 && lines[0].hasPrefix(label) ? String(lines[0].dropFirst(label.count)) : lines[index]
+            return RiskyRequest.reason(tool: tool, request: line, workspace: workspace) != nil
+        })
     }
 
     // MARK: - A few lines of it
@@ -222,7 +219,8 @@ struct RequestDetail: Equatable, Identifiable {
     func riskNote(_ preview: Preview) -> String? {
         guard let risk else { return nil }
         let whole = lines.count - preview.hiddenLines
-        guard let first = flagged.min(), first >= whole else { return "Careful: \(risk)" }
+        guard let first = flagged.min() else { return "Careful: \(risk)" + (preview.isWhole ? "" : ". Not all of it is shown yet") }
+        guard first >= whole else { return "Careful: \(risk)" }
         return "Careful: \(risk) on line \(first + 1), not shown yet"
     }
 

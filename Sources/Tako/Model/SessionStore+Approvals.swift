@@ -23,7 +23,7 @@ extension SessionStore {
         let input = json["tool_input"] as? [String: Any] ?? [:]
         let summary = AgentText.describeTool(name: tool, input: input, cwd: json["cwd"] as? String)
         let approval = PendingApproval(source: source, toolName: tool, summary: summary,
-                                       request: RiskyRequest.text(tool: tool, input: input),
+                                       request: RequestDetail.guarded(tool: tool, input: input, workspace: session.spec.workPath),
                                        suggestions: json["permission_suggestions"], reply: reply)
         if approvesInPhoneMode(session, approval) {
             allowForPhoneMode(session, approval)
