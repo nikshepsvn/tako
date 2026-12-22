@@ -176,6 +176,18 @@ final class BoxManagerTests: XCTestCase {
     /// An agent at work, seen to be so just now.
     private func busy() -> [String: BoxActivity] { [project.key: BoxActivity(working: true, lastSign: clock.now)] }
 
+    /// A pane was closed: its agent is written down until a setup has ended it.
+    func testAClosedPanesAgentIsWrittenDownUntilItEnds() async throws {
+        let manager = manager()
+        _ = try await manager.ensureRunning(project, .start)
+        for name in ["tako-one", "tako-two", "tako-one"] { await manager.endLater(name, project: project) }
+        var ended = await manager.record(for: project)?.ended
+        XCTAssertEqual(ended, ["tako-two", "tako-one"])
+        await manager.ended(["tako-one"], project: project)
+        ended = await manager.record(for: project)?.ended
+        XCTAssertEqual(ended, ["tako-two"])
+    }
+
     func testCreatesAMissingBoxWaitsForItAndPinsItsHostKey() async throws {
         let manager = manager()
         let endpoint = try await manager.ensureRunning(project, .start)
