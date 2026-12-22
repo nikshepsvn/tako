@@ -21,6 +21,8 @@ final class FakeBoxProvider: BoxProvider, @unchecked Sendable {
     private var byKey: [String: String] = [:]
     /// What a started command answers, poll by poll; nil while it runs.
     var results: [BoxCommandResult?] = []
+    /// Answers a command by what it runs; nil leaves it to the rest.
+    var onRun: (@Sendable (_ script: String, _ env: [String: String], _ stdin: String?) async throws -> BoxCommandResult?)?
     var hostKey: String? = "ssh-ed25519 AAAAhost"
     var created = 0
 
@@ -46,7 +48,7 @@ final class FakeBoxProvider: BoxProvider, @unchecked Sendable {
         if let id = lock.withLock({ byKey[request.idempotencyKey] }) { return try await info(id) }
         let id = lock.withLock { () -> String in
             created += 1
-            return "bx_new\(["a", "b", "c", "d"][created - 1])2345"
+            return "bx_new\(["a", "b", "c", "d", "e", "f", "g", "h"][created - 1])2345"
         }
         let box = BoxInfo(id: id, name: request.name, state: .provisioning, ip: nil, sshEndpoint: nil, ttlSeconds: request.ttlSeconds, labels: request.labels)
         lock.withLock {
@@ -75,8 +77,8 @@ final class FakeBoxProvider: BoxProvider, @unchecked Sendable {
         }
     }
 
-    func resume(_ id: String, ttlSeconds: Int) async throws {
-        record("resume \(id) ttl=\(ttlSeconds)")
+    func resume(_ id: String, ttlSeconds: Int, size: BoxSize?) async throws {
+        record("resume \(id) ttl=\(ttlSeconds)" + (size.map { " size=\($0.rawValue)" } ?? ""))
         try fail("resume")
         lock.withLock {
             boxes[id]?.state = .ready
@@ -91,7 +93,13 @@ final class FakeBoxProvider: BoxProvider, @unchecked Sendable {
         lock.withLock { boxes[id]?.state = .archived }
     }
 
-    func fork(_ id: String) async throws -> BoxInfo { throw BoxError.command("unused") }
+    /// A copy is a new box that starts from another one.
+    func fork(_ id: String, _ request: BoxCreateRequest) async throws -> BoxInfo {
+        record("fork \(id)")
+        try fail("fork")
+        guard lock.withLock({ boxes[id]?.state == .archived }) else { throw BoxError.conflict(code: "not_stopped", message: "still running") }
+        return try await create(request)
+    }
 
     func extend(_ id: String, ttlSeconds: Int) async throws {
         record("extend \(id) ttl=\(ttlSeconds)")
@@ -116,18 +124,21 @@ final class FakeBoxProvider: BoxProvider, @unchecked Sendable {
     func run(_ id: String, command: String, env: [String: String], stdin: String?, timeoutSeconds: Int) async throws -> BoxCommandResult {
         record("run \(id)")
         try fail("run")
+        if let result = try await onRun?(command, env, stdin) { return result }
         return BoxCommandResult(exitCode: 0, stdout: "", stderr: "", timedOut: false)
     }
 
     func start(_ id: String, command: String, env: [String: String], stdin: String?) async throws -> Int {
         record("start \(id)")
         try fail("start")
+        if let result = try await onRun?(command, env, stdin) { lock.withLock { results = [result] } }
         return 7
     }
 
-    func result(_ id: String, process: Int) async throws -> BoxCommandResult? {
+    func status(_ id: String, process: Int) async throws -> BoxCommandStatus {
         record("result \(process)")
-        return lock.withLock { results.count > 1 ? results.removeFirst() : results.first ?? nil }
+        let next = lock.withLock { results.count > 1 ? results.removeFirst() : results.first ?? nil }
+        return next.map(BoxCommandStatus.done) ?? .running(stdout: "bootstrapped\nstep: Cloning the project\n")
     }
 
     func cancel(_ id: String, process: Int) async throws { record("cancel \(process)") }
@@ -176,6 +187,18 @@ final class BoxManagerTests: XCTestCase {
     /// An agent at work, seen to be so just now.
     private func busy() -> [String: BoxActivity] { [project.key: BoxActivity(working: true, lastSign: clock.now)] }
 
+    /// A pane was closed: its agent is written down until a setup has ended it.
+    func testAClosedPanesAgentIsWrittenDownUntilItEnds() async throws {
+        let manager = manager()
+        _ = try await manager.ensureRunning(project, .start)
+        for name in ["tako-one", "tako-two", "tako-one"] { await manager.endLater(name, project: project) }
+        var ended = await manager.record(for: project)?.ended
+        XCTAssertEqual(ended, ["tako-two", "tako-one"])
+        await manager.ended(["tako-one"], project: project)
+        ended = await manager.record(for: project)?.ended
+        XCTAssertEqual(ended, ["tako-two"])
+    }
+
     func testCreatesAMissingBoxWaitsForItAndPinsItsHostKey() async throws {
         let manager = manager()
         let endpoint = try await manager.ensureRunning(project, .start)
@@ -223,6 +246,25 @@ final class BoxManagerTests: XCTestCase {
             XCTFail("the box would be unreachable")
         } catch { XCTAssertTrue("\(error)".contains("No SSH key")) }
         XCTAssertEqual(provider.calls, [])
+    }
+
+    /// A stopped box may keep its memory for a while, so what was sent there goes first.
+    func testABoxIsClearedBeforeItIsStopped() async throws {
+        let provider = provider!
+        let seen = LockedCalls()
+        let manager = BoxManager(provider: provider, directory: directory, pause: { _ in }, publicKey: { "ssh-ed25519 AAAApub me@mac" }, macID: "mac1",
+                                 beforeStop: { box in seen.add(["clear \(box)"] + provider.calls.filter { $0.hasPrefix("stop") }) })
+        _ = try await manager.ensureRunning(project, .start)
+        try await manager.stop(project)
+        XCTAssertEqual(seen.all, ["clear bx_newa2345"], "before boat was told")
+        XCTAssertTrue(provider.calls.contains("stop bx_newa2345"))
+    }
+
+    private final class LockedCalls: @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls: [String] = []
+        var all: [String] { lock.withLock { calls } }
+        func add(_ more: [String]) { lock.withLock { calls += more } }
     }
 
     func testResumesAStoppedBoxOnce() async throws {

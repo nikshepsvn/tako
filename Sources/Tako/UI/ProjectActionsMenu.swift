@@ -90,7 +90,7 @@ final class ProjectActionsMenu: NSObject, NSMenuDelegate {
         github.target = self
         github.state = CloudSettings.sharesGitHub ? .on : .off
         github.toolTip = CloudSettings.githubWarning
-        return [item, github] + carry.items(root: root)
+        return [item, github] + CloudMenu.items(projectRoot: root) + carry.items(root: root)
     }
 
     @objc private func toggleGitHub(_ sender: NSMenuItem) {

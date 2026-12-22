@@ -271,6 +271,24 @@ final class ProjectBoxesTests: XCTestCase {
         _ = try await manager.ensureRunning(box(2), .replace)
         XCTAssertEqual(provider.requests.last?.name, "tako-web-2", "a new one takes its place")
     }
+
+    /// The base box is made only where the question named it with its cost, and only a start of the
+    /// user's own asks that.
+    func testTheQuestionNamesTheBaseBoxOnlyWhenTheUserStartsAndItIsDue() async throws {
+        let boxes = manager()
+        _ = try await boxes.ensureRunning(project, .start)
+        let directory = directory!, project = project, now = clock.now
+        func offer(_ isTheirs: Bool) -> BoxOffer {
+            BoxOffer.read(project, running: 1, isTheirs: isTheirs, directory: directory, limits: BoxLimits(dailyDollars: 1), now: now)
+        }
+        XCTAssertTrue(offer(true).preparesBase)
+        XCTAssertTrue(offer(true).message.contains("about $0.001"), offer(true).message)
+        XCTAssertFalse(offer(false).preparesBase)
+        XCTAssertFalse(offer(false).message.contains("base box"))
+        provider.onRun = { script, _, _ in BoxCommandResult(exitCode: 0, stdout: script == GoldenBox.check ? "checked\n" : "", stderr: "", timedOut: false) }
+        await boxes.prepareBase()
+        XCTAssertFalse(offer(true).preparesBase, "there is one now")
+    }
 }
 
 /// The same in the app's own parts: sessions, plans and what an agent on a box may see.

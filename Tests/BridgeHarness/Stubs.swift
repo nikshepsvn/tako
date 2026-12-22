@@ -21,6 +21,7 @@ enum SessionKind: String { case claude, codex, shell, server
 struct Spec { var workPath: String; var previousLabels: [String]? }
 
 final class TerminalSession {
+    var boxPorts: [BoxPort] = []
     let id: UUID; let label: String; let kind: SessionKind; var spec: Spec; var isSumi = false
     init(id: UUID = UUID(), label: String, kind: SessionKind, cwd: String) {
         self.id = id; self.label = label; self.kind = kind; spec = Spec(workPath: cwd)

@@ -506,8 +506,9 @@ final class Scenario {
         let www = "\"$HOME/\(StandIn.folder)/www\""
         _ = try await onBox(box, "mkdir -p \(www) && echo \(page) > \(www)/page.txt && echo \(port) > \"$HOME/\(StandIn.folder)/\(a.talk).serve\"")
         let asked = Date()
-        let isOpen = try await wait(50) { ForwardedPorts.local(for: port, box: box) != nil }
-        guard isOpen, let local = ForwardedPorts.local(for: port, box: box) else {
+        let isSeen = try await wait(50) { a.session.boxPorts.contains(BoxPort(box: box, remote: port)) }
+        check("a server on the box opens nothing on this Mac by itself", isSeen && ForwardedPorts.local(for: port, box: box) == nil)
+        guard let local = await BoxPort(box: box, remote: port).open()?.port else {
             let listening = try? await onBox(box, "ss -ltnH 2>/dev/null | awk '{print $4}' | sort -u | tr '\\n' ' '")
             throw Stop("no forward for port \(port) after 50 s; the box listens on \(listening ?? "?")\n" + paneLines(a))
         }

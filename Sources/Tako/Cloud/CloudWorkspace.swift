@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// A cloud agent's workspace, decided on this Mac and made on the box: names only, so launching
 /// one costs this Mac no checkout and no disk.
@@ -8,6 +9,8 @@ extension CloudTransport {
     /// worktree of an earlier one with the same name, nor push to a branch of one on another box.
     static func workspace(for spec: LaunchSpec) -> Result<LaunchSpec, WorktreeError> {
         guard let info = GitInspector.query(expandTilde(spec.cwd)) else { return .failure(.notARepo(spec.cwd)) }
+        // Asked here, off the main thread: `plan` needs the answer on it a moment later.
+        _ = origin(of: info.mainRoot)
         var spec = spec
         spec.cwd = info.mainRoot
         spec.baseBranch = info.branch == "HEAD" ? nil : info.branch
@@ -20,6 +23,18 @@ extension CloudTransport {
         }
         return .success(spec)
     }
+
+    /// The checkout's origin remote, remembered for a moment: ten agents started together would
+    /// otherwise run git ten times on the main thread.
+    static func origin(of root: String) -> String? {
+        let now = Date()
+        if let known = origins.withLock({ $0[root] }), now.timeIntervalSince(known.at) < 30 { return known.url }
+        guard let url = runGit(["-C", root, "remote", "get-url", "origin"]) else { return nil }
+        origins.withLock { $0[root] = (url, now) }
+        return url
+    }
+
+    private static let origins = OSAllocatedUnfairLock<[String: (url: String, at: Date)]>(initialState: [:])
 
     /// The agent's own worktree relative to the clone, or nil when it works in the clone itself.
     static func worktreeFolder(for spec: LaunchSpec) -> String? {

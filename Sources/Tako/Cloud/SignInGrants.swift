@@ -9,7 +9,7 @@ struct SignInGrants {
     }
 
     static let key = "cloudSignIns"
-    private static let leftKey = "cloudSignInsLeft"
+    private static let holdingKey = "cloudSignInsOnBoxes"
     private static let no = "no"
     var defaults: UserDefaults = .standard
 
@@ -17,10 +17,12 @@ struct SignInGrants {
         (defaults.dictionary(forKey: Self.key) ?? [:]).contains { $0.key.hasPrefix(kind.rawValue + "/") && $0.value as? String != Self.no }
     }
 
-    /// Boxes that didn't answer when sharing ended, by account key: they are told once they do.
-    var left: [String: [String]] {
-        get { defaults.dictionary(forKey: Self.leftKey) as? [String: [String]] ?? [:] }
-        nonmutating set { defaults.set(newValue.filter { !$0.value.isEmpty }, forKey: Self.leftKey) }
+    /// Boxes that may have an account's sign-in, by account key: when it ends (seconds since 1970),
+    /// or 0 for one that doesn't. Kept over restarts: a box can stop with it in memory, and is
+    /// cleared when it runs again if sharing has ended.
+    var holding: [String: [String: Double]] {
+        get { defaults.dictionary(forKey: Self.holdingKey) as? [String: [String: Double]] ?? [:] }
+        nonmutating set { defaults.set(newValue.filter { !$0.value.isEmpty }, forKey: Self.holdingKey) }
     }
 
     subscript(account: AgentAccount) -> Choice? {
@@ -59,8 +61,8 @@ enum SignInWords {
 
     /// Sharing ended, but not everything the user was told went through.
     static func notTaken(from boxes: Int) -> String {
-        "Nothing more is sent, but \(boxes == 1 ? "1 box" : "\(boxes) boxes") didn't answer, so the token may still be there. "
-            + "A box that was stopped has lost it already: it is only in memory. Tako takes it off the others when they answer."
+        "Nothing more is sent, but \(boxes == 1 ? "1 box" : "\(boxes) boxes") may still have the token: stopped, or out of reach. "
+            + "Stopping a box doesn't always clear its memory. Tako takes the token off when the box runs again."
     }
 
     static func notRemoved(_ account: AgentAccount, _ service: String) -> String {
@@ -73,7 +75,7 @@ enum SignInWords {
 
         Codex then starts signed in on every box you use. Tako sends a box a short-lived access token, not the sign-in itself, and renews it from this Mac.
 
-        Any code that runs on a box can use the account with that token until it ends, on \(date(access.expires)) for this one. \(stop)
+        Any code that runs on a box can use the account with that token until it ends, on \(date(access.expires)) for this one. A box that is stopped may keep it in memory. \(stop)
 
         If you don't allow it, Codex asks you to sign in once on each box.
         """
@@ -85,7 +87,7 @@ enum SignInWords {
 
         Tako sends the key itself to every box you use. What agents do with it is billed to that key by use, apart from any ChatGPT plan.
 
-        Any code that runs on a box can copy the key, and it works until you delete it at OpenAI. \(stop)
+        Any code that runs on a box can copy the key, and it works until you delete it at OpenAI. A box that is stopped may keep it in memory. \(stop)
 
         If you don't allow it, Codex asks you to sign in once on each box.
         """
@@ -109,7 +111,7 @@ enum SignInWords {
         case .claude:
             return "Tako removes the token from your Keychain and sends it to no more boxes. Agents already running keep it until they end, and a copy of it works until you revoke it at claude.ai."
         default:
-            return "Tako takes it off the boxes that run now and sends it to no more. A token that was already sent still works until "
+            return "Tako takes it off the boxes that run now, off stopped ones when they run again, and sends it to no more. A token that was already sent still works until "
                 + (end.map(date) ?? "it ends or you delete it") + ", and agents running now may go on using it until then."
         }
     }

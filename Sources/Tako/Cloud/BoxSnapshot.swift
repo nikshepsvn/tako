@@ -17,6 +17,7 @@ struct BoxSnapshot: Equatable, Sendable {
     /// Commits and files no remote has; only from a poll that asked for it.
     var unpushed: Int?
     var changed: Int?
+    var memory: BoxMemory?
     var stashes = 0
     /// A clone or worktree there that git couldn't read, so the counts leave something out.
     var isUnread = false
@@ -59,7 +60,7 @@ struct BoxSnapshot: Equatable, Sendable {
               if (r || id != "") print "port", (r ? name[r] : id), addr[i]
             }
           }'
-        """# + (work ? "\n" + workScript : "")
+        """# + "\n" + BoxMemory.script + (work ? "\n" + workScript : "")
     }
 
     /// Counted over every branch, stash and worktree of each clone, a worktree's own HEAD included:
@@ -104,6 +105,7 @@ struct BoxSnapshot: Equatable, Sendable {
                 let pane = Pane(alive: fields[2] == "0", activity: activity, ticks: ticks)
                 // A session with several panes runs while any does.
                 if panes[fields[1]]?.alive != true { panes[fields[1]] = pane }
+            case "mem": memory = BoxMemory(fields)
             case "listening" where fields.count == 1: listeners = listeners ?? []
             case "port" where fields.count == 3:
                 guard let listener = BoxListener(owner: fields[1], address: fields[2]), (listeners?.count ?? .max) < Self.maxListeners else { continue }
