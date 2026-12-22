@@ -191,12 +191,15 @@ final class BrowserClient {
                 cefBrowser.delegate?.browser(cefBrowser, didFailLoad: code, errorText: text, failedURL: failed)
             }
         }
-        load.pointee.on_load_end = { handlerSelf, browser, frame, _ in
+        load.pointee.on_load_end = { handlerSelf, browser, frame, httpStatus in
             cefRelease(browser.map(UnsafeMutableRawPointer.init))
             defer { cefRelease(frame.map(UnsafeMutableRawPointer.init)) }
             guard let frame, frame.pointee.is_main?(frame) != 0 else { return }
-            guard BrowserClient.owner(handlerSelf.map(UnsafeMutableRawPointer.init)) != nil else { return }
+            guard let client = BrowserClient.owner(handlerSelf.map(UnsafeMutableRawPointer.init)) else { return }
+            let status = Int(httpStatus)
             MainActor.assumeIsolated {
+                // Tako patch: the page's HTTP status, for callers that report what loaded.
+                if let cefBrowser = client.browser { cefBrowser.delegate?.browser(cefBrowser, didFinishLoad: status) }
                 // JS ↔ Swift bridge: late shim injection (see CefBridge docs;
                 // production pages should embed CefBridge.javascriptShim).
                 let bridge = CefRuntime.shared.bridge

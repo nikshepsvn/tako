@@ -46,6 +46,14 @@ public final class CefWebViewModel {
     /// Whether the browser is currently loading.
     public private(set) var isLoading: Bool = false
 
+    /// Tako patch: how the latest load ended, read by callers that report it. Not observed, so
+    /// views aren't redrawn for it.
+    @ObservationIgnored public private(set) var finishedLoads = 0
+    /// Why the current load failed (Chromium's name for it, e.g. "ERR_CONNECTION_REFUSED").
+    @ObservationIgnored public private(set) var loadError: String?
+    /// The current page's HTTP status; nil for pages without one, such as files.
+    @ObservationIgnored public private(set) var httpStatus: Int?
+
     /// An estimate of the current load's progress, from 0.0 to 1.0.
     public private(set) var estimatedProgress: Double = 0
 
@@ -194,9 +202,21 @@ extension CefWebViewModel: CefBrowserDelegate {
         self.isLoading = isLoading
         self.canGoBack = canGoBack
         self.canGoForward = canGoForward
-        if !isLoading {
+        if isLoading {
+            loadError = nil
+            httpStatus = nil
+        } else {
             estimatedProgress = 1
+            finishedLoads += 1
         }
+    }
+
+    public func browser(_ b: CefBrowser, didFailLoad code: Int, errorText: String, failedURL: String) {
+        loadError = errorText.isEmpty ? "error \(code)" : errorText
+    }
+
+    public func browser(_ b: CefBrowser, didFinishLoad httpStatus: Int) {
+        self.httpStatus = httpStatus > 0 ? httpStatus : nil
     }
 
     public func browser(_ b: CefBrowser, didChangeProgress progress: Double) {

@@ -35,6 +35,9 @@ final class AgentBrowser {
     /// The latest agent action on a browser ("@api · click"), shown in that browser's bar.
     private(set) var activity: Activity?
     @ObservationIgnored private var activityGeneration = 0
+    /// Held while agents drive a page, see `stayAwake`.
+    @ObservationIgnored private var awake: NSObjectProtocol?
+    @ObservationIgnored private var awakeUntil = Date.distantPast
 
     struct Activity: Equatable {
         let agent: String
@@ -97,8 +100,31 @@ final class AgentBrowser {
         try? FileManager.default.removeItem(at: profile.appendingPathComponent("component_crx_cache"))
     }
 
+    /// How long after an agent's last browser call Chromium still runs at full speed.
+    static let drivenFor: TimeInterval = 60
+
+    /// Chromium's work is pumped by this app's timers. With Tako hidden behind other windows macOS
+    /// slows those timers down (App Nap), and with them every frame a click waits for. So while an
+    /// agent drives a page, the app says it is at work; with no agent at it, macOS may nap it again.
+    private func stayAwake(now: Date = Date()) {
+        awakeUntil = now.addingTimeInterval(Self.drivenFor)
+        guard awake == nil else { return }
+        awake = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "An agent is using a Tako browser")
+        letNapWhenDone()
+    }
+
+    private func letNapWhenDone() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(1, awakeUntil.timeIntervalSinceNow)) { [weak self] in
+            guard let self, let awake = self.awake else { return }
+            guard Date() >= self.awakeUntil else { return self.letNapWhenDone() }
+            ProcessInfo.processInfo.endActivity(awake)
+            self.awake = nil
+        }
+    }
+
     /// Called for each browser tool an agent runs; clears itself a few seconds after the last one.
     func noteActivity(agent: String, browser: String, tool: String) {
+        stayAwake()
         activity = Activity(agent: agent, browser: browser, action: tool.replacingOccurrences(of: "_", with: " "))
         activityGeneration += 1
         let generation = activityGeneration

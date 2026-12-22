@@ -30,7 +30,7 @@ final class BrowserSurfaceView: NSView, SessionSurface {
         self.model = CefWebViewModel(url: url ?? URL(string: "about:blank"))
         self.label = label
         self.store = store
-        super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        super.init(frame: NSRect(origin: .zero, size: Self.defaultSize))
         let pane = NSHostingView(rootView: pane())
         pane.sizingOptions = []
         pane.autoresizingMask = [.width, .height]
@@ -55,6 +55,42 @@ final class BrowserSurfaceView: NSView, SessionSurface {
         guard isLive, !destroyed else { return }
         isLive = false
         host?.rootView = pane()
+    }
+
+    /// A hidden tile that was never on screen has no size, and laying it out would give its page
+    /// none either: in a 0×0 page nothing is ever in view, so no click can land. Off screen the
+    /// page keeps the size it had; on screen it follows its tile as before.
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(Self.pageSize(newSize, current: frame.size, offScreen: isOffScreen))
+    }
+
+    static let defaultSize = NSSize(width: 800, height: 600)
+
+    static func pageSize(_ proposed: NSSize, current: NSSize, offScreen: Bool) -> NSSize {
+        guard offScreen, proposed.width < 1 || proposed.height < 1 else { return proposed }
+        return current.width < 1 || current.height < 1 ? defaultSize : current
+    }
+
+    /// Loads `page` and says how it went: when the load ends, or after `limit` seconds.
+    func open(_ page: URL, limit: TimeInterval = 5, done: @escaping (BrowserLoad) -> Void) {
+        let before = model.finishedLoads, deadline = Date().addingTimeInterval(limit)
+        // The model skips a load of the address it already shows, which after an edit is stale.
+        if model.url == page { model.reload() } else { model.load(page) }
+        waitForLoad(of: page, after: before, deadline: deadline, done: done)
+    }
+
+    private func waitForLoad(of page: URL, after before: Int, deadline: Date, done: @escaping (BrowserLoad) -> Void) {
+        // A new page's own about:blank can finish first; that isn't the one asked for.
+        let isBlank = model.url?.absoluteString == "about:blank" && page.absoluteString != "about:blank"
+        let ended = model.finishedLoads > before && !model.isLoading && !isBlank
+        if ended || destroyed || Date() >= deadline {
+            let shown = isBlank ? page : model.url ?? page
+            return done(BrowserLoad(address: shown.absoluteString, title: model.title, ended: ended,
+                                    error: model.loadError, status: model.httpStatus))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in
+            MainActor.assumeIsolated { waitForLoad(of: page, after: before, deadline: deadline, done: done) }
+        }
     }
 
     /// Off screen: not in a window, or its tile is hidden.
