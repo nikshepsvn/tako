@@ -115,7 +115,9 @@ final class ReleaseFixesStatusTests: XCTestCase {
             store.applyHook(source: "claude", session: session, json: ["hook_event_name": "StopFailure", "error": "rate_limit"], sentAt: nil)
         }
         XCTAssertEqual(store.rateLimitReset(for: api), mine)
-        XCTAssertEqual(store.rateLimitReset(for: other), global, "no reading for its account yet: the last one")
+        XCTAssertEqual(store.rateLimitReset(for: other), global, "the only account there is")
+        store.accountLimits["claude/work"] = nil
+        XCTAssertNil(store.limits(for: api), "an account that hasn't reported never shows another's numbers")
     }
 
     // MARK: - Claude registry
