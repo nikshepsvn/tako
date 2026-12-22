@@ -85,7 +85,7 @@ final class MessageDeliveryTests: XCTestCase {
         let f = MessagingFixture([("api", .needsInput("Allow Bash?")), ("web", .working), ("other", .needsInput("busy"))])
         _ = f.send("rebase please", to: "api", from: f["web"])
         let web = f["web"], other = f["other"]
-        f.store.sessions.removeAll { $0 === web }
+        f.store.close(web)
         f.store.rename(other, to: "web")
         XCTAssertEqual(other.label, "web")
         f.store.messagesDropped(from: f["api"], reason: "@api was closed")
@@ -97,7 +97,7 @@ final class MessageDeliveryTests: XCTestCase {
         let f = MessagingFixture([("api", .idle), ("web", .working), ("other", .idle)])
         _ = f.send("one", to: "api", from: f["web"])
         let api = f["api"], other = f["other"]
-        f.store.sessions.removeAll { $0 === api }
+        f.store.close(api)
         f.store.rename(other, to: "api")
         let refused = f.send("two", to: "api", from: f["web"])
         XCTAssertTrue(refused.error?.contains("the terminal you knew as @api has closed") == true, refused.text ?? refused.error ?? "")

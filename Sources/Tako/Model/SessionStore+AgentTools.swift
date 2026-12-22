@@ -113,16 +113,16 @@ extension SessionStore {
 
     /// Nothing sent to the agent is still to be worked on, so what it says now answers all of it.
     private func isAnswered(_ session: TerminalSession, for caller: UUID?) -> Bool {
-        session.pendingMessages.isEmpty && !session.submitInFlight && session.turns.isQuiet && !awaitsDelegatedReport(session, for: caller)
+        session.pendingMessages.isEmpty && !session.submitInFlight && session.turnLog.isQuiet && !awaitsDelegatedReport(session, for: caller)
     }
 
     /// How its last turn ended, with its closing message when the summary holds only part of it.
     private func describeResult(_ session: TerminalSession) -> String {
         var text = describeForWait(session)
-        if let id = session.turns.neverStarted {
+        if let id = session.turnLog.neverStarted {
             text += "\nIt never started on \(id == TurnTracker.launchTask ? "its task" : "message \(id)"); read_terminal shows its screen."
         } else if let reply = session.lastReply, session.state == .idle, summarize(reply) != reply {
-            let number = session.turns.last?.number ?? 0
+            let number = session.turnLog.last?.number ?? 0
             text += "\nIts final reply:\n" + Self.inlineOrFile(reply, name: "reply-\(session.id.uuidString.prefix(8).lowercased())-\(number)")
         }
         return text

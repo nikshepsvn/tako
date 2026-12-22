@@ -16,7 +16,7 @@ extension SessionStore {
     func messageOutcome(_ message: AgentMessage, to target: TerminalSession, _ outcome: MessageOutcome, via path: String? = nil) {
         logMessage(message, to: target, outcome, via: path)
         sentMessages.update(message.id, outcome)
-        if outcome.failure != nil { target.turns.forgive(message.id) }
+        if outcome.failure != nil { target.turnLog.forgive(message.id) }
         // Told "delivered" or "sent" at first, and it was: nothing to add.
         if outcome == .delivered || outcome == .seen, !message.toldWaiting { return }
         let waited = Int(Date().timeIntervalSince(message.queuedAt))

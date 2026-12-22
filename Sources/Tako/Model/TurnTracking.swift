@@ -155,13 +155,13 @@ extension SessionStore {
 
     /// What came of the turn that answered `message`; nil while it is on its way or being worked on.
     func turnResult(for message: String, in session: TerminalSession) -> TurnResult? {
-        session.turns.result(for: message)
+        session.turnLog.result(for: message)
     }
 
     /// `message` was handed to the agent: a turn is owed for it.
     func oweTurn(_ session: TerminalSession, for message: String) {
         guard session.kind.isAgent else { return }
-        session.turns.owe(message)
+        session.turnLog.owe(message)
         watchForStart(of: message, in: session)
     }
 
@@ -173,13 +173,13 @@ extension SessionStore {
     }
 
     func turnStartDue(_ message: String, in session: TerminalSession) {
-        guard session.turns.owed.contains(message) else { return }
+        guard session.turnLog.owed.contains(message) else { return }
         switch session.state {
         case .idle, .failed:
-            session.turns.giveUp(on: message)
+            session.turnLog.giveUp(on: message)
             agentToolsStateChanged(session)
         case .exited:
-            session.turns.forgive(message)
+            session.turnLog.forgive(message)
         default:
             // Still starting, or stopped at a prompt: the turn may yet come.
             watchForStart(of: message, in: session)
@@ -190,23 +190,24 @@ extension SessionStore {
     func turnStateChanged(_ session: TerminalSession) {
         guard session.kind.isAgent else { return }
         switch session.state {
-        case .working where !session.turns.running:
-            session.turns.began()
+        case .working where !session.turnLog.running:
+            session.turnLog.began()
             session.lastReply = nil
             session.delegatedReport.turnBegan()
         case .needsInput(let reason):
             // A permission prompt can be a turn's first sign; a startup screen comes before any.
-            if !session.turns.owed.isEmpty, !TerminalSession.isUsersOwn(reason) { session.turns.began() }
-        case .idle where session.turns.running:
+            if !session.turnLog.owed.isEmpty, !TerminalSession.isUsersOwn(reason) { session.turnLog.began() }
+        case .idle where session.turnLog.running:
             let confirmed = Self.reportsTurnEnd(session.stateSource)
             endTurn(session, confirmed ? .finished : .interrupted, confirmed: confirmed)
-        case .failed(let reason) where session.turns.running || !session.turns.owed.isEmpty:
+        case .failed(let reason) where session.turnLog.running || !session.turnLog.owed.isEmpty:
             endTurn(session, .failed, reason: reason, confirmed: true)
-        case .exited(let code) where session.turns.running || !session.turns.owed.isEmpty:
+        case .exited(let code) where session.turnLog.running || !session.turnLog.owed.isEmpty:
             endTurn(session, .exited, reason: code == 0 ? nil : "exit code \(code)", confirmed: true)
         case .starting where session.stateSource == "restart":
-            if session.turns.running { endTurn(session, .interrupted, reason: "it was restarted", confirmed: true) }
-            session.turns.owed.forEach { session.turns.forgive($0) }
+            if session.turnLog.running { endTurn(session, .interrupted, reason: "it was restarted", confirmed: true) }
+            let owed = session.turnLog.owed
+            owed.forEach { session.turnLog.forgive($0) }
         default:
             break
         }
@@ -223,18 +224,18 @@ extension SessionStore {
     }
 
     private func endTurn(_ session: TerminalSession, _ status: TurnResult.Status, reason: String? = nil, confirmed: Bool) {
-        let stands = session.turns.ended(status, reason: reason, reply: session.lastReply, confirmed: confirmed)
+        let stands = session.turnLog.ended(status, reason: reason, reply: session.lastReply, confirmed: confirmed)
         guard !stands else { return settleTurn(session) }
-        let number = session.turns.number
+        let number = session.turnLog.number
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.turnSettleWindow) { [weak self, weak session] in
-            guard let self, let session, session.turns.settling?.number == number else { return }
+            guard let self, let session, session.turnLog.settling?.number == number else { return }
             self.settleTurn(session)
             self.agentToolsStateChanged(session)
         }
     }
 
     private func settleTurn(_ session: TerminalSession) {
-        guard let result = session.turns.settle() else { return }
+        guard let result = session.turnLog.settle() else { return }
         onTurnSettled.forEach { $0(session, result) }
         delegatedTurnSettled(session)
     }
@@ -242,10 +243,10 @@ extension SessionStore {
     /// Stop from an agent Tako didn't see working: a turn a channel event started and that used no
     /// tools, or one the registry already showed as over.
     func turnStoppedUnseen(_ session: TerminalSession) {
-        if session.turns.settling?.status == .interrupted {
-            session.turns.confirm(reply: session.lastReply)
+        if session.turnLog.settling?.status == .interrupted {
+            session.turnLog.confirm(reply: session.lastReply)
             // Messages given midway may still get their own turn: the timer closes it.
-            if session.turns.midTurn.isEmpty { settleTurn(session) }
+            if session.turnLog.midTurn.isEmpty { settleTurn(session) }
         } else {
             endTurn(session, .finished, confirmed: true)
         }
@@ -256,9 +257,9 @@ extension SessionStore {
     func noteTurnEnding(_ session: TerminalSession, event: String, error: String?) {
         switch event {
         case "StopFailure":
-            session.turns.ending = (["rate_limit", "billing_error"].contains(error ?? "") ? .limited : .failed, nil)
+            session.turnLog.ending = (["rate_limit", "billing_error"].contains(error ?? "") ? .limited : .failed, nil)
         case "Interrupt":
-            session.turns.ending = (.interrupted, nil)
+            session.turnLog.ending = (.interrupted, nil)
         default:
             break
         }

@@ -172,7 +172,7 @@ extension SessionStore {
             recordTestEvidence(session, json, failed: event == "PostToolUseFailure")
         case "Stop":
             session.activity = nil
-            stoppedUnseen = !session.turns.running
+            stoppedUnseen = !session.turnLog.running
             if !session.turnIsMessage { checkpoint(session, phase: .end, prompt: "") }
             if let last = json["last_assistant_message"] as? String {
                 session.lastReply = last
@@ -360,7 +360,7 @@ extension SessionStore {
                     + " · Move to Account to continue"
                 session.summary = text
                 session.record(.failure, text)
-                session.turns.markLimited(text)
+                session.turnLog.markLimited(text)
             }
         }
         if session.usage != usage { session.usage = usage }

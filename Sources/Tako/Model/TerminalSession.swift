@@ -130,7 +130,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Agents' messages submitted here lately, until its prompt hook shows they were read.
     var recentlySubmitted: [AgentMessage] = []
     /// Which turn answers which message (TurnTracking).
-    var turns = TurnTracker()
+    var turnLog = TurnTracker()
     /// Started by another agent: its result goes back there (SessionStore+DelegatedResult).
     var delegatedReport = DelegatedReport()
     /// The command to type once the shell shows its first prompt.
@@ -960,7 +960,7 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// Back at the front of the queue: it was typed, but never submitted, and is gone from the prompt.
     func requeueFront(_ message: AgentMessage) {
-        turns.forgive(message.id)
+        turnLog.forgive(message.id)
         queue.insert(message, at: 0)
     }
 

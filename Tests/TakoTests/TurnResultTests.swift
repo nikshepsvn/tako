@@ -30,7 +30,7 @@ final class TurnResultTests: XCTestCase {
         XCTAssertNil(wait.response)
         f.hook("Stop", f["api"], ["last_assistant_message": "Yes"])
         XCTAssertTrue(wait.text?.contains("Yes") == true, wait.text ?? "no answer")
-        XCTAssertEqual(f["api"].turns.last?.messages, ["m1"])
+        XCTAssertEqual(f["api"].turnLog.last?.messages, ["m1"])
     }
 
     func testAMessageGivenMidTurnWaitsForTheTurnItMayStart() {
@@ -64,11 +64,11 @@ final class TurnResultTests: XCTestCase {
     func testALimitIsNotAFailure() {
         let f = MessagingFixture([("api", .working)])
         f.hook("StopFailure", f["api"], ["error": "rate_limit"])
-        XCTAssertEqual(f["api"].turns.last?.status, .limited)
+        XCTAssertEqual(f["api"].turnLog.last?.status, .limited)
         f["api"].apply(.processStarted, source: "test", force: .working)
         f.hook("StopFailure", f["api"], ["error": "server_error"])
-        XCTAssertEqual(f["api"].turns.last?.status, .failed)
-        XCTAssertEqual(f["api"].turns.last?.reason, "API server error")
+        XCTAssertEqual(f["api"].turnLog.last?.status, .failed)
+        XCTAssertEqual(f["api"].turnLog.last?.reason, "API server error")
     }
 
     // MARK: - Delegated results

@@ -105,7 +105,7 @@ extension SessionStore {
 
     /// The channel failed `message`: the same message, with its id and sender, is typed.
     private func retype(_ message: AgentMessage, into session: TerminalSession) {
-        session.turns.forgive(message.id)
+        session.turnLog.forgive(message.id)
         let delivery = session.accept(message)
         messagesChanged()
         if delivery.accepted {

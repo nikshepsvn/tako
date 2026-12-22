@@ -76,7 +76,7 @@ extension SessionStore {
 
     /// The child's turn ended, or its last subagent did: reports it once it stays at rest.
     func delegatedTurnSettled(_ child: TerminalSession) {
-        guard let result = child.turns.last, isWorthReporting(result.status, of: child), child.runningSubagents.isEmpty else { return }
+        guard let result = child.turnLog.last, isWorthReporting(result.status, of: child), child.runningSubagents.isEmpty else { return }
         if case .exited = child.state { return }
         let interrupted = result.status == .interrupted
         // Not while interrupted: that long a hold would keep the parent's wait open for nothing.
@@ -94,14 +94,14 @@ extension SessionStore {
 
     /// Whether the child still rests on turn `turn`, with nothing on its way to it.
     private func restsOn(_ turn: Int, _ child: TerminalSession) -> Bool {
-        guard sessions.contains(where: { $0 === child }), child.turns.last?.number == turn, !child.turns.running,
-              child.turns.isQuiet, child.queue.isEmpty, child.runningSubagents.isEmpty else { return false }
+        guard sessions.contains(where: { $0 === child }), child.turnLog.last?.number == turn, !child.turnLog.running,
+              child.turnLog.isQuiet, child.queue.isEmpty, child.runningSubagents.isEmpty else { return false }
         if case .exited = child.state { return false }
         return true
     }
 
     func delegatedResultDue(_ child: TerminalSession, turn: Int) {
-        guard restsOn(turn, child), let result = child.turns.last, isWorthReporting(result.status, of: child) else {
+        guard restsOn(turn, child), let result = child.turnLog.last, isWorthReporting(result.status, of: child) else {
             return delegatedReportOff(child)
         }
         let path = child.spec.workPath, base = child.spec.baseBranch, isCloud = child.spec.isCloud
@@ -110,7 +110,7 @@ extension SessionStore {
             let facts = isCloud ? WorkFacts() : await Task.detached(priority: .userInitiated) { WorkFacts.read(at: path, base: base) }.value
             guard let self, let child else { return }
             // The latest word on the turn: a limit can come to light while Git ran.
-            guard self.restsOn(turn, child), let result = child.turns.last, self.isWorthReporting(result.status, of: child) else {
+            guard self.restsOn(turn, child), let result = child.turnLog.last, self.isWorthReporting(result.status, of: child) else {
                 return self.delegatedReportOff(child)
             }
             self.reportDelegated(child, result, facts: facts)
@@ -119,7 +119,7 @@ extension SessionStore {
 
     /// Nothing to report after all: waits held for the report go by the child's state again.
     private func delegatedReportOff(_ child: TerminalSession) {
-        guard child.delegatedReport.isDue, !child.turns.running else { return child.delegatedReport.isDue = false }
+        guard child.delegatedReport.isDue, !child.turnLog.running else { return child.delegatedReport.isDue = false }
         child.delegatedReport.isDue = false
         agentToolsStateChanged(child)
     }
@@ -129,7 +129,7 @@ extension SessionStore {
         guard isWorthReporting(status, of: child) else { return }
         // Already told that it exited: closing its terminal adds nothing.
         if status == .closed, child.delegatedReport.lastSetback == .exited { return }
-        let last = child.turns.last
+        let last = child.turnLog.last
         let result = TurnResult(number: last?.number ?? 0, status: status, reason: last?.status == status ? last?.reason : nil,
                                 reply: child.lastReply, messages: [], endedAt: Date())
         // Without Git: the folder may be gone a moment from now, and closing doesn't wait.
@@ -160,7 +160,7 @@ extension SessionStore {
         // A wait the parent holds on the child is the message. If its turn is over nobody reads
         // the wait's answer, so the message goes too.
         let answered = answerDelegatorWaits(on: child, by: session, text)
-        if answered, session.turns.running { return }
+        if answered, session.turnLog.running { return }
         let framed = agentMessagePrefix + "\(child.label) (\(child.kind.displayName), via Tako): " + singleLine(sanitizeMessage(text))
         let delivery = session.post(framed, from: MessageSender(child))
         if !delivery.accepted { child.record(.note, "Its result didn't reach @\(session.label): \(delivery.reply)") }
