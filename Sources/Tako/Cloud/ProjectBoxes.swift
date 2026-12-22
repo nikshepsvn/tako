@@ -49,7 +49,7 @@ final class BoxPlaces {
         var isTaken = false
     }
 
-    static let claimLasts: TimeInterval = 600
+    nonisolated static let claimLasts: TimeInterval = 600
 
     private let machines: @MainActor () async -> [String: BoxMachine]
     private let agents: @MainActor (String) -> [String: Int]
@@ -155,6 +155,12 @@ final class BoxPlaces {
     func arrived(on box: String) {
         guard let index = claims.firstIndex(where: { $0.box == box && !$0.isTaken }) else { return }
         claims[index].isTaken = true
+    }
+
+    /// The agent that was given a place on `box` isn't coming.
+    func givenUp(on box: String) {
+        guard let index = claims.lastIndex(where: { $0.box == box && !$0.isTaken }) else { return }
+        claims.remove(at: index)
     }
 
     // MARK: - The user's own agents

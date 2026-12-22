@@ -98,7 +98,7 @@ enum BoxBootstrap {
         # Agents whose panes were closed while the box was stopped or out of reach.
         for ended in ${TAKO_END:-}; do
           tmux kill-session -t "=$ended" 2>/dev/null
-          rm -f "$HOME/.tako/sessions/$ended.sh"
+          rm -rf "$HOME/.tako/sessions/$ended.sh" "$HOME/.tako/moves/$ended"
         done
 
         s="$TAKO_SESSION"
@@ -231,7 +231,11 @@ enum BoxBootstrap {
         \(BoxCarry.step)
         exec 9>&-
         mosh_or_ssh
+        # An agent on its way here (CloudMove) starts with a second run, once its folder is proven.
+        [ -n "${TAKO_HOLD:-}" ] && { cat >/dev/null; echo held; exit 0; }
 
+        # Left by a move (CloudMove) that this Mac's Tako didn't live to finish.
+        rm -rf "$HOME/.tako/moves/$s"
         launcher="$HOME/.tako/sessions/$s.sh"
         cat > "$launcher" || fail "can't write the launcher"
         env_file="$shm/tako-$s.env"

@@ -443,8 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Its app-server runs before the TUI draws, so a live process alone isn't ready: wait
             // for the prompt, with no menu (trust, update, sign-in) over it.
             if !adapter.reportsStart || cloud, session.state == .starting, session.showsAgentPrompt {
-                let hasTask = session.timeline.contains { $0.kind == .prompt }
-                session.apply(.processStarted, source: "process", force: hasTask ? .working : .idle)
+                session.apply(.processStarted, source: "process", force: session.stateOnceUp)
             }
         } else if session.agentProcessSeen || Date().timeIntervalSince(session.createdAt) > 20 {
             if case .exited = session.state { return }

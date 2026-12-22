@@ -22,10 +22,15 @@ protocol TerminalSurfaceEvents: AnyObject {
     func surfaceUserSubmitted()
     func surfaceSearch(total: Int?, selected: Int?, start: Bool)
     func surfaceUserEdited(clearsDraft: Bool)
+    /// Control-V with a picture on the clipboard: the program fetches it by itself, and shows it later.
+    func surfaceUserPastedPicture()
     /// The user typed @@: pick a session to name.
     func surfaceMentionRequested()
     /// True when the host takes this keystroke instead of the program (a sleeping agent).
     func surfaceInterceptsKey(_ event: NSEvent) -> Bool
+    /// The same for text that doesn't come from keys: a paste, a drop, dictation. Nil is something
+    /// that isn't text.
+    func surfaceTakesText(_ text: String?) -> Bool
 }
 
 struct SurfaceLaunch {
@@ -582,7 +587,11 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
 
     override func otherMouseDown(with event: NSEvent) {
         lastKeyWasAt = false
-        sendMouseButton(GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_MIDDLE, event)
+        // The middle button pastes what was last selected in a terminal, unless the program takes
+        // the mouse: then it is a click for the program.
+        let isTaken = surface.map { ghostty_surface_mouse_captured($0) } == true && !event.modifierFlags.contains(.shift)
+        if !isTaken, let text = pasteboardText(.takoSelection), events?.surfaceTakesText(text) == true { return }
+        pasting { sendMouseButton(GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_MIDDLE, event) }
     }
 
     override func otherMouseUp(with event: NSEvent) {
@@ -684,6 +693,7 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
             let control = event.modifierFlags.contains(.control)
             let chars = event.charactersIgnoringModifiers ?? ""
             let clears = event.keyCode == UInt16(kVK_Escape) || (control && ["c", "u"].contains(chars))
+            if control, chars == "v", NSPasteboard.general.holdsPicture { events?.surfaceUserPastedPicture() }
             if clears || (!control && !event.modifierFlags.contains(.command) && !(event.characters ?? "").isEmpty) {
                 events?.surfaceUserEdited(clearsDraft: clears)
             }
@@ -774,7 +784,28 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     // MARK: - Menu actions
 
     @objc func copy(_ sender: Any?) { performBinding("copy_to_clipboard") }
-    @objc func paste(_ sender: Any?) { lastKeyWasAt = false; performBinding("paste_from_clipboard") }
+    @objc func paste(_ sender: Any?) {
+        lastKeyWasAt = false
+        if events?.surfaceTakesText(pasteboardText(.general)) == true { return }
+        pasting { performBinding("paste_from_clipboard") }
+    }
+
+    /// Set by libghostty's clipboard callback, which runs inside the call that pastes.
+    var clipboardWasRead = false
+
+    /// What the user pastes is a draft in the prompt, once text really went in.
+    private func pasting(_ action: () -> Void) {
+        clipboardWasRead = false
+        action()
+        if clipboardWasRead { events?.surfaceUserEdited(clearsDraft: false) }
+    }
+
+    /// Text of the user's that doesn't come from keys. It is a draft in the prompt, like typed text.
+    private func insertFromUser(_ text: String) {
+        if events?.surfaceTakesText(text) == true { return }
+        sendText(text)
+        events?.surfaceUserEdited(clearsDraft: false)
+    }
     @objc override func selectAll(_ sender: Any?) { performBinding("select_all") }
     @objc func clearScreen(_ sender: Any?) { performBinding("clear_screen") }
     @objc func increaseFontSize(_ sender: Any?) { performBinding("increase_font_size:1") }
@@ -849,7 +880,7 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
             keyTextAccumulator?.append(chars)
             return
         }
-        sendText(chars)
+        insertFromUser(chars)
     }
 
     override func doCommand(by selector: Selector) {
@@ -883,11 +914,11 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let pasteboard = sender.draggingPasteboard
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty {
-            sendText(urls.map { $0.isFileURL ? shellEscape($0.path) : $0.absoluteString }.joined(separator: " "))
+            insertFromUser(urls.map { $0.isFileURL ? shellEscape($0.path) : $0.absoluteString }.joined(separator: " "))
             return true
         }
         if let text = pasteboard.string(forType: .string) {
-            sendText(text)
+            insertFromUser(text)
             return true
         }
         return false

@@ -93,18 +93,19 @@ enum CloudTransport {
     /// mosh to the box's IPv6 address (UDP straight to the machine, local echo, survives sleep
     /// and Wi-Fi changes). TERM is xterm-256color because mosh-client hangs probing colours under
     /// xterm-ghostty, and the box has no Ghostty terminfo yet.
+    /// `-u`: tmux goes by the box's language, and without one draws "❯" and accents as "_".
     static func moshCommand(endpoint: BoxEndpoint, session: String, configPath: String) -> String? {
         guard endpoint.ipv6 != nil else { return nil }
         let ssh = "ssh -F \(shellQuote(configPath))"
         return "TERM=xterm-256color mosh --predict=always -p \(moshPorts) --ssh=\(shellQuote(ssh)) "
-            + "\(endpoint.hostKeyAlias) -- tmux attach -t =\(session)"
+            + "\(endpoint.hostKeyAlias) -- tmux -u attach -t =\(session)"
     }
 
     /// ssh through boat's IPv4 NAT port, for Macs with no IPv6 route or where UDP is blocked.
     static func sshCommand(endpoint: BoxEndpoint, session: String, configPath: String) -> String? {
         guard endpoint.host4 != nil else { return nil }
         return "TERM=xterm-256color ssh -F \(shellQuote(configPath)) -tt \(endpoint.hostKeyAlias)-4 "
-            + shellQuote("tmux attach -t =\(session)")
+            + shellQuote("tmux -u attach -t =\(session)")
     }
 
     /// The answer to one attach request, sourced by the attach loop.

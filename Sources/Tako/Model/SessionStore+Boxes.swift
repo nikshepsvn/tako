@@ -26,7 +26,7 @@ extension SessionStore {
     }
 
     /// Nil when the folder has no project; the pane then says what is wrong with it.
-    private func place(_ spec: LaunchSpec) async -> (slot: BoxSlot, note: String?)? {
+    func place(_ spec: LaunchSpec) async -> (slot: BoxSlot, note: String?)? {
         let folder = expandTilde(spec.cwd)
         guard let root = await Task.detached(operation: { GitInspector.query(folder)?.mainRoot }).value else { return nil }
         let project = CloudProject(root: root, name: (root as NSString).lastPathComponent), places = BoxPlaces.shared

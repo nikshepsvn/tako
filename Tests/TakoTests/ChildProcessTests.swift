@@ -36,6 +36,18 @@ final class ChildProcessTests: XCTestCase {
         XCTAssertEqual(String(decoding: result.errors, as: UTF8.self), "err")
     }
 
+    func testWritingMoreThanAllowedStopsIt() throws {
+        let took = try seconds {
+            let result = try ChildProcess.run(shell("exec cat /dev/zero"), timeout: 60, limit: 1_000_000)
+            XCTAssertTrue(result.wroteTooMuch)
+            XCTAssertFalse(result.succeeded || result.timedOut)
+            XCTAssertLessThan(result.output.count, 1_100_000)
+        }
+        XCTAssertLessThan(took, 10)
+        XCTAssertFalse(try ChildProcess.run(shell("printf 12345"), limit: 4).succeeded, "also when it ended by itself")
+        XCTAssertTrue(try ChildProcess.run(shell("printf 1234"), limit: 4).succeeded)
+    }
+
     func testEndedByASignalIsNotSuccess() throws {
         let result = try ChildProcess.run(shell("kill -9 $$"))
         XCTAssertNil(result.exitCode)
