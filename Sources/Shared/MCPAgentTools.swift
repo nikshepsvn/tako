@@ -27,7 +27,7 @@ let agentToolDefinitions: [[String: Any]] = [
         "inputSchema": [
             "type": "object",
             "properties": [
-                "terminal": ["type": "string", "description": "Label, e.g. \"@api\""],
+                "terminal": ["type": "string"],
                 "scope": ["type": "string", "enum": ["branch", "uncommitted"]],
                 "patch": ["type": "boolean"],
                 "paths": ["type": "array", "items": ["type": "string"]],
@@ -55,7 +55,7 @@ let agentToolDefinitions: [[String: Any]] = [
         "inputSchema": [
             "type": "object",
             "properties": [
-                "terminal": ["type": "string", "description": "Label, e.g. \"@web\""],
+                "terminal": ["type": "string"],
                 "grep": ["type": "string"],
                 "errors": ["type": "boolean"],
                 "since": ["type": "string"],
@@ -63,6 +63,11 @@ let agentToolDefinitions: [[String: Any]] = [
             ],
             "required": ["terminal"],
         ],
+    ],
+    [
+        "name": "close_terminal",
+        "description": "Close a cloud helper you started once you have its result; its files stay.",
+        "inputSchema": ["type": "object", "properties": ["terminal": ["type": "string"]], "required": ["terminal"]],
     ],
     [
         "name": "notify_user",

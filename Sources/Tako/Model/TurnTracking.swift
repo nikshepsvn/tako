@@ -245,7 +245,7 @@ extension SessionStore {
     /// The agent's own word ends a turn for sure; the registry, a keypress or a process poll only
     /// shows that it stopped.
     private static func reportsTurnEnd(_ source: String) -> Bool {
-        !["claude registry", "approval", "process", "keyboard", "trust answered", "wake"].contains(source)
+        !["claude registry", "approval", "process", "keyboard", "trust answered", "wake", "cloud screen"].contains(source)
     }
 
     private func endTurn(_ session: TerminalSession, _ status: TurnResult.Status, reason: String? = nil, confirmed: Bool) {

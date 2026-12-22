@@ -78,6 +78,8 @@ final class CloudSessions {
 
     init(provider: BoxProvider) {
         self.provider = provider
+        // Dollars allowed before a restart still hold, from the first box on.
+        _ = SwarmBook.shared
         self.boxes = BoxManager(provider: provider, directory: Self.directory)
     }
 
@@ -186,13 +188,23 @@ final class CloudSessions {
                 answer = ("\(sessionID).ready.\(nonce)", ready)
             } catch BoxError.lost(let message) {
                 answer = ("\(sessionID).lost.\(nonce)", BoxText.printable(message))
+                self.couldNotStart(sessionID, answer.text)
             } catch {
                 answer = ("\(sessionID).error.\(nonce)", BoxText.printable("Cloud: \(error)"))
+                self.couldNotStart(sessionID, answer.text)
                 NSLog("Tako cloud: attach for \(sessionID) failed: \(error)")
             }
             try? answer.text.write(to: sessionsDir.appendingPathComponent(answer.name), atomically: true, encoding: .utf8)
             self.handling.remove(sessionID + nonce)
         }
+    }
+
+    /// An agent that never came up owes its task to whoever gave it one: they hear it now instead
+    /// of waiting. Its pane shows the same and offers another try.
+    private func couldNotStart(_ sessionID: String, _ reason: String) {
+        guard let session = TerminalSessionFactory.store?.session(forEnvironmentID: sessionID),
+              !session.turnLog.owed.isEmpty else { return }
+        endTurn(session, reason)
     }
 
     /// Box up, bootstrap and the agent's tmux session in one command, then the ready file. What
@@ -468,11 +480,20 @@ final class CloudSessions {
             pulses[session.id] = nil
             session.record(.note, reason.note)
             detachStopped(session.id, reason)
+            endTurn(session, reason.note)
         }
+        if case .swarmLimit = reason { SwarmBook.shared.spent(key) }
         switch reason {
-        case .dailyLimit, .silent: notify(sessions.first, reason.note)
+        case .dailyLimit, .swarmLimit, .silent: notify(sessions.first, reason.note)
         case .idle, .noPanes, .itself: break
         }
+    }
+
+    /// The agent can't go on without the user: whoever waits for it or gave it its task is told
+    /// so now, once. If it goes on later, that result comes as well.
+    private func endTurn(_ session: TerminalSession, _ reason: String) {
+        guard session.state == .working || session.state == .starting else { return }
+        session.apply(.processStarted, source: "cloud box", force: .failed(reason))
     }
 
     private func notify(_ session: TerminalSession?, _ text: String) {

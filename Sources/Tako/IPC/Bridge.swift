@@ -154,7 +154,10 @@ final class BridgeRouter: @unchecked Sendable {
         }
         if let instructions = result["instructions"] as? String {
             result["instructions"] = instructions + "\n\nYou run on this project's cloud box, not on the user's Mac. You can "
-                + "see and message only the other agents on it, with the tools listed here; the rest above doesn't apply."
+                + "see and message only this project's other cloud agents, with the tools listed here; the rest above doesn't apply. Helpers "
+                + "you start with start_agent run in the cloud too, each in its own worktree from what is pushed to GitHub: push what "
+                + "they need first. They cost the user money, so say with helpers how many the task needs, and close each with "
+                + "close_terminal once you have its result."
         }
         var reply = reply
         reply["result"] = result

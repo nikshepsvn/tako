@@ -127,16 +127,16 @@ func mcpInstructions(selfLabel: String?, me: SessionInfo?, heavyCommand: String?
 private let toolDefinitions: [[String: Any]] = [
     [
         "name": "list_terminals",
-        "description": "List every Tako terminal: @label, kind, state (working, needs-input, idle, running, asleep, failed, exited…), folder, branch, ports, what it's doing and the files it claimed; then how busy this Mac is.",
+        "description": "List every Tako terminal: @label, kind, state, folder, branch, ports, what it's doing and the files it claimed; then how busy this Mac is.",
         "inputSchema": ["type": "object", "properties": [:]],
     ],
     [
         "name": "send_message",
-        "description": "Send a message to another agent terminal (Claude Code, Codex or agy) by label. It is typed into that agent's prompt and submitted. If it is busy the message is queued, and you're told when it lands or that it can't. Keep it short and self-contained, at most 8000 characters: for more, send the path of a file.",
+        "description": "Send a message to another agent terminal (Claude Code, Codex or agy) by label. It is typed into its prompt and submitted; if it is busy, queued, and you're told when it lands or can't. Keep it short and self-contained, at most 8000 characters: for more, send the path of a file.",
         "inputSchema": [
             "type": "object",
             "properties": [
-                "to": ["type": "string", "description": "Target label, e.g. \"@api\" or \"api\""],
+                "to": ["type": "string", "description": "Label, e.g. \"@api\""],
                 "message": ["type": "string"],
             ],
             "required": ["to", "message"],
@@ -193,16 +193,18 @@ private let toolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "start_agent",
-        "description": "Delegate an independent subtask (a separate module, a migration, an investigation) to a new Claude Code, Codex or Antigravity (agy) agent in its own Tako terminal and git worktree. The user approves it first. Its result (status, final reply, branch, changed files) comes to you by itself when it's done. Leave out model and effort for the user's defaults, or pick a smaller model for simple work; a wrong name lists the valid ones.",
+        "description": "Delegate an independent subtask to a new agent in its own terminal and git worktree. The user approves it first. Its result (status, reply, branch, changed files) comes to you by itself. Leave out model and effort for the defaults, or pick a smaller model for simple work; a wrong name lists the valid ones.",
         "inputSchema": [
             "type": "object",
             "properties": [
-                "task": ["type": "string", "description": "Everything it needs to know: goal, constraints, where to look, what done means"],
-                "kind": ["type": "string", "enum": ["claude", "codex", "agy"], "description": "Which agent (default: the same as you)"],
+                "task": ["type": "string", "description": "All it needs: goal, constraints, where to look, what done means"],
+                "kind": ["type": "string", "enum": ["claude", "codex", "agy"], "description": "Default: yours"],
                 "model": ["type": "string"],
                 "effort": ["type": "string"],
                 "label": ["type": "string", "description": "Short kebab-case label"],
-                "worktree": ["type": "boolean", "description": "Its own worktree and branch (default true)"],
+                "worktree": ["type": "boolean", "description": "Default true"],
+                "where": ["type": "string", "enum": ["mac", "cloud"], "description": "cloud: a paid box, from what is on GitHub (default: the project's setting)"],
+                "helpers": ["type": "integer", "description": "Cloud: how many you need in all; the user is asked once"],
             ],
             "required": ["task"],
         ],
@@ -224,7 +226,7 @@ private let toolDefinitions: [[String: Any]] = [
             "properties": [
                 "label": ["type": "string", "description": "Short label, e.g. \"web\""],
                 "command": ["type": "string", "description": "e.g. \"pnpm dev\""],
-                "cwd": ["type": "string", "description": "Absolute or relative to your folder (default: yours)"],
+                "cwd": ["type": "string", "description": "Default: your folder"],
             ],
             "required": ["label", "command"],
         ],
@@ -247,20 +249,24 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
 }.map(takingUserApproved) + [
     [
         "name": "start_agent",
-        "description": "Start Claude Code, Codex or Antigravity (agy) agents on a task in a project folder, without asking the user (they asked you). Each gets its own git worktree when the folder is a repo. count starts several on the same task (labels get -1, -2, …) in a grid; for different tasks, call once per task, side by side. In a folder the CLI doesn't trust yet, Tako asks the user once and then answers each agent's trust prompt; in Phone Mode, ask the user and pass user_approved. Replies once each agent is ready, waiting on a screen, or exited (with its last lines), or after wait seconds. Set model or effort only if the user asked; a wrong name lists the valid ones.",
+        "description": "Start Claude Code, Codex or Antigravity (agy) agents on a task in a project folder, without asking the user (they asked you). Each gets its own git worktree when the folder is a repo. count starts several on the same task (labels get -1, -2, …) in a grid; for different tasks, call once per task, side by side. Tako asks the user once to trust a folder the CLI doesn't; in Phone Mode, ask them and pass user_approved. Replies once each agent is ready, waiting on a screen, or exited (with its last lines), or after wait seconds. Set model or effort only if the user asked; a wrong name lists the valid ones.",
         "inputSchema": [
             "type": "object",
             "properties": [
-                "task": ["type": "string", "description": "Everything the agent needs: goal, constraints, where to look, what done means"],
+                "task": ["type": "string", "description": "All it needs: goal, constraints, where to look, what done means"],
                 "folder": ["type": "string", "description": "Project folder, absolute or ~/…, e.g. \"~/Desktop/shop\""],
-                "kind": ["type": "string", "enum": ["claude", "codex", "agy"], "description": "Which agent (default: the same CLI you run on)"],
+                "kind": ["type": "string", "enum": ["claude", "codex", "agy"], "description": "Default: the CLI you run on"],
                 "model": ["type": "string"],
                 "effort": ["type": "string"],
                 "label": ["type": "string", "description": "Short kebab-case label, e.g. \"checkout-bug\""],
-                "worktree": ["type": "boolean", "description": "Own worktree and branch when the folder is a repo (default true)"],
+                "worktree": ["type": "boolean", "description": "Own worktree and branch (default true)"],
                 "count": ["type": "integer", "description": "How many agents take this same task, 1–\(sumiStartCap) (default 1)"],
+                "where": ["type": "string", "enum": ["mac", "cloud"], "description": "cloud: a paid box, needs the user's yes (default: the project's setting)"],
+                "helpers": ["type": "integer", "description": "Cloud: agents this job needs in all, over several calls; one yes covers them"],
+                "boxes": ["type": "integer", "description": "At most (default 1)"],
+                "dollars": ["type": "number", "description": "At most, today (default 0.5)"],
                 "wait": ["type": "integer", "description": "Seconds to wait for each agent to reach its prompt, 0–120 (default 25; 0 replies at once)"],
-                "user_approved": ["type": "boolean", "description": "The user said yes to trusting this folder after you asked them"],
+                "user_approved": ["type": "boolean", "description": "The user said yes to this (the folder's trust; these helpers, boxes and dollars) after you asked"],
             ],
             "required": ["task", "folder"],
         ],
@@ -280,7 +286,7 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
             "type": "object",
             "properties": [
                 "layout": ["type": "string", "enum": ["focus", "split", "grid"]],
-                "focus": ["type": "string", "description": "Label of the terminal to bring to the front"],
+                "focus": ["type": "string", "description": "Label to bring to the front"],
                 "tiles": ["description": "A label, or {split, children, sizes}"],
             ],
         ],
@@ -317,7 +323,7 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
     ],
     [
         "name": "watch_terminal",
-        "description": "Get a message from Tako when an agent finishes its current or next turn (or fails or exits), with its last summary and your note. An agent waiting on its own background job hasn't finished. One message per call unless repeat is true. Use it to chain work: hand one agent's result to the next.",
+        "description": "Get a message from Tako when an agent finishes its current or next turn (or fails or exits), with its last summary and your note. An agent waiting on its own background job hasn't finished. One message per call unless repeat is true.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -620,6 +626,10 @@ func mcpToolRequest(_ name: String, _ given: [String: Any], sessionID: String?, 
         req.userApproved = arguments["user_approved"] as? Bool
         req.model = arguments["model"] as? String
         req.effort = arguments["effort"] as? String
+        req.place = arguments["where"] as? String
+        req.helpers = arguments["helpers"] as? Int
+        req.boxes = arguments["boxes"] as? Int
+        req.dollars = arguments["dollars"] as? Double
     case "arrange_view":
         req = ControlRequest(cmd: .arrange)
         req.text = arguments["layout"] as? String

@@ -9,6 +9,7 @@ struct BridgeScope {
     /// added here. agent_changes is out because it reads the Mac's checkout, not the box's.
     nonisolated static let tools: Set<String> = [
         "list_terminals", "send_message", "read_terminal", "wait_for", "set_status", "rename_terminal", "notify_user",
+        "start_agent", "task_result", "close_terminal",
     ]
 
     /// Longest name and text a box may set or send on.
@@ -49,11 +50,25 @@ struct BridgeScope {
             request.target = nil
             request.targets = nil
             request.label = request.label.map { String($0.prefix(Self.maxLabel)) }
+        case .result:
+            request.target = nil
+            request.targets = nil
+        case .new:
+            return helper(request)
+        case .close:
+            // The handler closes only what the caller started; `kind` would ask it for a server.
+            guard request.kind == nil, request.targets?.isEmpty ?? true else { return .failure(Refusal("close one of your helpers at a time")) }
+            do { request.target = try pin(request.target ?? "") } catch { return .failure(error as? Refusal ?? Refusal("failed")) }
         case .send, .read, .wait:
             // A pattern is run over output on the main thread, and a hostile one never ends.
             if request.pattern?.isEmpty == false { return .failure(Refusal("pattern isn't available on a cloud box; wait with until")) }
             do {
-                request.target = try request.target.map(pin)
+                // Its brief tells a helper to write to whoever delegated to it, which may be an agent on the Mac.
+                let mayBeParent = request.cmd == .send
+                request.target = try request.target.map { name in
+                    if mayBeParent, let parent = parent(named: name) { return parent }
+                    return try pin(name)
+                }
                 request.targets = try request.targets?.map(pin)
                 // Without one, the handler would answer with every terminal's name.
                 if request.target == nil, request.targets?.isEmpty ?? true { throw unknown(nil) }
@@ -66,6 +81,43 @@ struct BridgeScope {
             return .failure(Refusal("not available on a cloud box"))
         }
         return .success(request)
+    }
+
+    /// A helper as a cloud agent may ask for one: its own kind, in its own project, in the cloud.
+    /// Built anew from the few fields it may set, so nothing else it sends reaches the launch.
+    private func helper(_ request: ControlRequest) -> Result<ControlRequest, Refusal> {
+        guard request.command?.isEmpty ?? true, request.cwd == nil, request.account == nil else {
+            return .failure(Refusal("a helper takes a task, label, model and effort; it works in this project, on your account"))
+        }
+        guard request.place == nil || request.place == HelperPlace.cloud.rawValue else {
+            return .failure(Refusal("your helpers run on this project's cloud boxes, never on the user's Mac"))
+        }
+        guard request.kind == caller.kind.rawValue else {
+            return .failure(Refusal("from a cloud box you can start only \(caller.kind.displayName) helpers, like yourself"))
+        }
+        guard Delegator.depth(of: caller.spec) < Delegator.deepest else {
+            return .failure(Refusal("a helper's helper starts no more helpers. Do the task yourself, or tell whoever gave it to you"))
+        }
+        var clean = ControlRequest(cmd: .new)
+        clean.kind = request.kind
+        clean.text = request.text
+        clean.label = request.label.map { String($0.prefix(Self.maxLabel)) }
+        clean.model = request.model.map { String($0.prefix(Self.maxLabel)) }
+        clean.effort = request.effort.map { String($0.prefix(Self.maxLabel)) }
+        clean.helpers = request.helpers
+        clean.place = HelperPlace.cloud.rawValue
+        clean.worktree = true
+        clean.call = request.call
+        return .success(clean)
+    }
+
+    /// The agent that delegated to the caller, by label or id. Sumi never is one.
+    private func parent(named name: String) -> String? {
+        guard let id = caller.spec.delegatedBy?.session, let parent = store.sessions.first(where: { $0.id == id }),
+              parent.kind.isAgent, !parent.isSumi else { return nil }
+        let isNamed = UUID(uuidString: name.trimmingCharacters(in: .whitespaces)) == id || normalizeLabel(name) == parent.label
+        // Another agent of its project with that name comes first, as in `pin`.
+        return isNamed && !visible.contains { $0.label == parent.label && $0.id != id } ? id.uuidString : nil
     }
 
     /// What the reply may tell the caller about the others.
@@ -81,6 +133,8 @@ struct BridgeScope {
             info.ports = info.ports.map { ForwardedPorts.entry($0)?.remote ?? $0 }
             return info
         }
+        // Its folder is a path on the Mac.
+        response.session = nil
         // The reason names whoever holds the label, which may be a session it can't see.
         if request.cmd == .rename, !response.ok { response.error = "that name can't be used; try another, or keep yours" }
         return response

@@ -194,6 +194,8 @@ struct ControlHandler {
             closeForSumi(request, reply: reply)
         case .close where callerAgent != nil && request.kind == SessionKind.server.rawValue:
             reply(stopServerForAgent(request))
+        case .close where callerAgent != nil && ownHelper(request) != nil:
+            reply(closeOwnHelper(request))
         case .restart where callerAgent != nil:
             restartServerForAgent(request, reply: reply)
         case .new where callerAgent != nil && request.kind == SessionKind.server.rawValue:
@@ -432,7 +434,13 @@ struct ControlHandler {
             return
         }
         if let refusal = MessageLimit.refusal(task, what: "task") { return reply(.failure(refusal)) }
-        let cwd = request.cwd ?? parent.spec.workPath
+        let whereTo: HelperPlace?
+        switch HelperPlace.read(request.place) {
+        case .success(let place): whereTo = place
+        case .failure(let refusal): return reply(.failure(refusal.description))
+        }
+        // A cloud agent's own folder is on its box; here only the project's is.
+        let cwd = request.cwd ?? (parent.spec.isCloud ? parent.spec.cwd : parent.spec.workPath)
         let worktree = request.worktree ?? true
         var spec = LaunchSpec(label: request.label ?? "", kind: kind, cwd: cwd)
         if spec.labelSource == .user { spec.labelSource = .agent }
@@ -440,16 +448,20 @@ struct ControlHandler {
             spec.account = parent.spec.account ?? AgentAccount.defaultID
             spec.options = parent.spec.options
         }
-        spec.delegatedBy = Delegator(session: parent.id, label: parent.label)
+        spec.delegatedBy = Delegator(session: parent.id, label: parent.label, depth: Delegator.depth(of: parent.spec) + 1)
+        spec.cloud = parent.spec.isCloud ? true : HelperPlace.isCloud(whereTo)
         withModel(request, for: spec, reply: reply) { [store] spec, model in
             let place = abbreviateHome(cwd) + (worktree ? " · own worktree" : "") + (model.map { " · " + $0 } ?? "")
-            store.askToStartAgent("@\(parent.label) wants to start a \(kind.displayName) agent",
+            let ask = HelperStart(parent: parent, title: "@\(parent.label) wants to start a \(kind.displayName) agent",
                                   place: place, task: task, folder: cwd,
-                                  key: ["agent", parent.id.uuidString, kind.rawValue, cwd, place, request.label ?? "", task].joined(separator: "|"),
-                                  call: request.call, reply: reply) { permit, respond in
+                                  key: ["agent", parent.id.uuidString, kind.rawValue, cwd, place, request.label ?? "", whereTo?.rawValue ?? "", task]
+                                      .joined(separator: "|"),
+                                  call: request.call, whereTo: whereTo, helpers: request.helpers)
+            store.askToStartHelper(ask, reply: { reply($0) }) { permit, respond in
                 var spec = spec
                 permit.apply(to: &spec)
-                launchForAgent(spec, task: Self.delegatedBrief(task, parent: parent.label), worktree: worktree, parent: parent, reply: respond)
+                launchForAgent(spec, task: Self.delegatedBrief(task, parent: parent.label), worktree: worktree, parent: parent,
+                               permit: permit, reply: respond)
             }
         }
     }
@@ -466,18 +478,21 @@ struct ControlHandler {
 
     /// Through the steward, like Sumi's launches: the agent cap and the memory check hold however
     /// an agent is started, and in Phone Mode, where nobody confirms it, too.
-    private func launchForAgent(_ spec: LaunchSpec, task: String, worktree: Bool, parent: TerminalSession,
+    private func launchForAgent(_ spec: LaunchSpec, task: String, worktree: Bool, parent: TerminalSession, permit: StartPermit,
                                 reply: @escaping (ControlResponse) -> Void) {
         let store = self.store
         let answer = LaunchAnswer()
-        Steward.shared.enqueueLaunch { Task { @MainActor in
+        admit(permit) { Task { @MainActor in
             // Held back for a while, it may start after the agent that wanted it is gone.
             guard store.sessions.contains(where: { $0 === parent }) else {
+                SwarmBook.shared.giveBack(permit.swarm)
                 if !answer.sent { reply(.failure("@\(parent.label) closed before the agent could start")) }
                 return
             }
-            let briefed = await store.withTeamBoard(task, folder: spec.cwd)
+            // The board holds this Mac's agents' notes, which one on a box has no business relaying.
+            let briefed = parent.spec.isCloud ? task : await store.withTeamBoard(task, folder: spec.cwd)
             let child = await store.launch(spec, select: false, worktree: worktree, task: briefed)
+            SwarmBook.shared.joined(child.id, permit.swarm)
             child.record(.note, "Started by @\(parent.label)")
             parent.record(.note, "Delegated to @\(child.label)")
             store.addressBook.known[parent.id, default: [:]][child.label] = child.id
@@ -485,16 +500,53 @@ struct ControlHandler {
                 parent.postLater(takoNotePrefix + "the agent you asked for has started as @\(child.label).", from: nil)
                 return
             }
-            var response = ControlResponse.success(text: "started @\(child.label); its result comes to you by itself when it's done (or wait_for it)")
+            let place = child.spec.isCloud ? " on the project's cloud box" : ""
+            var response = ControlResponse.success(text: "started @\(child.label)\(place); its result comes to you by itself when it's done (or wait_for it)")
             response.session = child.info()
             reply(response)
         } }
         // The launch runs after this returns, so `sent` is set before it can read it.
-        if Steward.shared.queuedLaunches > 0 {
+        if permit.swarm == nil, Steward.shared.queuedLaunches > 0 {
             answer.sent = true
             let why = Steward.shared.launchBlocker() ?? "memory is short"
-            reply(.success(text: "queued: \(why), so it starts when there's room. You'll be told its label then, and get its result when it's done"))
+            let text = "queued: \(why), so it starts when there's room. You'll be told its label then, and get its result when it's done"
+            withCloudHint(permit) { reply(.success(text: text + $0)) }
         }
+    }
+
+    /// Through the steward, which holds a launch back while this Mac is short of memory. Helpers
+    /// the user let start in the cloud take next to none here, and their number was agreed to.
+    private func admit(_ permit: StartPermit, _ launch: @escaping () -> Void) {
+        if permit.swarm != nil { launch() } else { Steward.shared.enqueueLaunch(launch) }
+    }
+
+    /// For a local start that has to wait: that the cloud wouldn't, where it is set up. Nothing
+    /// moves there by itself.
+    private func withCloudHint(_ permit: StartPermit, _ then: @escaping @MainActor (String) -> Void) {
+        guard !permit.cloud else { return then("") }
+        Task { @MainActor in
+            let hasKey = await Task.detached { CloudStart.hasKey() }.value
+            then(hasKey ? ". This Mac is short of room: more helpers can start at once with where cloud, on a paid box the user is asked about" : "")
+        }
+    }
+
+    // MARK: - Closing one's own helpers
+
+    /// The caller's cloud helper `request` names, if it is one. Its files stay on the box, so
+    /// closing it loses nothing but the process; a local agent stays the user's to close.
+    private func ownHelper(_ request: ControlRequest) -> TerminalSession? {
+        guard let me = callerAgent, request.targets?.isEmpty ?? true, let target = resolve(request.target),
+              target.spec.isCloud, target.spec.delegatedBy?.session == me.id else { return nil }
+        return target
+    }
+
+    private func closeOwnHelper(_ request: ControlRequest) -> ControlResponse {
+        guard let me = callerAgent, let helper = ownHelper(request) else { return .failure("only the user can close terminals") }
+        // Its parent knows: no report that it was closed.
+        helper.spec.delegatedBy?.reported = true
+        helper.record(.note, "Closed by @\(me.label), which started it")
+        store.close(helper)
+        return .success(text: "closed @\(helper.label)" + (helper.spec.worktreeBranch.map { ". What it left is on the box, on branch \($0)" } ?? ""))
     }
 
     // MARK: - Sumi
@@ -531,18 +583,24 @@ struct ControlHandler {
             return
         }
         let path = expandTilde(folder)
+        let whereTo: HelperPlace?
+        switch HelperPlace.read(request.place) {
+        case .success(let place): whereTo = place
+        case .failure(let refusal): return reply(.failure(refusal.description))
+        }
         var spec = LaunchSpec(label: "", kind: kind, cwd: path)
+        spec.cloud = HelperPlace.isCloud(whereTo)
         spec.options = AppSettings.defaultMode.map { AgentOptions(mode: $0) }
         withModel(request, for: spec, reply: reply) { spec, _ in
-            startForSumi(request, options: spec.options, kind: kind, task: task, path: path, count: count, reply: reply)
+            startForSumi(request, options: spec.options, kind: kind, task: task, path: path, whereTo: whereTo, count: count, reply: reply)
         }
     }
 
     private func startForSumi(_ request: ControlRequest, options: AgentOptions?, kind: SessionKind, task: String, path: String,
-                              count: Int, reply: @escaping ControlServer.Reply) {
+                              whereTo: HelperPlace?, count: Int, reply: @escaping ControlServer.Reply) {
         let store = self.store
         let launch = { [self] (autoTrust: Bool) in
-            store.permitSumiStart(in: path, userApproved: request.userApproved == true, call: request.call) { answer in
+            store.permitSumiHelpers(request, in: path, whereTo: whereTo, count: count) { answer in
                 switch answer {
                 case .success(let permit):
                     launchForSumi(request, options: options, kind: kind, task: task, folder: path, count: count,
@@ -596,7 +654,7 @@ struct ControlHandler {
         // for a batch. When anything is held back Sumi hears so right away.
         let batch = LaunchBatch()
         for index in 1...count {
-            Steward.shared.enqueueLaunch { Task { @MainActor in
+            admit(permit) { Task { @MainActor in
                 var spec = LaunchSpec(label: base.isEmpty || count == 1 ? base : "\(base)-\(index)",
                                       kind: kind, cwd: folder)
                 permit.apply(to: &spec)
@@ -604,6 +662,7 @@ struct ControlHandler {
                 spec.options = options
                 let briefed = await store.withTeamBoard(task, folder: folder)
                 let child = await store.launch(spec, select: false, isolateIfPossible: isolate, task: briefed)
+                SwarmBook.shared.joined(child.id, permit.swarm)
                 if autoTrust { store.startupGate.trustOnStart(child.id) }
                 child.record(.note, "Started by Sumi")
                 batch.started[index] = child
@@ -629,10 +688,10 @@ struct ControlHandler {
             } }
         }
         // The launch tasks run after this returns, so `replied` is set before any can read it.
-        if Steward.shared.queuedLaunches > 0 {
+        if permit.swarm == nil, Steward.shared.queuedLaunches > 0 {
             batch.replied = true
             let why = Steward.shared.launchBlocker() ?? "memory is short"
-            reply(.success(text: "queued: \(why), so the steward starts \(count == 1 ? "it" : "them") when there's room"))
+            withCloudHint(permit) { reply(.success(text: "queued: \(why), so the steward starts \(count == 1 ? "it" : "them") when there's room" + $0)) }
         }
     }
 

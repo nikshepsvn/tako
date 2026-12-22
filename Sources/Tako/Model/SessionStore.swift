@@ -727,6 +727,8 @@ final class SessionStore: ObservableObject {
             }
         case .failed(let reason):
             if !isVisible { session.unread = true }
+            // A box that stops takes all its agents with it: that is one notification, not ten.
+            if session.stateSource == "cloud box" { break }
             notifier.post(session: session, title: "@\(session.label) failed", body: reason, foreground: !isVisible, kind: .failed)
         case .exited(let code) where session.kind == .server && code != 0:
             session.unread = true
