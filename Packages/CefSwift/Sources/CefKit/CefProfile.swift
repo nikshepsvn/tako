@@ -25,6 +25,8 @@ public final class CefProfile {
         case global
         case incognito
         case persistent(name: String)
+        /// Tako patch: in-memory, and held to a CefFence.
+        case fenced(proxyPort: UInt16)
     }
 
     let kind: Kind
@@ -35,8 +37,12 @@ public final class CefProfile {
     /// deinit reads it once to release, by which point no other access races.
     nonisolated(unsafe) private var raw: UnsafeMutablePointer<cef_request_context_t>?
 
+    /// Tako patch: set for `.fenced` alone.
+    private let fence: CefFence?
+
     private init(kind: Kind) {
         self.kind = kind
+        if case .fenced(let port) = kind { fence = CefFence(proxyPort: port) } else { fence = nil }
     }
 
     deinit {
@@ -64,12 +70,28 @@ public final class CefProfile {
         CefProfile(kind: .persistent(name: name))
     }
 
+    /// Tako patch: a fresh in-memory profile whose pages reach the network only through the SOCKS5
+    /// proxy on this port of 127.0.0.1, and load no files. Call ``prepare()`` before a browser
+    /// uses it.
+    public static func fenced(proxyPort: UInt16) -> CefProfile {
+        CefProfile(kind: .fenced(proxyPort: proxyPort))
+    }
+
+    /// Tako patch: sets a fenced profile's rules up. False when Chromium didn't take them all; the
+    /// profile then never gets a browser. True at once for other profiles.
+    public func prepare() async -> Bool {
+        guard let fence else { return true }
+        if raw == nil { raw = createContext() }
+        guard raw != nil else { return false }
+        return await fence.wait()
+    }
+
     /// The on-disk cache path for a profile kind given a root, or `nil` for
     /// the global and incognito kinds (global = runtime cache; incognito =
     /// in-memory). Pure function, exposed for testing.
     static func cachePath(for kind: Kind, rootCachePath: URL?) -> URL? {
         switch kind {
-        case .global, .incognito:
+        case .global, .incognito, .fenced:
             return nil
         case .persistent(let name):
             let safe = sanitize(name)
@@ -99,6 +121,10 @@ public final class CefProfile {
         switch kind {
         case .global:
             return nil
+        case .fenced:
+            guard fence?.outcome == true, let raw else { return nil }
+            cefAddRef(UnsafeMutableRawPointer(raw))
+            return raw
         case .incognito, .persistent:
             if raw == nil {
                 raw = createContext()
@@ -123,8 +149,8 @@ public final class CefProfile {
         }
         // Empty cache_path => incognito/in-memory (the CEF default).
         defer { ccef_string_clear(&settings.cache_path) }
-        // No request-context handler needed: cookies/storage isolation is
-        // driven entirely by the distinct cache_path.
-        return cef_request_context_create_context(&settings, nil)
+        // Cookies/storage isolation is driven entirely by the distinct cache_path; only a fence
+        // needs a handler.
+        return cef_request_context_create_context(&settings, fence?.makeHandler())
     }
 }

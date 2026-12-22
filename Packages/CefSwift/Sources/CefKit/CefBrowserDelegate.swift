@@ -104,6 +104,9 @@ public protocol CefBrowserDelegate: AnyObject {
     /// The context menu was dismissed (canceled or a command was chosen).
     func browserContextMenuDidClose(_ b: CefBrowser)
 
+    /// Tako patch: whether a page's file input may open the system's file chooser. Default: yes.
+    func browserMayShowFileDialog(_ b: CefBrowser) -> Bool
+
     // MARK: Permissions
 
     /// The page requested one or more permissions. Return how to resolve it.
@@ -198,6 +201,8 @@ extension CefBrowserDelegate {
     public func browser(_ b: CefBrowser, configureContextMenu menu: CefMenuModel, params: CefContextMenuParams) {}
     public func browser(_ b: CefBrowser, contextMenuCommand commandID: Int, params: CefContextMenuParams) -> Bool { false }
     public func browserContextMenuDidClose(_ b: CefBrowser) {}
+
+    public func browserMayShowFileDialog(_ b: CefBrowser) -> Bool { true }
 
     public func browser(_ b: CefBrowser, requestsPermission request: CefPermissionRequest) -> CefPermissionDecision { .deny }
 

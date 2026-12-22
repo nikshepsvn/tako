@@ -32,6 +32,7 @@ final class BrowserClient {
     nonisolated(unsafe) var requestPointer: UnsafeMutablePointer<cef_request_handler_t>?
     nonisolated(unsafe) var keyboardPointer: UnsafeMutablePointer<cef_keyboard_handler_t>?
     nonisolated(unsafe) var focusPointer: UnsafeMutablePointer<cef_focus_handler_t>?
+    nonisolated(unsafe) private var fileDialogPointer: UnsafeMutablePointer<cef_dialog_handler_t>?
     nonisolated(unsafe) var renderPointer: UnsafeMutablePointer<cef_render_handler_t>?
 
     /// The OSR host (set for offscreen browsers only). When non-nil,
@@ -365,6 +366,20 @@ final class BrowserClient {
         }
         downloadPointer = download
 
+        // Tako patch: the app may refuse a page the file chooser.
+        let fileDialog = cefAllocate(cef_dialog_handler_t.self, owner: self)
+        fileDialog.pointee.on_file_dialog = { handlerSelf, browser, _, _, _, _, _, _, callback in
+            cefRelease(browser.map(UnsafeMutableRawPointer.init))
+            defer { cefRelease(callback.map(UnsafeMutableRawPointer.init)) }
+            let shows = BrowserClientCallbacks.run(handlerSelf, default: true) { _, cefBrowser in
+                cefBrowser.delegate?.browserMayShowFileDialog(cefBrowser) ?? true
+            }
+            guard !shows, let callback else { return 0 }
+            callback.pointee.cancel?(callback)
+            return 1
+        }
+        fileDialogPointer = fileDialog
+
         makeExtendedHandlers()
 
         // OSR browsers get a render handler; windowed browsers leave
@@ -401,6 +416,12 @@ final class BrowserClient {
         client.pointee.get_download_handler = { clientSelf in
             guard let me = BrowserClient.owner(clientSelf.map(UnsafeMutableRawPointer.init)),
                   let handler = me.downloadPointer else { return nil }
+            cefAddRef(UnsafeMutableRawPointer(handler))
+            return handler
+        }
+        client.pointee.get_dialog_handler = { clientSelf in
+            guard let me = BrowserClient.owner(clientSelf.map(UnsafeMutableRawPointer.init)),
+                  let handler = me.fileDialogPointer else { return nil }
             cefAddRef(UnsafeMutableRawPointer(handler))
             return handler
         }

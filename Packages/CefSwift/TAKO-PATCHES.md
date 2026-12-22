@@ -27,3 +27,18 @@ then fires as usual). Browsers without a native view (OSR) still return false.
 Upstream drops the main frame's HTTP status and keeps no record of a failed load in the view
 model. The patch adds the delegate call `didFinishLoad url httpStatus` and `CefWebViewModel.lastLoad`
 (address, HTTP status or error), so Tako can tell an agent which page really loaded, or why not.
+
+## Fenced profiles (`CefFence.swift`, `CefProfile.swift`, `CefBrowser.swift`)
+
+For browsers driven by something trusted less than the user (agents on cloud boxes). The patch adds
+`CefProfile.fenced(proxyPort:)`: an in-memory profile whose every connection goes through one SOCKS5
+proxy on this Mac, loopback included, which also looks up its names; with no WebRTC around it, no
+clipboard, and nothing but the web's own schemes (`file:` and `chrome:` are cancelled where requests
+start). The rules are preferences of the request context, so `prepare()` must return true first. A
+profile that wasn't prepared, or whose rules didn't take, gives no context and no browser is created.
+
+## What a page may ask of the user (`CefWebViewModel.swift`, `BrowserClient.swift`, `CefBrowserDelegate.swift`)
+
+Adds hooks to the view model for navigations and page dialogs (`onNavigationDecision`, `onJSDialog`)
+and `showsFileDialogs`, which answers a page's file chooser with "cancelled" (`browserMayShowFileDialog`).
+Unset, everything is as upstream.

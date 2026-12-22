@@ -112,6 +112,17 @@ public final class CefWebViewModel {
     /// fall through to CEF.
     public var onContextMenuCommand: ((Int, CefContextMenuParams) -> Bool)?
 
+    /// Tako patch: whether a frame may go to an address (typed, linked, scripted or redirected).
+    /// When `nil`, it may.
+    public var onNavigationDecision: ((URL?) -> CefNavigationDecision)?
+
+    /// Tako patch: answers a page's alert, confirm or prompt instead of showing it. When `nil`,
+    /// the system's dialog is shown.
+    public var onJSDialog: ((CefJSDialog) -> (success: Bool, input: String?))?
+
+    /// Tako patch: whether file inputs open the system's file chooser.
+    public var showsFileDialogs = true
+
     /// Set while mirroring a browser-reported address change into ``url``,
     /// so the `didSet` observer doesn't navigate again.
     @ObservationIgnored private var isApplyingBrowserURL = false
@@ -270,6 +281,24 @@ extension CefWebViewModel: CefBrowserDelegate {
     ) -> CefDownloadDecision {
         onDownloadDecision?(download, suggestedName) ?? .allow(destination: nil)
     }
+
+    public func browser(_ b: CefBrowser, decidePolicyForNavigation url: URL?, isRedirect: Bool, userGesture: Bool) -> CefNavigationDecision {
+        onNavigationDecision?(url) ?? .allow
+    }
+
+    public func browser(_ b: CefBrowser, runJSDialog dialog: CefJSDialog, callback: CefJSDialogCallback) -> Bool {
+        guard let answer = onJSDialog?(dialog) else { return false }
+        callback.continue(success: answer.success, userInput: answer.input)
+        return true
+    }
+
+    public func browser(_ b: CefBrowser, runBeforeUnloadDialog message: String, isReload: Bool, callback: CefJSDialogCallback) -> Bool {
+        guard onJSDialog != nil else { return false }
+        callback.continue(success: true)
+        return true
+    }
+
+    public func browserMayShowFileDialog(_ b: CefBrowser) -> Bool { showsFileDialogs }
 
     public func browser(_ b: CefBrowser, downloadDidProgress download: CefDownload) {
         onDownloadProgress?(download)

@@ -319,6 +319,13 @@ extension CefBrowser {
 
         let requestContext = options.profile?.makeRequestContext()
 
+        // Tako patch: without a context CEF would take the global profile, which holds the
+        // user's logins.
+        if let profile = options.profile, profile.kind != .global, requestContext == nil {
+            cefRelease(UnsafeMutableRawPointer(clientPointer))
+            return CefBrowser(raw: nil, client: client, delegate: delegate)
+        }
+
         CefRuntime.shared.noteBrowserCreationRequested()
         let rawBrowser = CefStringUtil.withCefString(url.absoluteString) { cefURL in
             cef_browser_host_create_browser_sync(&windowInfo, clientPointer, cefURL, &browserSettings, nil, requestContext)
