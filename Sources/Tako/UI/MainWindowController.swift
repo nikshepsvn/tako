@@ -281,6 +281,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             guard let self, self.store.selectedID != session.id else { return }
             self.store.select(session)
         }
+        terminalArea.awaitsTiles = store.restoration.isUnderWay
         store.onArrangementChange = { [weak self] in self?.arrange(takeFocus: true) }
         store.onArrangeTiles = { [weak self] root in self?.terminalArea.setTree(root, for: .grid) }
         store.onStatusChange = { [weak self] in self?.arrange(takeFocus: false) }
@@ -357,6 +358,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func arrange(takeFocus: Bool) {
+        if terminalArea.awaitsTiles != store.restoration.isUnderWay { terminalArea.awaitsTiles = store.restoration.isUnderWay }
         terminalArea.apply(mode: store.layout, visible: store.visibleIDs, focused: store.selectedID, takeFocus: takeFocus)
         updateShelfButton()
         terminalArea.refreshAttention()

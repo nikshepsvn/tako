@@ -277,7 +277,7 @@ final class SessionReaperTests: XCTestCase {
 
         let refused = expectation(description: "still running")
         SessionReaper.sweepLeftovers(ledger: url, ownerGrace: 0.2, log: { _, _ in }) { outcome in
-            if case .ownerRunning(let pid) = outcome { XCTAssertEqual(pid, owner.processIdentifier) } else { XCTFail("restored beside it") }
+            if case .ownerRunning(let ledger) = outcome { XCTAssertEqual(ledger.ownerPID, owner.processIdentifier) } else { XCTFail("restored beside it") }
             refused.fulfill()
         }
         wait(for: [refused], timeout: 3)

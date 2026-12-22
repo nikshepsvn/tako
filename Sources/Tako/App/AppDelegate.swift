@@ -107,20 +107,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Stops what the last run left. A Tako that is still quitting gets a moment to finish; one
     /// that stays keeps its agents, so the user decides and nothing is restored beside them.
-    private func sweepLastRun() {
-        SessionReaper.sweepLeftovers { [weak self] outcome in
+    private func sweepLastRun(again ledger: ProcessLedger? = nil) {
+        SessionReaper.sweepLeftovers(again: ledger) { [weak self] outcome in
             guard let self else { return }
             switch outcome {
             case .done(let copies):
                 self.oldCopies = copies
                 self.restoreWhenReady()
-            case .ownerRunning(let pid):
+            case .ownerRunning(let ledger):
+                NSApp.activate(ignoringOtherApps: true)
                 let alert = NSAlert()
                 alert.messageText = "The last Tako is still running"
-                alert.informativeText = "Its agents are still at work, so yours stay closed: two copies would write to the same conversations. Quit it (process \(pid)), then try again."
+                alert.informativeText = "Its agents are still at work, so yours stay closed: two copies would write to the same conversations. Quit it (process \(ledger.ownerPID)), then try again."
                 alert.addButton(withTitle: "Try Again")
                 alert.addButton(withTitle: "Quit")
-                if alert.runModal() == .alertFirstButtonReturn { self.sweepLastRun() } else { NSApp.terminate(nil) }
+                if alert.runModal() == .alertFirstButtonReturn { self.sweepLastRun(again: ledger) } else { NSApp.terminate(nil) }
             }
         }
     }
@@ -232,6 +233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .none: return false
             case .answering: break
             case .silent:
+                NSApp.activate(ignoringOtherApps: true)
                 let alert = NSAlert()
                 alert.messageText = "Another Tako isn't responding"
                 alert.informativeText = "It's open but didn't answer, and it may still be running your agents. Wait a moment and try again, or quit it in Activity Monitor first."

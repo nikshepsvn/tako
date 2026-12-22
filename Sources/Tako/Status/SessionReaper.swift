@@ -19,7 +19,7 @@ struct ProcessFacts: Equatable, Sendable {
 }
 
 /// The processes recorded by the run that wrote it, so the next launch can sweep what it left.
-struct ProcessLedger: Codable {
+struct ProcessLedger: Codable, Sendable {
     let ownerPID: pid_t
     let ownerStart: UInt64
     let processes: [TrackedProcess]
@@ -51,7 +51,7 @@ enum SweepOutcome: Sendable {
     /// The last run is over; sessions may come back, each once its own old copy has gone.
     case done(OldCopies)
     /// The Tako that wrote the ledger is still running, with its agents.
-    case ownerRunning(pid_t)
+    case ownerRunning(ProcessLedger)
 }
 
 /// Stops what sessions started. Closing a terminal hangs up its shell, but jobs that left it
@@ -299,10 +299,11 @@ enum SessionReaper {
     ///
     /// An earlier Tako that is still quitting is given `ownerGrace` to finish: its agents aren't
     /// orphans yet, so there is nothing to sweep while they still run.
-    static func sweepLeftovers(ledger url: URL = ProcessLedger.url, grace: TimeInterval = 2, ownerGrace: TimeInterval = 10,
+    /// Asking again takes the `ledger` from that answer: this run may have written its own since.
+    static func sweepLeftovers(ledger url: URL = ProcessLedger.url, again earlier: ProcessLedger? = nil, grace: TimeInterval = 2, ownerGrace: TimeInterval = 10,
                                log: @escaping (String, String) -> Void = { EventLog.record("sweep", session: $1, $0) },
                                completion: @escaping @MainActor (SweepOutcome) -> Void = { _ in }) {
-        guard let ledger = readLedger(url) else {
+        guard let ledger = earlier ?? readLedger(url) else {
             MainActor.assumeIsolated { completion(.done(OldCopies())) }
             return
         }
@@ -322,7 +323,7 @@ enum SessionReaper {
         }
         if isRunning(owner) {
             DispatchQueue.global(qos: .userInitiated).async {
-                guard waitUntilGone([owner], timeout: ownerGrace) else { return finish(.ownerRunning(owner.pid)) }
+                guard waitUntilGone([owner], timeout: ownerGrace) else { return finish(.ownerRunning(ledger)) }
                 sweep()
             }
         } else if ledger.processes.contains(where: isRunning) {
