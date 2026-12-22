@@ -107,7 +107,7 @@ enum BoxStop: Equatable, Sendable {
         case .silent(let minutes):
             return "This project's box stopped: its agent was marked as working, but nothing on the box moved for \(minutes) minutes."
         case .dailyLimit(let dollars):
-            return "This project's box stopped: today's limit for cloud boxes (\(CloudSettings.dollars(dollars))) is reached. " + CloudSettings.raiseLimitHint
+            return "This project's box stopped: today's limit for cloud boxes (\(CloudSettings.dollars(dollars))) is reached. " + CloudSettings.raiseTodayHint + CloudSettings.raiseLimitHint
         case .noPanes: return "This project's box stopped: none of its agents was open."
         case .itself: return "This project's box stopped on its own: its auto-stop ran out, or it was stopped outside Tako."
         }
@@ -119,7 +119,7 @@ enum BoxStop: Equatable, Sendable {
         switch self {
         case .idle: return soon + ": its agents are waiting. Answer one to keep it running; its files are kept either way."
         case .silent(let minutes): return soon + ": nothing on it will have moved for \(minutes) minutes. Send the agent a message to keep it running."
-        case .dailyLimit(let dollars): return soon + ": today's limit (\(CloudSettings.dollars(dollars))) is nearly used. " + CloudSettings.raiseLimitHint
+        case .dailyLimit(let dollars): return soon + ": today's limit (\(CloudSettings.dollars(dollars))) is nearly used. " + CloudSettings.raiseTodayHint + CloudSettings.raiseLimitHint
         case .noPanes, .itself: return soon + "."
         }
     }
