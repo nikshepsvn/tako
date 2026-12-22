@@ -344,8 +344,6 @@ final class TerminalSession: ObservableObject, Identifiable {
         endSleep()
         isWaking = false
         resumeAwaitsExit = false
-        // Typed while it moved: it goes into the prompt at the new place.
-        if cloudMove == nil { wakeDraft = "" }
         userDraftInProgress = false
         flushScheduled = false
         shellAtPrompt = false
@@ -484,19 +482,32 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Types the draft kept while waking once the agent can take it; held while it asks something
     /// or has failed, and delivered when it next goes idle or works.
     private func deliverWakeDraft() {
-        let draft = wakeDraft
-        guard !draft.isEmpty, cloudMove == nil, reachable, state == .idle || state == .working else { return }
+        guard mayTypeWakeDraft, !wakeDraftIsDue else { return }
         // What Tako tells an agent that moved comes first.
         guard !(draftFollowsQueue && state == .idle && !queue.isEmpty) else { return }
         draftFollowsQueue = false
-        wakeDraft = ""
         // A draft holds queued messages back, as one the user typed would.
         userDraftInProgress = true
+        wakeDraftIsDue = true
+        let terminal = surface, edits = userEdits
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
-            self?.surface.sendText(draft)
+            guard let self else { return }
+            self.wakeDraftIsDue = false
+            // The link dropped or it was restarted since: the text is kept for the next time.
+            guard self.surface === terminal, self.mayTypeWakeDraft else {
+                if self.surface === terminal, self.userEdits == edits { self.userDraftInProgress = false }
+                return
+            }
+            let draft = self.wakeDraft
+            self.wakeDraft = ""
+            terminal.sendText(draft)
         }
     }
 
+    private var mayTypeWakeDraft: Bool {
+        !wakeDraft.isEmpty && !isAsleep && !isWaking && cloudMove == nil && reachable && (state == .idle || state == .working)
+    }
+    private var wakeDraftIsDue = false
     private var draftFollowsQueue = false
 
     /// The move to or from a cloud box is over, wherever that left the agent: what waited goes in.
@@ -774,6 +785,8 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// Called on each poll: delivers queued messages once the agent is free.
     func retryPendingMessages() {
+        // Also what the user typed while there was no agent to take it, if its box couldn't be reached since.
+        if !isAsleep, !isWaking, !wakeDraft.isEmpty { deliverWakeDraft() }
         guard !queue.isEmpty, kind.isAgent else { return }
         noticeStaleQueued()
         if cloudMove != nil { return }

@@ -44,6 +44,41 @@ final class CloudMoveCardTests: XCTestCase {
         XCTAssertEqual(surface.returns, 0)
     }
 
+    /// It used to be let go of 400 ms before it was typed.
+    func testWhatWasTypedIsKeptUntilItIsInThePrompt() async throws {
+        let fixture = MessagingFixture([("alpha", .idle)])
+        let alpha = fixture["alpha"], surface = fixture.surface("alpha")
+        alpha.cloudMove = CloudMoveProgress(text: "Sending", holdsKeys: true)
+        XCTAssertTrue(alpha.surfaceTakesText("mine"))
+        alpha.endCloudMove()
+        // Its box is out of reach just then.
+        alpha.spec.cloud = true
+        try await Task.sleep(for: .milliseconds(700))
+        XCTAssertEqual(surface.typed, [])
+        XCTAssertTrue(alpha.inputIsEmpty, "nothing is in the prompt, so messages needn't wait for it")
+        alpha.spec.cloud = nil
+        alpha.retryPendingMessages()
+        try await eventually("it is typed once the box answers") { surface.typed == ["mine"] }
+        alpha.retryPendingMessages()
+        try await Task.sleep(for: .milliseconds(700))
+        XCTAssertEqual(surface.typed, ["mine"], "and only once")
+    }
+
+    func testWhatWasTypedOutlivesARestart() async throws {
+        let alpha = MessagingFixture([("alpha", .idle)])["alpha"]
+        TerminalSessionFactory.surfaceOverride = { _ in FakeSurface() }
+        defer { TerminalSessionFactory.surfaceOverride = nil }
+        alpha.cloudMove = CloudMoveProgress(text: "Sending", holdsKeys: true)
+        XCTAssertTrue(alpha.surfaceTakesText("mine"))
+        let old = try XCTUnwrap(alpha.surface as? FakeSurface)
+        alpha.endCloudMove()
+        alpha.restart()
+        let new = try XCTUnwrap(alpha.surface as? FakeSurface)
+        alpha.apply(.processStarted, source: "test", force: .idle)
+        try await eventually("it is typed in the new terminal") { new.typed.contains("mine") }
+        XCTAssertEqual(old.typed, [])
+    }
+
     /// Pasted text in the prompt is a draft: a move that starts now would lose it.
     func testAMoveWaitsForPastedText() throws {
         let fixture = MessagingFixture([("alpha", .idle)])
