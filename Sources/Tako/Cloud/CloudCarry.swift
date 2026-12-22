@@ -21,6 +21,8 @@ struct EnvQuestion: Equatable, Sendable {
 final class CloudCarry {
     typealias Note = @MainActor (String) -> Void
 
+    static let waitsForAnswer = "Waiting for your answer about the env files"
+
     /// Everything read on this Mac for one start.
     struct Load {
         var starts: Bool
@@ -67,6 +69,7 @@ final class CloudCarry {
     private var findingEnv: [String: Task<(files: [EnvFile], leftOut: [LeftOut])?, Never>] = [:]
     private var collecting: Task<AgentSetup, Never>?
     private var packing: [String: Task<LocalWork.Outcome, Never>] = [:]
+    private let refusals = LocalWork.Refusals()
 
     init(provider: BoxProvider, directory: URL) {
         self.provider = provider
@@ -141,8 +144,8 @@ final class CloudCarry {
         let root = plan.localRoot ?? plan.projectRoot, base = plan.worktreePath == nil ? nil : plan.worktreeBase
         let key = root + "\n" + (base ?? "")
         if let running = packing[key] { return running }
-        let task = Task { [workLimits] in
-            let outcome = await Task.detached { LocalWork.find(root: root, base: base, limits: workLimits) }.value
+        let task = Task { [workLimits, refusals] in
+            let outcome = await Task.detached { LocalWork.find(root: root, base: base, limits: workLimits, refusals: refusals) }.value
             self.packing[key] = nil
             return outcome
         }
@@ -173,7 +176,7 @@ final class CloudCarry {
         // that has run before did so without the files, and may still be running.
         guard choice == nil, plan.firstStart != false, let open = asking[key] else { return }
         note("Tako's window asks which env files may go to the box. The agent waits up to \(Int(patience)) seconds for that.")
-        doing("Waiting for your answer about the env files")
+        doing(Self.waitsForAnswer)
         if await !answered(open) {
             note("Nobody has said yet whether \(names) may go to the box, so the agent starts without. Say yes and they follow.")
         } else if (try? CarryRecord.read(directory))?.env[key] == nil {

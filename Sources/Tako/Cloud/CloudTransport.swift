@@ -175,6 +175,7 @@ enum CloudTransport {
       say "$1"
       read -r _ || exit 1
       may="${2:-start}"
+      case "$1" in *"try again."*) again=1 ;; esac
     }
     # Notes from Tako, each shown once. The agent's screen covers them soon after; its timeline
     # in Tako keeps them, so nobody waits here for them to be read.
@@ -192,6 +193,7 @@ enum CloudTransport {
       rm -f "$st/$id.attached"
     }
     may=attach
+    again=""
     [ "${2:-}" = start ] && may=start
     n=0
     delay=1
@@ -202,8 +204,9 @@ enum CloudTransport {
       rm -f "$st/$id".ready.* "$st/$id".error.* "$st/$id".lost.* "$st/$id".note.* "$st/$id".step.* "$st/$id.stopped"
       began=${SECONDS:-0}
       printf '%s %s %s\n' "$nonce" "$use_ssh" "$may" > "$req/$id.tmp" && mv "$req/$id.tmp" "$req/$id"
-      if [ "$may" = replace ]; then say "Starting a new cloud box for this project..."; elif [ "$n" -gt 1 ]; then say "Reattaching..."; elif [ "$may" = start ]; then say "Starting this project's cloud box..."; else say "Connecting to this project's cloud box..."; fi
+      if [ "$may" = replace ]; then say "Starting a new cloud box for this project..."; elif [ -n "$again" ]; then say "Trying again..."; elif [ "$n" -gt 1 ]; then say "Reattaching..."; elif [ "$may" = start ]; then say "Starting this project's cloud box..."; else say "Connecting to this project's cloud box..."; fi
       may=attach
+      again=""
       # Tako takes the request away when it starts on it, and gives up by itself after an hour.
       # `i` counts tenths of a second: a running box answers within a few.
       i=0

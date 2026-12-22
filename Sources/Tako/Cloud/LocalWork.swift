@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// The work of this Mac's checkout that GitHub doesn't have, packed for a new cloud agent: the
@@ -31,7 +32,7 @@ struct LocalWork: Equatable, Sendable {
         func left() throws -> TimeInterval {
             let left = end - ProcessInfo.processInfo.systemUptime
             guard left > 0 else {
-                throw Refusal(why: "checking it takes longer than \(Int(limit.rounded(.up))) seconds\(LocalWork.wayOut)")
+                throw Refusal(why: "checking it takes longer than \(Int(limit.rounded(.up))) seconds\(LocalWork.wayOut)", keeps: Refusals.timeKeeps)
             }
             return left
         }
@@ -88,8 +89,10 @@ struct LocalWork: Equatable, Sendable {
     }
 
     /// What a new agent planned from `root` takes along: `source`, then `pack`, in one time limit.
-    static func find(root: String, base: String?, limits: Limits = Limits()) -> Outcome {
-        outcome(limits) { clock in try pack(try source(root: root, base: base, clock: clock), base: base, limits: limits, clock: clock) }
+    static func find(root: String, base: String?, limits: Limits = Limits(), refusals: Refusals? = nil) -> Outcome {
+        outcome(limits) { clock in
+            try pack(try source(root: root, base: base, clock: clock), base: base, limits: limits, clock: clock, refusals: refusals)
+        }
     }
 
     /// `base`: the branch the agent's own worktree would start from; nil when it works in the clone,
@@ -106,7 +109,7 @@ struct LocalWork: Equatable, Sendable {
         }
     }
 
-    private static func pack(_ folder: String, base: String?, limits: Limits, clock: Clock) throws -> Outcome {
+    private static func pack(_ folder: String, base: String?, limits: Limits, clock: Clock, refusals: Refusals? = nil) throws -> Outcome {
         guard let root = try clock.git(["rev-parse", "--show-toplevel"], at: folder),
               let commit = try clock.git(["rev-parse", "--verify", "HEAD^{commit}"], at: root) else {
             return .refused("this Mac's checkout has no commit yet")
@@ -120,10 +123,36 @@ struct LocalWork: Equatable, Sendable {
         defer { try? FileManager.default.removeItem(at: scratch) }
         try FileManager.default.createDirectory(at: scratch.appendingPathComponent("objects"), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        return try Packer(root: root, commit: commit, scratch: scratch, limits: limits, clock: clock).pack(base: base)
+        return try Packer(root: root, commit: commit, scratch: scratch, limits: limits, clock: clock).pack(base: base, refusals: refusals)
     }
 
-    fileprivate struct Refusal: Error { var why: String }
+    fileprivate struct Refusal: Error {
+        var why: String
+        /// How long it holds for work that hasn't changed; nil when another look may end differently.
+        var keeps: TimeInterval?
+    }
+
+    /// Work that was too much stays so until it changes: another try, or another agent in the same
+    /// folder, hears it without a second look at the files.
+    final class Refusals: @unchecked Sendable {
+        /// A Mac that was busy may be faster later.
+        fileprivate static let timeKeeps: TimeInterval = 600
+
+        private let lock = NSLock()
+        private var last: [String: (state: String, why: String, until: Date)] = [:]
+        private let now: @Sendable () -> Date
+
+        init(now: @escaping @Sendable () -> Date = { Date() }) { self.now = now }
+
+        fileprivate func why(_ folder: String, in state: String) -> String? {
+            lock.withLock { last[folder].flatMap { $0.state == state && now() < $0.until ? $0.why : nil } }
+        }
+
+        fileprivate func keep(_ refusal: Refusal, _ folder: String, in state: String) {
+            guard let keeps = refusal.keeps else { return }
+            lock.withLock { last[folder] = (state, refusal.why, now().addingTimeInterval(keeps)) }
+        }
+    }
 
     /// The parcel for the box: `head` names what it must end up with.
     var parcel: CarryParcel {
@@ -206,12 +235,22 @@ private struct Packer {
 
     private func records(_ data: Data) -> [String] { data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) } }
 
-    func pack(base: String?) throws -> LocalWork.Outcome {
+    func pack(base: String?, refusals: LocalWork.Refusals?) throws -> LocalWork.Outcome {
         let name = try text(["rev-parse", "--abbrev-ref", "HEAD"])
-        var work = LocalWork(branch: name == "HEAD" ? nil : name, commit: commit, tree: "")
         let unpushed = Int(try text(["rev-list", "--count", commit, "--not", "--remotes=origin"])) ?? 0
+        let said = try status(), changes = try changes(in: said)
+        let state = state(said, changes, unpushed: unpushed)
+        if let why = refusals?.why(root, in: state) { return .refused(why) }
+        do { return try pack(changes, unpushed: unpushed, branch: name == "HEAD" ? nil : name, base: base) } catch let refusal as LocalWork.Refusal {
+            refusals?.keep(refusal, root, in: state)
+            throw refusal
+        }
+    }
+
+    private func pack(_ changes: [Change], unpushed: Int, branch: String?, base: String?) throws -> LocalWork.Outcome {
+        var work = LocalWork(branch: branch, commit: commit, tree: "")
         if unpushed > 0 { try checkStored(unpushed) }
-        let paths = try changedPaths(&work.leftOut)
+        let paths = try changedPaths(changes, &work.leftOut)
         try stage(paths, into: &work)
         work.tree = try text(["write-tree"])
         work.diff = try diff(to: work.tree)
@@ -221,7 +260,7 @@ private struct Packer {
     }
 
     private func tooMuch(_ what: String) -> LocalWork.Refusal {
-        LocalWork.Refusal(why: "\(what) over the \(LocalWork.size(limits.total)) Tako sends\(LocalWork.wayOut)")
+        LocalWork.Refusal(why: "\(what) over the \(LocalWork.size(limits.total)) Tako sends\(LocalWork.wayOut)", keeps: .infinity)
     }
 
     private func size(of file: URL) throws -> Int {
@@ -246,14 +285,32 @@ private struct Packer {
         var old: String?
     }
 
+    /// What a refusal was about: the commits, and what `git status` says, with the size and time of
+    /// the files, as a file that is already in its list can change without another word from git.
+    /// No more of them than are ever looked at.
+    private func state(_ said: Data, _ changes: [Change], unpushed: Int) -> String {
+        var hash = SHA256()
+        hash.update(data: Data("\(commit) \(unpushed) \(limits)\n".utf8))
+        hash.update(data: said)
+        for change in changes.prefix(limits.count) {
+            var info = stat()
+            guard lstat((root as NSString).appendingPathComponent(change.path), &info) == 0 else { continue }
+            hash.update(data: Data("\(info.st_size) \(info.st_mtimespec.tv_sec) \(info.st_mtimespec.tv_nsec)\n".utf8))
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     /// The user's own index and ignore rules say what changed; only the paths are taken from it.
-    private func status() throws -> [Change] {
+    private func status() throws -> Data {
         var own = self
         own.environment["GIT_INDEX_FILE"] = nil
         own.environment["GIT_OBJECT_DIRECTORY"] = nil
         own.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = nil
-        let said = try own.git(["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none"])
-        return try records(said).map { record in
+        return try own.git(["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none"])
+    }
+
+    private func changes(in said: Data) throws -> [Change] {
+        try records(said).map { record in
             if record.hasPrefix("? ") { return Change(path: String(record.dropFirst(2)), isNew: true, isDeleted: false) }
             // "1 <XY> <sub> <3 modes> <id in HEAD> <id in the index> <path>"; "u" is a conflict, with 4
             // modes and 3 ids, the second one HEAD's.
@@ -268,9 +325,9 @@ private struct Packer {
     }
 
     /// The paths to stage. Looks at names and sizes only, and no further than the limits.
-    private func changedPaths(_ leftOut: inout [LeftOut]) throws -> [String] {
+    private func changedPaths(_ changes: [Change], _ leftOut: inout [LeftOut]) throws -> [String] {
         var paths: [String] = [], deleted: [String] = [], total = 0
-        for change in try status() {
+        for change in changes {
             let path = change.path
             let attributes = try? FileManager.default.attributesOfItem(atPath: (root as NSString).appendingPathComponent(path))
             if path.hasSuffix("/") { leftOut.append(LeftOut(path: path, why: "a repository of its own")); continue }
@@ -287,7 +344,7 @@ private struct Packer {
             paths.append(path)
             guard total <= limits.total else { throw tooMuch("its changed files are") }
             guard paths.count <= limits.count else {
-                throw LocalWork.Refusal(why: "it has more than the \(limits.count) changed files Tako sends\(LocalWork.wayOut)")
+                throw LocalWork.Refusal(why: "it has more than the \(limits.count) changed files Tako sends\(LocalWork.wayOut)", keeps: .infinity)
             }
         }
         // A diff that deletes a file holds all of it.
