@@ -586,9 +586,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The focused agent if it's waiting, otherwise the one that has waited longest.
     private func answerNext(_ answer: PromptAnswer) {
-        let waiting = store.sessions.filter { $0.state.needsAttention }.sorted { $0.stateChangedAt < $1.stateChangedAt }
-        guard let target = store.selected.flatMap({ $0.state.needsAttention ? $0 : nil }) ?? waiting.first else { NSSound.beep(); return }
-        if case .failure = store.answer(target, answer) { NSSound.beep(); store.select(target) }
+        // A key held down is one press, however often it repeats.
+        if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat { return }
+        guard let target = store.answerTarget else { NSSound.beep(); return }
+        switch store.pressAnswer(target, answer) {
+        case .success(.answered): break
+        case .success(.readFirst):
+            // The request is open on its card now, so the card has to be in sight.
+            store.select(target)
+            windowController?.showSidebar()
+        case .failure:
+            NSSound.beep()
+            store.select(target)
+        }
     }
     @objc func nextSession(_ sender: Any?) { store.selectRelative(1) }
     @objc func previousSession(_ sender: Any?) { store.selectRelative(-1) }

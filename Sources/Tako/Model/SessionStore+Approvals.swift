@@ -24,6 +24,7 @@ extension SessionStore {
         let summary = AgentText.describeTool(name: tool, input: input, cwd: json["cwd"] as? String)
         let approval = PendingApproval(source: source, toolName: tool, summary: summary,
                                        request: RequestDetail.guarded(tool: tool, input: input, workspace: session.spec.workPath),
+                                       unnamed: RequestDetail.unnamed(tool: tool, input: input),
                                        suggestions: json["permission_suggestions"], reply: reply)
         if approvesInPhoneMode(session, approval) {
             allowForPhoneMode(session, approval)
@@ -70,6 +71,13 @@ extension SessionStore {
         if approvals[session.id]?.id == id { dropApproval(for: session) } else { _ = removeQueuedApproval(id, for: session) }
     }
 
+    /// Codex says why it asks in `description`. Claude's is the agent's own caption for the
+    /// command, and on any other tool it is an argument like the rest.
+    private static func statedReason(_ source: String, tool: String, input: [String: Any]) -> String? {
+        guard source == "codex" || source == CodexAppServer.source, ["Bash", "Edit"].contains(tool) else { return nil }
+        return input["description"] as? String
+    }
+
     private func hold(_ approval: PendingApproval, json: [String: Any], for session: TerminalSession) {
         let tool = approval.toolName
         let summary = approval.summary
@@ -81,7 +89,8 @@ extension SessionStore {
         // Plan mode ends by asking to exit it; the plan is the request.
         session.pendingPlan = tool == "ExitPlanMode" ? (json["tool_input"] as? [String: Any])?["plan"] as? String : nil
         session.pendingRequest = summary
-        session.pendingCall = PendingToolCall(tool: tool, input: input, cwd: json["cwd"] as? String, workspace: session.spec.workPath)
+        session.pendingCall = PendingToolCall(tool: tool, input: input, cwd: json["cwd"] as? String, workspace: session.spec.workPath,
+                                              statedReason: Self.statedReason(approval.source, tool: tool, input: input))
         // Nil for anything else: a question answered just before must not stand in for this request.
         session.pendingQuestion = tool == "AskUserQuestion" ? PendingQuestion.parse(toolInput: input) : nil
         session.record(.approval, "Asked to run \(summary)")

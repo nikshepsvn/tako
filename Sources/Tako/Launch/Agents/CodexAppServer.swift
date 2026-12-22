@@ -63,6 +63,7 @@ final class CodexAppServer {
                 var input: [String: Any] = paths.first.map { ["file_path": $0] } ?? [:]
                 // One yes covers every file in the change, so every one of them is asked about.
                 if paths.count > 1 { input["also_changes"] = Array(paths.dropFirst()) }
+                if let reason { input["description"] = reason }
                 payload["tool_input"] = input
             }
             if let always = alwaysDecision { payload["permission_suggestions"] = [["type": "codexDecision", "decision": always]] }
@@ -173,6 +174,9 @@ final class CodexAppServer {
     /// Threads seen starting or named by a hook, followed or not yet.
     private var known: Set<String> = []
     private var fileChanges: [String: [String]] = [:]
+    /// The items in `fileChanges`, oldest first.
+    private var fileChangeOrder: [String] = []
+    private static let fileChangesKept = 50
     private var closed = false
 
     /// Whether a thread's approvals reach Tako here.
@@ -261,7 +265,10 @@ final class CodexAppServer {
             if succeeded { followed.insert(thread) }
         case .fileChange(let itemID, let paths):
             fileChanges[itemID] = paths
-            if fileChanges.count > 50 { fileChanges.removeAll() }
+            fileChangeOrder.removeAll { $0 == itemID }
+            fileChangeOrder.append(itemID)
+            // The oldest go first: the newest are the ones an approval is about to name.
+            while fileChangeOrder.count > Self.fileChangesKept { fileChanges[fileChangeOrder.removeFirst()] = nil }
         case .other:
             break
         }

@@ -68,7 +68,7 @@ extension SessionStore {
     /// wouldn't leave for the user, and never a question or a plan.
     func approvesInPhoneMode(_ session: TerminalSession, _ approval: PendingApproval) -> Bool {
         isPhoneModeOn && !session.isSumi && !Self.asksTheUser.contains(approval.toolName)
-            && RiskyRequest.reason(tool: approval.toolName, request: approval.request, workspace: session.spec.workPath) == nil
+            && whyLeftToUser(session, approval) == nil
     }
 
     /// The app's own confirmations (starting servers and agents, closing terminals) have no one to

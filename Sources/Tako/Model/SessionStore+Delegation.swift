@@ -268,8 +268,9 @@ extension SessionStore {
         }
         let request = approval?.request ?? pending ?? waiting
         let summary = approval?.summary ?? waiting
-        let whole = session.pendingDetail?.forSumi
-        if answer != .deny, let why = RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) {
+        let detail = session.pendingDetail, whole = detail?.forSumi
+        let unnamed = approval?.unnamed ?? detail?.unnamed
+        if answer != .deny, let why = unnamed ?? RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) {
             if phoneModeSince != nil {
                 guard userApproved else {
                     return .failure(DelegationError("\(why): ask the user on their phone about exactly this request (\(whole?.text ?? summary)); "
@@ -280,8 +281,8 @@ extension SessionStore {
                 escalate(session, why: "\(why) (\(summary))")
                 return .failure(DelegationError("left for the user: \(why)"))
             }
-        } else if answer != .deny, !userApproved, let whole, !whole.isWhole {
-            let why = "it's too long to show Sumi whole"
+        } else if answer != .deny, !(userApproved && phoneModeSince != nil), let detail, let whole, !whole.isWhole || !detail.isComplete {
+            let why = whole.isWhole ? "the agent didn't say what it would change" : "it's too long to show Sumi whole"
             if phoneModeSince != nil {
                 return .failure(DelegationError("\(why): tell the user on their phone that part of it is missing and ask about this request (\(whole.text)); "
                     + "if they say yes, call answer_prompt again with user_approved true, otherwise deny"))
@@ -518,7 +519,8 @@ extension SessionStore {
         guard approving, !userApproved, case .needsInput(let waiting) = session.state else { return nil }
         let approval = approvals[session.id]
         let request = approval?.request ?? session.pendingRequest ?? waiting
-        guard let why = RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) else { return nil }
+        guard let why = approval?.unnamed ?? session.pendingDetail?.unnamed
+            ?? RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) else { return nil }
         return DelegationError("@\(session.label) is asking about \(why) (\(session.pendingDetail?.forSumi.text ?? approval?.summary ?? waiting)): ask the user on their phone; if they say yes, call again with user_approved true")
     }
 

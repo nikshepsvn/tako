@@ -205,6 +205,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         return wrapper
     }
 
+    func showSidebar() {
+        if sidebarItem?.isCollapsed == true { toggleSidebar() }
+    }
+
     func toggleSidebar() {
         guard let sidebarItem else { return }
         if Motion.reduced { sidebarItem.isCollapsed.toggle() }

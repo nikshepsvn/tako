@@ -81,11 +81,93 @@ final class ApprovalFlowTests: XCTestCase {
 
     func testPhoneModeHoldsAChangeWhenAnyOfItsFilesIsOutside() throws {
         let (store, api) = fixture()
-        store.setPhoneMode(true)
+        store.phoneModeSince = Date()
+        _ = store.adoptIntoPhoneMode(api)
         let payload: [String: Any] = ["hook_event_name": "PermissionRequest", "tool_name": "Edit",
                                       "tool_input": ["file_path": "/tmp/a.swift", "also_changes": ["/tmp/b.swift", "/etc/hosts"]]]
         store.registerApproval(for: api, source: "codex-app-server", payload: String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)) { _ in }
         XCTAssertTrue(api.hasHookApproval, "one file outside the workspace holds the whole change")
+    }
+
+    func testPhoneModeAndSumiNeverAllowAChangeThatNamesNoFile() {
+        let (store, api) = fixture()
+        store.phoneModeSince = Date()
+        _ = store.adoptIntoPhoneMode(api)
+        store.registerApproval(for: api, source: "codex-app-server", payload: payload("Edit", [:])) { _ in }
+        XCTAssertTrue(api.hasHookApproval, "held, not allowed")
+        guard case .failure(let error) = store.answerForSumi(api, .approve, reason: nil) else { return XCTFail("allowed blind") }
+        XCTAssertTrue(error.description.contains("doesn't say which file"), error.description)
+    }
+
+    func testSumiCannotApproveAChangeWithoutItsText() {
+        let (store, api) = fixture()
+        _ = store.delegate(api, scope: .count(5), note: nil)
+        store.registerApproval(for: api, source: "codex-app-server", payload: payload("Edit", ["file_path": "/tmp/a.swift"])) { _ in }
+        for claimsYes in [false, true] {
+            guard case .failure(let error) = store.answerForSumi(api, .approve, reason: nil, userApproved: claimsYes) else { return XCTFail("approved unread") }
+            XCTAssertTrue(error.description.contains("didn't say what it would change"), error.description)
+        }
+        XCTAssertTrue(api.hasHookApproval)
+    }
+
+    // MARK: - Pressing Allow
+
+    func testAllowOpensARequestThatHidesItsRiskAndOnlyALaterPressAllowsIt() {
+        let (store, api) = fixture()
+        let replies = Replies()
+        let start = Date()
+        let command = (1...8).map { "echo \($0)" }.joined(separator: "\n") + "\nrm -rf build"
+        store.registerApproval(for: api, source: "claude", payload: bash(command)) { replies.texts.append($0.text) }
+        XCTAssertEqual(press(store, api, .approve, start), .readFirst)
+        XCTAssertEqual(api.openedRequest?.id, api.pendingDetail?.id, "the card opens")
+        XCTAssertEqual(press(store, api, .approve, start + 0.2), .readFirst, "a double-click is one press")
+        XCTAssertTrue(replies.texts.isEmpty)
+        XCTAssertEqual(press(store, api, .approve, start + 2), .answered)
+        XCTAssertEqual(replies.texts.count, 1)
+    }
+
+    func testAlwaysAndAClosedCardAreHeldBackToo() {
+        let (store, api) = fixture()
+        let start = Date()
+        let command = (1...8).map { "echo \($0)" }.joined(separator: "\n") + "\nrm -rf build"
+        store.registerApproval(for: api, source: "claude", payload: bash(command)) { _ in }
+        XCTAssertEqual(press(store, api, .always, start), .readFirst)
+        api.openedRequest = nil
+        XCTAssertEqual(press(store, api, .approve, start + 2), .readFirst, "closed again")
+        XCTAssertEqual(press(store, api, .deny, start + 2), .answered, "denying needs no reading")
+    }
+
+    func testAnOrdinaryRequestIsAllowedAtOnce() {
+        let (store, api) = fixture()
+        store.registerApproval(for: api, source: "claude", payload: bash((1...12).map { "echo \($0)" }.joined(separator: "\n"))) { _ in }
+        XCTAssertEqual(press(store, api, .approve, Date()), .answered)
+    }
+
+    func testASecondPressNeverAnswersAnotherAgent() {
+        let start = Date(timeIntervalSince1970: 0)
+        func item(_ waiting: Bool, _ at: TimeInterval, more: Bool = false) -> AnswerTarget.Item {
+            .init(id: UUID(), isWaiting: waiting, since: start + at, hasMoreInLine: more)
+        }
+        let old = item(true, 1), late = item(true, 5), between = item(false, 9, more: true), done = item(false, 9)
+        XCTAssertNil(AnswerTarget.choose([late, old, between], selected: between.id), "its next request is on its way")
+        XCTAssertEqual(AnswerTarget.choose([late, old, done], selected: done.id), old.id)
+        XCTAssertEqual(AnswerTarget.choose([late, old], selected: late.id), late.id)
+        XCTAssertNil(AnswerTarget.choose([done], selected: done.id))
+    }
+
+    func testTheShortcutWaitsForTheSelectedAgentsNextRequest() {
+        let api = agent("api"), web = agent("web")
+        let store = SessionStore(previewSessions: [api, web], previewLayout: .focus)
+        [api, web].forEach { $0.store = store }
+        store.registerApproval(for: web, source: "claude", payload: bash("make web")) { _ in }
+        store.registerApproval(for: api, source: "claude", payload: bash("make one")) { _ in }
+        store.registerApproval(for: api, source: "claude", payload: bash("make two")) { _ in }
+        store.selectedID = api.id
+        XCTAssertTrue(store.answerTarget === api)
+        _ = store.answer(api, .approve)
+        XCTAssertNil(store.answerTarget, "not web, which the user hasn't looked at")
+        wait(until: { api.hasHookApproval })
+        XCTAssertTrue(store.answerTarget === api)
     }
 
     // MARK: - ⌘J
@@ -147,16 +229,27 @@ final class ApprovalFlowTests: XCTestCase {
     }
 
     private func fixture() -> (SessionStore, TerminalSession) {
-        let api = TerminalSession(spec: LaunchSpec(label: "api", kind: .claude, cwd: "/tmp"), resume: false)
-        addTeardownBlock { @MainActor in api.terminate() }
-        api.apply(.processStarted, source: "test", force: .working)
+        let api = agent("api")
         let store = SessionStore(previewSessions: [api], previewLayout: .focus)
         api.store = store
         return (store, api)
     }
 
-    private func bash(_ command: String) -> String {
-        let payload: [String: Any] = ["hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": ["command": command]]
+    private func agent(_ label: String) -> TerminalSession {
+        let session = TerminalSession(spec: LaunchSpec(label: label, kind: .claude, cwd: "/tmp"), resume: false)
+        addTeardownBlock { @MainActor in session.terminate() }
+        session.apply(.processStarted, source: "test", force: .working)
+        return session
+    }
+
+    private func press(_ store: SessionStore, _ session: TerminalSession, _ answer: PromptAnswer, _ now: Date) -> AnswerPress? {
+        try? store.pressAnswer(session, answer, now: now).get()
+    }
+
+    private func bash(_ command: String) -> String { payload("Bash", ["command": command]) }
+
+    private func payload(_ tool: String, _ input: [String: Any]) -> String {
+        let payload: [String: Any] = ["hook_event_name": "PermissionRequest", "tool_name": tool, "tool_input": input]
         return String(decoding: (try? JSONSerialization.data(withJSONObject: payload)) ?? Data(), as: UTF8.self)
     }
 

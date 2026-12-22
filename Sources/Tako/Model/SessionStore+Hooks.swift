@@ -285,10 +285,7 @@ extension SessionStore {
             let changed = turnEnded && OwnChanges.happened(in: turn, at: path, session: id)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    session.diffStat = stat
-                    if changed { session.hasUnreviewedWork = true }
-                    // What an earlier turn changed still wants a review after one that changed nothing.
-                    if turnEnded, session.hasUnreviewedWork, let stat, !stat.isEmpty, session.state == .idle { session.readyForReview = true }
+                    session.takeDiff(stat, changed: changed, turnEnded: turnEnded)
                 }
             }
         }
