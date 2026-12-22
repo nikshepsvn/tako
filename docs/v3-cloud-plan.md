@@ -609,7 +609,7 @@ only lends it connections, so the tests run it as it is, on the real `BoxManager
   an idle pane on the same box doesn't, nor does the moving agent's own on the way home.
 - *Nothing left over.* What a move packs lies in `~/.tako/moves/<tmux session>` on the box. It goes once it
   is here, after a failure, with the copy that is ended, and at the agent's next start there after a crash.
-- *How much comes home.* At most 200 MB zipped and 1 GB unpacked, and it must fit on this Mac's disk with
+- *How much comes home.* At most 200 MB zipped, 1 GB unpacked and 200,000 files, and it must fit on this Mac's disk with
   500 MB to spare (`MoveLimits`). What the box says is checked before anything is fetched; the limits are
   then kept here too, whatever it said.
 - *Ending copies.* A copy to be ended is written down first. It is off the list only after a run that

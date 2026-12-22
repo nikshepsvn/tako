@@ -280,11 +280,27 @@ final class MoveHomeTests: XCTestCase {
         try Data(count: 40_000_000).write(to: inside.appendingPathComponent("zeros"))
         let parcel = try MoveArchive.pack(inside)
         XCTAssertLessThan(parcel.count, 100_000)
-        XCTAssertThrowsError(try MoveArchive.unpack(parcel, into: out, limit: 1_000_000))
+        XCTAssertThrowsError(try MoveArchive.unpack(parcel, into: out, limit: 1_000_000, entries: 2))
         // What it takes on the disk: tar gives the file its full length all the same.
         let written = try out.appendingPathComponent("zeros").resourceValues(forKeys: [.fileAllocatedSizeKey]).fileAllocatedSize
         XCTAssertLessThan(try XCTUnwrap(written), 12_000_000)
-        try MoveArchive.unpack(parcel, into: URL(fileURLWithPath: git.folder + "/fits"), limit: 40_000_000)
+        try MoveArchive.unpack(parcel, into: URL(fileURLWithPath: git.folder + "/fits"), limit: 40_000_000, entries: 2)
+        XCTAssertThrowsError(try MoveArchive.unpack(parcel, into: URL(fileURLWithPath: git.folder + "/many"), limit: 40_000_000, entries: 0), "more files than it said")
+    }
+
+    /// Each takes a kilobyte in the archive whatever is in it, which was more than Tako let through:
+    /// such an agent could never come back.
+    func testThousandsOfTinyFilesComeHome() async throws {
+        let scene = try MoveScene()
+        let cloud = try await scene.move(), history = "/file-history/\(MoveScene.id)"
+        let there = URL(fileURLWithPath: scene.box.home.path + "/.claude" + history)
+        try FileManager.default.createDirectory(at: there, withIntermediateDirectories: true)
+        for number in 0..<12_000 { try Data("x".utf8).write(to: there.appendingPathComponent("\(number)@v1")) }
+        scene.limits.entries = 12_000
+        await refused(scene, from: cloud, "files, and Tako brings 12000 home at most")
+        scene.limits.entries = MoveLimits().entries
+        _ = try await scene.move(from: cloud)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: scene.home.path + history).count, 12_000)
     }
 
     /// The box can say less than its commits hold, which git here knows.

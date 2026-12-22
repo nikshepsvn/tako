@@ -321,12 +321,12 @@ final class CloudMove {
         let packed = try await command(MoveScripts.pack, env)
         guard let at = MoveScripts.answer("at", in: packed), at.count == 2, let staged = MoveScripts.answer("staged", in: packed)?.first,
               let talk = MoveScripts.answer("talk", in: packed)?.first, let sum = MoveScripts.answer("parcel", in: packed)?.first,
-              let sizes = MoveScripts.answer("size", in: packed)?.map({ Int($0) ?? -1 }), sizes.count == 3 else {
+              let sizes = MoveScripts.answer("size", in: packed)?.map({ Int($0) ?? -1 }), sizes.count == 4 else {
             throw MoveFailure("the box didn't say what it packed")
         }
 
         let limits = limits
-        try await Task.detached { try limits.check(zipped: sizes[0], unpacked: sizes[1], files: sizes[2], root: project.root) }.value
+        try await Task.detached { try limits.check(zipped: sizes[0], unpacked: sizes[1], entries: sizes[2], files: sizes[3], root: project.root) }.value
 
         try enter(.sending, "Bringing its work and conversation here")
         let data = try await Task.detached { try shell.get(session: plan.tmuxSession, size: sizes[0]) }.value
@@ -348,7 +348,7 @@ final class CloudMove {
         record.copied = .init(path: new.workPath, branch: new.worktreeBranch ?? "", commit: at[0], tree: at[1], talk: talk,
                               others: Dictionary(extras.filter { !$0.isHere }.map { ($0.branch, $0.id) }, uniquingKeysWith: { $1 }))
         try enter(.sending, "Bringing its work and conversation here")
-        try await Task.detached { try MoveArchive.unpack(data, into: scratch, limit: sizes[1]); try landing.land(scratch) }.value
+        try await Task.detached { try MoveArchive.unpack(data, into: scratch, limit: sizes[1], entries: sizes[2]); try landing.land(scratch) }.value
         var isOut = false
         do {
             let foreign = try await Task.detached { try MoveTrust.found(in: new.workPath, known: known, project: project.root, account: history.root) }.value

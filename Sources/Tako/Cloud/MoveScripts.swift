@@ -214,9 +214,10 @@ enum MoveScripts {
     done
     echo "talk $(sum "$move/x/talk/$id.jsonl")"
     unpacked=$(find "$move/x" -type f -exec cat {} + | wc -c)
+    entries=$(find "$move/x" | wc -l)
     tar -czf "$move/parcel" -C "$move/x" . && rm -rf "$move/x" || fail "the box has no room to pack the agent"
     echo "parcel $(sum "$move/parcel")"
-    echo "size $(($(wc -c < "$move/parcel"))) $((unpacked)) $(aside ls-tree -r -l "$tree" | awk '{ n += $4 } END { printf "%.0f", n }')"
+    echo "size $(($(wc -c < "$move/parcel"))) $((unpacked)) $((entries)) $(aside ls-tree -r -l "$tree" | awk '{ n += $4 } END { printf "%.0f", n }')"
     git status --porcelain --ignored | sed -n 's/^!! //p' > "$scratch/ignored"
     head -n 40 "$scratch/ignored" | sed 's/^/ignored /'
     echo "count-ignored $(($(wc -l < "$scratch/ignored")))"
