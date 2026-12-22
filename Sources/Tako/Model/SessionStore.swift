@@ -182,6 +182,8 @@ final class SessionStore: ObservableObject {
     var messagesHeld: [SavedMessages.Item] = []
     /// Told of every turn whose result stands (TurnTracking).
     var onTurnSettled: [(TerminalSession, TurnResult) -> Void] = []
+    /// The helpers that work in the user's Chrome for cloud agents.
+    private(set) lazy var chromeHelpers = ChromeHelpers(store: self)
     /// Previews and tests post no banners.
     private(set) var notifiesUser = true
     /// Previews and tests write nothing to disk: the test host shares the app's support folder.
@@ -334,7 +336,7 @@ final class SessionStore: ObservableObject {
     var projects: [(name: String, agents: [TerminalSession])] {
         var order: [String] = []
         var groups: [String: [TerminalSession]] = [:]
-        for session in sessions where session.kind.isAgent && !session.isSumi {
+        for session in sessions where session.kind.isAgent && !session.isSumi && !session.isChromeHelper {
             let name = session.git?.project ?? "Scratch"
             if groups[name] == nil { order.append(name) }
             groups[name, default: []].append(session)
@@ -533,6 +535,7 @@ final class SessionStore: ObservableObject {
         // a Chromium renderer.
         // Its workspace's dev server goes too: restored without it, it would hold the port forever.
         if session.kind.isAgent { (browsers(ownedBy: session) + servers(ownedBy: session)).forEach(close) }
+        chromeHelpers.sessionClosed(session)
         dropAllApprovals(for: session)
         delegatedChildGone(session, .closed)
         messagesDropped(from: session, reason: "@\(session.label) was closed")
@@ -674,7 +677,7 @@ final class SessionStore: ObservableObject {
 
     /// Sidebar order: agents by project, then servers and shells.
     var navigationOrder: [TerminalSession] {
-        projects.flatMap { $0.agents.flatMap { [$0] + browsers(ownedBy: $0) } } + utilities + looseBrowsers
+        projects.flatMap { $0.agents.flatMap { [$0] + chromeHelpers(ownedBy: $0) + browsers(ownedBy: $0) } } + utilities + looseBrowsers
     }
 
     func selectRelative(_ offset: Int) {
@@ -697,9 +700,11 @@ final class SessionStore: ObservableObject {
         notifier.updateBadge(count: attentionCount)
         if previous == .working { markFinished(session) }
         onStatusChange?()
-        reportToSumi(session, from: previous)
+        chromeHelpers.stateChanged(session)
+        // Sumi hears nothing of a Chrome helper: what it says comes from the user's signed-in pages.
+        if !session.isChromeHelper { reportToSumi(session, from: previous) }
         healthStateChanged(session, from: previous)
-        adoptIntoPhoneMode(session)
+        if !session.isChromeHelper { adoptIntoPhoneMode(session) }
         delegationStateChanged(session, from: previous)
         watchOverlaps(session, from: previous)
         agentToolsStateChanged(session)
@@ -807,7 +812,7 @@ final class SessionStore: ObservableObject {
     func persist() {
         guard mayPersist else { return }
         persistWork?.cancel()
-        let specs = knownSpecs, unreadable = restoration.unreadable
+        let specs = savedSpecs, unreadable = restoration.unreadable
         let url = stateFile
         let work = DispatchWorkItem { Self.write(specs, unreadable: unreadable, to: url) }
         persistWork = work
@@ -824,7 +829,7 @@ final class SessionStore: ObservableObject {
         marksWork = nil
         // On screen until this moment.
         if NSApp.isActive { selected?.lastViewedAt = Date() }
-        let specs = knownSpecs, unreadable = restoration.unreadable, marks = currentMarks()
+        let specs = savedSpecs, unreadable = restoration.unreadable, marks = currentMarks()
         let url = stateFile, marksURL = marksFile
         Self.persistQueue.sync {
             Self.write(specs, unreadable: unreadable, to: url)

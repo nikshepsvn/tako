@@ -369,7 +369,11 @@ final class CloudSessions {
             Task { await self.boxes.extend([project.key], ttlSeconds: nil) }
             self.pollPanes()
         }
-        link.onDrop = { [weak self] in self?.ports.dropped(box: boxID) }
+        link.onDrop = { [weak self] in
+            guard let self else { return }
+            self.ports.dropped(box: boxID)
+            TerminalSessionFactory.store?.chromeHelpers.linkDropped(self.agents(onBox: boxID))
+        }
         links[endpoint.boxID] = link
         link.start()
     }
@@ -378,6 +382,15 @@ final class CloudSessions {
     func openLink(of id: UUID) -> (ControlLink, CloudSessionPlan)? {
         guard let plan = plan(id), let link = boxIDs[plan.project.key].flatMap({ links[$0] }), link.connected else { return nil }
         return (link, plan)
+    }
+
+    private func agents(onBox box: String) -> [UUID] {
+        cloudIDs.filter { id in plan(id).flatMap { boxIDs[$0.project.key] } == box }.map { $0 }
+    }
+
+    /// Whether the agent's box can reach Tako right now.
+    func isLinked(_ id: UUID) -> Bool {
+        plan(id).flatMap { boxIDs[$0.project.key] }.flatMap { links[$0]?.connected } == true
     }
 
     private func stopLink(project key: String) {

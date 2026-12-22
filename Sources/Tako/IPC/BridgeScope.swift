@@ -7,6 +7,7 @@ import Foundation
 struct BridgeScope {
     /// The only tools a cloud agent is offered or may call. A new tool stays out until it is
     /// added here. agent_changes is out because it reads the Mac's checkout, not the box's.
+    /// `ask_chrome` is apart: it reaches no terminal, and only the user turns it on (AskChrome).
     nonisolated static let tools: Set<String> = [
         "list_terminals", "send_message", "read_terminal", "wait_for", "set_status", "rename_terminal", "notify_user",
         "start_agent", "task_result", "close_terminal",
