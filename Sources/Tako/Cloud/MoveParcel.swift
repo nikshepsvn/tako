@@ -206,6 +206,7 @@ struct MoveExtra: Equatable, Sendable {
     static func placed(_ extras: [MoveExtra], root: String, agent: LaunchSpec) -> [MoveExtra] {
         guard !extras.isEmpty else { return [] }
         var names = MoveNames(root: root), stashes = 0
+        // Not for the agent's own branch, which has its name from this Mac and may well be on GitHub.
         if let branch = agent.worktreeBranch { names.take(branch) }
         return extras.map { extra in
             var extra = extra
@@ -217,7 +218,7 @@ struct MoveExtra: Equatable, Sendable {
             let folder = agent.worktreeName ?? "agent"
             let name = extra.isStash ? "\(folder)-stash-\(stashes)" : MoveNames.isBranch(extra.title) ? extra.title : "\(folder)-branch-\(extra.number)"
             let flat = name.replacingOccurrences(of: "/", with: "-") + "-box"
-            extra.branch = names.isFree(name) ? name : names.fresh(flat) ?? flat
+            extra.branch = names.isFree(name) && !names.isTheirs(name) ? name : names.fresh(flat) ?? flat
             names.take(extra.branch)
             return extra
         }
@@ -230,6 +231,9 @@ struct MoveNames {
     private let root: String
     /// Branches, and first parts of names that belong to something else, in small letters.
     private var taken: Set<String>
+    /// What GitHub or another remote calls its own, in small letters: `git checkout develop` makes that
+    /// branch from theirs, unless there is one of the name.
+    private let theirs: Set<String>
 
     /// Blocking: asks git.
     init(root: String) {
@@ -237,10 +241,13 @@ struct MoveNames {
         func lines(_ arguments: [String]) -> [String] { Git.run(arguments, at: root)?.split(separator: "\n").map(String.init) ?? [] }
         // Also for names that GitHub gets later. One that was taken off the list still has its branches.
         let remotes = lines(["remote"]) + lines(["for-each-ref", "--format=%(refname:lstrip=2)", "refs/remotes"]).compactMap { $0.split(separator: "/").first.map(String.init) }
+        theirs = Set(lines(["for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes"]).map { $0.lowercased() })
         taken = Set((lines(["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"]) + remotes + ["refs", "heads", "tags", "remotes", "stash"]).map { $0.lowercased() })
     }
 
     mutating func take(_ name: String) { taken.insert(name.lowercased()) }
+
+    func isTheirs(_ name: String) -> Bool { theirs.contains(name.lowercased()) }
 
     static func isBranch(_ name: String) -> Bool {
         CloudTransport.isSafeRef(name) && !name.hasPrefix("-") && Git.run(["check-ref-format", "refs/heads/" + name], at: "/") != nil

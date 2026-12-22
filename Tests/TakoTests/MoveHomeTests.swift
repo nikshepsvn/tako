@@ -225,16 +225,36 @@ final class MoveHomeTests: XCTestCase {
             let before = scene.mac.git(scene.root, "rev-parse", "origin/main", "v1", "HEAD"), home = try await scene.move(from: cloud)
             XCTAssertEqual(scene.mac.git(scene.root, "for-each-ref", "--format=%(refname)", "--points-at", evil), "refs/heads/" + here)
             XCTAssertEqual(scene.mac.git(scene.root, "rev-parse", "origin/main", "v1", "HEAD"), before, name)
-            XCTAssertEqual(scene.current?.renamed, name == here ? nil : "\(name) is \(here)", "the user is told")
+            XCTAssertEqual(scene.current?.branches, name == here ? here : "\(here) (\(name) on the box)", "the user is told")
             scene.mac.git(scene.root, "update-ref", "-d", "refs/heads/" + here)
             scene.mac.git(place, "update-ref", "-d", "refs/heads/" + name)
             XCTAssertFalse(home.isCloud)
         }
     }
 
+    /// `git checkout develop` makes that branch from GitHub's, unless there is one: the box's.
+    func testABranchGitHubHasToKeepsItsNameForGitHubs() async throws {
+        let scene = try MoveScene()
+        scene.mac.git(scene.root, "push", "-q", "origin", "main:develop", "main:team/next")
+        scene.mac.git(scene.root, "fetch", "-q")
+        let (cloud, place) = try await moved(scene), theirs = scene.mac.git(scene.root, "rev-parse", "origin/develop")
+        for name in ["develop", "Team/Next", "ideas/new"] { scene.mac.git(place, "update-ref", "refs/heads/" + name, scene.mac.git(place, "commit-tree", "-p", "HEAD", "-m", name, "HEAD^{tree}")) }
+        scene.mac.write(place, "a.txt", "set aside\n")
+        scene.mac.git(place, "stash", "push", "-q", "-m", "half done")
+        let home = try await scene.move(from: cloud), said = try XCTUnwrap(scene.current?.branches)
+        for text in ["develop-box (develop on the box)", "Team-Next-box (Team/Next on the box)", "ideas/new", "\(home.worktreeName ?? "?")-stash-1 (a stash)"] {
+            XCTAssertTrue(said.contains(text), "\(text): \(said)")
+        }
+        scene.mac.git(scene.root, "checkout", "-q", "develop")
+        XCTAssertEqual(scene.mac.git(scene.root, "rev-parse", "HEAD"), theirs)
+    }
+
     func testTheAgentsOwnBranchHidesNothingEither() throws {
         let git = try GitFixture()
         git.addOrigin()
+        // Pushed already, as for a pull request: it keeps its name.
+        git.git(git.root, "push", "-q", "origin", "main:topic")
+        git.git(git.root, "fetch", "-q")
         var spec = LaunchSpec(label: "alpha", kind: .claude, cwd: git.root)
         spec.worktreeName = "alpha"
         for (own, here) in ["origin/main": "origin-main-box", "HEAD": "HEAD-2", "main": "main-2", "topic": "topic", "main/x": "main-x-box"] {

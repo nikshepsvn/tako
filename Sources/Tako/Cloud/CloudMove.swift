@@ -94,8 +94,8 @@ final class CloudMove {
     private var heard = false
     private var signIn: BoxSignIn?
     private(set) var wasInterrupted = false
-    /// Branches from the box that have another name here, for the user.
-    private(set) var renamed: String?
+    /// The branches that came home besides its own, for the user.
+    private(set) var branches: String?
     /// What a move that failed couldn't take off the box again, for the user.
     private(set) var left: String?
 
@@ -347,8 +347,7 @@ final class CloudMove {
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("tako-move-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: scratch) }
         record.new = new
-        let others = extras.filter { !$0.isStash && $0.title != $0.branch }.map { "\($0.title) is \($0.branch)" }
-        renamed = others.isEmpty ? nil : BoxText.printable(others.prefix(10).joined(separator: ", ")) + (others.count > 10 ? " and \(others.count - 10) more" : "")
+        branches = Self.newBranches(extras)
         record.notice = Self.notice(toMac: packed, extras: extras, from: "~/work/\(project.name)/" + (plan.worktreePath ?? ""), to: new, continues: wasInterrupted)
         record.copied = .init(path: new.workPath, branch: new.worktreeBranch ?? "", commit: at[0], tree: at[1], talk: talk,
                               others: Dictionary(extras.filter { !$0.isHere }.map { ($0.branch, $0.id) }, uniquingKeysWith: { $1 }))
@@ -399,6 +398,15 @@ final class CloudMove {
     }
 
     // MARK: - Names and words
+
+    /// Every branch this Mac gets besides the agent's own, for the user: each can be checked out or merged
+    /// by its name like one of theirs.
+    nonisolated static func newBranches(_ extras: [MoveExtra]) -> String? {
+        let names = extras.filter { !$0.isHere || (!$0.isStash && $0.title != $0.branch) }.map { extra in
+            extra.branch + (extra.isStash ? " (a stash)" : extra.title == extra.branch ? "" : " (\(extra.title) on the box)")
+        }
+        return names.isEmpty ? nil : BoxText.printable(names.joined(separator: ", "))
+    }
 
     /// The agent as it is on the box: in a worktree of its own, on its own branch if it had one.
     nonisolated static func onBox(_ old: LaunchSpec, project: CloudProject, branch: String?, taken: Set<String>) -> LaunchSpec {
