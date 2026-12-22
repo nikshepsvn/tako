@@ -160,10 +160,15 @@ struct OwnWork: Equatable {
             return (0, !elsewhere)
         }
         for place in Self.tips(of: places, at: path, git: git) {
-            // A squash merge leaves no matching commits, so a branch whose merge would change
-            // nothing counts as landed.
+            // A squash merge leaves no matching commits, but merging the branch again would change
+            // nothing. That is also so when the agent has since undone what was merged, so each
+            // commit is then looked at by itself.
             let merged = git(["-C", path, "merge-tree", "--write-tree", "--no-messages", place.commit, head])
-            if merged?.split(separator: "\n").first.map(String.init) == place.tree { return (0, false) }
+            if merged?.split(separator: "\n").first.map(String.init) == place.tree {
+                onlyHere = onlyHere.filter { !Self.landed(String($0), of: head, in: place.commit, at: path, git: git) }
+                if onlyHere.isEmpty { return (0, false) }
+                continue
+            }
             // "-" marks a commit whose change is there under another hash. If git fails here,
             // the commits stay counted.
             let cherry = git(["-C", path, "cherry", place.commit, head]) ?? ""
@@ -171,6 +176,19 @@ struct OwnWork: Equatable {
             if onlyHere.isEmpty { return (0, false) }
         }
         return (onlyHere.count, false)
+    }
+
+    /// Whether `place` has what the branch made of its work from `commit` on, or at least what
+    /// `commit` itself did. A removal made after the squash merge is in neither.
+    private static func landed(_ commit: String, of head: String, in place: String, at path: String, git: GitRunner) -> Bool {
+        /// Whether going from `commit`'s parent to `end` is a change `place` already has. This older
+        /// form of merge-tree takes the starting point, which --write-tree can't before git 2.40.
+        /// It prints what would change; a file both sides changed is listed even if nothing would.
+        func has(_ end: String) -> Bool {
+            guard let changes = git(["-C", path, "merge-tree", "\(commit)^", place, end]) else { return false }
+            return changes.split(separator: "\n").allSatisfy { $0 == "changed in both" || $0 == "added in both" || $0.hasPrefix("  ") }
+        }
+        return has(head) || has(commit)
     }
 
     // MARK: - Reading refs
