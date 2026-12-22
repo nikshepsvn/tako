@@ -17,8 +17,8 @@ final class CloudPageGuard: @unchecked Sendable {
     /// The tag of the browser each session belongs to.
     private var tags: [String: String] = [:]
     private var waiting: [Int: CheckedContinuation<[String: Any]?, Never>] = [:]
-    /// The address looked for, the ids of what shows it by type, and who waits for them.
-    private var search: (address: String, found: [String: String], answer: CheckedContinuation<DevToolsGate.Tab?, Never>)?
+    /// The address looked for, and the ids of what shows it, by type.
+    private var search: (address: String, found: [String: String])?
     private var closed = false
     /// Called when the connection is lost, and with it what was set on the page.
     private let onLost: @Sendable () -> Void
@@ -88,31 +88,25 @@ final class CloudPageGuard: @unchecked Sendable {
     }
 
     /// Chromium tells of its pages one by one. A list of them all would hold every page's address,
-    /// and a few very long ones would make it too long to take.
+    /// and a few very long ones would make it too long to take. It tells of each as it is when
+    /// asked, and not of a tab whose address changed since, so it is asked again until both show it.
     private func find(_ address: String) async -> DevToolsGate.Tab? {
         let filter = [["type": "tab"], ["type": "page"]]
-        let tab = await withCheckedContinuation { (continuation: CheckedContinuation<DevToolsGate.Tab?, Never>) in
-            queue.async { [self] in
-                guard socket != nil else { return continuation.resume(returning: nil) }
-                search = (address, [:], continuation)
-                Task { _ = await call("Target.setDiscoverTargets", ["discover": true, "filter": filter]) }
-                queue.asyncAfter(deadline: .now() + 6) { [weak self] in self?.found(nil) }
-            }
+        for _ in 0..<100 {
+            queue.sync { search = (address, [:]) }
+            // The pages there are come before the answer.
+            guard await call("Target.setDiscoverTargets", ["discover": true, "filter": filter]) != nil else { return nil }
+            let found = queue.sync { defer { search = nil }; return search?.found ?? [:] }
+            _ = await call("Target.setDiscoverTargets", ["discover": false])
+            if let tab = found["tab"], let page = found["page"] { return DevToolsGate.Tab(tab: tab, page: page) }
+            try? await Task.sleep(for: .milliseconds(50))
         }
-        _ = await call("Target.setDiscoverTargets", ["discover": false])
-        return tab
-    }
-
-    private func found(_ tab: DevToolsGate.Tab?) {
-        let answer = search?.answer
-        search = nil
-        answer?.resume(returning: tab)
+        return nil
     }
 
     private func noticed(_ info: [String: Any]) {
         guard info["url"] as? String == search?.address, let type = info["type"] as? String, let id = info["targetId"] as? String else { return }
         search?.found[type] = id
-        if let tab = search?.found["tab"], let page = search?.found["page"] { found(DevToolsGate.Tab(tab: tab, page: page)) }
     }
 
     // MARK: - Connection
@@ -178,7 +172,6 @@ final class CloudPageGuard: @unchecked Sendable {
         let left = waiting.values
         waiting = [:]
         left.forEach { $0.resume(returning: nil) }
-        found(nil)
         if !closed { onLost() }
     }
 }

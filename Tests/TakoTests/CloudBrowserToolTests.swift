@@ -509,11 +509,12 @@ private final class StubChromium: @unchecked Sendable {
         lock.withLock { asked.append(method) }
         var result: [String: Any] = [:]
         if method == "Target.setDiscoverTargets", params["discover"] as? Bool == true {
+            // Asked too early, Chromium knows the tab without its address, and doesn't tell when it gets one.
+            let isEarly = lock.withLock { asked.filter { $0 == method }.count } == 1
             for name in ["a", "b"] {
                 for type in ["tab", "page"] {
-                    // Chromium tells of a page before it has its address.
-                    send(["method": "Target.targetCreated", "params": ["targetInfo": ["targetId": "\(type)-\(name)", "type": type, "url": ""]]], connection)
-                    send(["method": "Target.targetInfoChanged", "params": ["targetInfo": ["targetId": "\(type)-\(name)", "type": type, "url": "about:blank#tako-" + name]]], connection)
+                    let url = isEarly && type == "tab" ? "" : "about:blank#tako-" + name
+                    send(["method": "Target.targetCreated", "params": ["targetInfo": ["targetId": "\(type)-\(name)", "type": type, "url": url]]], connection)
                 }
             }
         }
