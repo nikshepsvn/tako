@@ -179,7 +179,10 @@ final class SumiConsentTests: XCTestCase {
         // Another change to the same file, alike as far as it can be shown, is waiting by now.
         store.dropApproval(for: api)
         first = nil
+        // Asked before Phone Mode, as the first was: during it an edit inside the project is allowed at once.
+        store.phoneModeSince = nil
         store.registerApproval(for: api, source: "claude", payload: edit("two")) { second = $0.text }
+        store.phoneModeSince = Date()
         guard case .failure = store.answerForSumi(api, .approve, reason: nil, userApproved: true) else {
             return XCTFail("a yes to one text covered another")
         }

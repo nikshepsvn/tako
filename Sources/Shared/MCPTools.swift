@@ -175,7 +175,7 @@ private let toolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "restart_server",
-        "description": "Restart a server by label, e.g. after a config change or a crash. Replies like start_server.",
+        "description": "Restart a server, e.g. after a config change. Replies like start_server.",
         "inputSchema": [
             "type": "object",
             "properties": ["terminal": ["type": "string"]],
@@ -201,7 +201,7 @@ private let toolDefinitions: [[String: Any]] = [
                 "kind": ["type": "string", "enum": ["claude", "codex", "agy"], "description": "Which agent (default: the same as you)"],
                 "model": ["type": "string"],
                 "effort": ["type": "string"],
-                "label": ["type": "string", "description": "Short kebab-case label, e.g. \"auth-migration\""],
+                "label": ["type": "string", "description": "Short kebab-case label"],
                 "worktree": ["type": "boolean", "description": "Its own worktree and branch (default true)"],
             ],
             "required": ["task"],
@@ -212,7 +212,7 @@ private let toolDefinitions: [[String: Any]] = [
         "description": "Show the user a page in your Tako browser, next to you: an HTML file or report you made, or your dev server. Use it whenever you'd otherwise open a page in Chrome or tell the user to. Replies with the page that loaded, or why it didn't.",
         "inputSchema": [
             "type": "object",
-            "properties": ["target": ["type": "string", "description": "A URL (https://…, localhost:3000) or a file path, absolute or relative to your folder"]],
+            "properties": ["target": ["type": "string", "description": "A URL (localhost:3000) or a file path"]],
             "required": ["target"],
         ],
     ],
