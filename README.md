@@ -466,7 +466,7 @@ The interface is built on one design system, `Sources/Tako/UI/Design.swift`: six
 
 Tako was called Hyperterm until October 2026. An existing install migrates automatically on first launch: `~/.hyperterm` moves to `~/.tako` and stays behind as a symlink to it (so PATH lines, worktrees and saved paths keep working), the CEF cache moves to `~/Library/Caches/Tako`, and Claude channels are re-registered as `tako`. The bundle id (`dev.hyperterm.app`) keeps the old spelling so your preferences and permissions carry over, as do the `ht` CLI (also linked as `tako`) and the `HT_*` environment variables.
 
-Chromium comes from [CefSwift](https://github.com/Rajaniraiyn/CefSwift) (MIT), vendored at a pinned commit in `Packages/CefSwift` with a small message-pump patch. `scripts/embed-cef.sh` runs after each build: it caches the CEF distribution in `~/Library/Caches/Tako/cef` and assembles the framework plus the five helper apps Chromium needs. Agents' browser tools need Node.js (`npx chrome-devtools-mcp`).
+Chromium comes from [CefSwift](https://github.com/Rajaniraiyn/CefSwift) (MIT), vendored at a pinned commit in `Packages/CefSwift` with a small message-pump patch. `scripts/embed-cef.sh` runs after each build: it caches the CEF distribution in `~/Library/Caches/Tako/cef` and assembles the framework, the five helper apps Chromium needs, and the app that runs cloud agents' browsers in a process of their own. Agents' browser tools need Node.js (`npx chrome-devtools-mcp`).
 
 ### Project layout
 
@@ -482,6 +482,7 @@ Sources/Tako/Browser  Chromium runtime (lazy start, DevTools port), browser surf
 Sources/Tako/Link     Tako Link: Bonjour discovery, pairing codes, encrypted channel, Sumi-to-Sumi messages
 Sources/Tako/UI       Design (tokens + components), LayoutTree, sidebar, sumi, tiles, inspector, switcher, sheets
 Sources/TakoHelper    Chromium helper process (renderer, GPU, utility)
+Sources/TakoBrowser   the Chromium of cloud agents' browsers, a process of its own; Sources/BrowserWire is how Tako talks to it
 Sources/ht            CLI, hook/permission/statusline entry points, stdio MCP server, browser MCP proxy
 Tests/TakoTests       state machine, layout tree, checkpoints (real Git), agent options, project actions, naming,
                       safety, diff parsing, recap

@@ -576,7 +576,7 @@ renamed, binary, executable, symlinked and untracked files; a transfer cut off a
 changed during packing. Then one signed-in resume each way on a real box. Open: submodules and Git LFS
 (refuse, in words, at first).
 
-## An agent's browser on the Mac (built, tried in real Chromium, not yet with a real box)
+## An agent's browser on the Mac (built; the fence tried in real Chromium, not yet with a real box)
 A cloud agent has the browser tools a local agent has. Its browser is a tile under it on the Mac, which
 the user can watch and use (`Cloud/Browser/`, `IPC/Bridge+Browser.swift`).
 - **Tools**: `POST /browser` on the bridge, an MCP server named `browser`, for Claude, Codex and agy
@@ -610,10 +610,39 @@ trusts that address, or a VPN's public names); act in whatever the user signs in
 use the Mac's processor and network within the limits above; show the user a misleading page in the tile; and try a
 hole in Chromium itself. Copying is stopped by a script in the page, not by Chromium.
 
-**Open: a page can still end Chromium, and Tako with it.** Tried in real Chromium: a page that floods the
-console, its title or another frame with messages stops every other page from answering, and Chromium's memory grows by
-up to 2 GB a second until it ends itself. Any page in Tako's browser can, a local one too; a box may mean to.
-Only a Chromium of their own for the cloud browsers would contain it.
+### In a process of its own (built, not yet run with real Chromium)
+
+A page that floods the console, its title or another frame with messages makes Chromium's memory grow by up to
+2 GB a second until it ends itself. While that Chromium was Tako's own, Tako ended with it. So the cloud browsers
+have another one: `Tako Browser.app` inside Tako.app (`Sources/TakoBrowser`), which paints pages into pictures
+that Tako shows in the tiles (`CloudChromium`, `CloudTile`). A page that ends it takes the other cloud browsers
+along, with what was signed in to there. Tako, the user's own browsers and all agents go on.
+
+- **Its life.** It starts with the first cloud browser and ends 10 seconds after the last; who has none pays
+  nothing. It ends when Tako quits or is killed: its input closes, and it watches Tako's process too. While a page
+  is looked at or used it is asked every 5 seconds whether it is there, and ended after three asks without an answer.
+- **When it dies** each of its tiles says so and has Reload. A tile doesn't come back just by being shown, since
+  its page may be the one that did it; Reload or the agent's next call opens it.
+- **What it gets**: no environment of Tako's, no Keychain, an empty folder that goes with it. It is not sandboxed:
+  it runs as the user, as Tako's own Chromium does, and Chromium's own sandbox holds its pages.
+- **The channel** is its input and output, which only Tako holds, in JSON lines (`Sources/BrowserWire`). Pictures come
+  over a Mach port under a random name, and only those the kernel says are from this process are taken. What a page
+  may not do is decided in that process, beside Chromium.
+- **Its DevTools port** is on loopback, as that of the user's browsers is, so any program of the user's can
+  reach it. A box can't: the fence refuses Tako's ports, and this process's count as Tako's.
+- **Painting.** Chromium paints when a page changes, at most 60 times a second, and pictures come over only
+  while the tile can be seen. A page runs while it is seen, and for a minute after an agent's last call.
+- **A page's menu** (right click) shows only within two seconds of the user's own click, so an agent's click never
+  puts a menu on the screen. It has the commands that stay on the page: back, reload, copy, paste and the like.
+- **A refused download** is said in the browser's notes and to the agent.
+
+**Later**: VoiceOver can't read these pages; nothing can be dragged in or out; there is no Developer Tools window.
+The user's own browsers have all three.
+
+**Still to try in real Chromium**: that it starts from there, its idle cost (the aim is what a tile costs today,
+about 1.3% of a core), dropdown lists, right click, dead keys and Japanese input, copy and paste, scroll and zoom,
+and that the fence holds for pages painted this way. Tried so far, with a program in Chromium's place: start and end,
+death and Reload, a stuck process, and that another process's pictures are refused.
 
 ## Several boxes per project
 
