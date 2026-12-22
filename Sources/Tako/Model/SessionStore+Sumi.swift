@@ -356,14 +356,14 @@ extension SessionStore {
 
     // MARK: - Watching
 
-    /// Above this much context in use, Sumi starts a fresh conversation before a digest.
-    static let sumiClearPercent: Double = 60
-
     /// Gathers what Sumi should hear about this change, so one agent's finished work can
     /// start the next. It wakes once for the digest, not once per event.
     func reportToSumi(_ session: TerminalSession, from previous: AgentState) {
+        if waitsOnOwnJob(session, from: previous) { return }
+        logFinish(session, from: previous)
         // The plan moves with its owners even while Sumi is away; Sumi hears when it's back.
         planSawStateChange(session, from: previous)
+        forgetConsent(session, from: previous)
         guard let sumi else { return }
         if sumi.id == session.id {
             // In Phone Mode Sumi is the user's only way in: one that quits comes back, on the phone.
@@ -372,8 +372,7 @@ extension SessionStore {
             flushPeerMessages()
             return
         }
-        // An exited sumi would drop the event; the watch keeps until it can hear.
-        guard !sumi.isExitedProcess else { return }
+        // Events for a Sumi that has quit are kept until one runs again (see flushSumiDigest).
         // An agent launched by an agent can stop at the folder-trust prompt; only the user can
         // answer it, so Sumi is told, to pass that on rather than wait for it.
         if !isPhoneModeOn, session.spec.labelSource == .agent, session.state == .needsInput(TerminalSession.trustReason), previous != session.state {
@@ -381,8 +380,36 @@ extension SessionStore {
                 "it's asking whether to trust this folder. Only the user can answer: they've been notified and can press Trust Folder on its card. Don't send it input", note: nil)))
         }
         extraSumiEvents(session, from: previous).forEach { addToSumiDigest($0) }
-        guard let event = sumiEvent(session, from: previous) else { return }
-        addToSumiDigest(event)
+        guard let (event, watched) = sumiEvent(session, from: previous) else { return }
+        // Nobody waits for an unwatched finish, so it can gather; the rest goes at its kind's pace.
+        if case .finished = event.kind {
+            addFinish(event, of: session, pace: watched ? .soon : .gather)
+        } else {
+            addToSumiDigest(event)
+        }
+    }
+
+    /// A finish goes out with the diff as it is now that the turn is over, read off the main
+    /// thread; the last poll's number would be from before the turn's final edits or commit.
+    private func addFinish(_ event: SumiEvent, of session: TerminalSession, pace: SumiDigest.Pace) {
+        guard !session.spec.isCloud else {
+            var event = event
+            event.facts.insert("diff unknown (cloud)", at: 0)
+            addToSumiDigest(event, pace: pace)
+            return
+        }
+        let reading = UUID()
+        addToSumiDigest(event, pace: pace, reading: reading)
+        let read = readFinishDiff, spec = session.spec
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let stat = read(spec)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.sumiDigest.settle(reading, fact: stat.flatMap { $0.isEmpty ? nil : $0.text })
+                    self?.flushSumiDigest()
+                }
+            }
+        }
     }
 
     /// The steward saw something it won't act on alone; Sumi checks and tells the user.
@@ -394,15 +421,20 @@ extension SessionStore {
         addToSumiDigest(SumiEvent(label: escalation.label, kind: .steward(escalation.message)))
     }
 
-    /// `urgent` (an agent waiting on the user) goes out almost at once; the rest gather for a
-    /// moment so a burst of finishes is one message.
-    func addToSumiDigest(_ event: SumiEvent, urgent: Bool = false) {
-        let first = sumiDigest.isEmpty
-        sumiDigest.add(event, urgent: urgent)
-        if first || urgent {
-            DispatchQueue.main.asyncAfter(deadline: .now() + (urgent ? SumiDigest.urgentWindow : SumiDigest.window)) { [weak self] in
-                self?.flushSumiDigest()
-            }
+    /// `urgent` (an agent waiting on the user) goes out almost at once; the rest gather, each for
+    /// as long as its pace allows, so a burst of news is one message.
+    func addToSumiDigest(_ event: SumiEvent, urgent: Bool = false, asks: [String] = [], pace: SumiDigest.Pace? = nil, reading: UUID? = nil) {
+        let due = sumiDigest.dueAt
+        sumiDigest.add(event, urgent: urgent, pace: pace, reading: reading)
+        sumiDigest.asks += asks
+        if let next = sumiDigest.dueAt, due.map({ next < $0 }) ?? true { scheduleSumiDigest() }
+    }
+
+    /// Flushes when the digest is next due.
+    func scheduleSumiDigest() {
+        guard let due = sumiDigest.dueAt else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, due.timeIntervalSinceNow)) { [weak self] in
+            self?.flushSumiDigest()
         }
     }
 
@@ -429,35 +461,64 @@ extension SessionStore {
 
     /// What this change means for Sumi, if anything. A watched terminal ending its turn
     /// uses up the watch; other kinds of event go here.
-    private func sumiEvent(_ session: TerminalSession, from previous: AgentState) -> SumiEvent? {
+    private func sumiEvent(_ session: TerminalSession, from previous: AgentState) -> (SumiEvent, watched: Bool)? {
+        let watched = sumiWatches[session.id] != nil
         // In Phone Mode Sumi hears how every agent ends a turn, so it can tell the user.
         guard let note = sumiWatches[session.id] ?? (isPhoneModeOn && session.kind.isAgent ? "" : nil) else { return nil }
         let kind: SumiEvent.Kind
+        var facts: [String] = []
         switch session.state {
         // Background subagents outlive the turn; their last SubagentStop reports it instead.
         case .idle where previous == .working && session.runningSubagents.isEmpty:
             // The whole closing message (bounded), so Sumi needn't read_terminal for the rest.
-            let summary = session.lastReply.flatMap { FinalReply.excerpt($0) } ?? Self.turnSummary(session)
-                ?? "turn complete (read_terminal for its reply)"
-            kind = .finished(summary + (finishFacts(session).map { " [\($0)]" } ?? ""))
+            let heard = heardThisReply(session)
+            if let reply = session.lastReply { sumiHeard[session.id] = (reply, session.replyCount) }
+            // Nobody asked for these: the same reply again, or one the user has where they asked.
+            if !watched, heard || userHasReply(session) { return nil }
+            kind = .finished(heard ? "its turn ended with no new reply: the closing message is the one you already have"
+                : session.lastReply.flatMap { FinalReply.excerpt($0) } ?? "its turn ended without a message (read_terminal shows its screen)")
+            facts = finishFacts(session)
         case .failed(let reason): kind = .failed(reason)
         case .exited: kind = .exited
         default: return nil
         }
         // A repeating watch re-arms until the terminal closes or exits.
         if case .exited = kind { sumiBrain.repeatWatches[session.id] = nil }
-        sumiWatches[session.id] = sumiBrain.repeatWatches[session.id]
-        return SumiEvent(label: session.label, kind: kind, note: note.isEmpty ? nil : note)
+        sumiWatches[session.id] = sumiBrain.repeatWatches[session.id] ?? watchForTheAnswer(session, kind: kind, note: note)
+        return (SumiEvent(label: session.label, kind: kind, note: note.isEmpty ? nil : note, facts: facts), watched)
+    }
+
+    /// Whether Sumi already has this agent's closing message. Either no reply came since the one
+    /// it heard (the agent went from working to idle again: a background task ended, or it was
+    /// restarted on the same conversation), or a turn nobody typed (a task notification, a
+    /// channel event) ended on the very same text. A turn the user typed is always news, even
+    /// when its reply reads the same ("Done.").
+    private func heardThisReply(_ session: TerminalSession) -> Bool {
+        guard let reply = session.lastReply, let heard = sumiHeard[session.id] else { return false }
+        return heard.count == session.replyCount || (heard.reply == reply && !session.turnFromUser)
+    }
+
+    /// The turn answered a prompt the user typed to the agent themselves since Phone Mode began,
+    /// so they read the reply where they asked. One they typed before leaving they haven't seen.
+    private func userHasReply(_ session: TerminalSession) -> Bool {
+        guard session.userPrompt != nil, let asked = session.facts.prompt?.at, let since = phoneModeSince else { return false }
+        return asked >= since
+    }
+
+    /// Sumi's message reached an agent mid-turn, and this finish may be of the turn it interrupted:
+    /// the watch stays for one more, so the answer is reported too.
+    private func watchForTheAnswer(_ session: TerminalSession, kind: SumiEvent.Kind, note: String) -> String? {
+        guard sumiBrain.sentMidTurn.remove(session.id) != nil, case .finished = kind else { return nil }
+        return note
     }
 
     /// Sends the digest once its window has passed and Sumi isn't mid-turn; the
-    /// sumi's own next state change tries again. A mostly full context is cleared first.
+    /// sumi's own next state change tries again. A long conversation is cleared first.
     /// Sumi hears even mid-turn: a message typed while it works queues in its CLI for when the
     /// current step ends. `deliver` holds it back only for a dialog or a half-typed draft.
     func flushSumiDigest(now: Date = Date()) {
         guard let sumi, !sumi.isExitedProcess else {
-            // One on its way keeps what it should hear first (Phone Mode's briefing).
-            if !sumiStarting { sumiDigest = SumiDigest() }
+            // Kept for the Sumi that runs next, which hears how old each event is by then.
             return
         }
         guard sumiDigest.isDue(at: now), !sumiDigest.clearing else { return }
@@ -465,12 +526,12 @@ extension SessionStore {
             retrySumiDigest()
             return
         }
-        if sumi.atRest, sumi.usage.contextPercent ?? 0 >= Self.sumiClearPercent, sumi.startFreshConversation() {
+        if sumi.atRest, sumiShouldStartOver(sumi, now: now), sumi.startFreshConversation() {
             sumiDigest.clearing = true
             deliverDigestAfterClear(attempts: 10)
             return
         }
-        if let message = sumiDigest.take() { _ = sumi.deliver(message, from: nil) }
+        sendDigest(to: sumi, now: now)
     }
 
     /// A digest held back by Sumi's own screen (starting, waking, a dialog, a half-typed draft) is
@@ -489,149 +550,22 @@ extension SessionStore {
     private func deliverDigestAfterClear(attempts: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self else { return }
-            guard let sumi = self.sumi else { self.sumiDigest = SumiDigest(); return }
+            guard let sumi = self.sumi, !sumi.isExitedProcess else { self.sumiDigest.clearing = false; return }
             if attempts > 1, !(sumi.atRest && sumi.inputIsEmpty && !sumi.dialogOnScreen) {
                 self.deliverDigestAfterClear(attempts: attempts - 1)
                 return
             }
             self.sumiDigest.clearing = false
-            if let message = self.sumiDigest.take(cleared: true) { _ = sumi.deliver(message, from: nil) }
-        }
-    }
-}
-
-/// Something Sumi should hear about.
-struct SumiEvent: Equatable {
-    enum Kind: Equatable {
-        case finished(String), failed(String), exited, steward(String)
-        /// A session handed to Sumi is waiting, with the user's note for it.
-        case needsYou(String, note: String?)
-        /// Phone Mode: a wait Sumi was told of is still open after this long.
-        case stillWaiting(String, seconds: Int)
-        case stoppedHandling(String)
-        /// The user turned Phone Mode on or off; not about one terminal.
-        case phoneMode(Bool)
-        /// The plan moved: tasks done, failed, started.
-        case plan(String)
-        /// A server exited with an error, with its last output.
-        case serverCrashed(code: Int, tail: String)
-        /// An agent Sumi follows has waited on the user for minutes.
-        case waitingLong(String, minutes: Int)
-        /// Tako approved a handled session's request as the user always does in that project.
-        case autoApproved(String)
-        /// What became of a message Sumi sent that had to wait in a queue.
-        case messageReceipt(String)
-    }
-
-    var label: String
-    var kind: Kind
-    /// The note watch_terminal left for this terminal.
-    var note: String?
-
-    /// The same event with a finished reply cut to `limit` characters.
-    func trimmed(to limit: Int) -> SumiEvent {
-        guard case .finished(let reply) = kind, reply.count > limit else { return self }
-        var copy = self
-        copy.kind = .finished(FinalReply.excerpt(reply, limit: limit) ?? reply)
-        return copy
-    }
-
-    var line: String {
-        var line = "@\(label) "
-        switch kind {
-        case .needsYou(let reason, let note):
-            return line + "is waiting: " + reason + (note.map { " (handle per: \($0))" } ?? "")
-        case .stillWaiting(let reason, let seconds):
-            return line + "is STILL waiting after \(seconds) s: " + reason
-                + ". Push the user a notification now naming @\(label) and what it needs, then act on their answer."
-        case .stoppedHandling(let why):
-            return "stopped handling @\(label): " + why
-        case .phoneMode(true):
-            return "Phone Mode is on: the user is away and runs everything through you from their phone. Start with "
-                + "list_terminals and give them a short roll call: one line per agent, @name, what it's doing. From now "
-                + "on Tako tells you the moment any agent waits, finishes, fails or exits. Tako approves ordinary "
-                + "permission requests itself; everything else comes to you. Relay each wait to the user at once, naming "
-                + "the agent, and act on their answer with your tools (answer_prompt, choose_option, trust_folder, sign_in, "
-                + "interrupt_agent, send_message). Approve a risky request only after they say yes to it."
-        case .phoneMode(false):
-            return "Phone Mode is off: the user is back at the Mac, and agents' waits go to them again."
-        case .plan(let news):
-            return "plan: " + news
-        case .serverCrashed(let code, let tail):
-            line += "(server) crashed with exit \(code)" + (tail.isEmpty ? "" : ": " + tail)
-                + ". Tell its agent or restart_server it if the cause is clear"
-        case .waitingLong(let reason, let minutes):
-            line += "has waited \(minutes) min on the user: " + reason
-                + ". They were notified; remind them, or unblock what depends on it"
-        case .autoApproved(let key):
-            line += "asked for \(key): approved, as the user always does in this project"
-        case .finished(let summary): line += "finished: " + summary
-        case .failed(let reason): line += "failed: " + reason
-        case .exited: line += "exited"
-        case .steward(let warning): line += "steward warning: " + warning
-        case .messageReceipt(let receipt): return receipt
-        }
-        if let note { line += " (your note: \(note))" }
-        return line
-    }
-}
-
-/// Events gathered for a few seconds, and while Sumi is mid-turn, so it wakes once for
-/// all of them. The message stays on one line: a typed newline would submit it early.
-struct SumiDigest {
-    static let window: TimeInterval = 1
-    /// An agent waiting on the user: barely gathered at all.
-    static let urgentWindow: TimeInterval = 0.3
-    /// How soon a digest Sumi couldn't take yet is tried again.
-    static let retryInterval: TimeInterval = 1
-
-    private(set) var events: [SumiEvent] = []
-    /// Most events one digest carries: it is typed into Sumi as one message, and gathers for as
-    /// long as Sumi is busy.
-    static let cap = 50
-    private var dropped = 0
-    private var since: Date?
-    private var urgent = false
-    /// Sumi is starting a fresh conversation; the digest waits for it.
-    var clearing = false
-
-    var isEmpty: Bool { events.isEmpty }
-
-    mutating func add(_ event: SumiEvent, urgent: Bool = false, at now: Date = Date()) {
-        if events.isEmpty { since = now }
-        if urgent { self.urgent = true }
-        // The same news about the same agent twice says nothing new: keep the latest.
-        events.removeAll { $0.label == event.label && $0.line == event.line }
-        events.append(event)
-        if events.count > Self.cap {
-            dropped += events.count - Self.cap
-            events.removeFirst(events.count - Self.cap)
+            self.sendDigest(to: sumi, cleared: self.sumiCarryOver())
         }
     }
 
-    func isDue(at now: Date) -> Bool {
-        guard let since else { return false }
-        return now.timeIntervalSince(since) >= (urgent ? Self.urgentWindow : Self.window)
-    }
-
-    /// The message for everything gathered so far; the digest starts over empty.
-    mutating func take(cleared: Bool = false) -> String? {
-        guard !events.isEmpty else { return nil }
-        defer { events = []; since = nil; urgent = false; dropped = 0 }
-        let older = dropped > 0 ? " (\(dropped) older updates left out; list_terminals for the current state)" : ""
-        return Self.message(events, cleared: cleared) + older
-    }
-
-    static func message(_ events: [SumiEvent], cleared: Bool = false) -> String {
-        var text = "Tako: "
-        if cleared { text += "Context was cleared: call standup, plan and recall to pick up; open threads are in \(ControlPaths.sumiNotes). " }
-        if events.count == 1 {
-            text += events[0].line
-        } else {
-            // Many finishes in one digest share a budget, so the typed message stays bounded.
-            let share = FinalReply.share(of: events.filter { if case .finished = $0.kind { return true } else { return false } }.count)
-            text += "\(events.count) updates: " + events.enumerated().map { "[\($0 + 1)] \($1.trimmed(to: share).line)" }.joined(separator: " ")
-        }
-        return text.split(whereSeparator: \.isNewline).joined(separator: " ")
+    private func sendDigest(to sumi: TerminalSession, cleared: String? = nil, now: Date = Date()) {
+        let asks = sumiDigest.asks
+        guard let message = sumiDigest.take(cleared: cleared, at: now) else { return }
+        _ = sumi.deliver(message, from: nil)
+        sumiSaw(asks)
+        // A finish still waiting for its diff goes in a message of its own.
+        scheduleSumiDigest()
     }
 }

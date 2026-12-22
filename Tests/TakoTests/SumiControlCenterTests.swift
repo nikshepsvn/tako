@@ -59,7 +59,7 @@ final class SumiControlCenterTests: XCTestCase {
 
         store.setPhoneMode(true)
         guard case .failure(let ask) = store.trustForSumi(api, userApproved: false) else { return XCTFail() }
-        XCTAssertTrue(ask.description.contains("ask the user"))
+        XCTAssertTrue(ask.description.contains("Ask the user: \"Trust "))
     }
 
     func testChooseOptionChecksTheQuestion() {
@@ -96,7 +96,7 @@ final class SumiControlCenterTests: XCTestCase {
         store.typeForSumi(api, text: "!rm -rf ~", submit: true, completion: collect)
         XCTAssertTrue(refused.last?.contains("shell command") == true)
         store.setModeForSumi(api, mode: .fullAccess, completion: collect)
-        XCTAssertTrue(refused.last?.contains("never asks again") == true)
+        XCTAssertTrue(refused.last?.contains("never ask before") == true)
     }
 
     func testDigestDropsRepeatsAndCaps() {
@@ -124,8 +124,10 @@ final class SumiControlCenterTests: XCTestCase {
         guard case .failure(let atMac) = store.answerForSumi(api, .always, reason: nil, userApproved: true) else { return XCTFail() }
         XCTAssertTrue(atMac.description.contains("needs the user's yes"))
         store.setPhoneMode(true)
+        api.pendingRequest = "Bash: pnpm lint"
+        api.apply(.processStarted, source: "test", force: .needsInput("Bash: pnpm lint"))
         guard case .failure(let unasked) = store.answerForSumi(api, .always, reason: nil) else { return XCTFail() }
-        XCTAssertTrue(unasked.description.contains("needs the user's yes"))
+        XCTAssertTrue(unasked.description.contains("Always allow @api"))
     }
 
     func testInPhoneModeSumiHearsEveryAgentFinishWithoutAWatch() {
@@ -184,8 +186,8 @@ final class SumiControlCenterTests: XCTestCase {
     func testDigestWindows() {
         var digest = SumiDigest()
         let start = Date()
-        digest.add(SumiEvent(label: "api", kind: .finished("done")), at: start)
-        XCTAssertFalse(digest.isDue(at: start.addingTimeInterval(SumiDigest.urgentWindow)))
+        digest.add(SumiEvent(label: "api", kind: .finished("done")), pace: .gather, at: start)
+        XCTAssertFalse(digest.isDue(at: start.addingTimeInterval(SumiDigest.window - 1)), "nobody waits for it")
         XCTAssertTrue(digest.isDue(at: start.addingTimeInterval(SumiDigest.window + 0.01)))
         digest.add(SumiEvent(label: "web", kind: .needsYou("Bash: ls", note: nil)), urgent: true, at: start)
         XCTAssertTrue(digest.isDue(at: start.addingTimeInterval(SumiDigest.urgentWindow + 0.01)))

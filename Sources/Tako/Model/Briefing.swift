@@ -1,18 +1,16 @@
 import Foundation
 
 /// `standup since`: what happened while the user was away, ahead of the usual standup. Built
-/// from events.jsonl (which outlives a restart of Tako) and what the store holds now (turns
-/// finished, waits and queues still open), and kept to a dozen lines or so: it is read on a phone.
+/// from events.jsonl (which outlives a restart of Tako) and what the store holds now (waits and
+/// queues still open), and kept to a dozen lines or so: it is read on a phone.
 enum Briefing {
     /// The longest a briefing looks back, whatever it is asked: the log holds about that much.
     static let maxLookback: TimeInterval = 7 * 86_400
-    /// With since "last" and no standup on record.
+    /// With since "last" and no word from the user on record.
     static let defaultLookback: TimeInterval = 8 * 3600
 
     /// What the store knows now, gathered on the main actor.
     struct Live {
-        /// Agents that finished turns since, with how many and the last one's summary.
-        var finished: [(label: String, turns: Int, last: String?)] = []
         /// Agents waiting on the user this moment.
         var waitingOnUser: [String] = []
         /// Messages still queued, by target label.
@@ -21,7 +19,7 @@ enum Briefing {
         var escalations: [String] = []
     }
 
-    /// `since` as Sumi wrote it: "last" (its previous standup), a duration ("8h", "90m", "2d")
+    /// `since` as Sumi wrote it: "last" (when the user last left it), a duration ("8h", "90m", "2d")
     /// or an ISO time ("2026-10-27T08:00:00Z", or local "2026-10-27T08:00"). Nil for anything else.
     static func start(_ raw: String, last: Date?, now: Date) -> Date? {
         let text = raw.trimmingCharacters(in: .whitespaces).lowercased()
@@ -73,13 +71,14 @@ enum Briefing {
             if !restarted.isEmpty { line += "; restarted \(restarted.count): " + labelList(Array(Set(restarted)).sorted()) }
             lines.append(line)
         }
-        if !live.finished.isEmpty {
-            let turns = live.finished.reduce(0) { $0 + $1.turns }
-            let busiest = live.finished.sorted { $0.turns > $1.turns }
+        let finished = finishes(events)
+        if !finished.isEmpty {
+            let turns = finished.reduce(0) { $0 + $1.turns }
+            let busiest = finished.sorted { $0.turns > $1.turns }
             var line = "- finished \(turns) turn\(turns == 1 ? "" : "s"): "
                 + busiest.prefix(4).map { "@\($0.label) \($0.turns)" }.joined(separator: ", ")
                 + (busiest.count > 4 ? " +\(busiest.count - 4)" : "")
-            if let last = busiest.first?.last { line += " (@\(busiest[0].label) last: \(SessionStore.clip(last, 80)))" }
+            if let last = busiest.first?.last, !last.isEmpty { line += " (@\(busiest[0].label) last: \(SessionStore.clip(last, 80)))" }
             lines.append(line)
         }
         let stops = agent.filter { ["failed", "exited"].contains($0.string("action") ?? "") && $0.int("code") != 0 }
@@ -92,6 +91,21 @@ enum Briefing {
             lines.append("- FAILED or exited \(stops.count): " + recent.joined(separator: "; ") + earlier)
         }
         return lines
+    }
+
+    /// Agents that finished turns, in the order they first did, with how many and the last one's report.
+    private static func finishes(_ events: [LoggedEvent]) -> [(label: String, turns: Int, last: String?)] {
+        var found: [(label: String, turns: Int, last: String?)] = []
+        for event in events where event.kind == "turn" {
+            guard let label = event.session else { continue }
+            if let index = found.firstIndex(where: { $0.label == label }) {
+                found[index].turns += 1
+                found[index].last = event.text
+            } else {
+                found.append((label, 1, event.text))
+            }
+        }
+        return found
     }
 
     private static func planLine(_ events: [LoggedEvent]) -> String? {

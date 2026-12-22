@@ -140,6 +140,8 @@ extension SessionStore {
             session.pendingQuestion = nil
         }
 
+        if session.isSumi, event == "Stop" || event == "StopFailure" { sumiConsent.turnEnded() }
+
         switch event {
         case "UserPromptSubmit":
             session.forgetFailure()
@@ -149,14 +151,17 @@ extension SessionStore {
             session.turnIsMessage = !(prompt.map(PromptOrigin.init) ?? .user).isUser
             session.turnFromUser = prompt.map(isUsersOwnPrompt) ?? false
             session.userPrompt = session.turnFromUser ? prompt : nil
+            if session.isSumi { sumiTurnStarted(prompt: prompt) }
             notifier.turnStarted(session)
             session.lastReply = nil
             // A turn already opened before the hooks could report it isn't opened twice.
             if !session.turnIsMessage && !session.turnOpenedByGuess { checkpoint(session, phase: .start, prompt: prompt ?? "Turn") }
             session.turnOpenedByGuess = false
             if let prompt {
+                endBackgroundJob(session, prompt: prompt)
                 if session.turnIsMessage {
                     session.record(.message, summarize(PromptOrigin.describe(prompt)) ?? prompt)
+                    session.facts.note(.prompt, summarize(PromptOrigin.describe(prompt), limit: 200) ?? prompt)
                 } else {
                     session.summary = summarize(prompt).map { "› " + $0 }
                     session.record(.prompt, summarize(prompt, limit: 200) ?? prompt)
@@ -188,6 +193,7 @@ extension SessionStore {
             }
         case "PostToolUse", "PostToolUseFailure":
             recordTestEvidence(session, json, failed: event == "PostToolUseFailure")
+            noteBackgroundJob(session, json)
         case "Stop":
             session.activity = nil
             stoppedUnseen = !session.turnLog.running
@@ -196,6 +202,9 @@ extension SessionStore {
                 session.lastReply = last
                 session.summary = summarize(last)
                 session.record(.done, summarize(last, limit: 200) ?? "Turn complete")
+                if session.isSumi { sumiAnsweredUser(session) }
+            } else {
+                session.facts.note(.done, "")
             }
             refreshReview(session, turnEnded: true)
         case "StopFailure":
@@ -276,7 +285,9 @@ extension SessionStore {
     private func recordTestEvidence(_ session: TerminalSession, _ json: [String: Any], failed: Bool) {
         guard json["tool_name"] as? String == "Bash",
               let command = (json["tool_input"] as? [String: Any])?["command"] as? String,
-              TestCommand.matches(command) else { return }
+              TestCommand.matches(command),
+              // Sent to the background: it has only started, so there is no result yet.
+              (json["tool_response"] as? [String: Any])?["backgroundTaskId"] == nil else { return }
         // Claude reports {stdout, stderr}; Codex the output as one string.
         let response = json["tool_response"] as? [String: Any]
         let output = [response?["stdout"] as? String, response?["stderr"] as? String, json["tool_response"] as? String, json["error"] as? String]
@@ -331,6 +342,8 @@ extension SessionStore {
         var usage = session.usage
         usage.costUSD = (json["cost"] as? [String: Any])?["total_cost_usd"] as? Double
         usage.contextPercent = (json["context_window"] as? [String: Any])?["used_percentage"] as? Double
+        let window = (json["context_window"] as? [String: Any])?["context_window_size"] as? Double
+        usage.contextTokens = window.flatMap { size in usage.contextPercent.map { Int(size * $0 / 100) } }
         usage.model = (json["model"] as? [String: Any])?["display_name"] as? String
         usage.modelID = (json["model"] as? [String: Any])?["id"] as? String
         if let limits = json["rate_limits"] as? [String: Any] {

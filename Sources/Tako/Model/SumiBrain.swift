@@ -9,12 +9,18 @@ final class SumiBrain {
     var plan: SumiPlan { didSet { save(plan, "organizer-plan.json") } }
     var memory: SumiMemory { didSet { save(memory, "organizer-memory.json") } }
     var approvals: ApprovalMemory { didSet { save(approvals, "organizer-approvals.json") } }
-    /// When Sumi last called standup, so `standup since:"last"` covers exactly what it hasn't
-    /// seen, across a restart of Tako or a clear of Sumi's context.
-    var lastStandup: Date? { didSet { save(StandupMark(at: lastStandup), "organizer-standup.json") } }
+    /// When the user last wrote to Sumi, so `standup since:"last"` covers what they haven't seen
+    /// however often Sumi looked since, across a restart of Tako or a clear of Sumi's context.
+    var userWords: UserWords { didSet { if userWords != oldValue { save(userWords, "organizer-standup.json") } } }
+    /// The desk as it was saved, while its sessions come back; nil once they have.
+    var returning: SumiDesk?
+    /// What came back so far.
+    var back: SumiReturn?
 
     /// Watches that re-arm after each report (watch_terminal repeat): by session, with the note.
     var repeatWatches: [UUID: String] = [:]
+    /// Agents Sumi messaged mid-turn: the finish of that turn may not be the answer.
+    var sentMidTurn: Set<UUID> = []
     /// The last steward warning told to Sumi per session and kind, so a memory reading hovering
     /// around the limit doesn't wake it every few minutes.
     var stewardTold: [String: (at: Date, bytes: UInt64)] = [:]
@@ -32,16 +38,30 @@ final class SumiBrain {
         plan = Self.load("organizer-plan.json", in: directory) ?? SumiPlan()
         memory = Self.load("organizer-memory.json", in: directory) ?? SumiMemory()
         approvals = Self.load("organizer-approvals.json", in: directory) ?? ApprovalMemory()
-        lastStandup = (Self.load("organizer-standup.json", in: directory) as StandupMark?)?.at
+        userWords = Self.load("organizer-standup.json", in: directory) ?? UserWords()
+        returning = Self.load(Self.deskFile, in: directory)
     }
 
-    private struct StandupMark: Codable { var at: Date? }
+    private static let deskFile = "organizer-desk.json"
+    /// False for tests and previews, which keep nothing.
+    var keepsDesk: Bool { directory != nil }
+
+    func saveDesk(_ desk: SumiDesk, waiting: Bool) {
+        save(desk, Self.deskFile)
+        if waiting { Self.queue.sync {} }
+    }
 
     private static func load<T: Decodable>(_ name: String, in directory: URL?) -> T? {
         guard let url = directory?.appendingPathComponent(name), let data = try? Data(contentsOf: url) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(T.self, from: data)
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            // Starting empty is all that is left, but never without a trace.
+            EventLog.record("error", "couldn't read \(name), so Sumi starts without it: \(error)")
+            return nil
+        }
     }
 
     private func save<T: Encodable>(_ value: T, _ name: String) {
@@ -49,16 +69,22 @@ final class SumiBrain {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(value) else { return }
-        Self.queue.async { try? data.write(to: url, options: .atomic) }
+        do {
+            let data = try encoder.encode(value)
+            Self.queue.async {
+                do { try data.write(to: url, options: .atomic) } catch { EventLog.record("error", "couldn't save \(name): \(error)") }
+            }
+        } catch {
+            EventLog.record("error", "couldn't save \(name): \(error)")
+        }
     }
 }
 
 // MARK: - Plan
 
 /// Sumi's task board: who does what, after what. Tako advances it by itself: when a task's
-/// dependencies are done it briefs the owner (or starts one), and when an owner finishes the turn
-/// its task was running in, the task is done. Sumi hears each step in its event feed.
+/// dependencies are done it briefs the owner (or starts one), and when an owner says its task is
+/// done, it is (see `PlanResult`). Sumi hears each step in its event feed.
 struct SumiPlan: Codable, Equatable {
     var goal: String?
     var tasks: [PlanTask] = []
@@ -164,8 +190,12 @@ struct PlanTask: Codable, Equatable {
     var kind: String?
     /// The last thing that happened to it: "finished: …", "owner exited".
     var note: String?
-    /// The owner has started a turn since the task began, so its next finish completes it.
+    /// The owner has started a turn since the task began, so its next finish is about it.
     var ownerWorked = false
+    /// When it started running.
+    var begunAt: Date?
+    /// Failed on an error of the agent's service: it runs again as soon as the owner works again.
+    var stoppedByError: Bool?
     /// Told Sumi it's ready with no one to do it, once.
     var announced = false
 }

@@ -57,8 +57,7 @@ extension SessionStore {
     /// The git probe standup runs, for the agents `standupRows` lists. Off the main thread;
     /// `completion` runs on it.
     func probeStandupGit(_ completion: @escaping @MainActor ([UUID: (stat: DiffStat?, dirty: Int?)]) -> Void) {
-        let probes: [GitProbe] = orderedSessions.filter { $0.kind.isAgent && !$0.isSumi && !$0.isAsleep && !$0.spec.isCloud }
-            .map { (id: $0.id, path: $0.spec.workPath, base: $0.spec.baseBranch) }
+        let probes = gitProbes(orderedSessions.filter { !$0.isSumi && !$0.isAsleep })
         guard !probes.isEmpty else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             let git = Self.probeGit(probes)
@@ -75,7 +74,7 @@ extension SessionStore {
         row.todosDone = session.tasks.done
         row.todosTotal = session.tasks.total
         row.currentTodo = session.tasks.current
-        if let stat = git?.stat ?? session.diffStat, !stat.isEmpty { row.diff = stat }
+        if !session.spec.isCloud, let stat = git?.stat ?? session.diffStat, !stat.isEmpty { row.diff = stat }
         row.uncommitted = git?.dirty
         row.cost = session.usage.costUSD
         row.crashLooping = looping

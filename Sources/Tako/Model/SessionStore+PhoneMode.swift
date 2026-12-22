@@ -42,6 +42,7 @@ extension SessionStore {
         } else {
             guard phoneModeSince != nil else { return }
             phoneModeSince = nil
+            phoneModeCameBack = false
             for session in sessions where session.delegation?.scope == .phoneMode {
                 stopDelegating(session, why: "Phone Mode is off", tellSumi: false)
             }

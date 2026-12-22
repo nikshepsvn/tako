@@ -69,7 +69,7 @@ extension SessionStore {
                         let left = Checkpoints.describe(restored.left).map { " " + $0 } ?? ""
                         session.record(.note, "Files restored to \(label).\(left)")
                         if session.state == .idle {
-                            _ = session.deliver("Note: I restored the workspace files to \(label). Re-read any file before editing it.\(left)", from: nil)
+                            _ = session.deliver("\(takoRestorePrefix) to \(label). Re-read any file before editing it.\(left)", from: nil)
                         }
                         self?.refreshReview(session)
                     }

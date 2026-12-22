@@ -33,6 +33,14 @@ final class UIReadoutTests: XCTestCase {
         XCTAssertNil(rows[4].blocker)
     }
 
+    func testACloudAgentsRowShowsNoDiffOfThisMacsCopy() {
+        var spec = LaunchSpec(label: "far", kind: .claude, cwd: "/workspace/atlas")
+        spec.cloud = true
+        let far = TerminalSession(spec: spec, resume: false)
+        far.diffStat = DiffStat(added: 3, removed: 1, files: 2)
+        XCTAssertNil(SessionStore(previewSessions: [far], previewLayout: .focus).standupRows()[0].diff)
+    }
+
     func testCrashLoopingCountsAsFailed() {
         let looping = agent("looping", state: .starting)
         let store = SessionStore(previewSessions: [looping], previewLayout: .focus)

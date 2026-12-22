@@ -15,7 +15,12 @@ extension ControlHandler {
         case "standup":
             let only = (args["terminals"] as? [String]).flatMap { $0.isEmpty ? nil : $0 }
             let since = (args["since"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-            store.standup(only: only, since: since) { reply(.success(text: $0)) }
+            store.standup(only: only, since: since) { [store] in
+                // It names every waiting agent's request, so a yes from here on can be to one of them.
+                let named = only.map { store.sessions(matching: $0).found } ?? store.sessions
+                named.forEach { store.sumiSaw(store.consentKeys($0)) }
+                reply(.success(text: $0))
+            }
         case "plan":
             send(store.planCommand(args))
         case "remember":

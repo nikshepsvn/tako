@@ -10,19 +10,19 @@ extension SessionStore {
     static let idleWithWorkAfter: TimeInterval = 20 * 60
 
     /// One line (plus a short second one) per agent: state and for how long, what it's doing or
-    /// last did, todo progress, diff against its base, uncommitted files, tests, cost, context,
-    /// blockers and file overlaps. Git is read fresh off the main thread, so the numbers are now's.
+    /// was last asked and last reported, todo progress, diff against its base, uncommitted files,
+    /// tests, cost, context, blockers and file overlaps. Whatever isn't from this moment carries its
+    /// age. Git is read fresh off the main thread, so the numbers are now's.
     /// With `since`, a briefing of what happened from then (see `Briefing`) comes first.
     func standup(only labels: [String]? = nil, since: String? = nil, now: Date = Date(),
                  completion: @escaping @MainActor (String) -> Void) {
-        let start = since.map { Briefing.start($0, last: sumiBrain.lastStandup, now: now) }
-        sumiBrain.lastStandup = now
-        let live = start.flatMap { $0 }.map { briefingLive(since: $0) }
+        let start = since.map { Briefing.start($0, last: sumiBrain.userWords.lastLeft(now: now), now: now) }
+        let live = start.flatMap { $0 }.map { _ in briefingLive() }
         let wanted = labels.map { Set($0.compactMap { find($0)?.id }) }
         let agents = orderedSessions.filter { session in
             !session.isSumi && session.kind != .browser && (wanted?.contains(session.id) ?? true)
         }
-        let probes: [GitProbe] = agents.filter { $0.kind.isAgent && !$0.spec.isCloud }.map { (id: $0.id, path: $0.spec.workPath, base: $0.spec.baseBranch) }
+        let probes = gitProbes(agents)
         DispatchQueue.global(qos: .userInitiated).async {
             let git = Self.probeGit(probes)
             var briefing: String?
@@ -44,19 +44,25 @@ extension SessionStore {
 
     typealias GitProbe = (id: UUID, path: String, base: String?)
 
+    /// The agents whose files are on this Mac. A cloud agent's folder here is only the copy it
+    /// started from, so its numbers would be about the wrong machine.
+    func gitProbes(_ agents: [TerminalSession]) -> [GitProbe] {
+        agents.filter { $0.kind.isAgent && !$0.spec.isCloud }.map { (id: $0.id, path: $0.spec.workPath, base: $0.spec.baseBranch) }
+    }
+
     /// Each agent's diff against its base and its uncommitted file count, read fresh and in
-    /// parallel. Blocking: call it off the main thread.
-    nonisolated static func probeGit(_ probes: [GitProbe]) -> [UUID: (stat: DiffStat?, dirty: Int?)] {
-        var git: [UUID: (stat: DiffStat?, dirty: Int?)] = [:]
-        let lock = NSLock()
-        DispatchQueue.concurrentPerform(iterations: probes.count) { index in
-            let probe = probes[index]
+    /// parallel. Blocking, for `patience` at most: a workspace git is slow in is left out.
+    /// Call it off the main thread.
+    nonisolated static func probeGit(_ probes: [GitProbe], patience: TimeInterval = WorkReading.patience) -> [UUID: (stat: DiffStat?, dirty: Int?)] {
+        let git = ReadingBox<(stat: DiffStat?, dirty: Int?)>()
+        let group = DispatchGroup()
+        for probe in probes { DispatchQueue.global(qos: .userInitiated).async(group: group) {
             // Only a worktree has a recorded base. Shares the poll's reading, but looks again.
             let reading = WorkspaceStats.shared.reading(.init(path: probe.path, base: probe.base, isWorktree: probe.base != nil), fresh: true)
-            let result = (reading.diff, reading.uncommitted)
-            lock.lock(); git[probe.id] = result; lock.unlock()
-        }
-        return git
+            git.set(probe.id, (reading.diff, reading.uncommitted))
+        } }
+        _ = group.wait(timeout: .now() + patience)
+        return git.all
     }
 
     func describeStandup(_ agents: [TerminalSession], git: [UUID: (stat: DiffStat?, dirty: Int?)], now: Date) -> String {
@@ -72,17 +78,20 @@ extension SessionStore {
         var lines = [head]
         lines += agents.map { standupLine($0, git: git[$0.id], now: now) }
         if !sumiBrain.plan.tasks.isEmpty { lines.append(sumiBrain.plan.describe(now: now)) }
-        let warnings = Steward.shared.escalations.filter { warning in agents.contains { $0.id.uuidString == warning.sessionID } }
+        let warnings = Steward.shared.escalations.filter { warning in warning.kind == .takoMemory || agents.contains { $0.id.uuidString == warning.sessionID } }
         if !warnings.isEmpty { lines.append("Steward: " + warnings.map(\.message).joined(separator: "; ")) }
         return lines.joined(separator: "\n")
     }
 
     private func standupLine(_ session: TerminalSession, git: (stat: DiffStat?, dirty: Int?)?, now: Date) -> String {
-        let since = Self.duration(now.timeIntervalSince(session.stateChangedAt))
-        var line = "@\(session.label) [\(session.kind.rawValue)] " + (session.isAsleep ? "asleep" : session.state.key) + " \(since)"
+        let since = stateAge(session, now: now)
+        // Someone started an agent by hand in a plain terminal: Tako sees the process, not its turns.
+        let kind = session.kind.rawValue + (session.agentCLI.map { ", running \($0)" } ?? "")
+        var line = "@\(session.label) [\(kind)] " + (session.isAsleep ? "asleep" : session.state.key) + " \(since)"
         if let branch = session.git?.branch { line += " · \(branch)" }
         if !session.ports.isEmpty { line += " · " + session.ports.map { ":\($0)" }.joined(separator: " ") }
         guard session.kind.isAgent else {
+            if let cli = session.agentCLI { line += " · \(cli) was started by hand here, so Tako can't tell what it is doing" }
             if case .exited(let code) = session.state, code != 0 { line += " · CRASHED (exit \(code))" }
             return line
         }
@@ -92,14 +101,20 @@ extension SessionStore {
             if let current = session.tasks.current { line += " (\(Self.clip(current, 40)))" }
         }
         if !session.runningSubagents.isEmpty { line += " · \(session.runningSubagents.count) subagents" }
-        if let stat = git?.stat ?? session.diffStat, !stat.isEmpty { line += " · " + stat.text }
+        if session.state == .idle, let job = ownJob(session, now: now) { line += " · waits on a job it started: \(job.what)" }
+        if session.spec.isCloud {
+            line += " · diff unknown (cloud)"
+        } else if git == nil {
+            line += " · diff not read (git was slow)"
+        }
+        if let stat = git?.stat, !stat.isEmpty { line += " · " + stat.text }
         if let dirty = git?.dirty, dirty > 0 { line += " · \(dirty) uncommitted" }
-        if let tests = session.testEvidence { line += " · tests " + (tests.passed ? "pass" : "FAIL") + " \(Self.duration(now.timeIntervalSince(tests.date))) ago" }
+        if let tests = testNote(session, now: now) { line += " · " + tests }
         if let cost = session.usage.costUSD { line += String(format: " · $%.2f", cost) }
         if let context = session.usage.contextPercent, context >= 50 { line += " · context \(Int(context))%" }
-        var notes: [String] = []
-        if let last = Self.turnSummary(session) { notes.append("last: " + Self.clip(last, 160)) }
-        if let status = session.agentStatus { notes.append("status: " + Self.clip(status, 80)) }
+        var notes = [promptNote(session, now: now), reportNote(session, now: now)].compactMap { $0 }
+        // Its own word on the current work; at rest, the report says more and has a time.
+        if let status = session.agentStatus, session.state != .idle { notes.append("status: " + Self.clip(status, 80)) }
         notes += startupNotes(session, now: now)
         notes += blockers(session, dirty: git?.dirty, now: now)
         return notes.isEmpty ? line : line + "\n    " + notes.joined(separator: " · ")
@@ -128,14 +143,6 @@ extension SessionStore {
         return found
     }
 
-    /// What the agent said at the end of its last turn. A summary that is still the prompt (a
-    /// turn with no closing message, or one started by a channel event) says nothing about the
-    /// result, so the last recorded finish stands in, or nothing.
-    static func turnSummary(_ session: TerminalSession) -> String? {
-        if let summary = session.summary, !summary.hasPrefix("› "), !summary.hasPrefix("<") { return summary }
-        return session.timeline.last { $0.kind == .done }?.text
-    }
-
     nonisolated static func duration(_ seconds: TimeInterval) -> String {
         let s = max(0, Int(seconds))
         if s < 60 { return "\(s)s" }
@@ -151,7 +158,7 @@ extension SessionStore {
 
     // MARK: - Plan
 
-    private func owns(_ task: PlanTask, _ session: TerminalSession) -> Bool {
+    func owns(_ task: PlanTask, _ session: TerminalSession) -> Bool {
         if let id = task.ownerID { return id == session.id }
         return task.owner.map { find($0)?.id == session.id } ?? false
     }
@@ -239,16 +246,19 @@ extension SessionStore {
                 task.owner = owner.label
                 task.ownerID = owner.id
                 task.status = .running
+                task.begunAt = Date()
                 // Already at it (it was briefed when it started): its current turn counts.
                 task.ownerWorked = owner.state == .working && task.brief == nil
                 if let brief = task.brief {
-                    _ = owner.deliver(agentMessagePrefix + "sumi (plan task \(task.id)): " + brief, from: "sumi")
+                    _ = owner.deliver(agentMessagePrefix + "sumi (plan task \(task.id)): " + brief + PlanResult.request(task.id), from: "sumi")
                     moved.append("\(task.id) ready: briefed @\(owner.label)")
                 } else {
-                    moved.append("\(task.id) running on @\(owner.label)")
+                    moved.append("\(task.id) running on @\(owner.label)" + (owner.state == .idle
+                        ? ", which is idle: if its work is already done, plan update \(task.id) status done" : ""))
                 }
             } else if let folder = task.folder, FileManager.default.fileExists(atPath: folder) {
                 task.status = .running
+                task.begunAt = Date()
                 task.ownerWorked = false
                 startPlanAgent(task, in: folder)
                 moved.append("\(task.id) ready: starting an agent in \(abbreviateHome(folder))")
@@ -266,7 +276,7 @@ extension SessionStore {
     /// start_agent starts one, through the steward's queue.
     private func startPlanAgent(_ task: PlanTask, in folder: String) {
         let kind = task.kind.flatMap(SessionKind.init(rawValue:)).flatMap { $0.isAgent ? $0 : nil } ?? Self.sumiKind
-        let brief = task.brief ?? task.title
+        let brief = (task.brief ?? task.title) + PlanResult.request(task.id)
         let id = task.id
         Steward.shared.enqueueLaunch { Task { @MainActor [weak self] in
             guard let self else { return }
@@ -283,52 +293,19 @@ extension SessionStore {
         } }
     }
 
-    /// An owner's turn moving the plan: its finish completes the task it was running, a failure
-    /// or exit fails it, and finished tasks start the ones waiting on them. Sumi hears each step.
-    func planSawStateChange(_ session: TerminalSession, from previous: AgentState) {
-        guard session.kind.isAgent, !session.isSumi,
-              let index = sumiBrain.plan.tasks.firstIndex(where: { owns($0, session) && $0.status == .running }) else { return }
-        var plan = sumiBrain.plan
-        var task = plan.tasks[index]
-        task.owner = session.label
-        var news: String?
-        switch session.state {
-        case .working:
-            task.ownerWorked = true
-        case .idle where previous == .working && session.runningSubagents.isEmpty && task.ownerWorked:
-            task.status = .done
-            task.note = Self.turnSummary(session).map { "finished: " + Self.clip($0, 160) }
-            news = "\(task.id) done (@\(session.label)" + (task.note.map { ", \($0)" } ?? "") + ")"
-        case .failed(let reason):
-            task.status = .failed
-            task.note = "failed: " + Self.clip(reason, 120)
-            news = "\(task.id) failed on @\(session.label): \(reason)"
-        case .exited:
-            task.status = .failed
-            task.note = "owner exited"
-            news = "\(task.id) failed: @\(session.label) exited"
-        default: break
-        }
-        plan.tasks[index] = task
-        sumiBrain.plan = plan
-        guard let news else { return }
-        recordPlanTask(task)
-        let moved = advancePlan()
-        let open = sumiBrain.plan.tasks.filter { $0.status != .done }.count
-        let tail = open == 0 ? " · plan complete: wrap up with the user" : ""
-        if sumi != nil { addToSumiDigest(SumiEvent(label: "plan", kind: .plan(([news] + moved).joined(separator: "; ") + tail))) }
-    }
-
     // MARK: - Event feed
 
-    /// A memory warning repeats only once it has grown by this much, or after `stewardQuiet`.
+    /// The same warning about the same session wakes Sumi again only once it has grown by this
+    /// much, or after `stewardQuiet`.
     static let stewardGrowth: UInt64 = 1 << 30
-    static let stewardQuiet: TimeInterval = 30 * 60
+    static let stewardQuiet: TimeInterval = 2 * 60 * 60
 
-    /// The steward raises a warning once per episode, but a reading that hovers at the limit
-    /// starts a new episode every few minutes. Sumi hears a warning again only when it is
-    /// materially worse or it has been quiet for a while.
-    func stewardWarningIsNews(_ escalation: Escalation, now: Date = Date()) -> Bool {
+    /// Whether a steward warning is worth waking Sumi for: the Mac is short of memory, or this is
+    /// a runaway (far beyond any agent's size, or burning CPU while idle). An agent merely bigger
+    /// than usual shows in standup, which lists every open warning.
+    func stewardWarningIsNews(_ escalation: Escalation, pressure: MemoryPressure = .current(), now: Date = Date()) -> Bool {
+        let runaway = escalation.kind == .idleBurning || escalation.footprintBytes >= EscalationRules().runawayFootprint
+        guard runaway || pressure >= .warning else { return false }
         let key = escalation.sessionID + "|" + escalation.kind.rawValue
         if let told = sumiBrain.stewardTold[key], now.timeIntervalSince(told.at) < Self.stewardQuiet,
            escalation.kind == .idleBurning || escalation.footprintBytes < told.bytes + Self.stewardGrowth {
@@ -340,6 +317,15 @@ extension SessionStore {
 
     /// How long an agent Sumi follows may wait on the user before Sumi hears about it.
     static let longWaitAfter: TimeInterval = 5 * 60
+
+    /// What a watch set now won't bring: an agent already at rest may have finished a moment ago,
+    /// and then nothing comes until its next turn.
+    func watchCaveat(_ session: TerminalSession, now: Date = Date()) -> String {
+        guard session.state == .idle else { return "" }
+        if let job = ownJob(session, now: now) { return ". Its turn has ended, but a job it started still runs: \(job.what)" }
+        return ". It isn't working now: idle for \(Self.duration(now.timeIntervalSince(session.stateChangedAt))), "
+            + (reportNote(session, now: now) ?? "no report yet") + ". The message comes only after its next turn"
+    }
 
     /// Agents Sumi watches, plans with, or was told about: it hears their crashes and long waits.
     func sumiFollows(_ session: TerminalSession) -> Bool {
@@ -383,14 +369,15 @@ extension SessionStore {
     }
 
     /// After a finish: what the agent leaves behind that Sumi should know before chaining on.
-    func finishFacts(_ session: TerminalSession) -> String? {
+    /// Its diff is read separately, once the turn is over (`addFinish`).
+    func finishFacts(_ session: TerminalSession, now: Date = Date()) -> [String] {
         var facts: [String] = []
-        if let stat = session.diffStat, !stat.isEmpty { facts.append(stat.text) }
-        if let tests = session.testEvidence, Date().timeIntervalSince(tests.date) < 3600, !tests.passed { facts.append("last test run FAILED") }
+        let edited = session.facts.editedAt.map { $0 > session.testEvidence?.date ?? .distantFuture } ?? false
+        if let tests = session.testEvidence, !tests.passed || edited, let note = testNote(session, now: now) { facts.append(note) }
         if !session.overlaps.isEmpty {
             facts.append("same files as " + session.overlaps.keys.compactMap { id in sessions.first { $0.id == id }.map { "@" + $0.label } }.sorted().joined(separator: ", "))
         }
-        return facts.isEmpty ? nil : facts.joined(separator: " · ")
+        return facts
     }
 
     // MARK: - Approvals the user taught

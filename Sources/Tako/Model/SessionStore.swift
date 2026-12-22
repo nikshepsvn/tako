@@ -29,13 +29,21 @@ final class SessionStore: ObservableObject {
     var onDetach: ((TerminalSession) -> Void)?
     var onReattach: ((TerminalSession) -> Void)?
     /// Terminals Sumi waits on, each with the note it left for when that one finishes.
-    var sumiWatches: [UUID: String] = [:]
-    var sumiDigest = SumiDigest()
+    var sumiWatches: [UUID: String] = [:] { didSet { if sumiWatches != oldValue { deskChanged() } } }
+    var sumiDigest = SumiDigest() { didSet { if sumiDigest != oldValue { deskChanged() } } }
+    /// The closing message Sumi last heard from each agent, so the same one isn't told twice.
+    var sumiHeard: [UUID: (reply: String, count: Int)] = [:]
+    /// Reads the diff a finish report carries. Blocking; called off the main thread.
+    var readFinishDiff: @Sendable (LaunchSpec) -> DiffStat? = { WorkspaceStats.shared.reading(.init($0), fresh: true).diff }
+    var sumiConsent = SumiConsent()
     /// Folder trust for Sumi's agents, asked once per folder (SessionStore+Startup).
     let startupGate = StartupGate()
     /// Sumi's plan, memory and learned approvals (SumiBrain), on disk beside the sessions.
     lazy var sumiBrain = SumiBrain(directory: persists ? ControlPaths.supportDirectory : nil)
     var sumiDigestRetryScheduled = false
+    var deskSaveScheduled = false
+    /// Phone Mode is on because it was when Tako quit; the sidebar says so until it is turned off.
+    @Published var phoneModeCameBack = false
     /// Tako Link: friends' Takos on this network, whose Sumis talk to this one (SessionStore+Link).
     lazy var link = TakoLink(directory: persists ? ControlPaths.supportDirectory : nil)
     /// What Sumi opened in the last few seconds (see showOpenedBySumi).
@@ -116,7 +124,7 @@ final class SessionStore: ObservableObject {
     /// Every account with its usage, for an accounts screen.
     lazy var accountUsages = AccountUsages(store: self)
     /// Set while Phone Mode is on (SessionStore+PhoneMode). Never persisted: quitting turns it off.
-    @Published var phoneModeSince: Date?
+    @Published var phoneModeSince: Date? { didSet { if phoneModeSince != oldValue { deskChanged() } } }
     /// Labels of closed user-named terminals, kept from agents for an hour so messages meant for
     /// them can't be captured by a rename.
     private var reservedLabels: [String: Date] = [:]
@@ -471,6 +479,7 @@ final class SessionStore: ObservableObject {
         persist()
         if session.kind.isAgent, session.state == .starting { onAgentStarting?() }
         if !resume { startDevServerIfConfigured(for: session, config: prepared.config) } else { loadTurns(session) }
+        if resume { returnToDesk(session) }
         if !resume { recordAgentStart(session, restarted: false) }
         // Claude copies `.worktreeinclude` files into its own worktrees.
         if !resume, spec.kind != .claude, spec.isWorktree { warmWorktree(session) }
@@ -536,6 +545,7 @@ final class SessionStore: ObservableObject {
         forgetOverlaps(with: session)
         agentToolsSessionClosed(session)
         startupHealth.forget(session.id)
+        sumiHeard[session.id] = nil
         interrupted.remove(session.id)
         childCancellables[session.id] = nil
         addressBook.forget(session.id)
@@ -800,6 +810,7 @@ final class SessionStore: ObservableObject {
             Self.write(specs, unreadable: unreadable, to: url)
             marks.write(to: marksURL)
         }
+        saveDesk(waiting: true)
         flushMessages()
     }
 

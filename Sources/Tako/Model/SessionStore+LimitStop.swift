@@ -60,6 +60,6 @@ extension SessionStore {
             return armContinue(session, retryIn: 10)
         }
         session.forgetFailure()
-        _ = session.deliver("Your usage limit has reset. Continue where you left off.", from: nil)
+        _ = session.deliver(takoResumePrompt, from: nil)
     }
 }

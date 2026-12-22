@@ -538,14 +538,18 @@ struct ControlHandler {
         if trusted { return launch(false) }
         if store.startupGate.isApproved(path) { return launch(true) }
         let place = abbreviateHome(path)
-        if request.userApproved == true {
-            if let refusal = store.userRequestRefusal(true) { return reply(.failure(refusal.description)) }
-            store.startupGate.approve(path)
-            return launch(true)
-        }
-        if store.isPhoneModeOn {
-            return reply(.failure("\(kind.displayName) hasn't been told to trust \(place) yet, so the agent would stop at its "
-                + "trust prompt. Ask the user whether to trust it; if they say yes, call start_agent again with user_approved true"))
+        // On the Mac the user answers a sheet themselves; the flag is for a yes given on the phone.
+        if request.userApproved == true || store.isPhoneModeOn {
+            let ask = SessionStore.trustAsk(folder: path, for: "Sumi's \(kind.displayName) agents",
+                                            then: "start_agent again with user_approved true")
+            guard let refusal = store.consentRefusal(ask, userApproved: request.userApproved == true) else {
+                store.startupGate.approve(path)
+                return launch(true)
+            }
+            if store.isPhoneModeOn {
+                return reply(.failure("\(kind.displayName) hasn't been told to trust \(place) yet, so the agent would stop at its "
+                    + "trust prompt. " + refusal.description))
+            }
         }
         let store = self.store
         store.startupGate.whenAnswered(path, ask: { done in
@@ -811,7 +815,8 @@ struct ControlHandler {
         store.sumiWatches[target.id] = String(note.prefix(1000))
         let repeats = request.label == "repeat"
         store.sumiBrain.repeatWatches[target.id] = repeats ? String(note.prefix(1000)) : nil
-        return .success(text: "you'll get a message when @\(target.label) finishes " + (repeats ? "each turn, until it closes" : "its turn"))
+        return .success(text: "you'll get a message when @\(target.label) finishes " + (repeats ? "each turn, until it closes" : "its turn")
+            + store.watchCaveat(target))
     }
 
     /// The user handed a session's waits to Sumi: take them over, stop, or list.
@@ -877,6 +882,7 @@ struct ControlHandler {
             return .failure("answer must be approve, always, or deny")
         }
         let reason = request.label.map(sanitizeMessage).flatMap { $0.isEmpty ? nil : $0 }
+        if let mismatch = store.requestMismatch(target, request.requestID) { return .failure(mismatch.description) }
         switch store.answerForSumi(target, answer, reason: reason, userApproved: request.userApproved == true) {
         case .success(let text): return .success(text: text)
         case .failure(let error): return .failure(error.description)
@@ -931,8 +937,9 @@ struct ControlHandler {
     }
 
     /// Closing ends a process and whatever it hadn't saved. The user confirms each close in Tako,
-    /// unless they asked Sumi for it directly (`userRequested`). Either way, work that exists
-    /// nowhere else keeps the terminal open, unless the user also said to close it anyway (`force`).
+    /// unless they asked Sumi for it directly (`userRequested`). Either way, an agent that is still
+    /// busy, or whose work isn't known to be safe, stays open until the user, told exactly that,
+    /// says to close it anyway (`force`). Phone Mode changes none of this.
     private func closeForSumi(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         if request.targets?.isEmpty == false { closeMany(request, reply: reply); return }
         guard let target = resolve(request.target) else { reply(notFound(request.target)); return }
@@ -949,22 +956,42 @@ struct ControlHandler {
         guard !target.isSumi else { return completion(.failure(DelegationError("Sumi can't close itself"))) }
         let userRequested = request.userRequested == true
         if let refusal = store.userRequestRefusal(userRequested) { return completion(.failure(refusal)) }
-        let force = userRequested && request.force == true
         let spec = target.spec
-        let close = { [self] in
-            if userRequested { closeNow(target, completion: completion) } else { confirmClose(target, completion: completion) }
-        }
-        guard spec.isWorktree else { return close() }
+        guard spec.kind.isAgent else { return close(target, userRequested: userRequested, completion: completion) }
         DispatchQueue.global(qos: .userInitiated).async {
-            let risk = WorkAtRisk.evaluate(at: spec.workPath, base: spec.baseBranch)
+            let work = CloseRisk.Work.check(spec)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let risk, !risk.isEmpty, !force else { return close() }
-                    completion(.failure(DelegationError("@\(target.label) left open: \(risk.headline(base: spec.baseBranch)). "
-                        + "Tell the user; if they say to close it anyway, call again with user_requested and force true")))
+                    let risk = CloseRisk.of(target, work: work)
+                    if !risk.isEmpty, let refusal = closeRefusal(target, risk, force: userRequested && request.force == true) {
+                        return completion(.failure(refusal))
+                    }
+                    close(target, userRequested: userRequested, completion: completion)
                 }
             }
         }
+    }
+
+    /// Nil when the user, knowing these risks, said to close it anyway.
+    private func closeRefusal(_ target: TerminalSession, _ risk: CloseRisk, force: Bool) -> DelegationError? {
+        // A yes covers the kinds of risk it was told of: one that appears since is asked about again.
+        let keys = risk.kinds.map { "\(target.id)|close|\($0.rawValue)" }
+        let ask = SumiAsk(key: keys[0], alsoNeeds: Array(keys.dropFirst()),
+                          what: "closing it anyway (\(risk.text))",
+                          question: "Close @\(target.label) anyway? \(risk.text.prefix(1).uppercased() + risk.text.dropFirst()).",
+                          then: "close_terminal again with user_requested and force true")
+        return store.consentRefusal(ask, userApproved: force, session: target)
+            .map { DelegationError("@\(target.label) left open: \(risk.text). \($0.description)") }
+    }
+
+    private func close(_ target: TerminalSession, userRequested: Bool, completion: @escaping (Result<String, DelegationError>) -> Void) {
+        if userRequested { return closeNow(target, completion: completion) }
+        // Nobody is at the Mac to answer the sheet, and Phone Mode is no yes to a close.
+        guard !store.isPhoneModeOn else {
+            return completion(.failure(DelegationError("@\(target.label) left open: closing is the user's call. "
+                + "Ask them; if they say yes, call close_terminal again with user_requested true")))
+        }
+        confirmClose(target, completion: completion)
     }
 
     private func closeNow(_ target: TerminalSession, completion: @escaping (Result<String, DelegationError>) -> Void) {
@@ -977,7 +1004,7 @@ struct ControlHandler {
     }
 
     private func confirmClose(_ target: TerminalSession, completion: @escaping (Result<String, DelegationError>) -> Void) {
-        store.confirmUnlessPhoneMode("Sumi wants to close @\(target.label)", abbreviateHome(target.spec.workPath)) { [store] approved in
+        store.confirm("Sumi wants to close @\(target.label)", abbreviateHome(target.spec.workPath)) { [store] approved in
             guard approved else { return completion(.failure(DelegationError("the user kept @\(target.label) open"))) }
             // It may have been closed while the sheet was up.
             guard store.sessions.contains(where: { $0.id == target.id }) else {
@@ -1068,6 +1095,7 @@ struct ControlHandler {
         let text = sanitizeMessage(request.text ?? "")
         if let refusal = sendRefusal(text, label: request.target, from: sender, to: target) { return reply(.failure(refusal)) }
         let framed = agentMessagePrefix + "\(sender.label) (\(sender.kind.displayName), via Tako): \(singleLine(text))"
+        let midTurn = target.state == .working
         let delivery = target.post(framed, from: MessageSender(sender))
         guard delivery.accepted else { return reply(.failure(delivery.reply)) }
         // An answer goes to whoever wrote, also if another terminal takes the label meanwhile.
@@ -1077,6 +1105,7 @@ struct ControlHandler {
         if sender.isSumi, !target.isSumi, store.sumiWatches[target.id] == nil {
             store.sumiWatches[target.id] = ""
         }
+        if sender.isSumi, midTurn { store.sumiBrain.sentMidTurn.insert(target.id) }
         guard delivery.outcome == .delivered else {
             return reply(.success(text: delivery.reply + (sender.isSumi && delivery.outcome == .queued ? dialogHint(target) : "")))
         }
@@ -1121,6 +1150,7 @@ struct ControlHandler {
         if !isUser && target.kind == .shell && target.id != callerSession?.id {
             return .failure("@\(target.label) is a shell; agents can't read shells")
         }
+        if callerSumi != nil { store.sumiSaw(store.consentKeys(target)) }
         if !isUser { return readForAgent(target, request) }
         let lines = max(1, min(request.lines ?? 60, 2000))
         // Asleep, the terminal holds a bare shell; the agent's last screen is what was asked for.

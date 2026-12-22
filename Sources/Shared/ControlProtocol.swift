@@ -86,6 +86,8 @@ struct ControlRequest: Codable {
     var note: String?
     /// For `approve` from Sumi in Phone Mode: the user said yes to this request on their phone.
     var userApproved: Bool?
+    /// For `approve` from Sumi: which of the agent's requests the answer is for.
+    var requestID: String?
     /// For Sumi's `act` and `close`: the user asked for this directly, in their own words, in the
     /// turn Sumi is acting in. Tako checks that the turn was the user's (`turnFromUser`).
     var userRequested: Bool?

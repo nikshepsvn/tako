@@ -3,8 +3,8 @@ import AppKit
 /// A session whose waits the user handed to Sumi, for as long as they said: its
 /// questions and permission prompts wake Sumi instead of the user. The user still hears
 /// about anything Sumi leaves, or doesn't answer within `fallback`.
-struct Delegation: Equatable {
-    enum Scope: Equatable {
+struct Delegation: Codable, Equatable {
+    enum Scope: Codable, Equatable {
         /// Until the agent finishes its current task: its next working → idle with nothing pending.
         case turn
         /// The next n waits.
@@ -73,54 +73,6 @@ struct Delegation: Equatable {
     }
 }
 
-/// Requests Sumi never approves on the user's behalf. The list lives here, in one
-/// place, and the app checks it: Sumi's instructions alone are not the guard.
-enum RiskyRequest {
-    /// Each pattern (case-insensitive, against the full request) with what it means.
-    static let patterns: [(pattern: String, why: String)] = [
-        (#"\brm\b[^|;&\n]*\s(-[a-z]*r|--recursive)"#, "a recursive delete"),
-        (#"\bsudo\b"#, "sudo"),
-        (#"\bgit\b[^|;&\n]*\bpush\b"#, "a git push"),
-        (#"\bgit\b[^|;&\n]*\breset\b[^|;&\n]*--hard\b"#, "git reset --hard"),
-        (#"\bgit\b[^|;&\n]*\bclean\b"#, "git clean"),
-        (#"\bchmod\b[^|;&\n]*\s(-[a-z]*r|--recursive)"#, "a recursive chmod"),
-        (#"\b(curl|wget)\b[^;&\n]*\|\s*(sudo\s+)?(ba|z|da|k)?sh\b"#, "piping a download into a shell"),
-        (#"\bdeploy"#, "a deploy"),
-        (#"\b(npm|pnpm|yarn|cargo)\s+publish\b"#, "publishing a package"),
-        (#"\bdrop\s+(table|database|schema)\b"#, "dropping a table or database"),
-        (#"(^|[^a-z0-9_])\.env\b|secret|credential|keychain|\.ssh/|\.aws/|\.netrc\b|\bid_(rsa|ed25519)\b"#, "secrets or credentials"),
-        (#"\bkill\s+(-9|-kill|-sigkill|-s\s+kill)\b|\bkillall\b|\bpkill\b"#, "force-killing processes"),
-    ]
-
-    static let fileWriteTools: Set<String> = ["Edit", "Write", "MultiEdit", "NotebookEdit"]
-
-    private static let compiled: [(NSRegularExpression, String)] = patterns.compactMap { entry in
-        (try? NSRegularExpression(pattern: entry.pattern, options: [.caseInsensitive])).map { ($0, entry.why) }
-    }
-
-    /// Why Sumi must leave this request for the user, or nil when it may approve it.
-    static func reason(tool: String?, request: String, workspace: String?) -> String? {
-        let range = NSRange(request.startIndex..., in: request)
-        if let hit = compiled.first(where: { $0.0.firstMatch(in: request, range: range) != nil }) { return hit.1 }
-        if let tool, fileWriteTools.contains(tool), let workspace, request.hasPrefix("/") {
-            let path = (request as NSString).standardizingPath
-            let root = (expandTilde(workspace) as NSString).standardizingPath
-            if path != root && !path.hasPrefix(root.hasSuffix("/") ? root : root + "/") { return "a write outside its workspace" }
-        }
-        return nil
-    }
-
-    /// The whole request a permission hook asks about, not the one-line summary: the full
-    /// command, the absolute path, or the tool's input.
-    static func text(tool: String, input: [String: Any]) -> String {
-        if let command = input["command"] as? String { return command }
-        if let parts = input["command"] as? [String] { return parts.joined(separator: " ") }
-        if let path = (input["file_path"] ?? input["notebook_path"]) as? String { return path }
-        let data = (try? JSONSerialization.data(withJSONObject: input, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
-        return tool + " " + String(decoding: data, as: UTF8.self)
-    }
-}
-
 extension SessionStore {
     /// handle_waiting: replaces any earlier handoff. A session already waiting is Sumi's
     /// from now; the reply describes that wait.
@@ -180,7 +132,7 @@ extension SessionStore {
         session.delegation = delegation
         addToSumiDigest(SumiEvent(label: session.label,
                                   kind: .needsYou(waitDescription(session, reason: reason), note: delegation.note)),
-                        urgent: true)
+                        urgent: true, asks: consentKeys(session))
         scheduleDelegationSweep(after: Delegation.fallback)
     }
 
@@ -198,7 +150,7 @@ extension SessionStore {
             stopDelegating(session, why: "it exited", tellSumi: !(isPhoneModeOn && delegation.scope == .phoneMode))
         } else if delegation.isUsedUp(at: now) {
             stopDelegating(session, why: "scope used up", tellSumi: true)
-        } else if delegation.scope == .turn, session.state == .idle, previous == .working {
+        } else if delegation.scope == .turn, session.state == .idle, previous == .working, ownJob(session, now: now) == nil {
             stopDelegating(session, why: "it finished its task", tellSumi: true)
         }
     }
@@ -215,7 +167,7 @@ extension SessionStore {
                 session.delegation = delegation
                 let waited = Int(Delegation.fallback) * delegation.reminders
                 addToSumiDigest(SumiEvent(label: session.label, kind: .stillWaiting(
-                    waitDescription(session, reason: reason), seconds: waited)), urgent: true)
+                    waitDescription(session, reason: reason), seconds: waited)), urgent: true, asks: consentKeys(session))
                 scheduleDelegationSweep(after: Delegation.fallback)
             } else if delegation.isOverdue(at: now), session.state.needsAttention {
                 let waited = Int(Delegation.fallback) * (delegation.reminders + 1)
@@ -243,11 +195,11 @@ extension SessionStore {
     /// answer_prompt: approve or deny one permission request of a delegated, waiting session.
     /// Never "always"; risky requests and folder trust go to the user instead. In Phone Mode the
     /// user is talking to Sumi from their phone, so a risky request it relayed may be
-    /// approved once the user OK'd it there (`userApproved`).
+    /// approved once the user OK'd it there (`userApproved`, checked by SumiConsent).
     func answerForSumi(_ session: TerminalSession, _ answer: PromptAnswer, reason: String?,
                             userApproved: Bool = false) -> Result<String, DelegationError> {
-        guard answer != .always || (phoneModeSince != nil && userApproved) else {
-            return .failure(DelegationError("\"always\" needs the user's yes: in Phone Mode, ask them and pass user_approved true; otherwise approve or deny this one request"))
+        guard answer != .always || phoneModeSince != nil else {
+            return .failure(DelegationError("\"always\" needs the user's yes, which counts only in Phone Mode; approve or deny this one request"))
         }
         guard session.delegation != nil else {
             return .failure(DelegationError("@\(session.label) isn't handed to you; take over a session's waits with handle_waiting only when the user asks"))
@@ -272,27 +224,32 @@ extension SessionStore {
         let unnamed = approval?.unnamed ?? detail?.unnamed
         if answer != .deny, let why = unnamed ?? RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) {
             if phoneModeSince != nil {
-                guard userApproved else {
-                    return .failure(DelegationError("\(why): ask the user on their phone about exactly this request (\(whole?.text ?? summary)); "
-                        + "if they say yes, call answer_prompt again with user_approved true, otherwise deny"))
-                }
-                session.record(.note, "Approved from your phone: \(why) (\(summary))")
+                let ask = requestAsk(session, why: why, then: answerAgain(session))
+                if let refusal = consentRefusal(ask, userApproved: userApproved, session: session) { return .failure(refusal) }
             } else {
                 escalate(session, why: "\(why) (\(summary))")
                 return .failure(DelegationError("left for the user: \(why)"))
             }
-        } else if answer != .deny, !(userApproved && phoneModeSince != nil), let detail, let whole, !whole.isWhole || !detail.isComplete {
+        } else if answer != .deny, let detail, let whole, !whole.isWhole || !detail.isComplete {
             let why = whole.isWhole ? "the agent didn't say what it would change" : "it's too long to show Sumi whole"
             if phoneModeSince != nil {
-                return .failure(DelegationError("\(why): tell the user on their phone that part of it is missing and ask about this request (\(whole.text)); "
-                    + "if they say yes, call answer_prompt again with user_approved true, otherwise deny"))
+                let ask = partialAsk(session, why: why, shown: whole.text)
+                if let refusal = consentRefusal(ask, userApproved: userApproved, session: session) { return .failure(refusal) }
+            } else {
+                escalate(session, why: "\(why) (\(summary))")
+                return .failure(DelegationError("left for the user: \(why), and nobody approves what they haven't read"))
             }
-            escalate(session, why: "\(why) (\(summary))")
-            return .failure(DelegationError("left for the user: \(why), and nobody approves what they haven't read"))
+        }
+        // "Always" outlives this request, so it takes a yes of its own.
+        if answer == .always {
+            let ask = SumiAsk(key: "\(session.id)|always|\(request)", what: "always allowing \(summary)",
+                              question: "Always allow @\(session.label) to do this without asking: \(summary)?",
+                              then: "answer_prompt again with always and user_approved true, otherwise approve or deny this one")
+            if let refusal = consentRefusal(ask, userApproved: userApproved, session: session) { return .failure(refusal) }
         }
         let denial = answer == .deny ? (reason ?? "Sumi denied this on the user's behalf.") : nil
         // Sumi's own judgment isn't the user's to learn from; a yes it relays from their phone is.
-        sumiBrain.sumiAnswering = !(userApproved && phoneModeSince != nil)
+        sumiBrain.sumiAnswering = !(userApproved && phoneModeSince != nil && userSaidYes(to: session))
         defer { sumiBrain.sumiAnswering = false }
         switch self.answer(session, answer, reason: denial) {
         case .success(let done):
@@ -354,6 +311,7 @@ extension SessionStore {
             return completion(.failure(refusal))
         }
         let keys = numbers.flatMap { PromptScreen.keys(toOption: $0, screen: screen, kind: session.kind) }
+        endConsent(session)
         pressAsUser(session, keys) { after in
             session.record(.note, "Sumi chose: \(option.text)")
             completion(.success("chose \(option.text) on @\(session.label)\n\(after)"))
@@ -366,9 +324,8 @@ extension SessionStore {
         guard session.state == .needsInput(TerminalSession.trustReason) else {
             return .failure(DelegationError("@\(session.label) isn't asking to trust its folder"))
         }
-        guard userApproved else {
-            return .failure(DelegationError("ask the user whether to trust \(abbreviateHome(session.spec.workPath)) for @\(session.label); if they say yes, call trust_folder again with user_approved true"))
-        }
+        let ask = Self.trustAsk(folder: session.spec.workPath, for: "@\(session.label)", then: "trust_folder again with user_approved true")
+        if let refusal = consentRefusal(ask, userApproved: userApproved, session: session) { return .failure(refusal) }
         switch answer(session, .approve) {
         case .success:
             session.record(.note, "Folder trusted from your phone")
@@ -433,8 +390,12 @@ extension SessionStore {
         guard !text.isEmpty else { return completion(.failure(DelegationError("text is empty"))) }
         // Claude runs "!…" as a shell command with no permission check; typed into a dialog, text
         // can answer it. Both get the same yes from the user a risky request does.
-        if text.hasPrefix("!"), !userApproved {
-            return completion(.failure(DelegationError("\"!\" runs a shell command in @\(session.label) without a permission check: ask the user on their phone; if they say yes, call again with user_approved true")))
+        if text.drop(while: \.isWhitespace).hasPrefix("!") {
+            let ask = SumiAsk(key: "\(session.id)|typed|\(text)", what: "running \(text) without a permission check",
+                              question: "Run \(text) in @\(session.label)? It runs as a shell command with no permission check.",
+                              then: "type_text again with the same text and user_approved true")
+            if let refusal = consentRefusal(ask, userApproved: userApproved, session: session) { return completion(.failure(refusal)) }
+            sumiConsent.forget(prefix: ask.key)
         }
         if session.dialogOnScreen, let refusal = riskyOnScreen(session, approving: true, userApproved: userApproved) {
             return completion(.failure(refusal))
@@ -465,8 +426,13 @@ extension SessionStore {
                         completion: @escaping (Result<String, DelegationError>) -> Void) {
         if let refusal = sumiMayAct(on: session) { return completion(.failure(refusal)) }
         // Full Access stops every permission prompt for the rest of the session: the user's call.
-        guard mode != .fullAccess || userApproved else {
-            return completion(.failure(DelegationError("Full Access means @\(session.label) never asks again: ask the user; if they say yes, call again with user_approved true")))
+        if mode == .fullAccess {
+            let ask = SumiAsk(key: "\(session.id)|fullAccess", what: "Full Access for @\(session.label)",
+                              question: "Give @\(session.label) Full Access? It would never ask before running anything.",
+                              then: "set_mode again with user_approved true")
+            if let refusal = consentRefusal(ask, userApproved: userApproved, session: session) { return completion(.failure(refusal)) }
+            // One yes, one switch: going back to it later is a new question.
+            sumiConsent.forget(prefix: ask.key)
         }
         var options = session.spec.options ?? AgentOptions()
         options.mode = mode
@@ -516,12 +482,13 @@ extension SessionStore {
 
     /// The risky-request guard for keys: approving a risky permission request needs the user's yes.
     private func riskyOnScreen(_ session: TerminalSession, approving: Bool, userApproved: Bool) -> DelegationError? {
-        guard approving, !userApproved, case .needsInput(let waiting) = session.state else { return nil }
+        guard approving, case .needsInput(let waiting) = session.state else { return nil }
         let approval = approvals[session.id]
         let request = approval?.request ?? session.pendingRequest ?? waiting
         guard let why = approval?.unnamed ?? session.pendingDetail?.unnamed
             ?? RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) else { return nil }
-        return DelegationError("@\(session.label) is asking about \(why) (\(session.pendingDetail?.forSumi.text ?? approval?.summary ?? waiting)): ask the user on their phone; if they say yes, call again with user_approved true")
+        return consentRefusal(requestAsk(session, why: why, then: "the same tool again with user_approved true"),
+                              userApproved: userApproved, session: session)
     }
 
     /// The normal needs-you, for a wait Sumi didn't take or left.
@@ -555,8 +522,8 @@ extension SessionStore {
             text += " (read_terminal it and tell the user what it asks; answer with choose_option or press_keys)"
         } else if reason.hasPrefix("Sign in to ") {
             text += " (sign_in gets a link and code for the user's phone)"
-        } else if approvals[session.id] != nil || session.pendingRequest == reason {
-            text += " (answer_prompt)"
+        } else if let id = requestID(session) {
+            text = "[request \(id)] " + text + " (answer_prompt)"
             if let precedent = approvalPrecedent(session) { text += " · " + precedent }
         }
         return text.split(whereSeparator: \.isNewline).joined(separator: " ")

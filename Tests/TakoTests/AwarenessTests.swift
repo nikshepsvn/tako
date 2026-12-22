@@ -50,6 +50,8 @@ final class AwarenessTests: XCTestCase {
             event("agent", "web", "started", ["action": "started"]),
             event("agent", "web", "restarted", ["action": "restarted"]),
             event("agent", "web", "exited with code 1", ["action": "exited", "code": 1]),
+            event("turn", "api", "read the code"), event("turn", "api", "wrote a test"), event("turn", "web", ""),
+            event("turn", "api", "fixed it"), event("turn", "api", "added pagination to /orders"),
             event("agent", "docs", "exited", ["action": "exited", "code": 0]),
             event("plan", "api", "api done", ["task": "api", "status": "done"]),
             event("plan", "web", "web failed", ["task": "web", "status": "failed"]),
@@ -63,7 +65,6 @@ final class AwarenessTests: XCTestCase {
             event("escalation", "web", "@web uses 5 GB", ["what": "memory"]),
         ]
         var live = Briefing.Live()
-        live.finished = [("api", 4, "added pagination to /orders"), ("web", 1, nil)]
         live.waitingOnUser = ["web"]
         live.queued = [("api", 2)]
         let text = Briefing.describe(since: since, now: now, events: events, live: live)
@@ -91,8 +92,10 @@ final class AwarenessTests: XCTestCase {
 
     func testStandupSinceLeadsWithTheBriefingAndRemembersWhenItRan() {
         let (store, api, _) = fixture()
+        EventLog.log = RotatingLog(url: directory.appendingPathComponent("events.jsonl"), maxBytes: 1_000_000)
         api.record(.done, "fixed the flaky checkout test")
-        XCTAssertNil(store.sumiBrain.lastStandup)
+        api.apply(.processStarted, source: "test", force: .idle)
+        EventLog.log?.flush()
         let done = expectation(description: "standup")
         var reply = ""
         store.standup(since: "last") { reply = $0; done.fulfill() }
@@ -100,7 +103,7 @@ final class AwarenessTests: XCTestCase {
         XCTAssertTrue(reply.hasPrefix("Since "), reply)
         XCTAssertTrue(reply.contains("finished 1 turn: @api 1"), reply)
         XCTAssertTrue(reply.contains("@api [claude]"), "the usual standup follows: \(reply)")
-        XCTAssertNotNil(store.sumiBrain.lastStandup, "the next since:\"last\" starts here")
+        XCTAssertNil(store.sumiBrain.userWords.last, "Sumi looking doesn't move the user's mark")
 
         let again = expectation(description: "standup again")
         store.standup(since: "whenever") { reply = $0; again.fulfill() }
@@ -113,15 +116,28 @@ final class AwarenessTests: XCTestCase {
         XCTAssertFalse(reply.contains("Since "), "no briefing unless asked: \(reply)")
     }
 
-    func testTheLastStandupSurvivesARestart() {
+    func testLastStartsWhenTheUserLeftHoweverOftenSumiLooked() {
+        let evening = Date(timeIntervalSince1970: 1_800_000_000)
+        var words = UserWords(at: evening.addingTimeInterval(-90_000))
+        XCTAssertEqual(words.lastLeft(now: evening), evening.addingTimeInterval(-90_000), "an older Tako's mark until the user speaks")
+        words.spoke("ship it", at: evening)
+        words.spoke("and good night", at: evening.addingTimeInterval(300))
+        let left = evening.addingTimeInterval(300), morning = evening.addingTimeInterval(9 * 3600)
+        XCTAssertEqual(words.lastLeft(now: morning), left, "a digest at 07:00 doesn't move it")
+        words.spoke("good morning", at: morning)
+        words.spoke("what happened?", at: morning.addingTimeInterval(60))
+        XCTAssertEqual(words.lastLeft(now: morning.addingTimeInterval(61)), left, "the question itself isn't where the window starts")
+    }
+
+    func testTheUsersWordsSurviveARestartAndAnOldFileLoads() throws {
+        let file = directory.appendingPathComponent("organizer-standup.json")
+        try Data(#"{"at": "2026-12-01T08:00:00Z"}"#.utf8).write(to: file)
         let first = SumiBrain(directory: directory)
+        XCTAssertNotNil(first.userWords.lastLeft(now: Date()))
         let at = Date(timeIntervalSince1970: 1_800_000_000)
-        first.lastStandup = at
-        let deadline = Date().addingTimeInterval(3)
-        while !FileManager.default.fileExists(atPath: directory.appendingPathComponent("organizer-standup.json").path), Date() < deadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-        }
-        XCTAssertEqual(SumiBrain(directory: directory).lastStandup, at)
+        first.userWords.spoke("hello", at: at)
+        first.saveDesk(SumiDesk(), waiting: true)
+        XCTAssertEqual(SumiBrain(directory: directory).userWords.last, at)
     }
 
     // MARK: - Events, end to end
@@ -133,6 +149,7 @@ final class AwarenessTests: XCTestCase {
         store.recordAgentStart(api, restarted: false)
         _ = store.planCommand(["action": "add", "tasks": [["id": "api", "title": "Build the API", "owner": "api"]]])
         api.apply(.processStarted, source: "test", force: .working)
+        api.lastReply = "TASK api: done"
         api.apply(.processStarted, source: "test", force: .idle)
         api.apply(.processStarted, source: "test", force: .exited(2))
         let events = EventLog.read(since: before)

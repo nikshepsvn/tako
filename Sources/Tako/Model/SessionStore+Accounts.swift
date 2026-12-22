@@ -5,7 +5,7 @@ import Foundation
 /// limit without losing the thread. Only ever because the user picked the account.
 extension SessionStore {
     /// What a moved agent is told, when a usage limit is what cut its last turn short.
-    static let continueAfterMove = "Your last turn stopped on a usage limit. Continue where you left off."
+    nonisolated static let continueAfterMove = "Your last turn stopped on a usage limit. Continue where you left off."
 
     /// The user picked another account for `session`. At rest it goes at once; mid-turn, or with
     /// work running under it, Tako first says what would stop.
