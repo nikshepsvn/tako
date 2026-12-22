@@ -53,8 +53,14 @@ final class BoxBootstrapTests: XCTestCase {
         let first = try run(env: env, stdin: BoxBootstrap.launcher(for: plan))
         XCTAssertEqual(first.status, 0, first.output)
         // Whether mosh is there yet is up to its own job.
-        let said = first.output.split(separator: "\n").filter { $0 != "no-mosh" && !$0.hasPrefix("note: this pane starts over ssh") }
+        let said = first.output.split(separator: "\n").filter {
+            $0 != "no-mosh" && !$0.hasPrefix("note: this pane starts over ssh") && !$0.hasPrefix("took: ") && !$0.hasPrefix("clone-tries: ")
+        }
         XCTAssertEqual(said, ["bootstrapped", "step: Cloning the project", "cloned", "box-ready", "step: Making the agent's worktree", "worktree", "created"])
+        let timed = Set(BoxBootstrap.times(in: first.output).keys)
+        XCTAssertEqual(timed.subtracting([.ssh]), [.prepare, .queue, .basics, .clone, .firewall, .worktree, .carry, .launch], first.output)
+        XCTAssertEqual(BoxBootstrap.cloneTries(in: first.output), 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shm.path).filter { $0.contains("step") || $0.contains("clone-") || $0.contains("root") }, [])
         try waitForMosh()
         let calls = try String(contentsOf: log, encoding: .utf8)
         XCTAssertTrue(calls.contains("install -y -qq mosh"), calls)
@@ -186,6 +192,7 @@ final class BoxBootstrapTests: XCTestCase {
         let second = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
         XCTAssertEqual(second.status, 0, second.output)
         XCTAssertTrue(second.output.contains("cloned"), second.output)
+        XCTAssertTrue(second.output.contains("step: The clone failed, trying again (2 of 4)\nclone-tries: 2\n"), second.output)
 
         try FileManager.default.removeItem(at: root.appendingPathComponent("tried"))
         try FileManager.default.removeItem(at: home.appendingPathComponent("work/web"))
@@ -194,7 +201,86 @@ final class BoxBootstrapTests: XCTestCase {
         let refused = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
         XCTAssertNotEqual(refused.status, 0)
         XCTAssertTrue(refused.output.contains("not found"), refused.output)
+        XCTAssertFalse(refused.output.contains("trying again"), refused.output)
         XCTAssertTrue(refused.output.contains(CloudSettings.githubTitle), refused.output)
+    }
+
+    /// git would wait minutes for a server that never answers. Its helper goes with it: left behind
+    /// it would keep the setup's lock.
+    func testACloneThatHearsNothingIsEndedAndTriedAgain() throws {
+        stubClock()
+        stub("git", #"""
+        if [ "$1" = clone ]; then
+          cat "$TAKO_SHM_DIR/tako-step-tako-1a2b3c4d" >> "$ROOT/looks"
+          if [ ! -f "$ROOT/helper" ]; then
+            /bin/sleep 60 & echo $! > "$ROOT/helper"
+            wait
+          fi
+          mkdir -p "$4/.git"
+        fi
+        [ "$1" = rev-parse ] && exit 1
+        exit 0
+        """#)
+        let began = Date()
+        let result = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertEqual(result.status, 0, result.output)
+        XCTAssertEqual(BoxBootstrap.cloneTries(in: result.output), 2, result.output)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 30)
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("looks"), encoding: .utf8),
+                       "step: Cloning the project\nstep: The clone failed, trying again (2 of 4)\n", "a look beside the script finds what it is busy with")
+        let helper = try XCTUnwrap(Int32(try String(contentsOf: root.appendingPathComponent("helper"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        for _ in 0..<100 where kill(helper, 0) == 0 { Thread.sleep(forTimeInterval: 0.02) }
+        XCTAssertNotEqual(kill(helper, 0), 0, "it still runs")
+    }
+
+    func testACloneThatNeverHearsAnythingSaysSo() throws {
+        stubClock()
+        stub("git", #"[ "$1" = clone ] && exec /bin/sleep 60; exit 0"#)
+        let result = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertTrue(result.output.contains("trying again (4 of 4)"), result.output)
+        XCTAssertTrue(result.output.contains("web.git failed: no answer within 10 seconds"), result.output)
+    }
+
+    /// Slow is not stuck: once the server has answered, a clone may take as long as it takes.
+    func testAClonePastItsFirstAnswerIsLeftAlone() throws {
+        stubClock()
+        stub("git", #"""
+        if [ "$1" = clone ]; then echo "clone< version 2" > "$GIT_TRACE_PACKET"; /bin/sleep 1; mkdir -p "$4/.git"; fi
+        [ "$1" = rev-parse ] && exit 1
+        exit 0
+        """#)
+        let result = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertEqual(result.status, 0, result.output)
+        XCTAssertEqual(BoxBootstrap.cloneTries(in: result.output), 1, result.output)
+    }
+
+    /// A box where root's programs hang still gets its agent, and the pane is told what is missing.
+    func testAStuckFirewallOrSshReloadIsLeftBehindAndSaid() throws {
+        stubClock()
+        stub("sudo", #"case "$*" in *systemctl*|*ufw*) exec /bin/sleep 20 ;; esac; exit 0"#)
+        let began = Date()
+        let result = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertEqual(result.status, 0, result.output)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 15)
+        XCTAssertTrue(BoxBootstrap.said("created", in: result.output), result.output)
+        let notes = BoxBootstrap.notes(in: result.output)
+        XCTAssertTrue(notes.contains { $0.contains("firewall didn't open") }, "\(notes)")
+        if FileManager.default.fileExists(atPath: "/etc/ssh/sshd_config.d") {
+            XCTAssertTrue(notes.contains { $0.contains("didn't load Tako's settings within 10 seconds") }, "\(notes)")
+        }
+    }
+
+    func testRootsProgramsAreEndedByRoot() throws {
+        stub("timeout", "exit 0")
+        _ = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains("sudo -n \(bin.path)/timeout -k 2 10 ufw allow"))
+    }
+
+    func testOnlyTheScriptsOwnTimesAreRead() {
+        let times = BoxBootstrap.times(in: "took: clone 1200\ntook: /Users/me 5\ntook: fetch -3\ntook: ssh 99999999999\ntook: carry\n")
+        XCTAssertEqual(times, [.clone: 1200])
+        XCTAssertNil(BoxBootstrap.cloneTries(in: "clone-tries: 900\n"))
     }
 
     /// ssh works without mosh, so a box that can't have it is still a box.
@@ -245,9 +331,82 @@ final class BoxBootstrapTests: XCTestCase {
         next.worktreePath = ".tako/worktrees/next"
         next.worktreeBase = "feature/x"
         try "0".write(to: shm.appendingPathComponent("tako-fetched-web"), atomically: true, encoding: .utf8)
+        // Whether GitHub has that branch isn't known, so nothing stands in for it.
+        let unknown = try run(env: BoxBootstrap.environment(for: next, secrets: [:]), stdin: "")
+        XCTAssertNotEqual(unknown.status, 0)
+        XCTAssertTrue(unknown.output.contains("asked to start from feature/x, which the box doesn't have and couldn't get from GitHub"), unknown.output)
+        XCTAssertFalse(BoxBootstrap.said("created", in: unknown.output))
+
+        stub("git", #"case "$*" in "rev-parse --abbrev-ref HEAD") echo trunk ;; rev-parse*) exit 1 ;; worktree*) mkdir -p "$6" ;; esac; exit 0"#)
         let notes = BoxBootstrap.notes(in: try run(env: BoxBootstrap.environment(for: next, secrets: [:]), stdin: "").output)
-        XCTAssertTrue(notes.contains { $0.contains("couldn't fetch") }, "\(notes)")
         XCTAssertTrue(notes.contains("branch feature/x isn't on GitHub, so the agent starts from trunk."), "\(notes)")
+    }
+
+    /// GitHub is away: an agent starts from the box's copy and is told so, but never from other code
+    /// than the commit it was asked for.
+    func testWithoutGitHubAnAgentStartsFromTheBoxsCopyAndIsToldHowOldItIs() throws {
+        let origin = root.appendingPathComponent("origin")
+        let make = """
+        git init -q -b main "$1" && cd "$1" && echo hi > file && git add . && git -c user.name=t -c user.email=t@t commit -q -m first && git rev-parse HEAD
+        """
+        let commit = try execute(["/bin/sh", "-c", make, "sh", origin.path], env: ["HOME": home.path], stdin: "", stubs: false).output
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        try FileManager.default.removeItem(at: bin.appendingPathComponent("git"))
+        func start(_ name: String, base: String) throws -> (status: Int32, output: String) {
+            var next = plan
+            (next.repoURL, next.tmuxSession, next.worktreePath, next.worktreeBranch, next.worktreeBase) = (origin.path, "tako-\(name)", ".tako/worktrees/\(name)", "ht/\(name)", base)
+            return try run(env: BoxBootstrap.environment(for: next, secrets: [:]), stdin: "")
+        }
+        let first = try start("a", base: "main")
+        XCTAssertEqual(first.status, 0, first.output)
+
+        try FileManager.default.moveItem(at: origin, to: root.appendingPathComponent("away"))
+        let fetched = shm.appendingPathComponent("tako-fetched-web"), onDisk = home.appendingPathComponent("work/web/.git/tako-fetched")
+        try "0".write(to: fetched, atomically: true, encoding: .utf8)
+        try String(Int(Date().timeIntervalSince1970) - 3 * 3600 - 60).write(to: onDisk, atomically: true, encoding: .utf8)
+        let old = try start("b", base: "main")
+        XCTAssertEqual(old.status, 0, old.output)
+        XCTAssertTrue(old.output.contains("step: The fetch failed, trying again (2 of 2)"), old.output)
+        let note = BoxBootstrap.notes(in: old.output).first { $0.contains("older copy") } ?? ""
+        XCTAssertTrue(note.contains("older copy of main, from 3 hours ago. To update it, ask the agent to run: git pull --rebase origin main"), old.output)
+
+        // One that starts right after it doesn't wait again, and says the same.
+        try FileManager.default.removeItem(at: onDisk)
+        let next = try start("c", base: "main")
+        XCTAssertFalse(next.output.contains("Getting the latest code"), next.output)
+        XCTAssertTrue(next.output.contains("older copy of main, whose newest commit is from 20"), next.output)
+
+        let exact = try start("d", base: commit)
+        XCTAssertEqual(exact.status, 0, exact.output)
+        XCTAssertFalse(exact.output.contains("older copy"), "it is the commit it was asked for: \(exact.output)")
+        let missing = try start("e", base: String(repeating: "ab", count: 20))
+        XCTAssertNotEqual(missing.status, 0)
+        XCTAssertTrue(missing.output.contains("which the box doesn't have and couldn't get from GitHub"), missing.output)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("work/web/.tako/worktrees/e").path))
+
+        // An agent that goes on in its own folder has no older copy.
+        try FileManager.default.removeItem(at: root.appendingPathComponent("tmux-session=tako-b"))
+        XCTAssertTrue(try start("b", base: "main").output.contains("goes on with the code in its folder"))
+
+        try FileManager.default.moveItem(at: root.appendingPathComponent("away"), to: origin)
+        let gone = try start("f", base: String(repeating: "ab", count: 20))
+        XCTAssertNotEqual(gone.status, 0)
+        XCTAssertTrue(gone.output.contains("isn't on GitHub. Push it and try again"), gone.output)
+    }
+
+    func testAFetchThatHearsNothingIsEndedAndTriedOnce() throws {
+        _ = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        stubClock()
+        stub("git", #"case "$*" in *fetch*) echo x >> "$ROOT/fetches"; exec /bin/sleep 60 ;; *"--abbrev-ref HEAD") echo main ;; worktree*) mkdir -p "$6" ;; esac; exit 0"#)
+        var next = plan
+        next.tmuxSession = "tako-next"
+        next.worktreePath = ".tako/worktrees/next"
+        try "0".write(to: shm.appendingPathComponent("tako-fetched-web"), atomically: true, encoding: .utf8)
+        let result = try run(env: BoxBootstrap.environment(for: next, secrets: [:]), stdin: "")
+        XCTAssertEqual(result.status, 0, result.output)
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("fetches"), encoding: .utf8), "x\nx\n")
+        XCTAssertTrue(result.output.contains("step: The fetch failed, trying again (2 of 2)"), result.output)
+        XCTAssertTrue(BoxBootstrap.notes(in: result.output).contains { $0.contains("(no answer within 10 seconds), so the agent starts from the box's older copy of main") }, result.output)
     }
 
     // MARK: - The light script
@@ -268,7 +427,8 @@ final class BoxBootstrapTests: XCTestCase {
         XCTAssertTrue(BoxBootstrap.said("created", in: light.output), light.output)
         let calls = try String(contentsOf: log, encoding: .utf8)
         XCTAssertFalse(calls.contains("clone") || calls.contains("fetch") || calls.contains("apt-get"), calls)
-        XCTAssertTrue(BoxBootstrap.script(files: config.files(), light: true).utf8.count < BoxBootstrap.script(files: config.files()).utf8.count / 2)
+        let short = BoxBootstrap.script(files: config.files(), light: true)
+        XCTAssertFalse(config.files().contains { short.contains(Data($0.contents.utf8).base64EncodedString()) }, "it carries no files")
 
         // Files from another version of Tako: the running agent gets the new ones first.
         try waitForMosh()
@@ -406,6 +566,13 @@ final class BoxBootstrapTests: XCTestCase {
         let url = bin.appendingPathComponent(name)
         try? ("#!/bin/sh\n" + body + "\n").write(to: url, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
+    /// A second goes by with every look at the clock. The pause between two gives what is waited for
+    /// the time to start.
+    private func stubClock() {
+        stub("sleep", "exec /bin/sleep 0.1")
+        stub("date", #"echo x >> "$ROOT/ticks"; echo $((1800000000 + $(wc -l < "$ROOT/ticks")))"#)
     }
 
     private func run(env: [String: String], stdin: String, files: [RemoteAgentConfig.File] = [],

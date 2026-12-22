@@ -228,6 +228,29 @@ final class CarryWorkTests: XCTestCase {
         }
     }
 
+    /// Work on a commit that nobody can give the box: the agent would have other code than this Mac.
+    func testWorkOnACommitTheBoxCannotGetStartsNoAgent() async throws {
+        let scene = try CarryScene()
+        scene.mac.commit(scene.root, "mine.txt")
+        var lacking = try work(scene)
+        lacking.needs = [String(repeating: "2", count: 40)]
+        let plan = scene.plan("one")
+        func start(_ work: LocalWork) async throws -> BoxCommandResult {
+            let token = try await CarryUpload(provider: scene.box, boxID: "bx").send(work.parcel, session: plan.tmuxSession)
+            let env = BoxBootstrap.environment(for: plan, secrets: [:]).merging(BoxCarry.environment([token])) { $1 }
+            return try await scene.box.run("bx", command: BoxBootstrap.script, env: env, stdin: "", timeoutSeconds: 60)
+        }
+        let refused = try await start(lacking)
+        XCTAssertFalse(refused.succeeded)
+        XCTAssertTrue(refused.stderr.contains("its work builds on commit 22222222, which the box doesn't have and couldn't get from GitHub"), refused.stderr)
+        XCTAssertFalse(BoxBootstrap.said("created", in: refused.stdout))
+        XCTAssertTrue(BoxBootstrap.said("box-ready", in: refused.stdout), "the others' setup is fine")
+        // The next try has everything, and is not held up by the first.
+        let next = try await start(try work(scene))
+        XCTAssertTrue(BoxBootstrap.said("carried-work", in: next.stdout), "\(next)")
+        XCTAssertNotNil(scene.onBox("mine.txt", in: "one"))
+    }
+
     func testAParcelThatArrivesDamagedIsNotUsed() async throws {
         let scene = try CarryScene()
         scene.mac.commit(scene.root, "mine.txt")
