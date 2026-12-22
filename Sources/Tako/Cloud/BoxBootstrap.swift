@@ -12,7 +12,7 @@ import Foundation
 /// - once per boot (markers in /dev/shm): mosh, while the clone runs, and the firewall opening
 ///   for its UDP ports. Without either ssh still works, so they are noted, not fatal;
 /// - once per project: the clone at ~/work/<repo>, made beside it and moved into place whole;
-/// - once per agent: its git worktree (Tako-made ones; Claude makes its own) and its tmux
+/// - once per agent: its git worktree, what travels from the Mac (BoxCarry) and its tmux
 ///   session, whose launcher reads the secrets and the bridge variables from a RAM file it
 ///   deletes.
 ///
@@ -164,7 +164,7 @@ enum BoxBootstrap {
           if [ -n "${TAKO_WT_BASE:-}" ]; then
             if git rev-parse -q --verify "origin/$TAKO_WT_BASE" >/dev/null 2>&1; then
               base="origin/$TAKO_WT_BASE"
-            else
+            elif case " ${TAKO_CARRY:-}" in *" work:"*) false ;; esac; then
               echo "note: branch $TAKO_WT_BASE isn't on GitHub, so the agent starts from $(git rev-parse --abbrev-ref HEAD 2>/dev/null)."
             fi
           fi
@@ -175,6 +175,7 @@ enum BoxBootstrap {
           fi
           echo worktree
         fi
+        \(BoxCarry.step)
         wait "$mosh"
         command -v mosh-server >/dev/null 2>&1 || echo no-mosh
         # An agent on its way here (CloudMove) starts with a second run, once its folder is proven.
@@ -185,7 +186,7 @@ enum BoxBootstrap {
         env_file="$shm/tako-$s.env"
         ( umask 077; : > "$env_file" ) || fail "can't write $env_file"
         \(exportedNames.map { "if [ -n \"${\($0):-}\" ]; then printf \"export \($0)='%s'\\n\" \"$(q \"$\($0)\")\" >> \"$env_file\"; fi" }.joined(separator: "\n"))
-        env \(exportedNames.map { "-u \($0)" }.joined(separator: " ")) tmux new-session -d -s "$s" -x 200 -y 50 "sh $launcher" 9>&- || fail "tmux new-session failed"
+        env \(exportedNames.map { "-u \($0)" }.joined(separator: " ")) -u \(BoxCarry.variable) tmux new-session -d -s "$s" -x 200 -y 50 "sh $launcher" 9>&- || fail "tmux new-session failed"
         echo created
         """
     }
