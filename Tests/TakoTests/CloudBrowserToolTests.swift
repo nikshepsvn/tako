@@ -208,9 +208,10 @@ final class CloudBrowserToolTests: XCTestCase {
         let browser = try await chromium.start()
         let oneLost = OnceFlag(), otherLost = OnceFlag()
         let one = CloudPageGuard { _ = oneLost.take() }, other = CloudPageGuard { _ = otherLost.take() }
+        defer { one.close() }
         let first = await one.adopt(nonce: "a", tag: "cloud:a", browser: browser), second = await other.adopt(nonce: "b", tag: "cloud:b", browser: browser)
-        XCTAssertEqual(first, .init(tab: "tab-a", page: "page-a"))
-        XCTAssertEqual(second, .init(tab: "tab-b", page: "page-b"))
+        XCTAssertEqual(first, .init(tab: "tab-a", page: "page-a"), chromium.summary)
+        XCTAssertEqual(second, .init(tab: "tab-b", page: "page-b"), chromium.summary)
         XCTAssertFalse(chromium.methods.contains("Target.getTargets"), "a list of every page's address has no limit")
 
         chromium.announceWorker(named: String(repeating: "x", count: 70_000_000), on: "page-a")
@@ -221,6 +222,42 @@ final class CloudBrowserToolTests: XCTestCase {
         other.close()
         for _ in 0..<100 where chromium.openCount > 0 { try await Task.sleep(nanoseconds: 50_000_000) }
         XCTAssertEqual(chromium.openCount, 0, "a closed page keeps no connection")
+    }
+
+    /// Chromium answers before it tells of a page that is being made, and a busy Mac makes one late.
+    func testAPageIsFoundInWhateverOrderChromiumTellsOfIt() async throws {
+        for order in [StubChromium.Order.afterTheAnswer, .oneAtATime, .onceMade(after: 7)] {
+            let chromium = try StubChromium(order)
+            defer { chromium.stop() }
+            let browser = try await chromium.start()
+            let one = CloudPageGuard {}, other = CloudPageGuard {}
+            async let first = one.adopt(nonce: "a", tag: "cloud:a", browser: browser)
+            async let second = other.adopt(nonce: "b", tag: "cloud:b", browser: browser)
+            let tabs = await [first, second]
+            XCTAssertEqual(tabs, [.init(tab: "tab-a", page: "page-a"), .init(tab: "tab-b", page: "page-b")], "\(order): \(chromium.summary)")
+            one.close()
+            other.close()
+        }
+    }
+
+    /// A page that isn't there, or that a rule can't be set on, is nobody's.
+    func testAPageWithoutAllItsRulesIsntTaken() async throws {
+        let never = try StubChromium(.never)
+        defer { never.stop() }
+        let lost = CloudPageGuard {}, address = try await never.start()
+        let missing = await lost.adopt(nonce: "a", tag: "cloud:a", browser: address, within: 0.5)
+        XCTAssertNil(missing)
+        XCTAssertFalse(never.methods.contains("Target.attachToTarget"))
+        lost.close()
+        for rule in ["Target.attachToTarget", "Page.enable", "Page.addScriptToEvaluateOnNewDocument", "Target.setAutoAttach", "Page.setInterceptFileChooserDialog"] {
+            let chromium = try StubChromium(refusing: rule)
+            defer { chromium.stop() }
+            let one = CloudPageGuard {}, browser = try await chromium.start()
+            let tab = await one.adopt(nonce: "a", tag: "cloud:a", browser: browser)
+            XCTAssertNil(tab, rule)
+            XCTAssertTrue(chromium.methods.contains(rule), chromium.summary)
+            one.close()
+        }
     }
 
     func testASandboxedHelperReachesItsGateAlone() {
@@ -456,15 +493,32 @@ private final class StubHelper: CloudBrowserTooling, @unchecked Sendable {
 
 /// As much of Chromium's DevTools as a guard speaks to: a tab and a page at each address asked for.
 private final class StubChromium: @unchecked Sendable {
+    /// When it tells of its tabs and pages, after it was asked to.
+    enum Order {
+        case beforeTheAnswer, afterTheAnswer, never
+        /// Pages when asked the one time, tabs the next.
+        case oneAtATime
+        case onceMade(after: TimeInterval)
+    }
+
+    private let order: Order, refused: String?, startedAt = Date()
     private let listener: NWListener
     private let queue = DispatchQueue(label: "stub-chromium")
     private let lock = NSLock()
     private var connections: [ObjectIdentifier: (connection: NWConnection, page: String?)] = [:]
     private var asked: [String] = []
+    /// How often each connection asked for the pages.
+    private var rounds: [ObjectIdentifier: Int] = [:]
     var openCount: Int { lock.withLock { connections.count } }
     var methods: [String] { lock.withLock { asked } }
+    /// For a failure on a machine nobody can look at.
+    var summary: String {
+        let counts = Dictionary(grouping: methods) { $0 }.map { "\($0.key) \($0.value.count)" }.sorted()
+        return "\(openCount) connections, \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) s, asked: \(counts.joined(separator: ", "))"
+    }
 
-    init() throws {
+    init(_ order: Order = .beforeTheAnswer, refusing refused: String? = nil) throws {
+        (self.order, self.refused) = (order, refused)
         let parameters = DevToolsSocket.parameters()
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         listener = try NWListener(using: parameters)
@@ -514,11 +568,22 @@ private final class StubChromium: @unchecked Sendable {
         var result: [String: Any] = [:]
         if method == "Target.setDiscoverTargets", params["discover"] as? Bool == true {
             // Asked too early, Chromium knows the tab without its address, and doesn't tell when it gets one.
-            let isEarly = lock.withLock { asked.filter { $0 == method }.count } == 1
+            let (times, round) = lock.withLock { () -> (Int, Int) in
+                rounds[ObjectIdentifier(connection), default: 0] += 1
+                return (asked.filter { $0 == method }.count, rounds[ObjectIdentifier(connection)] ?? 0)
+            }
             for name in ["a", "b"] {
                 for type in ["tab", "page"] {
-                    let url = isEarly && type == "tab" ? "" : "about:blank#tako-" + name
-                    send(["method": "Target.targetCreated", "params": ["targetInfo": ["targetId": "\(type)-\(name)", "type": type, "url": url]]], connection)
+                    let url = times == 1 && type == "tab" ? "" : "about:blank#tako-" + name
+                    let news: [String: Any] = ["method": "Target.targetCreated", "params": ["targetInfo": ["targetId": "\(type)-\(name)", "type": type, "url": url]]]
+                    switch order {
+                    case .beforeTheAnswer: send(news, connection)
+                    // Past the next question, too.
+                    case .afterTheAnswer: queue.asyncAfter(deadline: .now() + 0.08) { [self] in send(news, connection) }
+                    case .oneAtATime: if (type == "tab") == (round % 2 == 0) { send(news, connection) }
+                    case .onceMade(let after): if Date().timeIntervalSince(startedAt) > after { send(news, connection) }
+                    case .never: break
+                    }
                 }
             }
         }
@@ -526,7 +591,7 @@ private final class StubChromium: @unchecked Sendable {
             lock.withLock { connections[ObjectIdentifier(connection)]?.page = page }
             result["sessionId"] = "on-" + page
         }
-        send(["id": message["id"] ?? 0, "result": result], connection)
+        send(method == refused ? ["id": message["id"] ?? 0, "error": ["code": -32000, "message": "no"]] : ["id": message["id"] ?? 0, "result": result], connection)
     }
 
     private func send(_ message: [String: Any], _ connection: NWConnection) {
