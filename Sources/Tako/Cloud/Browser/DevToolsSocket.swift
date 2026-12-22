@@ -6,10 +6,22 @@ import Network
 final class DevToolsSocket: @unchecked Sendable {
     /// A page's text or a screenshot in one message.
     static let maxMessageBytes = 64 << 20
+    /// What may lie here untaken before whoever fills it waits, and the most there is ever room for:
+    /// one more message of any size, and Tako's own few.
+    static let mostHeld = 1 << 20, mostWaiting = maxMessageBytes + (16 << 20)
 
     private let connection: NWConnection
     private let queue: DispatchQueue
     private var closed = false
+    private var waitingBytes = 0, takenBytes = 0
+    private var onTaken: (() -> Void)?
+    /// Where what this one reads goes. It reads on only once that one has taken what it was given: a
+    /// page can send faster than anyone reads, and all of it would pile up in Tako. So it waits in
+    /// Chromium, in this connection's own queue; another page's is another connection.
+    weak var feeds: DevToolsSocket?
+    /// How long that one may take nothing at all: Chromium keeps hundreds of megabytes for this
+    /// connection, and only its end frees them.
+    var patience: TimeInterval = 20
     var onText: ((Data) -> Void)?
     var onClose: (() -> Void)?
 
@@ -47,10 +59,21 @@ final class DevToolsSocket: @unchecked Sendable {
     }
 
     func send(_ data: Data) {
+        waitingBytes += data.count
+        guard waitingBytes <= Self.mostWaiting else { return finish() }
         let context = NWConnection.ContentContext(identifier: "text", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
         connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] error in
-            if error != nil { self?.finish() }
+            guard error == nil else { self?.finish(); return }
+            self?.taken(data.count)
         })
+    }
+
+    private func taken(_ bytes: Int) {
+        waitingBytes -= bytes
+        takenBytes += bytes
+        guard waitingBytes <= Self.mostHeld, let next = onTaken else { return }
+        onTaken = nil
+        next()
     }
 
     func close() { queue.async { [self] in finish() } }
@@ -62,6 +85,7 @@ final class DevToolsSocket: @unchecked Sendable {
         onClose?()
         onText = nil
         onClose = nil
+        onTaken = nil
     }
 
     private func receive() {
@@ -70,7 +94,20 @@ final class DevToolsSocket: @unchecked Sendable {
             let frame = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
             guard error == nil, let frame, frame.opcode != .close else { return self.finish() }
             if frame.opcode == .text, let data { self.onText?(data) }
-            self.receive()
+            if let feeds = self.feeds, feeds.waitingBytes > Self.mostHeld {
+                feeds.onTaken = { [weak self] in self?.receive() }
+                feeds.endIfNothingIsTaken(within: self.patience)
+            } else {
+                self.receive()
+            }
+        }
+    }
+
+    private func endIfNothingIsTaken(within seconds: TimeInterval) {
+        let before = takenBytes
+        queue.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self, self.onTaken != nil, self.takenBytes == before else { return }
+            self.finish()
         }
     }
 

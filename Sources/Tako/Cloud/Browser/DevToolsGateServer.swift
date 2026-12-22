@@ -54,6 +54,8 @@ final class DevToolsGateServer: @unchecked Sendable {
         let client = DevToolsSocket(connection, queue: queue), upstream = DevToolsSocket(url: browser, queue: queue)
         self.client = client
         self.upstream = upstream
+        client.feeds = upstream
+        upstream.feeds = client
         client.onText = { [weak self] in self?.fromClient($0) }
         upstream.onText = { [weak self] in self?.fromBrowser($0) }
         client.onClose = { [weak self] in self?.close() }

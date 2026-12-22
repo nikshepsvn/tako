@@ -287,6 +287,74 @@ final class CloudBrowserToolTests: XCTestCase {
         XCTAssertTrue(victim.isRunning)
     }
 
+    /// A page can log faster than the browser tools read. What they haven't taken must wait in
+    /// Chromium: kept here it grew Tako by hundreds of megabytes a minute.
+    func testALaggingHelperHoldsUpItsPageNotTakosMemory() async throws {
+        let chromium = try StubChromium(), browser = try await chromium.start()
+        defer { chromium.stop() }
+        let gate = DevToolsGateServer(tabs: [.init(tab: "tab-a", page: "page-a")], browser: browser)
+        defer { gate.close() }
+        let port = await gate.start() ?? 0
+        let parameters = DevToolsSocket.parameters { $0.setAdditionalHeaders([(DevToolsGateServer.secretHeader, gate.secret)]) }
+        let queue = DispatchQueue(label: "helper"), helper = DevToolsSocket(NWConnection(to: .url(try XCTUnwrap(URL(string: "ws://127.0.0.1:\(port)/"))), using: parameters), queue: queue)
+        // It takes the first line and is busy with it from then on.
+        let isStuck = DispatchSemaphore(value: 0)
+        helper.onText = { if $0.count > 10_000 { isStuck.wait(); isStuck.signal() } }
+        chromium.floods = true
+        helper.start()
+        queue.async { helper.send(Data(#"{"id":1,"method":"Target.setAutoAttach","params":{}}"#.utf8)) }
+        defer { isStuck.signal(); helper.close() }
+        try await Task.sleep(nanoseconds: 4_000_000_000)
+        XCTAssertGreaterThan(chromium.flooded, 100_000, chromium.summary)
+        XCTAssertLessThan(chromium.flooded, 24 << 20, "taken from Chromium for a helper that reads nothing")
+    }
+
+    /// Someone who takes the connection and never reads.
+    private func deafEnd(_ queue: DispatchQueue) async throws -> (listener: NWListener, url: URL) {
+        let listener = try NWListener(using: DevToolsSocket.parameters()), taken = Held<NWConnection>()
+        listener.newConnectionHandler = { connection in
+            taken.value = connection
+            connection.start(queue: queue)
+        }
+        listener.start(queue: queue)
+        for _ in 0..<100 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(nanoseconds: 20_000_000) }
+        return (listener, try XCTUnwrap(URL(string: "ws://127.0.0.1:\(listener.port?.rawValue ?? 0)/")))
+    }
+
+    /// Chromium holds what a stuck helper doesn't take, up to hundreds of megabytes, until its connection ends.
+    func testAHelperThatTakesNothingForLongIsGivenUp() async throws {
+        let chromium = try StubChromium(), queue = DispatchQueue(label: "both"), address = try await chromium.start(), deaf = try await deafEnd(queue)
+        defer { chromium.stop(); deaf.listener.cancel() }
+        chromium.floods = true
+        let upstream = DevToolsSocket(url: address, queue: queue), client = DevToolsSocket(url: deaf.url, queue: queue), ended = Held<Bool>()
+        upstream.feeds = client
+        upstream.patience = 0.5
+        upstream.onText = { client.send($0) }
+        client.onClose = { ended.value = true }
+        queue.async {
+            client.start()
+            upstream.start()
+            upstream.send(Data(#"{"id":1,"method":"Target.attachToTarget","params":{"targetId":"tab-a"}}"#.utf8))
+        }
+        for _ in 0..<100 where ended.value == nil { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(ended.value, true, chromium.summary)
+        upstream.close()
+    }
+
+    func testAConnectionNobodyReadsEndsAtItsLimit() async throws {
+        let queue = DispatchQueue(label: "end"), deaf = try await deafEnd(queue)
+        defer { deaf.listener.cancel() }
+        let socket = DevToolsSocket(url: deaf.url, queue: queue)
+        let ended = Held<Bool>()
+        socket.onClose = { ended.value = true }
+        queue.async {
+            socket.start()
+            for _ in 0..<120 { socket.send(Data(count: 1 << 20)) }
+        }
+        for _ in 0..<100 where ended.value == nil { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(ended.value, true, "120 MB wait for someone who reads nothing")
+    }
+
     /// chrome-devtools-mcp saves a picture of 2 MB or more to its temporary folder and answers with
     /// the path: a box could fill the disk with them, and an agent got a path instead of its picture.
     func testALargeScreenshotComesBackAndLeavesNoFile() async throws {
@@ -552,6 +620,10 @@ private final class StubChromium: @unchecked Sendable {
     private var asked: [String] = []
     /// How often each connection asked for the pages.
     private var rounds: [ObjectIdentifier: Int] = [:]
+    /// Sends lines without end, each as soon as the last was taken, to whoever attaches.
+    var floods = false
+    private var sent = 0
+    var flooded: Int { lock.withLock { sent } }
     var openCount: Int { lock.withLock { connections.count } }
     var methods: [String] { lock.withLock { asked } }
     /// For a failure on a machine nobody can look at.
@@ -633,13 +705,35 @@ private final class StubChromium: @unchecked Sendable {
         if method == "Target.attachToTarget", let page = params["targetId"] as? String {
             lock.withLock { connections[ObjectIdentifier(connection)]?.page = page }
             result["sessionId"] = "on-" + page
+            if floods {
+                send(["method": "Target.attachedToTarget", "params": ["sessionId": "on-" + page, "targetInfo": ["targetId": page, "type": "tab"]]], connection)
+                flood("on-" + page, connection)
+            }
         }
         send(method == refused ? ["id": message["id"] ?? 0, "error": ["code": -32000, "message": "no"]] : ["id": message["id"] ?? 0, "result": result], connection)
     }
 
-    private func send(_ message: [String: Any], _ connection: NWConnection) {
+    private func flood(_ session: String, _ connection: NWConnection) {
+        let line = String(repeating: "x", count: 64 << 10)
+        send(["method": "Runtime.consoleAPICalled", "sessionId": session, "params": ["line": line]], connection) { [self] in
+            // Enough to tell, on a machine with little memory.
+            guard lock.withLock({ sent += line.utf8.count; return sent < 120 << 20 }) else { return }
+            flood(session, connection)
+        }
+    }
+
+    private func send(_ message: [String: Any], _ connection: NWConnection, then: @escaping () -> Void = {}) {
         let data = try? JSONSerialization.data(withJSONObject: message)
         let context = NWConnection.ContentContext(identifier: "text", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
-        connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
+        connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { if $0 == nil { then() } })
+    }
+}
+
+private final class Held<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held: Value?
+    var value: Value? {
+        get { lock.withLock { held } }
+        set { lock.withLock { held = newValue } }
     }
 }

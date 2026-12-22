@@ -32,6 +32,8 @@ struct DevToolsGate {
     private var known: Set<String>
     /// Open sessions, each with the tab it belongs to.
     private var sessions: [String: Tab] = [:]
+    /// The workers behind sessions: pages can make and end any number of them.
+    private var workers: [String: String] = [:]
     private var attached = false
     /// The client's setAutoAttach, answered once the tabs are attached.
     private var waiting: (id: Any, left: Int)?
@@ -215,7 +217,10 @@ struct DevToolsGate {
             // Found through one of the agent's own pages, so it is part of one.
             sessions[session] = tab
             if let target { known.insert(target) }
-        case "Target.detachedFromTarget": sessions[session] = nil
+            if let target, ((params["targetInfo"] as? [String: Any])?["type"] as? String)?.hasSuffix("worker") == true { workers[session] = target }
+        case "Target.detachedFromTarget":
+            sessions[session] = nil
+            if let worker = workers.removeValue(forKey: session) { known.remove(worker) }
         default: break
         }
     }

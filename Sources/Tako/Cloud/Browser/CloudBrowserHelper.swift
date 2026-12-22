@@ -40,7 +40,9 @@ final class CloudBrowserHelper: @unchecked Sendable {
             process.arguments = ["-p", Self.sandbox(program, gate: port), program.node, program.script,
                                  "--ws-endpoint", "ws://127.0.0.1:\(port)/", "--ws-headers", #"{"\#(DevToolsGateServer.secretHeader)":"\#(gate.secret)"}"#]
                 + Self.arguments
-            process.environment = ["PATH": "/usr/bin:/bin", "HOME": Self.nowhere, "TMPDIR": Self.nowhere, "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"]
+            process.environment = ["PATH": "/usr/bin:/bin", "HOME": Self.nowhere, "TMPDIR": Self.nowhere, "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1",
+                                   // It keeps every line a page logs. Out of room it ends, and the next call starts another.
+                                   "NODE_OPTIONS": "--max-old-space-size=1024"]
             process.currentDirectoryURL = URL(fileURLWithPath: Self.nowhere)
             process.standardInput = input
             process.standardOutput = output
