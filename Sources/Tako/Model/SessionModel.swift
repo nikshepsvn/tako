@@ -169,6 +169,9 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     var cloud: Bool?
     /// Cloud agents: the box it was given (`BoxPlacing`), by its key in `boxes.json`. Nil: the project's first.
     var cloudBox: String?
+    /// A browser of an agent on a box, which opens only behind its fence (CloudBrowserPage). Not
+    /// `cloud`: that is the folder's setting, and the user's own browsers in it get it too.
+    var fenced: Bool?
     /// Agents another agent started: whom the result goes back to (SessionStore+DelegatedResult).
     var delegatedBy: Delegator?
     /// A local Claude that works in the user's Chrome for this cloud agent (ChromeHelpers). Never saved.
@@ -181,7 +184,7 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, label, labelSource, previousLabels, kind, cwd, command, agentSessionId, summary
         case worktreeBranch, worktreeName, baseBranch, port, portSlot, url, owner, startedBy, minimized
-        case account, accountKind, options, forkOf, race, memory, asleep, cloud, cloudBox, delegatedBy, chromeHelperFor, resumeAt, createdAt
+        case account, accountKind, options, forkOf, race, memory, asleep, cloud, cloudBox, fenced, delegatedBy, chromeHelperFor, resumeAt, createdAt
         case sumi = "organizer"
     }
 

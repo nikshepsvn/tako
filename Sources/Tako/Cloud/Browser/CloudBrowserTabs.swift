@@ -138,7 +138,7 @@ extension SessionStore {
     func openCloudBrowser(for agent: TerminalSession, url: URL?) -> TerminalSession {
         var spec = LaunchSpec(label: "", kind: .browser, cwd: agent.spec.cwd)
         spec.owner = agent.id
-        spec.cloud = true
+        spec.fenced = true
         spec.url = url?.absoluteString
         let browser = create(spec, select: false)
         agent.record(.note, "Opened browser @\(browser.label) on this Mac")

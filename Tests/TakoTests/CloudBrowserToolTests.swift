@@ -265,6 +265,18 @@ final class CloudBrowserRouteTests: XCTestCase {
         XCTAssertTrue(store.cloudBrowsers(of: agent).isEmpty)
     }
 
+    /// A project set to the cloud marks everything launched in it, the user's browsers too.
+    func testOnlyABrowserOpenedForACloudAgentIsFenced() {
+        let store = SessionStore(previewSessions: [], previewLayout: .grid), before = TerminalSessionFactory.store
+        TerminalSessionFactory.store = store
+        defer { TerminalSessionFactory.store = before }
+        var spec = LaunchSpec(label: "docs", kind: .browser, cwd: "/workspace/atlas")
+        spec.cloud = true
+        XCTAssertNil((TerminalSessionFactory.makeSurface(spec: spec) as? BrowserSurfaceView)?.cloudPage)
+        spec.fenced = true
+        XCTAssertNotNil((TerminalSessionFactory.makeSurface(spec: spec) as? BrowserSurfaceView)?.cloudPage)
+    }
+
     func testACloudBrowserWithoutItsBoxStaysShut() async {
         let page = CloudBrowserPage(session: UUID(), owner: UUID(), url: URL(string: "https://a.test"))
         let store = SessionStore(previewSessions: [], previewLayout: .grid)

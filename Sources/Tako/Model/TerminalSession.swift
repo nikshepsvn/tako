@@ -1245,7 +1245,7 @@ enum TerminalSessionFactory {
         if spec.kind == .browser, let store {
             // `ht new browser @docs -- <address>` passes the address as the command.
             let url = spec.url.flatMap(URL.init(string:)) ?? spec.command.flatMap(resolveAddress)
-            let cloudPage = spec.cloud == true ? CloudBrowserPage(session: spec.id, owner: spec.owner, url: url) : nil
+            let cloudPage = spec.fenced == true ? CloudBrowserPage(session: spec.id, owner: spec.owner, url: url) : nil
             return BrowserSurfaceView(url: url, label: spec.label, store: store, cloudPage: cloudPage)
         }
         return TerminalSurfaceView(launch: AgentIntegration.surfaceLaunch(for: spec))
