@@ -36,7 +36,7 @@ enum MoveScripts {
       while IFS= read -r line; do
         path=${line#???}
         case "$line" in
-          *"/") is_own_worktree "$path" || fail "$path is a repository of its own, which Tako can't move yet. Push it and take it out of the project first" ;;
+          *"/") is_own_worktree "$path" || fail "the folder $path is a repository of its own, which Tako can't move yet. Push it and take it out of the project first" ;;
           [!D][!D]*) [ -d "$path" ] && [ ! -L "$path" ] && fail "submodule $path has changes, which Tako can't move yet. Commit and push it first" ;;
         esac
       done < "$scratch/changes"
@@ -45,7 +45,7 @@ enum MoveScripts {
       # In git such a file is only a pointer; what it leads to would stay behind.
       { sed 's/^...//' "$scratch/changes"; git log --format= --name-only --no-renames -c -z HEAD --not --remotes=origin | records; } | sed '/^$/d' | tr '\n' '\0' \
         | git check-attr -z --stdin filter | records | awk 'NR % 3 == 1 { path = $0 } NR % 3 == 0 && $0 != "unspecified" && $0 != "unset" { print path; exit }' > "$scratch/filtered"
-      IFS= read -r path < "$scratch/filtered" && fail "$path goes through a git filter such as LFS, which Tako can't move yet. Commit and push it first"
+      IFS= read -r path < "$scratch/filtered" && fail "the file $path goes through a git filter such as LFS, which Tako can't move yet. Commit and push it first"
       unset LC_ALL
     }
 
