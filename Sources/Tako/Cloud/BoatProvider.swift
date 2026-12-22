@@ -197,7 +197,8 @@ struct BoatProvider: BoxProvider {
                        ttlSeconds: sandbox["ttlSeconds"] as? Int, archiveAfter: (sandbox["archiveAfter"] as? String).flatMap(parseDate),
                        labels: sandbox["labels"] as? [String: String] ?? [:],
                        dataExpiredAt: (sandbox["dataExpiredAt"] as? String).flatMap(parseDate),
-                       billingMultiplier: sandbox["billingMultiplier"] as? Double, failure: failure)
+                       billingMultiplier: sandbox["billingMultiplier"] as? Double, failure: failure,
+                       stoppedAt: (sandbox["stoppedAt"] as? String).flatMap(parseDate))
     }
 
     private static func parseDate(_ text: String) -> Date? {

@@ -432,15 +432,15 @@ struct ControlHandler {
         if let refusal = MessageLimit.refusal(task, what: "task") { return reply(.failure(refusal)) }
         let cwd = request.cwd ?? parent.spec.workPath
         let worktree = request.worktree ?? true
-        store.confirmUnlessPhoneMode(
-            "@\(parent.label) wants to start a \(kind.displayName) agent",
-            "\(abbreviateHome(cwd))\(worktree ? " · own worktree" : "")\n\n\(task)"
-        ) { [store] approved in
-            guard approved else {
-                reply(.failure("the user declined to start that agent"))
-                return
+        store.askToStartAgent("@\(parent.label) wants to start a \(kind.displayName) agent",
+                              place: abbreviateHome(cwd) + (worktree ? " · own worktree" : ""), task: task, folder: cwd) { answer in
+            let permit: StartPermit
+            switch answer {
+            case .success(let given): permit = given
+            case .failure(let refusal): return reply(.failure(refusal.description))
             }
             var spec = LaunchSpec(label: request.label ?? "", kind: kind, cwd: cwd)
+            permit.apply(to: &spec)
             if spec.labelSource == .user { spec.labelSource = .agent }
             if parent.kind == kind {
                 spec.account = parent.spec.account ?? AgentAccount.defaultID
@@ -528,7 +528,13 @@ struct ControlHandler {
         }
         let path = expandTilde(folder)
         let launch = { [self] (autoTrust: Bool) in
-            launchForSumi(request, kind: kind, task: task, folder: path, count: count, autoTrust: autoTrust, reply: reply)
+            store.permitSumiStart(in: path, userApproved: request.userApproved == true) { answer in
+                switch answer {
+                case .success(let permit):
+                    launchForSumi(request, kind: kind, task: task, folder: path, count: count, autoTrust: autoTrust, permit: permit, reply: reply)
+                case .failure(let refusal): reply(.failure(refusal.description))
+                }
+            }
         }
         // A folder the CLI doesn't trust stops every agent at its trust prompt before any hook
         // runs: ask the user once for the folder, however many start calls name it, then let
@@ -566,7 +572,7 @@ struct ControlHandler {
     /// prompt, stops on a screen, or exits, so Sumi hears "exited" now instead of finding the
     /// terminal gone later.
     private func launchForSumi(_ request: ControlRequest, kind: SessionKind, task: String, folder: String, count: Int,
-                               autoTrust: Bool, reply: @escaping ControlServer.Reply) {
+                               autoTrust: Bool, permit: StartPermit, reply: @escaping ControlServer.Reply) {
         let base = normalizeLabel(request.label ?? "")
         let isolate = request.worktree ?? true
         let store = self.store
@@ -578,6 +584,7 @@ struct ControlHandler {
             Steward.shared.enqueueLaunch { Task { @MainActor in
                 var spec = LaunchSpec(label: base.isEmpty || count == 1 ? base : "\(base)-\(index)",
                                       kind: kind, cwd: folder)
+                permit.apply(to: &spec)
                 if spec.labelSource == .user { spec.labelSource = .agent }
                 spec.options = AppSettings.defaultMode.map { AgentOptions(mode: $0) }
                 let briefed = await store.withTeamBoard(task, folder: folder)
@@ -665,6 +672,7 @@ struct ControlHandler {
         var reopened: [TerminalSession] = []
         var lines: [String] = []
         for spec in specs {
+            if spec.isCloud { CloudSessions.startsNoBox(spec.id) }
             let (opened, note) = await store.reopenExplained(spec)
             guard let session = opened else {
                 // The detail names the agent and why; the headline would only repeat it.
@@ -675,6 +683,7 @@ struct ControlHandler {
             let renamed = session.label == spec.label ? "" : " (was @\(spec.label))"
             lines.append("@\(session.label)\(renamed) " + (session.spec.agentSessionId == nil ? "started fresh" : "resumed its conversation")
                          + (note.map { ". " + $0 } ?? ""))
+            if session.spec.isCloud { lines.append("It runs on a cloud box; if that is stopped, it waits for the user to press Return in its pane") }
         }
         store.showOpenedBySumi(reopened)
         let text = lines.joined(separator: "\n")

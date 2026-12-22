@@ -20,14 +20,10 @@ enum CloudDoctor {
     static func gather(directory: URL = CloudSessions.directory, now: Date = Date()) -> Facts? {
         var facts = Facts(now: now, limits: .current)
         facts.hasBoatKey = Vault.has(Vault.boatService)
-        let used = FileManager.default.fileExists(atPath: directory.appendingPathComponent("boxes.json").path)
+        let used = FileManager.default.fileExists(atPath: directory.appendingPathComponent(CloudFile.boxes).path)
         guard facts.hasBoatKey || used || CloudSettings.anyCloud else { return nil }
-        func load<T: Decodable>(_ name: String, empty: T) -> T? {
-            guard let data = FileManager.default.contents(atPath: directory.appendingPathComponent(name).path) else { return empty }
-            return try? JSONDecoder().decode(T.self, from: data)
-        }
-        facts.records = load("boxes.json", empty: [:])
-        facts.ledger = load("usage.json", empty: BoxLedger())
+        facts.records = try? CloudFile.read(directory.appendingPathComponent(CloudFile.boxes), empty: [:])
+        facts.ledger = try? CloudFile.read(directory.appendingPathComponent(CloudFile.usage), empty: BoxLedger())
         facts.hasSSHKey = CloudTransport.publicKey() != nil
         facts.hasClaudeToken = Vault.has(Vault.claudeTokenService)
         facts.sharesGitHub = CloudSettings.sharesGitHub

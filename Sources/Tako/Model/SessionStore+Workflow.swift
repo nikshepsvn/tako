@@ -179,6 +179,10 @@ extension SessionStore {
             completion(.failure(.git("@\(winner.label) is still working; pick it once its turn ends")))
             return
         }
+        guard !winner.spec.isCloud else {
+            completion(.failure(.git("@\(winner.label)'s work is on its cloud box, not on this Mac. Ask it to push its branch, merge that on GitHub, then close the others")))
+            return
+        }
         guard let base = winner.spec.baseBranch, let branch = winner.git?.branch, branch != base else {
             completion(.failure(.git("@\(winner.label) isn't on its own branch")))
             return
@@ -187,7 +191,7 @@ extension SessionStore {
         let root = winner.git.map(GitInfo.mainRoot) ?? path
         let label = winner.label
         let losers = raceSiblings(of: winner).map { (session: $0, path: $0.spec.workPath, id: $0.id.uuidString,
-                                                    isWorktree: $0.spec.worktreeBranch != nil || $0.spec.worktreeName != nil) }
+                                                    isWorktree: $0.spec.isWorktree) }
         DispatchQueue.global(qos: .userInitiated).async {
             // A failed commit (a pre-commit hook, say) must stop here: merging only what was
             // committed and closing the others would quietly drop the winner's latest work.

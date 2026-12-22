@@ -280,6 +280,10 @@ this Mac.
   starts.
 - **Only the user starts a box.** Launching, restarting or reopening an agent, or pressing Return in
   its pane, may start or create one. Restoring Tako, reattaching and the bridge link never do.
+  When an agent wants to start another, the question names the price and what today's limit has left.
+  In Phone Mode, and whenever Sumi starts agents, a box that isn't running takes the user's own yes
+  (`Cloud/CloudStart.swift`); a running one is joined without a question. Agents Sumi reopens,
+  restarts or starts from its plan only join a running box, or wait in their pane for Return.
 - **The bridge serves live cloud sessions only**, never Sumi. A local agent's token opens one route,
   `POST /hook/claude`.
 - **Its own project's cloud agents, and no more** (`IPC/BridgeScope.swift`). Tools: `list_terminals`,

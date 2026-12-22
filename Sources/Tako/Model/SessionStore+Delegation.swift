@@ -414,6 +414,7 @@ extension SessionStore {
     /// restart_agent: quits and relaunches the agent on the same conversation.
     func restartForSumi(_ session: TerminalSession, userRequested: Bool = false) -> Result<String, DelegationError> {
         if let refusal = sumiMayAct(on: session, userRequested: userRequested) { return .failure(refusal) }
+        if session.spec.isCloud { CloudSessions.startsNoBox(session.id) }
         session.restart()
         session.record(.note, "Restarted by Sumi")
         return .success("restarting @\(session.label) on the same conversation")
@@ -438,6 +439,7 @@ extension SessionStore {
         options.mode = mode
         session.spec.options = options
         func relaunch() {
+            if session.spec.isCloud { CloudSessions.startsNoBox(session.id) }
             session.restart()
             session.record(.note, "Sumi switched to \(mode.title) (relaunched)")
             completion(.success("@\(session.label) relaunches in \(mode.title) on the same conversation"))

@@ -412,7 +412,7 @@ final class SessionStore: ObservableObject {
             launchingCount -= 1
         }
         let prepared = await SessionLaunchPreparation.prepare(spec, worktree: true)
-        guard prepared.spec.isWorktree else { return .failure(RaceRefusal(why: prepared.isolationFailure ?? "no worktree was made")) }
+        guard prepared.spec.hasOwnWorktree else { return .failure(RaceRefusal(why: prepared.isolationFailure ?? "no worktree was made")) }
         return .success(finishLaunch(prepared, resume: false, select: select, task: task))
     }
 

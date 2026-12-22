@@ -283,6 +283,8 @@ extension SessionStore {
             var spec = LaunchSpec(label: normalizeLabel(id + "-" + self.labelFromTask(task.title)), kind: kind, cwd: folder)
             spec.labelSource = .agent
             spec.options = AppSettings.defaultMode.map { AgentOptions(mode: $0) }
+            // Nobody was asked about a paid box: in a cloud project it joins a running one or waits.
+            CloudSessions.startsNoBox(spec.id)
             let briefed = await self.withTeamBoard(brief, folder: folder)
             let child = await self.launch(spec, select: false, isolateIfPossible: true, task: briefed)
             child.record(.note, "Started by Sumi's plan (\(id))")

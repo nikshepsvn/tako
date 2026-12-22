@@ -37,6 +37,23 @@ final class StartAndReviewTests: XCTestCase {
         XCTAssertEqual(store.lastError?.headline, "The agents weren't started.")
     }
 
+    /// A cloud racer's folder of its own is on the box: the race starts, and nothing here is merged.
+    func testARaceStartsInTheCloudAndIsNotMergedHere() async throws {
+        let repo = try repository(commit: true)
+        let store = SessionStore(previewSessions: [], previewLayout: .focus)
+        var spec = LaunchSpec(label: "fix", kind: .codex, cwd: repo)
+        spec.cloud = true
+        // The repository has no remote, so the pane only says why no box is used.
+        let racer = try await store.launchRacer(spec, select: false, task: "fix it").get()
+        XCTAssertTrue(racer.spec.isCloud && racer.spec.hasOwnWorktree)
+        XCTAssertFalse(racer.spec.isWorktree)
+        racer.apply(.processStarted, source: "test", force: .idle)
+        var answer: Result<String, ReviewError>?
+        store.pickWinner(racer) { answer = $0 }
+        guard case .failure(let error)? = answer else { return XCTFail("nothing to merge on this Mac") }
+        XCTAssertTrue(error.description.contains("cloud box"), error.description)
+    }
+
     func testTheComposerOffersEveryAgent() {
         XCTAssertEqual(ComposerAgents().title, "Claude")
         XCTAssertEqual(ComposerAgents(claude: 0, agy: 1).kinds, [.agy])

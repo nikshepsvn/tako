@@ -670,4 +670,81 @@ final class BoxManagerTests: XCTestCase {
         facts.ledger = nil
         XCTAssertTrue(CloudDoctor.lines(facts)[2].hasPrefix("!"))
     }
+
+    // MARK: - While Tako is still coming up, and what isn't known
+
+    /// A relaunch hasn't brought its panes back yet: a box without them may have agents at work.
+    func testNothingButTheDailyLimitStopsABoxBeforeTheLastRunIsBack() async throws {
+        _ = try await manager(dollars: 0.0108).ensureRunning(project, .start)
+        let next = manager(idle: 2, dollars: 0.0108)
+        for _ in 0..<10 {
+            clock.advance(minutes: 1)
+            let report = await next.heartbeat([:], settled: false)
+            XCTAssertEqual(report, BoxReport())
+        }
+        XCTAssertEqual(provider.count("stop") + provider.count("list tako-mac"), 0)
+        let settled = await next.heartbeat(idle())
+        XCTAssertEqual(settled.stopped, [:], "its idle time starts now")
+        // 18 minutes of a box are $0.0108: the limit holds however long the restore takes.
+        clock.advance(minutes: 7.5)
+        let limit = await next.heartbeat([:], settled: false)
+        XCTAssertEqual(limit.stopped, [project.key: .dailyLimit(dollars: 0.0108)])
+        XCTAssertEqual(provider.count("stop"), 1)
+    }
+
+    func testAFileThatIsThereButCantBeReadIsNotAnEmptyOne() async throws {
+        let url = directory.appendingPathComponent(CloudFile.usage)
+        XCTAssertFalse(BoxManager.hasOpenRuns(in: directory, now: clock.now), "no file, no runs")
+        // Reading a folder fails for everyone; permissions wouldn't stop root.
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try CloudFile.read(url, empty: BoxLedger()))
+        XCTAssertTrue(BoxManager.hasOpenRuns(in: directory, now: clock.now), "can't say, so somebody looks")
+        do {
+            _ = try await manager().ensureRunning(project, .start)
+            XCTFail("counted as nothing spent")
+        } catch { XCTAssertTrue("\(error)".contains("usage.json"), "\(error)") }
+        XCTAssertEqual(provider.calls, [])
+
+        try FileManager.default.removeItem(at: url)
+        _ = try await manager().ensureRunning(project, .start)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+        guard getuid() != 0 else { return }
+        do {
+            _ = try await manager().ensureRunning(project, .start)
+            XCTFail("counted as nothing spent")
+        } catch { XCTAssertTrue("\(error)".contains("usage.json"), "\(error)") }
+    }
+
+    func testAStateThatIsNotAStopKeepsTheBoxWatchedAndCounted() async throws {
+        let manager = manager()
+        _ = try await manager.ensureRunning(project, .start)
+        for state in [BoxState.unknown, .error, .archiving] {
+            provider.boxes["bx_newa2345"]?.state = state
+            clock.advance(minutes: 1)
+            let report = await manager.heartbeat(busy())
+            XCTAssertEqual(report, BoxReport(), state.rawValue)
+            let running = await manager.running
+            XCTAssertEqual(running, [project.key], state.rawValue)
+            let ledger = await manager.ledger
+            XCTAssertNotNil(ledger.openRun("bx_newa2345", at: clock.now), state.rawValue)
+        }
+        // An error is a stop once boat says since when.
+        provider.boxes["bx_newa2345"]?.state = .error
+        provider.boxes["bx_newa2345"]?.stoppedAt = clock.now
+        clock.advance(minutes: 1)
+        let report = await manager.heartbeat(busy())
+        XCTAssertEqual(report.stopped, [project.key: .itself])
+    }
+
+    /// The second agent of a project joins the start the user agreed to for the first.
+    func testAnAttachJoinsAStartUnderWay() async throws {
+        let manager = manager()
+        async let started = manager.ensureRunning(project, .start)
+        while provider.count("create") == 0 { try await Task.sleep(nanoseconds: 1_000_000) }
+        let joined = try await manager.ensureRunning(project, .attach)
+        let first = try await started
+        XCTAssertEqual(joined, first)
+        XCTAssertEqual(provider.created, 1)
+    }
 }

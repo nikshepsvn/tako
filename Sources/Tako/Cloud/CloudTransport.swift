@@ -28,6 +28,16 @@ struct CloudSessionPlan: Codable, Equatable {
     var firstStart: Bool?
 
     var project: CloudProject { CloudProject(root: projectRoot, name: projectName) }
+
+    /// The plan for setting the session up again. Codex and agy name their conversation only once
+    /// they run, so a command written before the first start would begin a new one; `spec` is the
+    /// session as it is now.
+    func again(for spec: LaunchSpec?) -> CloudSessionPlan {
+        guard firstStart == false, let spec else { return self }
+        var plan = self
+        plan.command = RemoteAgentCommand.line(for: spec, resume: true, task: nil)
+        return plan
+    }
 }
 
 /// Builds the pane's side of a cloud session: the ssh config and the mosh/ssh lines that

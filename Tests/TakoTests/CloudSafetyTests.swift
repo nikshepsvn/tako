@@ -434,4 +434,139 @@ final class CloudSafetyTests: XCTestCase {
         XCTAssertFalse(without.hasKey)
         XCTAssertTrue(with.hasKey, "looked up off the main thread")
     }
+
+    // MARK: - Nobody but the user starts a paid box
+
+    private func openBox(minutesAgo: Double = 10) throws {
+        let key = CloudProject(root: home.path, name: home.lastPathComponent).key
+        var ledger = BoxLedger()
+        ledger.open(box: "bx_abcd2345", project: key, until: Date().addingTimeInterval(1200), multiplier: 2, now: Date().addingTimeInterval(-minutesAgo * 60))
+        try JSONEncoder().encode(ledger).write(to: CloudSessions.directory.appendingPathComponent(CloudFile.usage))
+    }
+
+    private func agentAsks(_ store: SessionStore) async -> Result<StartPermit, DelegationError> {
+        await withCheckedContinuation { done in
+            store.askToStartAgent("@api wants to start an agent", place: "~/atlas", task: "fix it", folder: home.path) { done.resume(returning: $0) }
+        }
+    }
+
+    private func sumiAsks(_ store: SessionStore, approved: Bool = false) async -> Result<StartPermit, DelegationError> {
+        await withCheckedContinuation { done in
+            store.permitSumiStart(in: home.path, userApproved: approved) { done.resume(returning: $0) }
+        }
+    }
+
+    private func refusal(_ answer: Result<StartPermit, DelegationError>) -> String? {
+        if case .failure(let error) = answer { return error.description }
+        return nil
+    }
+
+    func testAnAgentsStartSaysWhatTheBoxCosts() async throws {
+        let agent = session("api", project: nil), sumi = session("sumi", project: nil, sumi: true)
+        let store = SessionStore(previewSessions: [agent, sumi], previewLayout: .grid)
+        var shown: [String] = []
+        store.confirmHandler = { _, message, done in
+            shown.append(message)
+            done(true)
+        }
+        let local = await agentAsks(store)
+        XCTAssertEqual(try local.get(), StartPermit(cloud: false, mayStartBox: true))
+        XCTAssertEqual(shown, ["~/atlas\n\nfix it"], "nothing new for agents on this Mac")
+
+        CloudSettings.setCloud(true, projectRoot: home.path)
+        let stopped = await agentAsks(store)
+        XCTAssertEqual(try stopped.get(), StartPermit(cloud: true, mayStartBox: true))
+        XCTAssertTrue(shown[1].contains("paid cloud box: about $0.036 an hour"), shown[1])
+        XCTAssertTrue(shown[1].contains("of today's") && shown[1].contains("This starts the project's box."), shown[1])
+
+        store.setPhoneMode(true)
+        defer { store.setPhoneMode(false) }
+        let away = await agentAsks(store)
+        XCTAssertTrue(refusal(away)?.contains("costs money") == true, "\(away)")
+        try openBox()
+        let running = await agentAsks(store)
+        XCTAssertEqual(try running.get(), StartPermit(cloud: true, mayStartBox: false), "one more agent on a running box costs nothing more")
+        XCTAssertEqual(shown.count, 2, "Phone Mode asks nothing at the Mac")
+        XCTAssertTrue(CloudStart.read(folder: home.path)?.note.contains("$0.072 an hour") == true, "the machine's size counts")
+    }
+
+    func testTheHandlerAsksBeforeAnAgentStartsABox() async throws {
+        let agent = session("api", project: nil)
+        let store = SessionStore(previewSessions: [agent], previewLayout: .grid)
+        CloudSettings.setCloud(true, projectRoot: home.path)
+        var shown = ""
+        store.confirmHandler = { _, message, done in
+            shown = message
+            done(false)
+        }
+        var request = ControlRequest(cmd: .new)
+        request.kind = "codex"
+        request.text = "fix it"
+        request.cwd = home.path
+        let response: ControlResponse = await withCheckedContinuation { done in
+            ControlHandler(store: store, caller: .session(agent.id.uuidString)).handle(request) { done.resume(returning: $0) }
+        }
+        XCTAssertEqual(response.error, "the user declined to start that agent")
+        XCTAssertTrue(shown.contains("paid cloud box"), shown)
+        XCTAssertEqual(store.sessions.count, 1)
+    }
+
+    func testSumiNeedsTheUsersOwnYesForABox() async throws {
+        let sumi = session("sumi", project: nil, sumi: true)
+        let store = SessionStore(previewSessions: [sumi], previewLayout: .grid)
+        let local = await sumiAsks(store)
+        XCTAssertEqual(try local.get(), .local)
+
+        CloudSettings.setCloud(true, projectRoot: home.path)
+        var asked = 0
+        store.confirmHandler = { _, message, done in
+            asked += 1
+            XCTAssertTrue(message.contains("paid cloud box"), message)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { done(false) }
+        }
+        async let one = sumiAsks(store, approved: true)
+        async let two = sumiAsks(store)
+        let answers = await [one, two]
+        XCTAssertEqual(answers.compactMap { refusal($0) }.count, 2)
+        XCTAssertEqual(asked, 1, "one question for the box, whatever Sumi says was approved")
+
+        store.setPhoneMode(true)
+        defer { store.setPhoneMode(false) }
+        // Not a word to the user yet, whatever the flag says.
+        for approved in [true, false, true] {
+            let answer = await sumiAsks(store, approved: approved)
+            XCTAssertTrue(refusal(answer)?.contains("user_approved true") == true, "\(answer)")
+        }
+        sumi.record(.prompt, "yes")
+        sumi.turnFromUser = false
+        let notTheUser = await sumiAsks(store, approved: true)
+        XCTAssertNotNil(refusal(notTheUser))
+        sumi.turnFromUser = true
+        sumi.record(.prompt, "yes, start it")
+        let yes = await sumiAsks(store, approved: true)
+        XCTAssertEqual(try yes.get(), StartPermit(cloud: true, mayStartBox: true))
+        let again = await sumiAsks(store, approved: true)
+        XCTAssertNotNil(refusal(again), "one yes starts one box")
+        try openBox()
+        let running = await sumiAsks(store)
+        XCTAssertEqual(try running.get(), StartPermit(cloud: true, mayStartBox: false))
+        XCTAssertEqual(asked, 1)
+    }
+
+    /// Without the user's yes the pane may only attach, once: what the user does next is theirs.
+    func testAPermitWithoutAYesOnlyJoinsARunningBox() throws {
+        let repo = home.appendingPathComponent("atlas").path
+        try FileManager.default.createDirectory(atPath: repo, withIntermediateDirectories: true)
+        for arguments in [["init", "-q"], ["remote", "add", "origin", "https://github.com/o/r.git"]] { XCTAssertNotNil(runGit(["-C", repo] + arguments)) }
+        _ = runGit(["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "first"])
+        let sessions = CloudSessions(provider: FakeBoxProvider())
+        var spec = LaunchSpec(label: "api", kind: .codex, cwd: repo)
+        registered.append(spec.id)
+        StartPermit(cloud: true, mayStartBox: false).apply(to: &spec)
+        XCTAssertTrue(spec.isCloud)
+        XCTAssertTrue(sessions.launchLine(for: spec, resume: false, task: nil).hasSuffix(" attach\n"))
+        XCTAssertTrue(sessions.launchLine(for: spec, resume: true, task: nil).hasSuffix(" start\n"))
+        StartPermit(cloud: true, mayStartBox: true).apply(to: &spec)
+        XCTAssertTrue(sessions.launchLine(for: spec, resume: false, task: nil).hasSuffix(" start\n"))
+    }
 }

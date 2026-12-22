@@ -25,6 +25,10 @@ final class CloudSessions {
     private(set) static var active: CloudSessions?
     /// Tako is bringing back the sessions of the last run: nobody asked for a box to start.
     static var restoring = false
+    /// Agents about to be launched for someone other than the user, who hasn't agreed to a paid
+    /// box: they join a running one, or wait in their pane for Return.
+    private static var joining: Set<UUID> = []
+    static func startsNoBox(_ id: UUID) { joining.insert(id) }
     /// Replaced before first use by drivers that run the coordinator outside the app.
     nonisolated(unsafe) static var makeProvider: () -> BoxProvider = { BoatProvider() }
 
@@ -79,6 +83,8 @@ final class CloudSessions {
     /// the launch can't be planned, the line shows why and waits.
     func launchLine(for spec: LaunchSpec, resume: Bool, task: String?) -> String {
         forgetAttach(spec.id)
+        // For this launch only: the next one may be the user's.
+        let mayStart = Self.joining.remove(spec.id) == nil && !Self.restoring
         let plan: CloudSessionPlan
         switch CloudTransport.plan(for: spec, resume: resume, task: task) {
         case .success(let made): plan = made
@@ -96,7 +102,7 @@ final class CloudSessions {
         plans[spec.id] = plan
         pulses[spec.id] = nil
         startWatching()
-        return CloudTransport.launchLine(scriptPath: scriptPath, sessionID: plan.sessionID, mayStart: !Self.restoring)
+        return CloudTransport.launchLine(scriptPath: scriptPath, sessionID: plan.sessionID, mayStart: mayStart)
     }
 
     private func refuse(_ spec: LaunchSpec, _ reason: String) -> String {
@@ -192,6 +198,7 @@ final class CloudSessions {
         guard let data = try? Data(contentsOf: planURL), var plan = try? JSONDecoder().decode(CloudSessionPlan.self, from: data) else {
             throw BoxError.command("no session plan for \(sessionID)")
         }
+        plan = plan.again(for: UUID(uuidString: sessionID).flatMap { known[$0]?.session?.spec })
         let project = plan.project
         preparing[project.key, default: 0] += 1
         defer { preparing[project.key] = preparing[project.key].flatMap { $0 > 1 ? $0 - 1 : nil } }
@@ -354,18 +361,21 @@ final class CloudSessions {
 
     /// Every process poll. Also when no cloud agent was launched yet: a box the last Tako left
     /// running is still paid for, so somebody has to be there to stop it.
-    static func tickIfNeeded(_ sessions: [TerminalSession]) {
+    ///
+    /// `coming`: saved sessions still to be brought back, which hold their box like an open pane.
+    /// `settled`: the last run's leftovers are swept and its sessions restored; see `heartbeat`.
+    static func tickIfNeeded(_ sessions: [TerminalSession], coming: [UUID], settled: Bool) {
         if !lookedForLeftovers {
             lookedForLeftovers = true
             if active == nil, BoxManager.hasOpenRuns(in: directory) { _ = shared }
         }
-        active?.tick(sessions)
+        active?.tick(sessions, coming: coming, settled: settled)
     }
 
     /// Notes which projects are working, shows agy's approval card as needs-input (agy says so
     /// only with OSC 9, which tmux doesn't pass on; the pane is the box's screen), and about once
     /// a minute keeps working boxes up and stops the others.
-    func tick(_ sessions: [TerminalSession]) {
+    func tick(_ sessions: [TerminalSession], coming: [UUID] = [], settled: Bool = true) {
         let now = Date()
         var byProject: [String: [TerminalSession]] = [:]
         var activity: [String: BoxActivity] = [:]
@@ -379,6 +389,11 @@ final class CloudSessions {
                                   pulse: pulses[session.id], now: now)
             activity[key] = activity[key]?.merged(with: one) ?? one
         }
+        for id in coming {
+            guard let key = plan(id)?.project.key else { continue }
+            let held = BoxActivity(hasPanes: true, working: false, lastSign: now)
+            activity[key] = activity[key]?.merged(with: held) ?? held
+        }
         for key in preparing.keys { activity[key] = BoxActivity(hasPanes: true, working: true, lastSign: now) }
         workingProjects = Set(activity.filter(\.value.working).keys)
         guard !tickInFlight, now.timeIntervalSince(lastTick) >= 60 else { return }
@@ -386,7 +401,7 @@ final class CloudSessions {
         tickInFlight = true
         Task { [weak self] in
             guard let self else { return }
-            let report = await self.boxes.heartbeat(activity)
+            let report = await self.boxes.heartbeat(activity, settled: settled)
             self.tickInFlight = false
             for (key, warning) in report.warnings { self.warn(byProject[key] ?? [], warning) }
             for (key, reason) in report.stopped { self.boxStopped(key, reason, panes: byProject[key] ?? []) }

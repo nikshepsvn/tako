@@ -113,6 +113,26 @@ final class CloudTransportTests: XCTestCase {
         XCTAssertNil(plan.worktreePath)
     }
 
+    /// Codex and agy name their conversation after the plan was written: a box set up again after
+    /// an idle stop must carry on with it, not begin a new one.
+    func testASecondStartResumesTheConversationNamedSinceTheFirst() throws {
+        let repo = try makeRepo(origin: "git@github.com:me/web.git")
+        defer { try? FileManager.default.removeItem(atPath: repo) }
+        for (kind, resumes) in [(SessionKind.codex, "codex resume 'thread-1'"), (.agy, "agy --conversation 'thread-1'")] {
+            var spec = LaunchSpec(label: "w", kind: kind, cwd: repo)
+            var plan = try CloudTransport.plan(for: spec, resume: false, task: "go").get()
+            spec.agentSessionId = "thread-1"
+            XCTAssertEqual(plan.again(for: spec), plan, "a first start that failed half way is still the first")
+            // What `prepare` saves once the agent has run.
+            plan.firstCommand = nil
+            plan.firstStart = false
+            XCTAssertFalse(plan.command.contains("thread-1"))
+            XCTAssertTrue(plan.again(for: spec).command.hasSuffix(resumes), plan.again(for: spec).command)
+            XCTAssertTrue(BoxBootstrap.launcher(for: plan.again(for: spec)).contains(resumes))
+            XCTAssertEqual(plan.again(for: nil), plan)
+        }
+    }
+
     /// A cloud agent's worktree is a name on this Mac and a folder on the box.
     func testACloudAgentMakesNoWorktreeOnThisMac() throws {
         let repo = try makeRepo(origin: "git@github.com:me/web.git")
