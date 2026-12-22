@@ -409,6 +409,11 @@ public final class CefRuntime {
     /// Whether the message pump is on its slow idle tick (no browsers).
     public var isPumpIdle: Bool { messagePump?.isIdle ?? false }
 
+    /// Tako patch: calls back about eight times a second while browsers exist, with how long a task
+    /// put in Chromium's UI queue has been waiting for its turn: 0 when it had it. A wait that
+    /// grows means pages send more than Chromium can take.
+    public func watchQueue(_ watcher: @escaping @MainActor (TimeInterval) -> Void) { messagePump?.onProbe = watcher }
+
     private var idleCheck: DispatchWorkItem?
 
     /// A browser is about to be created: poll at full rate until it exists.

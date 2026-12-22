@@ -143,12 +143,23 @@ final class BrowserJanitor {
         _ = await devTools(target, #"{"id":1,"method":"Page.crash"}"#, awaitReply: false)
     }
 
-    /// Sends one DevTools command to a page and returns its reply (id 1).
-    private nonisolated static func devTools(_ target: Target, _ command: String, awaitReply: Bool = true) async -> [String: Any]? {
+    /// How long a page gets to answer: one in an endless loop never does.
+    nonisolated static let answerSeconds = 2.0
+
+    /// Sends one DevTools command to a page and returns its reply (id 1), or nil without one in time.
+    nonisolated static func devTools(_ target: Target, _ command: String, awaitReply: Bool = true) async -> [String: Any]? {
         guard let raw = target.webSocketDebuggerUrl, let url = URL(string: raw) else { return nil }
         let socket = URLSession.shared.webSocketTask(with: url)
         socket.resume()
-        defer { socket.cancel(with: .goingAway, reason: nil) }
+        // Cancelling ends the wait below.
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(answerSeconds))
+            socket.cancel(with: .goingAway, reason: nil)
+        }
+        defer {
+            deadline.cancel()
+            socket.cancel(with: .goingAway, reason: nil)
+        }
         do {
             try await socket.send(.string(command))
             guard awaitReply else { return nil }

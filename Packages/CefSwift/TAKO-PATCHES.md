@@ -27,3 +27,21 @@ then fires as usual). Browsers without a native view (OSR) still return false.
 Upstream drops the main frame's HTTP status and keeps no record of a failed load in the view
 model. The patch adds the delegate call `didFinishLoad url httpStatus` and `CefWebViewModel.lastLoad`
 (address, HTTP status or error), so Tako can tell an agent which page really loaded, or why not.
+
+## The pump finishes its work, and says when it can't (`CefMessagePump.swift`, `CefRuntime.swift`)
+
+`cef_do_message_loop_work()` stops after 10 ms and doesn't ask to go on, so with work left over
+upstream waits for the next poll: Chromium got about a third of the time it needed, and one page
+logging every frame held up every other page for half a second. The patch goes on right after the
+app's run loop had its turn. `CefRuntime.watchQueue` puts a task in Chromium's UI queue about eight
+times a second while browsers exist and reports how long it waits; Tako's `FloodGuard` uses it.
+
+## Console messages nobody reads (`CefBrowserDelegate.swift`, `BrowserClient.swift`, `CefWebViewModel.swift`)
+
+Upstream copies every console message into Swift strings and lets CEF write it to its log. With
+`wantsConsoleMessages` false (a view model without `onConsoleMessage`) neither happens. DevTools, and so
+agents' tools, still get every message.
+
+## A page whose process is gone (`CefWebViewModel.swift`)
+
+`CefWebViewModel.terminated` holds why the renderer went away until the next load starts.
