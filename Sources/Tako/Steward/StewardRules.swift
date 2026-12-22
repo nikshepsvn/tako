@@ -85,6 +85,9 @@ struct Escalation: Codable, Equatable {
         case idleBurning
         /// Tako itself has grown past `TakoFootprint.warnBytes`.
         case takoMemory
+        /// The disk is short of space, or nearly full (see `DiskWatch`). `footprintBytes` is then
+        /// what is free.
+        case diskLow, diskCritical
     }
 
     var sessionID: String

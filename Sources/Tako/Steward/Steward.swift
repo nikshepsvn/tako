@@ -47,6 +47,10 @@ struct MachineStatus: Codable, Equatable {
     var browserBytes: UInt64 = 0
     /// Tako's own footprint, browsers excluded.
     var takoBytes: UInt64 = 0
+    var diskFreeBytes: UInt64 = 0
+    var diskTotalBytes: UInt64 = 0
+    /// What to do about a disk that is short of space; nil while it isn't.
+    var diskWarning: String?
 }
 
 /// Keeps the Mac responsive while agents run, without an LLM: measures each session's process
@@ -86,7 +90,7 @@ final class Steward: ObservableObject {
         }
     }
     /// Open escalations, one per session and kind; each clears when its condition does.
-    var escalations: [Escalation] { escalationTracker.active + [tako.warning].compactMap { $0 } }
+    var escalations: [Escalation] { escalationTracker.active + [tako.warning, diskWarning].compactMap { $0 } }
     /// Called once per new escalation. The steward never acts on it.
     var onEscalation: ((Escalation) -> Void)?
     /// Called once when an idle, hidden session has been quiet for `sleepAfter`.
@@ -115,8 +119,20 @@ final class Steward: ObservableObject {
     var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime - startedUptime }
     /// Tako's own footprint at the last tick, for the inspector and `ht machine`.
     @Published private(set) var takoBytes: UInt64 = 0
+    private var disk = DiskWatch()
+    /// The open disk warning, for the footer and the machine popover. Republished only when its
+    /// level or its rounded size changes.
+    @Published private(set) var diskWarning: Escalation?
+    /// What Tako could free, measured when the disk warning was raised.
+    private var reclaimable: Reclaimable?
+    /// When old checkpoints were last looked at. Launch does it too, so the first tick only
+    /// starts the clock.
+    private var checkpointsPrunedAt: Date?
     private var sleepTracker = SleepTracker()
     private var heavy = HeavyQueue(capacity: 1)
+    /// Tells at once when a job's process ends, waiting or running, so the next one starts then
+    /// rather than at the next tick.
+    private var heavyExits: [pid_t: DispatchSourceProcess] = [:]
     private var launches: [() -> Void] = []
     /// Launches let through recently whose memory hasn't shown up in a sample yet.
     private var reservations: [Date] = []
@@ -199,7 +215,36 @@ final class Steward: ObservableObject {
         for id in Set(trees.keys).union(meters.keys).subtracting(live) { forget(id) }
         if samples != next { samples = next }
         measureTako(now: now)
+        measureDisk(store, now: now)
+        if let last = checkpointsPrunedAt, now.timeIntervalSince(last) >= 24 * 3600 {
+            checkpointsPrunedAt = now
+            store.pruneOldCheckpoints()
+        } else if checkpointsPrunedAt == nil {
+            checkpointsPrunedAt = now
+        }
         conditionsChanged()
+    }
+
+    /// The footer shows a short disk at once; Sumi is told once what Tako could free is known.
+    private func measureDisk(_ store: SessionStore, now: Date) {
+        guard let space = DiskWatch.read() else { return }
+        let raised = disk.update(space, now: now)
+        if disk.warning == nil { reclaimable = nil }
+        showDiskWarning()
+        guard raised != nil else { return }
+        store.measureReclaimable { [weak self] found in
+            guard let self, self.disk.warning != nil else { return }
+            self.reclaimable = found
+            self.showDiskWarning()
+            if let told = self.diskWarning { self.onEscalation?(told) }
+        }
+    }
+
+    private func showDiskWarning() {
+        var next = disk.warning
+        if let reclaimable { next?.message += " " + reclaimable.describe() }
+        let unchanged = next?.kind == diskWarning?.kind && next?.message == diskWarning?.message
+        if !unchanged { diskWarning = next }
     }
 
     private func measureTako(now: Date) {
@@ -365,7 +410,8 @@ final class Steward: ObservableObject {
     /// `ht heavy`: acquire replies once a slot is free; the slot frees on release or when the
     /// holder process exits. The holder is the kernel's peer pid when the server knows it, so a
     /// caller can't lease or release slots for other processes; `request.pid` is the fallback.
-    func handleHeavy(_ request: ControlRequest, peer: pid_t? = nil, reply: @escaping ControlServer.Reply) {
+    /// `place` answers with where the caller stands in the queue.
+    func handleHeavy(_ request: ControlRequest, caller: CallerIdentity = .unknown, peer: pid_t? = nil, reply: @escaping ControlServer.Reply) {
         let pid: pid_t
         if let peer, peer > 0 {
             pid = peer
@@ -378,13 +424,52 @@ final class Steward: ObservableObject {
         case "acquire":
             guard HeavyQueue.isAlive(pid) else { reply(.failure("no such process")); return }
             heavy.reap()
-            heavy.acquire(pid, ancestors: HeavyQueue.ancestors(of: pid)) { reply(.success(text: "granted")) }
+            let label = heavyLabel(caller), asked = Date()
+            // Other agents read this, so only a short single line of what the caller sent.
+            let command = request.command?.split(whereSeparator: \.isNewline).first.map { String($0.prefix(60)) }
+            heavy.acquire(pid, ancestors: HeavyQueue.ancestors(of: pid), job: .init(label: label, command: command)) {
+                Self.logHeavyWait(label, since: asked, "waited %@ for a heavy-job slot")
+                reply(.success(text: "granted"))
+            }
+            if heavy.jobs[pid] != nil { releaseHeavy(whenExited: pid) }
+        case "place":
+            reply(.success(text: heavy.place(of: pid)))
         case "release":
             heavy.release(pid)
             reply(.success())
         default:
-            reply(.failure("heavy takes acquire or release"))
+            reply(.failure("heavy takes acquire, place or release"))
         }
+    }
+
+    private func heavyLabel(_ caller: CallerIdentity) -> String? {
+        guard case .session(let id) = caller else { return nil }
+        return store?.sessions.first { $0.id.uuidString == id }?.label
+    }
+
+    private func releaseHeavy(whenExited pid: pid_t) {
+        guard heavyExits[pid] == nil else { return }
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.heavyExits.removeValue(forKey: pid)?.cancel()
+                if self.heavy.place(of: pid) != nil, let job = self.heavy.jobs[pid] {
+                    Self.logHeavyWait(job.label, since: job.since, "gave up after waiting %@ for a heavy-job slot; its command never started")
+                }
+                // Not `reap`: until its parent collects it, an exited process still looks alive.
+                self.heavy.release(pid)
+            }
+        }
+        source.resume()
+        heavyExits[pid] = source
+    }
+
+    /// Waits worth knowing about, in events.jsonl.
+    private static func logHeavyWait(_ label: String?, since: Date, _ format: String) {
+        let waited = Date().timeIntervalSince(since)
+        guard waited >= 1 else { return }
+        EventLog.record("heavy", session: label, String(format: format, HeavyQueue.span(waited)), fields: ["waited": Int(waited)])
     }
 
     // MARK: - Status
@@ -418,6 +503,9 @@ final class Steward: ObservableObject {
         status.browserProcesses = browser.count
         status.browserBytes = browser.footprint
         status.takoBytes = tako.bytes
+        status.diskFreeBytes = disk.space.free
+        status.diskTotalBytes = disk.space.total
+        status.diskWarning = diskWarning?.message
         return status
     }
 }

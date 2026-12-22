@@ -27,16 +27,16 @@ enum Overlaps {
         let workspaces = workspaces.filter { seen.insert($0).inserted }
         guard let first = workspaces.first else { return [] }
         return Checkpoints.withScratchObjects(at: first) { environment in
-            var snapshots: [String: String] = [:]
+            var snapshots: [String: Checkpoints.Snapshot] = [:]
             for path in workspaces {
-                snapshots[path] = Checkpoints.snapshot(at: path, message: "Tako: overlap", environment: environment, excluding: generated)
+                snapshots[path] = Checkpoints.take(at: path, message: "Tako: overlap", environment: environment, excluding: generated)
             }
             var pairs: [Pair] = []
             for (index, a) in workspaces.enumerated() {
                 for b in workspaces[(index + 1)...] where focus.contains(a) || focus.contains(b) {
                     guard let left = snapshots[a], let right = snapshots[b],
-                          let files = conflicts(left, right, at: a, environment: environment) else { continue }
-                    pairs.append(Pair(a: a, b: b, files: files))
+                          let files = conflicts(left.commit, right.commit, at: a, environment: environment) else { continue }
+                    pairs.append(Pair(a: a, b: b, files: files + Checkpoints.largeConflicts(left, right)))
                 }
             }
             return pairs

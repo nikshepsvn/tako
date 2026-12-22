@@ -102,6 +102,68 @@ final class StewardTests: XCTestCase {
         XCTAssertEqual(granted, [21, 22, 23])
     }
 
+    func testAWaitingJobKnowsItsPlaceAndWhatIsRunning() {
+        var queue = HeavyQueue(capacity: 1)
+        let start = Date()
+        queue.acquire(31, job: .init(label: "api", command: "npm test")) {}
+        for pid: pid_t in [32, 33, 34] { queue.acquire(pid, job: .init(label: "web", command: "make")) {} }
+        XCTAssertNil(queue.place(of: 31), "it has a slot")
+        XCTAssertNil(queue.place(of: 99))
+        XCTAssertEqual(queue.place(of: 34, now: start + 300), "2 ahead of you; running now: @api npm test (4 min)")
+        XCTAssertEqual(queue.place(of: 32, now: start + 300)?.hasPrefix("you're next; "), true)
+        queue.release(31)
+        XCTAssertEqual(queue.place(of: 34)?.hasPrefix("1 ahead of you; running now: @web make"), true)
+        XCTAssertEqual(Set(queue.jobs.keys), [32, 33, 34])
+        queue.reap { $0 == 34 }
+        XCTAssertEqual(queue.holders, [34])
+        XCTAssertEqual(Set(queue.jobs.keys), [34])
+    }
+
+    func testAHeavyJobsNameLeavesOutWhatMayBeSecret() {
+        XCTAssertEqual(HeavyJob.name(["npm", "run", "test"]), "npm run test")
+        XCTAssertEqual(HeavyJob.name(["env", "TOKEN=abc", "/usr/local/bin/pytest", "tests/unit", "-k", "slow"]), "pytest tests/unit")
+        XCTAssertEqual(HeavyJob.name(["xcodebuild", "-scheme", "App", "test"]), "xcodebuild")
+        XCTAssertEqual(HeavyJob.name(["sh", "-c", "curl -H 'Authorization: x' && make"]), "sh")
+        XCTAssertEqual(HeavyJob.name(["deploy", "sk4f9a81"]), "deploy")
+        XCTAssertEqual(HeavyJob.name(["A=1"]), "a command")
+    }
+
+    // MARK: Disk
+
+    private func gb(_ value: Double) -> DiskWatch.Space { .init(free: UInt64(value * 1e9), total: 460_000_000_000) }
+
+    func testDiskWarnsOnceAtEachLevelAndClearsAboveTheLine() {
+        var disk = DiskWatch()
+        let now = Date()
+        XCTAssertNil(disk.update(gb(10.1), now: now))
+        XCTAssertEqual(disk.update(gb(9.9), now: now)?.kind, .diskLow)
+        XCTAssertNil(disk.update(gb(9), now: now))
+        XCTAssertNil(disk.update(gb(11), now: now), "hovering at the line isn't news")
+        XCTAssertNotNil(disk.warning)
+        XCTAssertNil(disk.update(gb(12.1), now: now))
+        XCTAssertNil(disk.warning)
+
+        XCTAssertEqual(disk.update(gb(5), now: now)?.kind, .diskLow)
+        let critical = disk.update(gb(2.9), now: now)
+        XCTAssertEqual(critical?.kind, .diskCritical)
+        XCTAssertTrue(critical?.message.contains("2.9 GB") == true, critical?.message ?? "")
+        XCTAssertNil(disk.update(gb(3.2), now: now))
+        XCTAssertEqual(disk.warning?.kind, .diskCritical)
+        XCTAssertNil(disk.update(gb(4), now: now), "getting better isn't news either")
+        XCTAssertEqual(disk.warning?.kind, .diskLow)
+        XCTAssertEqual(disk.warning?.footprintBytes, 4_000_000_000)
+
+        var straight = DiskWatch()
+        XCTAssertEqual(straight.update(gb(1), now: now)?.kind, .diskCritical)
+    }
+
+    func testDiskReadsThisMac() throws {
+        let space = try XCTUnwrap(DiskWatch.read())
+        XCTAssertGreaterThan(space.free, 0)
+        XCTAssertGreaterThan(space.total, space.free)
+        XCTAssertNil(DiskWatch.read("/nonexistent/folder"))
+    }
+
     // MARK: Escalations
 
     func testABigAgentAloneIsNotNewsUnderNormalPressure() {

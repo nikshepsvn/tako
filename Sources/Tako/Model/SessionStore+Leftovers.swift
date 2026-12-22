@@ -2,7 +2,7 @@ import Foundation
 
 /// What agents leave behind once they're gone: worktrees and checkpoint refs. A clean close in
 /// the window archives its own worktree, but `ht close`, a shell that exits, "leave work in
-/// folder" and crashes don't, so leftovers are collected at launch and after each close.
+/// folder" and crashes don't, so leftovers are collected at launch and after each close, and old checkpoints daily.
 extension SessionStore {
     /// How long after a close its worktree is looked at again: the reaper has stopped the agent
     /// by then (releasing Claude's lock), and a clean close in the window has archived it itself.
@@ -13,21 +13,64 @@ extension SessionStore {
         guard persists else { return }
         let known = leftoverKnowledge()
         let specs = sessions.map(\.spec) + recentlyClosed
-        let keep = Set(specs.map(\.id.uuidString))
+        let (keep, closed) = (openSessionIDs, closedSessionDates)
         WorktreeJanitor.queue.async {
             var records = WorktreeLedger.load()
             for spec in specs where spec.isWorktree { records = WorktreeLedger.adding(Self.worktreeRecord(spec), to: records) }
-            var roots = Set(records.compactMap(\.root))
-            for spec in specs where !roots.contains(expandTilde(spec.cwd)) {
-                if let root = Self.repositoryRoot(of: spec) { roots.insert(root) }
-            }
+            let roots = Self.repositoryRoots(records: records, specs: specs)
             if let known = known.withProcessDirectories() {
                 records = WorktreeJanitor.collect(records: records, known: known)
             } else {
                 EventLog.record("gc", "skipped worktrees: couldn't list processes' folders")
             }
             WorktreeLedger.save(records)
-            CheckpointJanitor.collect(roots: roots, keep: keep)
+            CheckpointJanitor.collect(roots: roots, keep: keep, closed: closed, stillOpen: { [weak self] in self?.openSessionIDsNow() })
+        }
+    }
+
+    /// Once a day while Tako runs (the steward's tick): closed agents' old checkpoints.
+    func pruneOldCheckpoints() {
+        guard persists else { return }
+        let specs = sessions.map(\.spec) + recentlyClosed
+        let (keep, closed) = (openSessionIDs, closedSessionDates)
+        WorktreeJanitor.queue.async { [weak self] in
+            let roots = Self.repositoryRoots(records: WorktreeLedger.load(), specs: specs)
+            CheckpointJanitor.collect(roots: roots, keep: keep, closed: closed, stillOpen: { self?.openSessionIDsNow() })
+        }
+    }
+
+    /// Sleeping agents are open: their CLI has quit, but they resume in the same tile.
+    private var openSessionIDs: Set<String> { Set(sessions.map(\.id.uuidString)) }
+
+    private var closedSessionDates: [String: Date] {
+        Dictionary(recentlyClosed.map { ($0.id.uuidString, $0.memory?.closedAt ?? $0.createdAt) }, uniquingKeysWith: max)
+    }
+
+    /// The same, asked from a background queue. The main thread never waits on the janitor's.
+    nonisolated private func openSessionIDsNow() -> Set<String> {
+        DispatchQueue.main.sync { MainActor.assumeIsolated { openSessionIDs } }
+    }
+
+    /// The repositories agents worked in: what the ledger knows, and open and closed sessions'.
+    nonisolated static func repositoryRoots(records: [WorktreeRecord], specs: [LaunchSpec]) -> Set<String> {
+        var roots = Set(records.compactMap(\.root))
+        for spec in specs where !roots.contains(expandTilde(spec.cwd)) {
+            if let root = repositoryRoot(of: spec) { roots.insert(root) }
+        }
+        return roots
+    }
+
+    /// What Tako could free now, for the disk warning. Only looks: nothing is removed.
+    func measureReclaimable(_ completion: @escaping @MainActor (Reclaimable) -> Void) {
+        let known = leftoverKnowledge()
+        let specs = sessions.map(\.spec) + recentlyClosed
+        let (open, closed) = (openSessionIDs, closedSessionDates)
+        WorktreeJanitor.queue.async {
+            let records = WorktreeLedger.load()
+            let found = Reclaimable.measure(records: records, known: known, inUse: known.withProcessDirectories()?.live,
+                                            roots: Self.repositoryRoots(records: records, specs: specs),
+                                            closed: Set(closed.keys).subtracting(open))
+            DispatchQueue.main.async { MainActor.assumeIsolated { completion(found) } }
         }
     }
 

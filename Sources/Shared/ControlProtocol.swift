@@ -25,7 +25,7 @@ enum ControlCommand: String, Codable {
     case layouts       // Sumi's named layouts: text = save | restore | list, label = name
     case watch         // Sumi hears when target finishes; text = its note for then
     case history       // Sumi's closed sessions: text = list | reopen, targets for reopen
-    case heavy         // heavy-job slot: text = acquire (replies when granted) | release, pid = holder
+    case heavy         // heavy-job slot: text = acquire (replies when granted; command names it) | place | release, pid = holder
     case detach        // Sumi pops tiles into their own windows: text = out | back, targets
     case machine       // Sumi and the steward: text = status | policy (count = agent cap, targets = pinned)
     case delegate      // Sumi handles target's waits: text = handle | stop | list (label = scope, count, note)

@@ -714,6 +714,7 @@ struct ControlHandler {
             let high = status.takoBytes >= TakoFootprint.warnBytes ? " · high: restart Tako when nothing is mid-task" : ""
             lines.append("Tako itself · \(gb(status.takoBytes))\(high)")
         }
+        if let disk = status.diskWarning { lines.append("Disk · " + disk) }
         return lines.joined(separator: "\n")
     }
 

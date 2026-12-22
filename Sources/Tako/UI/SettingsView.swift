@@ -145,7 +145,7 @@ private struct GeneralSettings: View {
                 Toggle("Quick Ask with ⌃⌥Space", isOn: $quickAsk).labelsHidden()
                     .onChange(of: quickAsk) { AppSettings.quickAskEnabled = quickAsk }
             }
-            setting("Checkpoint every turn", detail: "Hidden Git snapshots power per-turn diffs and reverting files. Your index, branches and stash are never touched.") {
+            setting("Checkpoint every turn", detail: "Hidden Git snapshots power per-turn diffs and reverting files. Your index, branches and stash are never touched. Files over 5 MB that Git doesn't track aren't saved, and a closed agent's snapshots go after 7 days.") {
                 Toggle("Checkpoint every turn", isOn: $checkpoints).labelsHidden()
                     .onChange(of: checkpoints) { AppSettings.checkpointsEnabled = checkpoints }
             }
