@@ -93,7 +93,7 @@ final class CloudBrowserPage {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, let tile, self.tile === tile else { return }
-                    self.surface?.goDormant()
+                    CloudChromium.shared.letGo(tile)
                 }
             }
         }

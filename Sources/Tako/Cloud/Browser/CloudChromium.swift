@@ -87,6 +87,13 @@ final class CloudChromium {
     /// The last browser of a box closed: its profile goes, with what was signed in to there.
     func forget(proxyPort: UInt16) { running?.send(.init(command: .forget(proxyPort: proxyPort))) }
 
+    /// Closes a page Tako lost its hold on, which is also the first sign of Chromium's end. Its tile stays
+    /// until one or the other is certain, and then says which.
+    func letGo(_ tile: CloudTile) {
+        guard let number = tiles.first(where: { $0.value === tile })?.key else { return }
+        running?.send(.init(page: number, command: .close))
+    }
+
     private func gone(_ number: Int) {
         tiles[number] = nil
         endSoon()
@@ -323,7 +330,12 @@ final class CloudChromiumProcess: @unchecked Sendable {
         OwnPorts.no(longer: pid)
         pictures.cancel()
         output.fileHandleForReading.readabilityHandler = nil
-        try? FileManager.default.removeItem(at: folder)
+        // A helper may still be writing its last.
+        for _ in 0..<20 {
+            try? FileManager.default.removeItem(at: folder)
+            guard FileManager.default.fileExists(atPath: folder.path) else { break }
+            usleep(50_000)
+        }
         let end = CloudChromiumEnd(status: process.terminationStatus, isSignal: process.terminationReason == .uncaughtSignal)
         DispatchQueue.main.async { [self] in MainActor.assumeIsolated { onEnd?(end) } }
     }

@@ -74,6 +74,23 @@ final class CloudChromiumTests: XCTestCase {
         third.close()
     }
 
+    /// Tako's own connection to a page ends a moment before Chromium does.
+    func testAPageTakoLostItsHoldOnSaysWhatHappened() async throws {
+        let closes = #"case $line in *close*) echo '{"page":1,"event":{"closed":{}}}';; esac"#
+        for (loop, isKilled, wanted) in [(closes, false, "Chromium closed the page."), (":", true, CloudChromium.stopped("something on this Mac ended it"))] {
+            let chromium = chromium(try program(loop)), page = tile()
+            var said: [String] = []
+            page.onLost = { said.append($0) }
+            _ = await chromium.open(page, at: address, proxyPort: 1)
+            chromium.letGo(page)
+            XCTAssertFalse(page.isClosed, "it doesn't go without a word")
+            if isKilled, let pid = chromium.pid { kill(pid, SIGKILL) }
+            await wait { !said.isEmpty }
+            XCTAssertEqual(said, [wanted])
+            page.close()
+        }
+    }
+
     func testOneThatStopsAnsweringIsEnded() async throws {
         let answers = #"case $line in *areYouThere*) echo '{"page":0,"event":{"alive":{}}}';; esac"#
         for (loop, isLost) in [(answers, false), (":", true)] {
