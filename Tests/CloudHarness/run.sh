@@ -48,6 +48,11 @@ let package = Package(
 PKG
 cd "$W"
 sh "$H/gen-runner.sh" Sources/Runner/*Tests.swift
+# Only the drivers, for a Mac that can't build them (.github/workflows/app.yml).
+if [ "${1:-}" = build ]; then
+  swift build --product Live
+  exec swift build --product BridgeLive
+fi
 if [ "${1:-}" = bridge ]; then
   : "${TAKO_TEST_BOX:?set TAKO_TEST_BOX to a box you may stop and start}"
   export TAKO_TEST_BOX
