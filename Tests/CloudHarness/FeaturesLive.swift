@@ -3,7 +3,7 @@
 // StandIn takes Claude Code's place on the box, its sign-in too, and every secret is made up.
 // usage: FeaturesLive <a public GitHub repo's https URL, or a checkout of one>
 //        (env: HT_HOME, a new folder; XCTestConfigurationFilePath; TAKO_CLOUD_TRANSPORT=ssh)
-//        LIVE_COLD=1  only a box stopped for 11 minutes, when boat has let its memory go: 1 box, 18 minutes
+//        LIVE_COLD=1  only a box that comes back on a new machine, in another size: 1 box, 4 minutes
 //        LIVE_TEN=1   only ten agents at once, on the boxes Tako picks for them: 3 boxes, 8 minutes
 //        LIVE_LINK=1  only the link between agent and Tako (FeaturesLink.swift): 1 box over mosh, 9 minutes
 //        LIVE_MOVE=1  only an agent that moves from this Mac to the box and back (FeaturesMove.swift): 1 box, 9 minutes
@@ -30,7 +30,7 @@ enum Mode: Sendable {
     /// At most so many boxes, each a request to boat that is let through.
     var boxes: Int { self == .all ? 2 : self == .ten ? 3 : 1 }
     /// Seconds after which the scenario is cut off; ending it and deleting the boxes takes up to a minute more.
-    var longest: Double { self == .cold ? 960 : self == .link || self == .move ? 480 : 400 }
+    var longest: Double { self == .cold ? 600 : self == .link || self == .move ? 480 : 400 }
 
     /// Nil when more than one is asked for.
     static func chosen(_ environment: [String: String]) -> Mode? {
@@ -38,8 +38,6 @@ enum Mode: Sendable {
         return asked.count > 1 ? nil : asked.first?.1 ?? .all
     }
 }
-/// boat keeps a stopped box's machine, with its memory, for about 10 minutes.
-let coldAfter = 660.0
 
 func say(_ text: String) { print(String(format: "[%5.1fs] ", Date().timeIntervalSince(started)) + text) }
 func seconds(_ from: Date, _ to: Date?) -> String { to.map { String(format: "%.1fs", $0.timeIntervalSince(from)) } ?? "never" }
@@ -714,9 +712,12 @@ final class Scenario {
         check("A's pane says that the box stopped and offers to start it", offers, "\n" + paneLines(a))
 
         if mode == .cold {
-            say("     waiting \(Int(coldAfter / 60)) minutes, until boat has let the box's memory go")
-            try await Task.sleep(for: .seconds(coldAfter))
+            // boat keeps a stopped box's machine for ten minutes or more. Another size always gets a new one.
+            let isStopped = try await wait(240) { (try? await sessions.provider.info(box))?.state.isStopped == true }
+            check("boat says the box has stopped", isStopped)
+            CloudSettings.setBoxSize(.small, project: project.key)
         }
+        defer { UserDefaults.standard.removeObject(forKey: CloudSettings.sizesKey) }
 
         // The box first, by itself: what Tako sends along comes only with the agent.
         let endpoint = try await sessions.boxes.ensureRunning(project, .start)
@@ -725,7 +726,11 @@ final class Scenario {
         for name in ["boot", "agent", "memory"] { say("     \(name): \(old[name] ?? "none") before, \(new[name] ?? "none") after") }
         let runsOn = old["agent"] == new["agent"] && old["boot"] == new["boot"]
         say("     " + (runsOn ? "boat kept the box's memory: A runs on" : "A ended with the stop, so it has to resume"))
-        if mode == .cold { check("after \(Int(coldAfter / 60)) minutes the box's memory is gone: a new boot, and A ended", old["boot"] != new["boot"] && !runsOn, "boat kept it even so") }
+        if mode == .cold {
+            check("a box in another size is a new machine: a new boot, and A ended", old["boot"] != new["boot"] && !runsOn, "boat kept the old one even so")
+            let size = try await sessions.provider.info(box).size
+            check("it has the size that was chosen", size == .small, size?.rawValue ?? "boat doesn't say")
+        }
 
         let signIns = try await onBox(box, Self.signIns), tokens = try await onBox(box, Self.tokens)
         check("the sent sign-in is gone from RAM", signIns.isEmpty, signIns.split(separator: "\n").joined(separator: " "))
