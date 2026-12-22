@@ -73,24 +73,30 @@ final class BrowserSurfaceView: NSView, SessionSurface {
 
     /// Loads `page` and says how it went: when the load ends, or after `limit` seconds.
     func open(_ page: URL, limit: TimeInterval = 5, done: @escaping (BrowserLoad) -> Void) {
-        let before = model.finishedLoads, deadline = Date().addingTimeInterval(limit)
+        let request = BrowserLoad.Request(page: page.absoluteString, shown: model.url?.absoluteString, after: model.lastLoad?.number ?? 0)
         // The model skips a load of the address it already shows, which after an edit is stale.
         if model.url == page { model.reload() } else { model.load(page) }
-        waitForLoad(of: page, after: before, deadline: deadline, done: done)
+        waitForLoad(request, deadline: Date().addingTimeInterval(limit), done: done)
     }
 
-    private func waitForLoad(of page: URL, after before: Int, deadline: Date, done: @escaping (BrowserLoad) -> Void) {
-        // A new page's own about:blank can finish first; that isn't the one asked for.
-        let isBlank = model.url?.absoluteString == "about:blank" && page.absoluteString != "about:blank"
-        let ended = model.finishedLoads > before && !model.isLoading && !isBlank
-        if ended || destroyed || Date() >= deadline {
-            let shown = isBlank ? page : model.url ?? page
-            return done(BrowserLoad(address: shown.absoluteString, title: model.title, ended: ended,
-                                    error: model.loadError, status: model.httpStatus))
+    private func waitForLoad(_ request: BrowserLoad.Request, deadline: Date, done: @escaping (BrowserLoad) -> Void) {
+        let answered = model.lastLoad.map { request.isAnswered(number: $0.number, url: $0.url, aborted: $0.errorCode == CefFinishedLoad.aborted) } ?? false
+        guard answered || destroyed || Date() >= deadline else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in
+                MainActor.assumeIsolated { waitForLoad(request, deadline: deadline, done: done) }
+            }
+            return
         }
+        // The title follows the page's end by a moment.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in
-            MainActor.assumeIsolated { waitForLoad(of: page, after: before, deadline: deadline, done: done) }
+            MainActor.assumeIsolated { done(outcome(of: request)) }
         }
+    }
+
+    private func outcome(of request: BrowserLoad.Request) -> BrowserLoad {
+        let load = model.lastLoad.flatMap { $0.number > request.after ? $0 : nil }
+        return BrowserLoad(address: load?.url ?? request.page, title: model.title, ended: load != nil && !destroyed,
+                           error: load?.error, status: load?.httpStatus)
     }
 
     /// Off screen: not in a window, or its tile is hidden.

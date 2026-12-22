@@ -53,6 +53,18 @@ final class BrowserToolTests: XCTestCase {
         XCTAssertTrue(report(slow).text?.contains("still loading") == true)
     }
 
+    func testOnlyThePagesOwnLoadAnswers() {
+        let request = BrowserLoad.Request(page: "http://localhost:3000", shown: "http://localhost:3000/old", after: 4)
+        func answered(_ url: String, number: Int = 5, aborted: Bool = false) -> Bool { request.isAnswered(number: number, url: url, aborted: aborted) }
+        XCTAssertTrue(answered("http://localhost:3000/"))
+        XCTAssertTrue(answered("http://localhost:3000/login"), "a redirect")
+        XCTAssertFalse(answered("http://localhost:3000/", number: 4), "it ended before the page was asked for")
+        XCTAssertFalse(answered("about:blank"), "a new tab's first page")
+        XCTAssertFalse(answered("http://localhost:3000/old"), "the page shown before")
+        XCTAssertFalse(answered("http://localhost:3000/other", aborted: true))
+        XCTAssertTrue(answered("http://localhost:3000/", aborted: true), "a download")
+    }
+
     @MainActor
     func testAHiddenPageKeepsASizeItCanBeClickedIn() {
         let shown = NSSize(width: 640, height: 400)

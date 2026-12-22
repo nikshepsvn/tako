@@ -11,6 +11,28 @@ struct BrowserLoad: Equatable {
     var error: String?
     var status: Int?
 
+    /// A page asked for, to tell its own load from others that end meanwhile.
+    struct Request {
+        var page: String
+        /// What the browser showed before.
+        var shown: String?
+        /// The number of the last load that had ended by then.
+        var after: Int
+
+        /// Whether the load that just ended is the page's. A new tab's about:blank, and the page
+        /// shown before, can end first; a redirect ends at an address that wasn't asked for.
+        func isAnswered(number: Int, url: String, aborted: Bool) -> Bool {
+            guard number > after else { return false }
+            if Self.same(url, page) { return true }
+            return !aborted && url != "about:blank" && !Self.same(url, shown ?? "")
+        }
+
+        private static func same(_ one: String, _ other: String) -> Bool {
+            func plain(_ text: String) -> Substring { text.hasSuffix("/") ? text.dropLast() : text[...] }
+            return plain(one) == plain(other)
+        }
+    }
+
     func report(in label: String) -> ControlResponse {
         if let error { return .failure("\(address) didn't load in @\(label): \(Self.explain(error))") }
         if let status, status >= 400 {

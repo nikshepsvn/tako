@@ -25,6 +25,5 @@ then fires as usual). Browsers without a native view (OSR) still return false.
 ## How a load ended (`CefBrowserDelegate.swift`, `BrowserClient.swift`, `CefWebViewModel.swift`)
 
 Upstream drops the main frame's HTTP status and keeps no record of a failed load in the view
-model. The patch adds the delegate call `didFinishLoad httpStatus` and three read-only properties
-on `CefWebViewModel` (`finishedLoads`, `loadError`, `httpStatus`), so Tako can tell an agent which
-page really loaded, or why it didn't.
+model. The patch adds the delegate call `didFinishLoad url httpStatus` and `CefWebViewModel.lastLoad`
+(address, HTTP status or error), so Tako can tell an agent which page really loaded, or why not.

@@ -197,9 +197,10 @@ final class BrowserClient {
             guard let frame, frame.pointee.is_main?(frame) != 0 else { return }
             guard let client = BrowserClient.owner(handlerSelf.map(UnsafeMutableRawPointer.init)) else { return }
             let status = Int(httpStatus)
+            let url = CefStringUtil.takingUserFree(frame.pointee.get_url?(frame)) ?? ""
             MainActor.assumeIsolated {
-                // Tako patch: the page's HTTP status, for callers that report what loaded.
-                if let cefBrowser = client.browser { cefBrowser.delegate?.browser(cefBrowser, didFinishLoad: status) }
+                // Tako patch: the page's address and HTTP status, for callers that report what loaded.
+                if let cefBrowser = client.browser { cefBrowser.delegate?.browser(cefBrowser, didFinishLoad: url, httpStatus: status) }
                 // JS ↔ Swift bridge: late shim injection (see CefBridge docs;
                 // production pages should embed CefBridge.javascriptShim).
                 let bridge = CefRuntime.shared.bridge

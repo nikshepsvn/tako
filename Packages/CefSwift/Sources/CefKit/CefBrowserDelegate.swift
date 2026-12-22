@@ -31,8 +31,8 @@ public protocol CefBrowserDelegate: AnyObject {
     func browser(_ b: CefBrowser, didChangeProgress progress: Double)
     /// The main frame failed to load.
     func browser(_ b: CefBrowser, didFailLoad code: Int, errorText: String, failedURL: String)
-    /// The main frame finished loading, with its HTTP status (0 for pages without one).
-    func browser(_ b: CefBrowser, didFinishLoad httpStatus: Int)
+    /// The main frame finished loading `url`, with its HTTP status (0 for pages without one).
+    func browser(_ b: CefBrowser, didFinishLoad url: String, httpStatus: Int)
     /// The page's favicon URL(s) changed.
     func browser(_ b: CefBrowser, didChangeFavicon urls: [URL])
     /// The page entered or exited HTML fullscreen.
@@ -174,7 +174,7 @@ extension CefBrowserDelegate {
     public func browser(_ b: CefBrowser, didChangeLoading isLoading: Bool, canGoBack: Bool, canGoForward: Bool) {}
     public func browser(_ b: CefBrowser, didChangeProgress progress: Double) {}
     public func browser(_ b: CefBrowser, didFailLoad code: Int, errorText: String, failedURL: String) {}
-    public func browser(_ b: CefBrowser, didFinishLoad httpStatus: Int) {}
+    public func browser(_ b: CefBrowser, didFinishLoad url: String, httpStatus: Int) {}
     public func browser(_ b: CefBrowser, didChangeFavicon urls: [URL]) {}
     public func browser(_ b: CefBrowser, didChangeFullscreen isFullscreen: Bool) {}
     public func browser(_ b: CefBrowser, requestsPopupFor url: URL?) -> CefPopupDecision { .allow }
