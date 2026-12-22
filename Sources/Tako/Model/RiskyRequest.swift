@@ -6,7 +6,9 @@ import Foundation
 /// It names what is known to be risky; it is not a list of what is safe, so ordinary tests,
 /// builds, local commits and reads pass without a question.
 enum RiskyRequest {
-    /// Each pattern (case-insensitive, against the full request) with what it means.
+    /// Each pattern (case-insensitive) with what it means. They read words, not commands, so they
+    /// are for text nothing better can read: a tool's input, code, or a shell line that doesn't
+    /// parse. A shell line that does is `RiskyCommand`'s.
     static let patterns: [(pattern: String, why: String)] = [
         (#"\brm\b[^|;&\n]*\s(-[a-z]*r|--recursive)"#, "a recursive delete"),
         (#"\bsudo\b"#, "sudo"),
@@ -24,21 +26,44 @@ enum RiskyRequest {
 
     static let fileWriteTools: Set<String> = ["Edit", "Write", "MultiEdit", "NotebookEdit"]
 
+    private static let shellTools: Set<String> = ["Bash", "shell", "exec_command", "local_shell"]
+
     private static let compiled: [(NSRegularExpression, String)] = patterns.compactMap { entry in
         (try? NSRegularExpression(pattern: entry.pattern, options: [.caseInsensitive])).map { ($0, entry.why) }
     }
 
     /// Why Sumi must leave this request for the user, or nil when it may approve it.
     static func reason(tool: String?, request: String, workspace: String?) -> String? {
-        let range = NSRange(request.startIndex..., in: request)
-        if let hit = compiled.first(where: { $0.0.firstMatch(in: request, range: range) != nil }) { return hit.1 }
-        if let tool, tool.hasPrefix("mcp__") { return mcpReason(tool, request) }
-        if let tool, fileWriteTools.contains(tool) { return writeReason(request, workspace: workspace) }
+        guard let tool else { return screenReason(request, workspace: workspace) }
+        if shellTools.contains(tool) { return RiskyCommand.reason(request, workspace: workspace) }
+        // A path is judged by the file it names: reading or editing docs/deploy.md deploys nothing.
+        if fileWriteTools.contains(tool) { return secretFileReason(request) ?? writeReason(request, workspace: workspace) }
+        if tool == "Read" { return secretFileReason(request) }
+        if let why = textReason(request) { return why }
+        if tool.hasPrefix("mcp__") { return mcpReason(tool, request) }
         // A patch is text about files, not commands to read.
         if tool == "apply_patch" { return patchReason(request, workspace: workspace) }
-        // Without a tool name the request is the screen's one-liner: "Bash: gh pr merge 5".
-        let command = tool == nil ? request.replacingOccurrences(of: #"^[A-Za-z_]+: "#, with: "", options: .regularExpression) : request
+        return RiskyCommand.reason(request, workspace: workspace)
+    }
+
+    /// Without a tool name the request is the screen's one-liner: "Bash: gh pr merge 5".
+    private static func screenReason(_ request: String, workspace: String?) -> String? {
+        let label = request.range(of: #"^[A-Za-z_]+: "#, options: .regularExpression)
+        let command = label.map { String(request[$0.upperBound...]) } ?? request
+        let isShell = label.map { shellTools.contains(String(request[$0].dropLast(2))) } ?? false
+        // Cut short, or not a command at all: its words are all there is to go by.
+        if !isShell || request.contains("…") || request.contains("(+"), let why = textReason(request) { return why }
         return RiskyCommand.reason(command, workspace: workspace)
+    }
+
+    /// What the words of a text nobody can parse give away.
+    static func textReason(_ text: String) -> String? {
+        let range = NSRange(text.startIndex..., in: text)
+        return compiled.first { $0.0.firstMatch(in: text, range: range) != nil }?.1
+    }
+
+    private static func secretFileReason(_ path: String) -> String? {
+        RiskyCommand.Secrets.isFile(path, isPath: true) ? RiskyCommand.Secrets.why : nil
     }
 
     /// The whole request a permission hook asks about, not the one-line summary: the full
