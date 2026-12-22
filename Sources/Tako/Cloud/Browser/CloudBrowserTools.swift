@@ -111,6 +111,7 @@ enum CloudBrowserTools {
 
     /// What one answer may bring back over the tunnel.
     static let maxText = 100_000, maxImage = 500_000
+    static let tooLarge = "The screenshot is too large to send. Take one of an element (uid), or without fullPage."
 
     /// `shrink` makes an image fit `maxImage` bytes, or gives up.
     static func fitted(_ result: [String: Any], shrink: (Data) -> (data: Data, type: String)?) -> [String: Any] {
@@ -128,7 +129,7 @@ enum CloudBrowserTools {
                 if let small = shrink(raw), small.data.count <= maxImage {
                     fitted.append(["type": "image", "data": small.data.base64EncodedString(), "mimeType": small.type])
                 } else {
-                    fitted.append(["type": "text", "text": "The screenshot is too large to send. Take one of an element (uid), or without fullPage."])
+                    fitted.append(["type": "text", "text": tooLarge])
                 }
             // Links and embedded files would name something on this Mac.
             default: continue

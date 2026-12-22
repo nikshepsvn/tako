@@ -3,7 +3,8 @@ import Foundation
 /// One cloud agent's chrome-devtools-mcp, the same pinned server local agents use, run on this
 /// Mac and spoken to over its stdin and stdout. It is given pages and arguments a box chose, so
 /// it runs in a sandbox: it reaches the agent's gate and nothing else on the network, reads
-/// nothing in the user's home but its own code, and writes only to a folder of its own.
+/// nothing in the user's home but its own code, and writes no file at all, so no box can fill
+/// the disk with it.
 final class CloudBrowserHelper: @unchecked Sendable {
     enum Failure: Error { case gone, timedOut, tooLong }
 
@@ -16,7 +17,6 @@ final class CloudBrowserHelper: @unchecked Sendable {
     let gate: DevToolsGateServer
     private let process = Process()
     private let input = Pipe(), output = Pipe()
-    private let folder: URL
     private let lock = NSLock()
     private let writes = DispatchQueue(label: "dev.tako.cloud-browser.helper")
     private var waiting: [Int: CheckedContinuation<[String: Any], Error>] = [:]
@@ -28,7 +28,6 @@ final class CloudBrowserHelper: @unchecked Sendable {
 
     init(gate: DevToolsGateServer) {
         self.gate = gate
-        folder = FileManager.default.temporaryDirectory.appendingPathComponent("tako-browser-" + UUID().uuidString)
     }
 
     var isRunning: Bool { lock.withLock { !gone } }
@@ -37,14 +36,12 @@ final class CloudBrowserHelper: @unchecked Sendable {
     func start(_ program: Program) async -> Bool {
         guard let port = await gate.start() else { return false }
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let folder = realPath(self.folder.path)
             process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-            process.arguments = ["-p", Self.sandbox(program, folder: folder, gate: port), program.node, program.script,
+            process.arguments = ["-p", Self.sandbox(program, gate: port), program.node, program.script,
                                  "--ws-endpoint", "ws://127.0.0.1:\(port)/", "--ws-headers", #"{"\#(DevToolsGateServer.secretHeader)":"\#(gate.secret)"}"#]
                 + Self.arguments
-            process.environment = ["PATH": "/usr/bin:/bin", "HOME": folder, "TMPDIR": folder, "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"]
-            process.currentDirectoryURL = self.folder
+            process.environment = ["PATH": "/usr/bin:/bin", "HOME": Self.nowhere, "TMPDIR": Self.nowhere, "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"]
+            process.currentDirectoryURL = URL(fileURLWithPath: Self.nowhere)
             process.standardInput = input
             process.standardOutput = output
             process.standardError = FileHandle.nullDevice
@@ -69,12 +66,15 @@ final class CloudBrowserHelper: @unchecked Sendable {
         return true
     }
 
+    /// macOS's own empty folder, which nobody writes to: the server's home and temporary folder.
+    static let nowhere = "/var/empty"
+
     /// Source maps are off because the server fetches them itself, from this Mac, wherever a page
     /// says they are.
     static let arguments = ["--no-usage-statistics", "--no-performance-crux", "--no-source-maps",
                             "--screenshot-max-width", "2000", "--screenshot-max-height", "2000"]
 
-    static func sandbox(_ program: Program, folder: String, gate: UInt16) -> String {
+    static func sandbox(_ program: Program, gate: UInt16) -> String {
         func quoted(_ path: String) -> String {
             "\"" + path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
         }
@@ -83,14 +83,14 @@ final class CloudBrowserHelper: @unchecked Sendable {
         let package = parts.count > 1 ? parts.dropLast().joined(separator: "/node_modules/") + "/node_modules" : (program.script as NSString).deletingLastPathComponent
         // <prefix>/bin/node, whose libraries are under the same prefix.
         let node = ((program.node as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
-        let own = [package, node, folder].map { "(subpath \(quoted($0)))" }.joined(separator: " ")
+        let own = [package, node].map { "(subpath \(quoted($0)))" }.joined(separator: " ")
         return """
         (version 1)
         (allow default)
         (deny network*)
         (allow network-outbound (remote tcp "localhost:\(gate)"))
         (deny file-write*)
-        (allow file-write* (subpath \(quoted(folder))) (literal "/dev/null") (literal "/dev/dtracehelper"))
+        (allow file-write* (literal "/dev/null") (literal "/dev/dtracehelper"))
         (deny file-read-data (subpath "/Users") (subpath "/Volumes") (subpath "/private/tmp") (subpath "/private/var/folders"))
         (allow file-read-data \(own))
         (deny process-fork)
@@ -104,7 +104,22 @@ final class CloudBrowserHelper: @unchecked Sendable {
     // MARK: - Calls
 
     func call(_ tool: String, _ arguments: [String: Any], seconds: Double) async throws -> [String: Any] {
-        try await request("tools/call", ["name": tool, "arguments": arguments], seconds: seconds)
+        nonisolated(unsafe) var result = try await request("tools/call", ["name": tool, "arguments": arguments], seconds: seconds)
+        guard tool == "take_screenshot" else { return result }
+        // From 2 MB on the server saves a picture to a file instead of answering with it, which it
+        // can't here. The same picture in fewer bytes comes back in the answer.
+        for quality in Self.smallerQualities where Self.wantedAFile(result) {
+            nonisolated(unsafe) let smaller = arguments.merging(["format": "jpeg", "quality": quality]) { $1 }
+            result = try await request("tools/call", ["name": tool, "arguments": smaller], seconds: seconds)
+        }
+        return Self.wantedAFile(result) ? CloudBrowserAgent.error(CloudBrowserTools.tooLarge) : result
+    }
+
+    private static let smallerQualities = [60, 20]
+
+    /// Its error names the file it couldn't make, a path of this Mac the agent has no use for.
+    private static func wantedAFile(_ result: [String: Any]) -> Bool {
+        result["isError"] as? Bool == true && CloudBrowserAgent.words(result).contains(nowhere + "/")
     }
 
     private func request(_ method: String, _ params: [String: Any], seconds: Double) async throws -> [String: Any] {
@@ -169,12 +184,5 @@ final class CloudBrowserHelper: @unchecked Sendable {
     func stop() {
         if process.isRunning { ProcessGroup.terminateSoon(leader: process.processIdentifier, grace: 1) }
         ended()
-        try? FileManager.default.removeItem(at: folder)
-    }
-
-    private func realPath(_ path: String) -> String {
-        guard let real = realpath(path, nil) else { return path }
-        defer { free(real) }
-        return String(cString: real)
     }
 }

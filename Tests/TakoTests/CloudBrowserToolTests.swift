@@ -261,9 +261,9 @@ final class CloudBrowserToolTests: XCTestCase {
     }
 
     func testASandboxedHelperReachesItsGateAlone() {
-        let profile = CloudBrowserHelper.sandbox(.init(node: "/opt/node/bin/node", script: "/x/node_modules/chrome-devtools-mcp/build/a.js"), folder: "/tmp/own", gate: 5000)
+        let profile = CloudBrowserHelper.sandbox(.init(node: "/opt/node/bin/node", script: "/x/node_modules/chrome-devtools-mcp/build/a.js"), gate: 5000)
         XCTAssertTrue(profile.contains("(deny network*)\n(allow network-outbound (remote tcp \"localhost:5000\"))"))
-        XCTAssertTrue(profile.contains("(subpath \"/x/node_modules\") (subpath \"/opt/node\") (subpath \"/tmp/own\")"))
+        XCTAssertTrue(profile.contains("(subpath \"/x/node_modules\") (subpath \"/opt/node\")"))
         XCTAssertTrue(CloudBrowserHelper.arguments.contains("--no-source-maps"), "it would fetch them from this Mac itself")
     }
 
@@ -279,12 +279,55 @@ final class CloudBrowserToolTests: XCTestCase {
         }
         let victim = try run("/bin/sleep", ["30"])
         defer { victim.terminate() }
-        let profile = CloudBrowserHelper.sandbox(.init(node: "/bin/node", script: "/x/a.js"), folder: "/private/tmp", gate: 5000)
+        let profile = CloudBrowserHelper.sandbox(.init(node: "/bin/node", script: "/x/a.js"), gate: 5000)
         // The shell's own kill: nothing is forked.
         let sender = try run("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", "kill -0 $$ && ! kill -TERM \(victim.processIdentifier)"])
         sender.waitUntilExit()
         XCTAssertEqual(sender.terminationStatus, 0, "it may signal itself, and no other")
         XCTAssertTrue(victim.isRunning)
+    }
+
+    /// chrome-devtools-mcp saves a picture of 2 MB or more to its temporary folder and answers with
+    /// the path: a box could fill the disk with them, and an agent got a path instead of its picture.
+    func testALargeScreenshotComesBackAndLeavesNoFile() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("tako-test-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // The server's own way with a picture and its size, in Perl: this Mac may have no Node.
+        let script = folder.appendingPathComponent("server.pl")
+        try Data(#"""
+        $| = 1;
+        my $bytes = 0;
+        sub text { '"content":[{"type":"text","text":"' . $_[0] . '"}]' }
+        while (<STDIN>) {
+            my ($id) = /"id":(\d+)/ or next;
+            my ($quality) = /"quality":(\d+)/;
+            my $answer = text($bytes);
+            if (/take_screenshot/ && (/"png"/ || $quality > 30)) {
+                my $dir = "$ENV{TMPDIR}/chrome-devtools-mcp-$id";
+                if (mkdir $dir) {
+                    open my $out, ">", "$dir/screenshot.png"; print $out "x" x 3_000_000; close $out;
+                    $bytes += -s "$dir/screenshot.png";
+                    $answer = text("Saved screenshot to $dir/screenshot.png.");
+                } else {
+                    $answer = '"isError":true,' . text("EPERM: operation not permitted, mkdtemp '$dir'");
+                }
+            } elsif (/take_screenshot/) {
+                $answer = '"content":[{"type":"image","data":"AAAA","mimeType":"image/jpeg"}]';
+            }
+            print qq({"jsonrpc":"2.0","id":$id,"result":{$answer}}\n);
+        }
+        """#.utf8).write(to: script)
+        let helper = CloudBrowserHelper(gate: DevToolsGateServer(tabs: [], browser: try XCTUnwrap(URL(string: "ws://127.0.0.1:1/"))))
+        defer { helper.stop() }
+        let started = try await helper.start(.init(node: "/usr/bin/perl", script: XCTUnwrap(realpath(script.path, nil).map { String(cString: $0) })))
+        XCTAssertTrue(started)
+        for _ in 0..<3 {
+            let shot = try await helper.call("take_screenshot", ["format": "png"], seconds: 20)
+            XCTAssertEqual((shot["content"] as? [[String: Any]])?.first?["type"] as? String, "image", "\(shot)")
+        }
+        let written = CloudBrowserAgent.words(try await helper.call("bytes_written", [:], seconds: 20))
+        XCTAssertEqual(written, "0", "bytes on the disk")
     }
 
     // MARK: - The route

@@ -7,11 +7,15 @@ import UniformTypeIdentifiers
 enum CloudBrowserImage {
     /// Models take no more from a picture than this many pixels a side.
     static let longestSide = 2000
+    /// The helper takes none larger than 2000 by 2000. A small file can hold a picture that fills
+    /// the memory when it is opened.
+    static let mostPixels = 40_000_000
 
     static func fitted(_ data: Data, maxBytes: Int = CloudBrowserTools.maxImage) -> (data: Data, type: String)? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int, let height = properties[kCGImagePropertyPixelHeight] as? Int else { return nil }
+              let width = properties[kCGImagePropertyPixelWidth] as? Int, let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= mostPixels / height else { return nil }
         let long = max(width, height)
         if data.count <= maxBytes, long <= longestSide, let type = (CGImageSourceGetType(source) as String?).flatMap({ UTType($0)?.preferredMIMEType }) {
             return (data, type)
