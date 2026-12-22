@@ -53,8 +53,14 @@ final class BoxBootstrapTests: XCTestCase {
         let first = try run(env: env, stdin: BoxBootstrap.launcher(for: plan))
         XCTAssertEqual(first.status, 0, first.output)
         // Whether mosh is there yet is up to its own job.
-        let said = first.output.split(separator: "\n").filter { $0 != "no-mosh" && !$0.hasPrefix("note: this pane starts over ssh") }
+        let said = first.output.split(separator: "\n").filter {
+            $0 != "no-mosh" && !$0.hasPrefix("note: this pane starts over ssh") && !$0.hasPrefix("took: ") && !$0.hasPrefix("clone-tries: ")
+        }
         XCTAssertEqual(said, ["bootstrapped", "step: Cloning the project", "cloned", "box-ready", "step: Making the agent's worktree", "worktree", "created"])
+        let timed = Set(BoxBootstrap.times(in: first.output).keys)
+        XCTAssertEqual(timed.subtracting([.ssh]), [.prepare, .queue, .basics, .clone, .firewall, .worktree, .carry, .launch], first.output)
+        XCTAssertEqual(BoxBootstrap.cloneTries(in: first.output), 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shm.path).filter { $0.contains("step") || $0.contains("clone-") || $0.contains("root") }, [])
         try waitForMosh()
         let calls = try String(contentsOf: log, encoding: .utf8)
         XCTAssertTrue(calls.contains("install -y -qq mosh"), calls)
@@ -186,6 +192,7 @@ final class BoxBootstrapTests: XCTestCase {
         let second = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
         XCTAssertEqual(second.status, 0, second.output)
         XCTAssertTrue(second.output.contains("cloned"), second.output)
+        XCTAssertTrue(second.output.contains("step: The clone failed, trying again (2 of 4)\nclone-tries: 2\n"), second.output)
 
         try FileManager.default.removeItem(at: root.appendingPathComponent("tried"))
         try FileManager.default.removeItem(at: home.appendingPathComponent("work/web"))
@@ -194,7 +201,86 @@ final class BoxBootstrapTests: XCTestCase {
         let refused = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
         XCTAssertNotEqual(refused.status, 0)
         XCTAssertTrue(refused.output.contains("not found"), refused.output)
+        XCTAssertFalse(refused.output.contains("trying again"), refused.output)
         XCTAssertTrue(refused.output.contains(CloudSettings.githubTitle), refused.output)
+    }
+
+    /// git would wait minutes for a server that never answers. Its helper goes with it: left behind
+    /// it would keep the setup's lock.
+    func testACloneThatHearsNothingIsEndedAndTriedAgain() throws {
+        stubClock()
+        stub("git", #"""
+        if [ "$1" = clone ]; then
+          cat "$TAKO_SHM_DIR/tako-step-tako-1a2b3c4d" >> "$ROOT/looks"
+          if [ ! -f "$ROOT/helper" ]; then
+            /bin/sleep 60 & echo $! > "$ROOT/helper"
+            wait
+          fi
+          mkdir -p "$4/.git"
+        fi
+        [ "$1" = rev-parse ] && exit 1
+        exit 0
+        """#)
+        let began = Date()
+        let result = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertEqual(result.status, 0, result.output)
+        XCTAssertEqual(BoxBootstrap.cloneTries(in: result.output), 2, result.output)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 30)
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("looks"), encoding: .utf8),
+                       "step: Cloning the project\nstep: The clone failed, trying again (2 of 4)\n", "a look beside the script finds what it is busy with")
+        let helper = try XCTUnwrap(Int32(try String(contentsOf: root.appendingPathComponent("helper"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        for _ in 0..<100 where kill(helper, 0) == 0 { Thread.sleep(forTimeInterval: 0.02) }
+        XCTAssertNotEqual(kill(helper, 0), 0, "it still runs")
+    }
+
+    func testACloneThatNeverHearsAnythingSaysSo() throws {
+        stubClock()
+        stub("git", #"[ "$1" = clone ] && exec /bin/sleep 60; exit 0"#)
+        let result = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertTrue(result.output.contains("trying again (4 of 4)"), result.output)
+        XCTAssertTrue(result.output.contains("web.git failed: the server didn't answer within 10 seconds"), result.output)
+    }
+
+    /// Slow is not stuck: once the server has answered, a clone may take as long as it takes.
+    func testAClonePastItsFirstAnswerIsLeftAlone() throws {
+        stubClock()
+        stub("git", #"""
+        if [ "$1" = clone ]; then echo "clone< version 2" > "$GIT_TRACE_PACKET"; /bin/sleep 1; mkdir -p "$4/.git"; fi
+        [ "$1" = rev-parse ] && exit 1
+        exit 0
+        """#)
+        let result = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertEqual(result.status, 0, result.output)
+        XCTAssertEqual(BoxBootstrap.cloneTries(in: result.output), 1, result.output)
+    }
+
+    /// A box where root's programs hang still gets its agent, and the pane is told what is missing.
+    func testAStuckFirewallOrSshReloadIsLeftBehindAndSaid() throws {
+        stubClock()
+        stub("sudo", #"case "$*" in *systemctl*|*ufw*) exec /bin/sleep 20 ;; esac; exit 0"#)
+        let began = Date()
+        let result = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertEqual(result.status, 0, result.output)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 15)
+        XCTAssertTrue(BoxBootstrap.said("created", in: result.output), result.output)
+        let notes = BoxBootstrap.notes(in: result.output)
+        XCTAssertTrue(notes.contains { $0.contains("firewall didn't open") }, "\(notes)")
+        if FileManager.default.fileExists(atPath: "/etc/ssh/sshd_config.d") {
+            XCTAssertTrue(notes.contains { $0.contains("didn't load Tako's settings within 10 seconds") }, "\(notes)")
+        }
+    }
+
+    func testRootsProgramsAreEndedByRoot() throws {
+        stub("timeout", "exit 0")
+        _ = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertTrue(try String(contentsOf: log, encoding: .utf8).contains("sudo -n \(bin.path)/timeout -k 2 10 ufw allow"))
+    }
+
+    func testOnlyTheScriptsOwnTimesAreRead() {
+        let times = BoxBootstrap.times(in: "took: clone 1200\ntook: /Users/me 5\ntook: fetch -3\ntook: ssh 99999999999\ntook: carry\n")
+        XCTAssertEqual(times, [.clone: 1200])
+        XCTAssertNil(BoxBootstrap.cloneTries(in: "clone-tries: 900\n"))
     }
 
     /// ssh works without mosh, so a box that can't have it is still a box.
@@ -268,7 +354,8 @@ final class BoxBootstrapTests: XCTestCase {
         XCTAssertTrue(BoxBootstrap.said("created", in: light.output), light.output)
         let calls = try String(contentsOf: log, encoding: .utf8)
         XCTAssertFalse(calls.contains("clone") || calls.contains("fetch") || calls.contains("apt-get"), calls)
-        XCTAssertTrue(BoxBootstrap.script(files: config.files(), light: true).utf8.count < BoxBootstrap.script(files: config.files()).utf8.count / 2)
+        let short = BoxBootstrap.script(files: config.files(), light: true)
+        XCTAssertFalse(config.files().contains { short.contains(Data($0.contents.utf8).base64EncodedString()) }, "it carries no files")
 
         // Files from another version of Tako: the running agent gets the new ones first.
         try waitForMosh()
@@ -405,6 +492,11 @@ final class BoxBootstrapTests: XCTestCase {
         let url = bin.appendingPathComponent(name)
         try? ("#!/bin/sh\n" + body + "\n").write(to: url, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    }
+
+    /// A second goes by with every look at the clock.
+    private func stubClock() {
+        stub("date", #"echo x >> "$ROOT/ticks"; echo $((1800000000 + $(wc -l < "$ROOT/ticks")))"#)
     }
 
     private func run(env: [String: String], stdin: String, files: [RemoteAgentConfig.File] = [],

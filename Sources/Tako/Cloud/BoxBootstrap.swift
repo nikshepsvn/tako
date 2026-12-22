@@ -30,7 +30,8 @@ import Foundation
 /// lock with its holder, so a killed setup blocks nobody.
 ///
 /// Output lines: what was done, one word each; "step: <text>" for what it is busy with, which the
-/// pane shows; and "note: <text>" for what the user should know.
+/// pane shows; "note: <text>" for what the user should know; and for `ht doctor` "took: <step> <ms>"
+/// and "clone-tries: <n>".
 enum BoxBootstrap {
     /// Bump when the once-per-box part changes; boxes rerun it on their next attach.
     static let version = 4
@@ -41,6 +42,18 @@ enum BoxBootstrap {
     /// How long one agent waits for another's setup.
     static let lockSeconds = 2400
     static let moshPorts = "60000:60100"
+    /// A clone that has heard nothing from the server by then is ended and tried again.
+    static let connectSeconds = 10
+    static let cloneTries = 4
+    /// For what the script does as root beside its real work: the firewall, and sshd's settings.
+    static let rootSeconds = 10
+
+    /// The parts of the script, by the names `ht doctor` shows. One begins where the last one ended.
+    enum Part: String, CaseIterable {
+        /// Files, sign-in; then the wait for another agent's setup.
+        case prepare, queue
+        case basics, ssh, clone, fetch, firewall, worktree, carry, launch
+    }
 
     static let tmuxConf = """
     set -sg escape-time 0
@@ -102,6 +115,9 @@ enum BoxBootstrap {
         done
 
         s="$TAKO_SESSION"
+        # Also written down, for a look while the script still runs (`look`).
+        step() { echo "step: $1"; printf 'step: %s\\n' "$1" > "$shm/tako-step-$s"; }
+        rm -f "$shm/tako-step-$s"
         \(BoxSignIn.setup)
         runs() { tmux has-session -t "=$s" 2>/dev/null; }
         # For this connection only: Tako asks again each time a pane attaches.
@@ -119,12 +135,14 @@ enum BoxBootstrap {
         \(light ? "[ -f \"$ready\" ] || exit \(notReady)" : "")
 
         command -v flock >/dev/null 2>&1 || fail "the box has no flock (util-linux), which Tako needs to set it up safely"
+        \(took(.prepare))
         exec 8>"$shm/tako-$s.lock"
         flock -w \(lockSeconds) 8 || fail "this agent has been starting for \(lockSeconds / 60) minutes. Try again once it is done"
         # Another request for this same agent may have been first.
         runs && attached
         exec 9>"$shm/tako-setup.lock"
         flock -w \(lockSeconds) 9 || fail "another agent has been setting this box up for \(lockSeconds / 60) minutes. Try again once it is done"
+        \(took(.queue))
 
         \(oncePerBox)
 
@@ -156,20 +174,26 @@ enum BoxBootstrap {
             mv "$repo" "$aside" || fail "can't move the unfinished clone at $repo aside"
             echo "note: the clone on the box was incomplete. It was moved to $aside and made again."
           fi
-          echo "step: Cloning the project"
+          step "Cloning the project"
           new="$repo.tako-clone"
           if [ -n "${GH_TOKEN:-}" ]; then
             auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\\n')
             export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
           fi
+          \(cloneOnce)
           # A box that has just started can fail its first connections.
+          tries=0
           for wait in 1 2 5 0; do
+            tries=$((tries + 1))
             rm -rf "$new"
-            said=$(git clone -q "$TAKO_REPO_URL" "$new" 2>&1 >/dev/null) && break
+            clone_once && break
             rm -rf "$new"
             case "$said" in *"not found"*|*"could not read Username"*|*"uthentication failed"*|*"ermission"*|*"No space"*) break ;; esac
+            [ $wait -gt 0 ] || break
+            step "The clone failed, trying again ($((tries + 1)) of \(cloneTries))"
             sleep $wait
           done
+          echo "clone-tries: $tries"
           unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           if [ ! -d "$new/.git" ]; then
             wait "$firewall"
@@ -182,15 +206,18 @@ enum BoxBootstrap {
           touch "$new/.git/tako-complete" && mv "$new" "$repo" || fail "can't put the clone at $repo"
           date +%s > "$fetched"
           echo cloned
+          \(took(.clone))
         elif [ $(($(date +%s) - $(cat "$fetched" 2>/dev/null || echo 0))) -ge \(fetchedSeconds) ]; then
-          echo "step: Getting the latest code"
+          step "Getting the latest code"
           if git -C "$repo" fetch -q origin >/dev/null 2>&1; then
             date +%s > "$fetched"
           else
             echo "note: the box couldn't fetch from GitHub, so the agent starts from the code it had before."
           fi
+          \(took(.fetch))
         fi
         wait "$firewall"
+        \(took(.firewall))
         touch "$ready"
         exec 9>&-
         echo box-ready
@@ -199,7 +226,7 @@ enum BoxBootstrap {
         if [ -n "${TAKO_WT_PATH:-}" ]; then
           pending="$repo/.git/tako-pending-$s"
           if [ ! -d "$repo/$TAKO_WT_PATH" ] || [ -f "$pending" ]; then
-            echo "step: Making the agent's worktree"
+            step "Making the agent's worktree"
             cd "$repo" || fail "no clone at $repo"
             if [ ! -d "$TAKO_WT_PATH" ]; then
               base=HEAD
@@ -223,6 +250,7 @@ enum BoxBootstrap {
             git -C "$TAKO_WT_PATH" reset -q --hard >/dev/null 2>&1 || fail "git couldn't check out $TAKO_WT_PATH"
             rm -f "$pending"
             echo worktree
+            \(took(.worktree))
           fi
         fi
         # It writes what all agents share: the clone's exclude file, every worktree's env files.
@@ -230,6 +258,7 @@ enum BoxBootstrap {
         flock -w \(lockSeconds) 9 || fail "another agent has been setting this box up for \(lockSeconds / 60) minutes. Try again once it is done"
         \(BoxCarry.step)
         exec 9>&-
+        \(took(.carry))
         mosh_or_ssh
 
         launcher="$HOME/.tako/sessions/$s.sh"
@@ -239,8 +268,43 @@ enum BoxBootstrap {
         \(exportedNames.map { "if [ -n \"${\($0):-}\" ]; then printf \"export \($0)='%s'\\n\" \"$(q \"$\($0)\")\" >> \"$env_file\"; fi" }.joined(separator: "\n"))
         env \(unset) tmux new-session -d -s "$s" -x 200 -y 50 "sh $launcher" 8>&- 9>&- || fail "tmux new-session failed"
         echo created
+        \(took(.launch))
+        rm -f "$shm/tako-step-$s"
         """
     }
+
+    private static func took(_ part: Part) -> String { "took \(part.rawValue)" }
+
+    /// What a script that still runs is busy with, as its last `step: ` line.
+    static func look(session: String) -> String { "cat \"${TAKO_SHM_DIR:-/dev/shm}\"/\(shellQuote("tako-step-" + session)) 2>/dev/null; true" }
+
+    /// One try at the clone; `$said` is what went wrong. git waits minutes for a connection that never
+    /// comes, and has no setting for it. Its packet trace (branch names, no sign-in) begins with the
+    /// server's first answer: from there on only the limits above count.
+    private static let cloneOnce = """
+    # With all it started: git's network helper outlives it otherwise, and would keep the lock.
+    end_all() {
+      for child in $(ps -eo pid=,ppid= | awk -v of="$1" '$2 == of { print $1 }'); do end_all "$child"; done
+      kill "$1" 2>/dev/null
+    }
+    clone_once() {
+      heard="$shm/tako-clone-heard"; words="$shm/tako-clone-words"; stalled=""
+      rm -f "$heard" "$words"
+      ends=$(($(date +%s) + \(connectSeconds)))
+      GIT_TRACE_PACKET="$heard" git clone -q "$TAKO_REPO_URL" "$new" >/dev/null 2>"$words" &
+      cloning=$!
+      while [ ! -s "$heard" ] && kill -0 "$cloning" 2>/dev/null; do
+        if [ "$(date +%s)" -ge "$ends" ]; then stalled=1; end_all "$cloning"; break; fi
+        sleep 0.1
+      done
+      wait "$cloning" 2>/dev/null
+      cloned=$?
+      said=$(cat "$words" 2>/dev/null)
+      [ -z "$stalled" ] || said="the server didn't answer within \(connectSeconds) seconds"
+      rm -f "$heard" "$words"
+      return $cloned
+    }
+    """
 
     /// Takes the secrets and the bridge variables out of a program's environment, for `env`.
     private static var unset: String { (exportedNames + [BoxCarry.variable]).map { "-u \($0)" }.joined(separator: " ") }
@@ -252,6 +316,24 @@ enum BoxBootstrap {
     q() { printf '%s' "$1" | sed "s/'/'\\\\''/g"; }
     shm="${TAKO_SHM_DIR:-/dev/shm}"
     mkdir -p "$HOME/.tako/sessions" "$HOME/work" || fail "can't create ~/.tako on the box"
+    # In milliseconds. The uptime has hundredths, and reading it starts no program.
+    clock() { if [ -r /proc/uptime ]; then read -r now idle </proc/uptime; now="${now%.*}${now#*.}0"; else now="$(date +%s)000"; fi; }
+    clock; since="$now"
+    took() { clock; echo "took: $1 $((now - since))"; since="$now"; }
+    # Runs a command as root for \#(rootSeconds) s at most, then answers 124. `timeout` runs as root too, as this
+    # user can't end root's programs. A sudo that hangs itself is left behind, without the locks.
+    limit=$(command -v timeout) && limit="$limit -k 2 \#(rootSeconds)"
+    root() {
+      answer="$shm/tako-root-$$-$1"; rm -f "$answer"
+      ( sudo -n $limit "$@"; echo $? > "$answer" ) </dev/null >/dev/null 2>&1 8>&- 9>&- &
+      root_ends=$(($(date +%s) + \#(rootSeconds + 3)))
+      until [ -s "$answer" ]; do
+        [ "$(date +%s)" -lt "$root_ends" ] || return 124
+        sleep 0.1
+      done
+      read -r answered < "$answer"; rm -f "$answer"
+      return "$answered"
+    }
     """#
 
     static let oncePerBox = """
@@ -262,21 +344,31 @@ enum BoxBootstrap {
     TAKO_TMUX
       tmux source-file "$HOME/.tmux.conf" >/dev/null 2>&1
       git config --global credential.https://github.com.helper '!gh auth git-credential' || fail "git config failed"
+      \(took(.basics))
       if [ -d /etc/ssh/sshd_config.d ]; then
-        printf '%s\\n' \(sshdConf.split(separator: "\n").map { "'\($0)'" }.joined(separator: " ")) | sudo -n tee /etc/ssh/sshd_config.d/tako.conf >/dev/null 2>&1 \\
-          && { sudo -n systemctl reload ssh >/dev/null 2>&1 || sudo -n systemctl reload sshd >/dev/null 2>&1; }
+        root sh -c '\(sshdReload)' sh \(sshdConf.split(separator: "\n").map { "'\($0)'" }.joined(separator: " "))
+        case $? in 0) late= ;; 124|137) late=" within \(rootSeconds) seconds" ;; *) late=" (exit $?)" ;; esac
+        [ -z "$late" ] || echo "note: the box's ssh didn't load Tako's settings$late, so agents that start together may lose their connection until the box's next start."
+        \(took(.ssh))
       fi
       touch "$mark"
       echo bootstrapped
     fi
     """
 
+    /// Its arguments are the settings' lines. An sshd that doesn't run yet reads them when it starts.
     /// No single quotes: it is passed to `sh -c` inside them.
+    private static let sshdReload = """
+    printf "%s\\n" "$@" > /etc/ssh/sshd_config.d/tako.conf && command -v systemctl >/dev/null || exit 1
+          for unit in ssh sshd; do systemctl is-active -q $unit && exec systemctl reload $unit; done; exit 0
+    """
+
+    /// No single quotes either.
     static let moshInstall = "sudo -n apt-get -o DPkg::Lock::Timeout=60 update -qq; "
         + "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y -qq mosh"
 
-    /// Nothing to open where there is no ufw.
-    static let firewall = "{ ! command -v ufw >/dev/null 2>&1 || sudo -n ufw allow \(moshPorts)/udp >/dev/null 2>&1; }"
+    /// Nothing to open where there is no ufw. Needs `prelude`.
+    static let firewall = "{ ! command -v ufw >/dev/null 2>&1 || root ufw allow \(moshPorts)/udp; }"
 
     /// Writes each file atomically (base64, so no content can end a heredoc early).
     static func install(_ files: [RemoteAgentConfig.File]) -> String {
@@ -298,6 +390,24 @@ enum BoxBootstrap {
     /// What the script is busy with, from what it has printed so far.
     static func step(in output: String) -> String? {
         output.split(separator: "\n").last { $0.hasPrefix("step: ") }.map { String($0.dropFirst("step: ".count)) }
+    }
+
+    /// How long each part took, in milliseconds. Only names Tako knows: the box doesn't choose what
+    /// this Mac writes down.
+    static func times(in output: String) -> [Part: Int] {
+        var times: [Part: Int] = [:]
+        for line in output.split(separator: "\n") where line.hasPrefix("took: ") {
+            let words = line.split(separator: " ")
+            guard words.count == 3, let part = Part(rawValue: String(words[1])), let ms = Int(words[2]), (0...Int(BoxSetup.longest) * 1000).contains(ms) else { continue }
+            times[part] = ms
+        }
+        return times
+    }
+
+    /// Nil when the script had nothing to clone.
+    static func cloneTries(in output: String) -> Int? {
+        output.split(separator: "\n").last { $0.hasPrefix("clone-tries: ") }.flatMap { Int($0.dropFirst("clone-tries: ".count)) }
+            .flatMap { (1...cloneTries).contains($0) ? $0 : nil }
     }
 
     /// Whether the script said one of its words ("created", "no-mosh").
