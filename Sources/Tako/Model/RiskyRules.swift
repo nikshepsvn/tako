@@ -274,8 +274,11 @@ extension RiskyCommand {
         }
 
         private static func isLocal(_ address: String) -> Bool {
-            address.range(of: #"^(https?://)?(localhost|[a-z0-9.-]+\.localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?([/?]|$)"#,
-                          options: [.regularExpression, .caseInsensitive]) != nil
+            guard let found = address.range(of: #"^(https?://)?(localhost|[a-z0-9.-]+\.localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?([/?]|$)"#,
+                                            options: [.regularExpression, .caseInsensitive]) else { return false }
+            // A cloud box's port opened on this Mac: what is sent there leaves it.
+            guard let port = address[found].range(of: #":\d+(?=[/?]?$)"#, options: .regularExpression) else { return true }
+            return Int(address[port].dropFirst()).map { ForwardedPorts.entry($0) == nil } ?? false
         }
 
         private static func copy(_ program: String, _ args: [String]) -> String? {

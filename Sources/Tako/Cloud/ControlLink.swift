@@ -34,8 +34,15 @@ final class ControlLink {
     private var errors = ErrorTail()
     /// Polls in a row that got no answer from a link that looks up.
     private var missed = 0
+    /// The look at the box under way, for everyone who asks meanwhile: each one is a session on
+    /// this connection, and sshd allows ten.
+    private var looking: Task<BoxSnapshot?, Never>?
     private let ssh: String
-    private(set) var connected = false
+    private(set) var connected = false {
+        didSet { if oldValue, !connected { onDrop() } }
+    }
+    /// The connection ended, and with it every port forwarded over it.
+    var onDrop: () -> Void = {}
 
     init(endpoint: BoxEndpoint, configPath: String, socketPath: String,
          localPort: @escaping () -> UInt16? = { Bridge.port }, freePort: @escaping () async -> Void = {},
@@ -93,8 +100,17 @@ final class ControlLink {
 
     /// The poll's command (`BoxSnapshot`), through the master.
     nonisolated static func pollArguments(configPath: String, socketPath: String, alias: String, work: Bool = false) -> [String] {
-        ["-F", configPath, "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=\(socketPath)", alias,
-         BoxSnapshot.script(work: work)]
+        askArguments(configPath: configPath, socketPath: socketPath, alias: alias, script: BoxSnapshot.script(work: work))
+    }
+
+    nonisolated static func askArguments(configPath: String, socketPath: String, alias: String, script: String) -> [String] {
+        ["-F", configPath, "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=\(socketPath)", alias, script]
+    }
+
+    /// Opens or closes one of the box's ports on this Mac, by asking the master for it.
+    nonisolated static func forwardArguments(configPath: String, socketPath: String, alias: String,
+                                             _ action: PortForward.Action, _ forward: PortForward) -> [String] {
+        ["-F", configPath, "-o", "BatchMode=yes", "-o", "ControlPath=\(socketPath)", "-O", action.rawValue, "-L", forward.spec, alias]
     }
 
     /// Dials, unless the link is up and answers. An ssh whose network went away can look alive for
@@ -246,9 +262,26 @@ final class ControlLink {
     nonisolated static let freePortCommand = "pids=$(sudo -n ss -ltnpH 'sport = :\(boxPort)' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); "
         + "[ -z \"$pids\" ] || sudo -n kill $pids"
 
+    /// What one short command on the box prints, over this connection; nil when the link is down or
+    /// it failed. Never dials.
+    func ask(_ script: String, within seconds: Double) async -> String? {
+        guard connected else { return nil }
+        let args = Self.askArguments(configPath: configPath, socketPath: socketPath, alias: alias, script: script), ssh = ssh
+        return await Task.detached { Self.output(of: ssh, args, within: seconds) }.value
+    }
+
     /// A look at the box, or nil when the link is down or gave no answer in ten seconds. Two
-    /// misses in a row end the connection and dial again.
+    /// misses in a row end the connection and dial again. One look at a time: a second caller gets
+    /// the answer of the first, which may be one without the work.
     func poll(work: Bool = false) async -> BoxSnapshot? {
+        if let looking { return await looking.value }
+        let look = Task { await self.look(work: work) }
+        looking = look
+        defer { looking = nil }
+        return await look.value
+    }
+
+    private func look(work: Bool) async -> BoxSnapshot? {
         guard connected, let current = process else { return nil }
         let args = Self.pollArguments(configPath: configPath, socketPath: socketPath, alias: alias, work: work)
         let ssh = ssh
@@ -261,6 +294,14 @@ final class ControlLink {
         }
         missed = 0
         return snapshot
+    }
+
+    /// Whether ssh did it. It answers at once: the box isn't asked, only the ssh on this Mac.
+    func forward(_ action: PortForward.Action, _ forward: PortForward) async -> Bool {
+        guard connected else { return false }
+        let args = Self.forwardArguments(configPath: configPath, socketPath: socketPath, alias: alias, action, forward)
+        let ssh = ssh
+        return await Task.detached { Self.output(of: ssh, args, within: 5) }.value != nil
     }
 
     /// Standard output of a command that ended well in time, else nil.

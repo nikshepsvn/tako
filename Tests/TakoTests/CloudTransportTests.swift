@@ -73,7 +73,8 @@ final class CloudTransportTests: XCTestCase {
           [ -d .claude/worktrees/'api' ] && cd .claude/worktrees/'api'
           exec "$HOME"/.tako/bin/claude --name 'api' --resume '0b7e7c1e-1111-4222-8333-444455556666'
         else
-          exec "$HOME"/.tako/bin/claude --name 'api' --session-id '0b7e7c1e-1111-4222-8333-444455556666' --worktree 'api' -- 'fix it'\\''s tests'
+          [ -d .claude/worktrees/'api' ] && cd .claude/worktrees/'api' || set -- --worktree 'api'
+          exec "$HOME"/.tako/bin/claude --name 'api' --session-id '0b7e7c1e-1111-4222-8333-444455556666' "$@" -- 'fix it'\\''s tests'
         fi
         """)
     }
@@ -123,6 +124,11 @@ final class CloudTransportTests: XCTestCase {
             var plan = try CloudTransport.plan(for: spec, resume: false, task: "go").get()
             spec.agentSessionId = "thread-1"
             XCTAssertEqual(plan.again(for: spec), plan, "a first start that failed half way is still the first")
+            var moved = spec, old = plan
+            moved.account = "work"
+            XCTAssertEqual(plan.again(for: moved).account, "work", "moved before it ever ran")
+            old.kind = nil
+            XCTAssertEqual(old.again(for: spec).kind, kind, "saved before plans named the kind")
             // What `prepare` saves once the agent has run.
             plan.firstCommand = nil
             plan.firstStart = false
@@ -153,16 +159,20 @@ final class CloudTransportTests: XCTestCase {
             XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: repo).sorted(), before)
             XCTAssertEqual(runGit(["-C", repo, "worktree", "list"])?.split(separator: "\n").count, 1)
 
-            let name = "site-" + spec.id.uuidString.lowercased().prefix(4)
+            let name = "site-" + spec.id.uuidString.lowercased().prefix(8)
             let plan = try CloudTransport.plan(for: prepared.spec, resume: false, task: nil).get()
+            XCTAssertEqual(plan.worktreeBase, branch)
+            XCTAssertEqual(plan.localRoot, info.root)
+            XCTAssertNil(plan.byUser, "only what starts it knows")
             if kind == .codex {
                 XCTAssertEqual(plan.worktreePath, ".tako/worktrees/" + name)
                 XCTAssertEqual(plan.worktreeBranch, "ht/" + name)
-                XCTAssertEqual(plan.worktreeBase, branch)
                 XCTAssertEqual(plan.remoteDir, ".tako/worktrees/" + name)
             } else {
-                XCTAssertNil(plan.worktreePath, "Claude makes its own")
-                XCTAssertTrue(plan.command.contains("--worktree '\(name)'"), plan.command)
+                XCTAssertEqual(plan.worktreePath, ".claude/worktrees/" + name, "where Claude would make it")
+                XCTAssertEqual(plan.worktreeBranch, prepared.spec.worktreeBranch)
+                XCTAssertEqual(plan.remoteDir, "", "the command goes in by itself")
+                XCTAssertTrue(plan.command.contains("set -- --worktree '\(name)'"), plan.command)
             }
         }
     }
@@ -280,6 +290,46 @@ final class CloudTransportTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: marks, encoding: .utf8).split(separator: "\n").map(String.init),
                        Array(repeating: "\(process.processIdentifier)", count: 3), "attached exactly while a link runs")
         XCTAssertFalse(FileManager.default.fileExists(atPath: file("pid").path), "the pid file goes with the loop")
+    }
+
+    /// A pane that had to use ssh once, because the box had no mosh yet, takes mosh as soon as it is offered.
+    func testAPaneWithoutMoshOnceUsesItTheNextTime() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mosh-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for name in ["requests", "sessions"] {
+            try FileManager.default.createDirectory(at: dir.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        let script = dir.appendingPathComponent("tako-cloud-attach"), marks = dir.appendingPathComponent("marks")
+        try CloudTransport.attachScript.write(to: script, atomically: true, encoding: .utf8)
+        let id = UUID().uuidString
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [script.path, id, "start"]
+        let input = Pipe()
+        process.standardInput = input
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        func link(_ name: String, _ code: Int) -> String { shellQuote("sh -c " + shellQuote("echo \(name) >> \"\(marks.path)\"; exit \(code)")) }
+        // No mosh twice, then mosh: each ssh drops at once, and mosh ends well.
+        var answers = ["''", "''", link("mosh", 0)]
+        let request = dir.appendingPathComponent("requests/\(id)"), deadline = Date().addingTimeInterval(30)
+        while !answers.isEmpty, process.isRunning, Date() < deadline {
+            if let line = try? String(contentsOf: request, encoding: .utf8) {
+                try? FileManager.default.removeItem(at: request)
+                try "TAKO_BOX='bx_t'\nTAKO_MOSH=\(answers.removeFirst())\nTAKO_SSH=\(link("ssh", 255))\n"
+                    .write(to: dir.appendingPathComponent("sessions/\(id).ready.\(CloudSessions.attachRequest(line).nonce)"), atomically: true, encoding: .utf8)
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        func links() -> [String] { ((try? String(contentsOf: marks, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init) }
+        while links().count < 3, process.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
+        try input.fileHandleForWriting.close()
+        let closing = Date().addingTimeInterval(10)
+        while process.isRunning, Date() < closing { Thread.sleep(forTimeInterval: 0.1) }
+        if process.isRunning { process.terminate() }
+        process.waitUntilExit()
+        XCTAssertEqual(links(), ["ssh", "ssh", "mosh"])
     }
 
     /// A box that is gone: notes are shown, and only Return after the question asks for a new one.

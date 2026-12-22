@@ -83,9 +83,24 @@ final class BoatProviderTests: XCTestCase {
         BoatStubProtocol.handler = { _ in (200, Self.sandboxJSON) }
         _ = try await provider.create(BoxCreateRequest(name: "x", ttlSeconds: 600, labels: [:]))
         try await provider.resume("bx_abcd2345", ttlSeconds: 600)
-        _ = try await provider.fork("bx_abcd2345")
+        let copy = BoxCreateRequest(name: "x", ttlSeconds: 600, labels: ["tako-project": "abc"], forkOf: "bx_abcd2345")
+        _ = try await provider.fork("bx_abcd2345", copy)
         XCTAssertEqual(BoatStubProtocol.seen.count, 3)
         for seen in BoatStubProtocol.seen { XCTAssertEqual(seen.body?["noEnv"] as? Bool, true, seen.url.path) }
+        let fork = try XCTUnwrap(BoatStubProtocol.seen.last)
+        XCTAssertEqual(fork.url.path, "/api/v1/sandboxes/bx_abcd2345/fork")
+        XCTAssertEqual(fork.body?["labels"] as? [String: String], ["tako-project": "abc"], "a copy never gets its source's labels")
+        XCTAssertEqual(fork.body?["ttlSeconds"] as? Int, 600)
+        XCTAssertEqual(fork.headers["Idempotency-Key"], copy.idempotencyKey)
+    }
+
+    func testTheSizeGoesAlongOnlyWhenOneWasChosen() async throws {
+        BoatStubProtocol.handler = { _ in (200, Self.sandboxJSON.replacingOccurrences(of: "\"name\"", with: "\"type\":\"large\",\"name\"")) }
+        let box = try await provider.create(BoxCreateRequest(name: "x", ttlSeconds: 600, labels: [:], size: .large))
+        XCTAssertEqual(box.size, .large)
+        try await provider.resume("bx_abcd2345", ttlSeconds: 600, size: .standard)
+        _ = try await provider.create(BoxCreateRequest(name: "x", ttlSeconds: 600, labels: [:]))
+        XCTAssertEqual(BoatStubProtocol.seen.map { $0.body?["type"] as? String }, ["large", "default", nil])
     }
 
     func testTheSameRequestKeepsItsKey() async throws {
@@ -244,6 +259,50 @@ final class BoatProviderTests: XCTestCase {
     func testNoKeyNoRequest() async {
         let bare = BoatProvider(apiKey: { nil })
         await assertThrows(.noAPIKey) { _ = try await bare.info("bx_23456789") }
+    }
+
+    func testTheLimitsAnswerSaysWhatTheNextStartCosts() async throws {
+        BoatStubProtocol.handler = { _ in
+            (200, #"{"maxActiveSandboxes":100,"activeSandboxes":3,"canStart":true,"nextStartDollars":0.05,"startLimits":{"perMinute":12,"perHour":60,"perDay":200},"#
+                + #""starts":{"minute":{"limit":12,"used":2,"remaining":10},"hour":{"used":60,"remaining":0},"day":{"limit":200,"used":70,"remaining":130}}}"#)
+        }
+        let read = try await provider.limits(), account = try XCTUnwrap(read)
+        XCTAssertEqual(account.nextStartDollars, 0.05)
+        XCTAssertEqual(account.minute, .init(limit: 12, remaining: 10))
+        XCTAssertEqual(account.hour, .init(limit: 60, remaining: 0))
+        XCTAssertEqual(account.day, .init(limit: 200, remaining: 130))
+        BoatStubProtocol.handler = { _ in (200, #"{"canStart":true,"nextStartDollars":0}"#) }
+        let bare = try await provider.limits()
+        XCTAssertEqual(bare, BoxAccountLimits(canStart: true, nextStartDollars: 0))
+        BoatStubProtocol.handler = { _ in (200, #"{"canStart":false,"nextStartDollars":null}"#) }
+        let refused = try await provider.limits()
+        XCTAssertNil(refused?.nextStartDollars)
+    }
+
+    /// Settings asks this of a key before saving it: only reads, and a key that may not see the
+    /// account still counts.
+    func testCheckingAKeyOnlyReads() async throws {
+        BoatStubProtocol.handler = { request in
+            request.url!.path.hasSuffix("/limits")
+                ? (200, #"{"ok":true,"canStart":false,"startBlockedReason":"no plan"}"#) : (200, #"{"ok":true,"sandboxes":[]}"#)
+        }
+        let blocked = try await provider.checkKey()
+        XCTAssertEqual(blocked, BoatProvider.KeyCheck(canStart: false, reason: "no plan"))
+        XCTAssertEqual(BoatStubProtocol.seen.map(\.method), ["GET", "GET"])
+        XCTAssertTrue(BoatStubProtocol.seen.allSatisfy { $0.headers["Authorization"] == "Bearer boat_test" })
+
+        BoatStubProtocol.handler = { request in
+            request.url!.path.hasSuffix("/limits")
+                ? (403, #"{"ok":false,"code":"api_key_action_forbidden","message":"no"}"#) : (200, #"{"ok":true,"sandboxes":[]}"#)
+        }
+        let narrow = try await provider.checkKey()
+        XCTAssertEqual(narrow, BoatProvider.KeyCheck())
+
+        BoatStubProtocol.handler = { _ in (401, #"{"ok":false,"code":"unauthorized","message":"bad key"}"#) }
+        await assertThrows(.unauthorized("bad key")) { _ = try await self.provider.checkKey() }
+        // A sign-in page of some network answers 200 too.
+        BoatStubProtocol.handler = { _ in (200, "<html>") }
+        await assertThrows(.badResponse("no sandboxes list")) { _ = try await self.provider.checkKey() }
     }
 
     private func assertThrows(_ expected: BoxError, _ body: () async throws -> Void, line: UInt = #line) async {

@@ -282,6 +282,27 @@ final class RestoreTests: XCTestCase {
         XCTAssertEqual(RestartState.load(from: third.marksFile).sessions.values.compactMap(\.midTurn), [])
     }
 
+    /// A crash writes nothing on its way out, so what changed is on disk soon after it did.
+    func testMarksAreSavedSoonAfterTheyChangeWithoutAQuit() async throws {
+        try save([spec("api", .claude, conversation: "c1"), spec("web", .claude, conversation: "c2")])
+        let store = loadedStore()
+        await store.restoreSessions()
+        let api = try XCTUnwrap(store.sessions.first { $0.label == "api" })
+        let web = try XCTUnwrap(store.sessions.first { $0.label == "web" })
+        api.apply(.processStarted, source: "test", force: .working)
+        web.readyForReview = true
+        let marks = store.marksFile
+        await eventually("the marks are saved", within: 4) {
+            let saved = RestartState.load(from: marks).sessions
+            return saved[api.id.uuidString]?.midTurn == true && saved[web.id.uuidString]?.readyForReview == true
+        }
+        // And again: the first look doesn't stand in for later ones.
+        api.apply(.processStarted, source: "test", force: .idle)
+        await eventually("the turn's end is saved", within: 4) {
+            RestartState.load(from: marks).sessions[api.id.uuidString]?.midTurn != true
+        }
+    }
+
     func testAnAgentBackAtWorkIsNoLongerOffered() async throws {
         try save([spec("api", .codex, conversation: "c1")])
         let store = loadedStore()

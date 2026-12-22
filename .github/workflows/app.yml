@@ -1,7 +1,7 @@
 name: app
 
 # Builds what a Mac without Xcode can't: the Release app for scripts/install.sh (TAKO_APP), and the
-# cloud harness's drivers for a real box. No secrets are used; both run on the user's own Mac.
+# cloud harness's driver for a real box. No secrets are used; both run on the user's own Mac.
 #   gh run download <run> -n Tako-app -D <folder>
 on:
   push:
@@ -78,11 +78,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build the drivers
+      - name: Build the driver
         run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
           HARNESS_DIR="$RUNNER_TEMP/harness" Tests/CloudHarness/run.sh build
-          mkdir -p out && cp "$RUNNER_TEMP"/harness/.build/debug/{Live,BridgeLive} out/
+          mkdir -p out && cp "$RUNNER_TEMP"/harness/.build/debug/FeaturesLive out/
 
       - uses: actions/upload-artifact@v4
         with:

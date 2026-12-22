@@ -17,36 +17,89 @@ struct BoxSnapshot: Equatable, Sendable {
     /// Commits and files no remote has; only from a poll that asked for it.
     var unpushed: Int?
     var changed: Int?
+    var memory: BoxMemory?
+    var stashes = 0
+    /// A clone or worktree there that git couldn't read, so the counts leave something out.
+    var isUnread = false
+    /// TCP ports the agents' processes listen on; nil when the box couldn't say.
+    var listeners: [BoxListener]?
+    /// More than any project opens; the box writes this list.
+    private static let maxListeners = 256
 
     /// Runs on the box. A process's CPU time counts for the agent whose pane started it; when a
     /// child ends, Linux adds its time to the parent's, so the sum only grows while work is done.
+    /// A listening socket is an agent's by the same tree, or by the session id in its environment
+    /// when it has left the tree. `ss` names the processes of this user only, so sshd, DNS and
+    /// other services are nobody's and never listed.
     /// `ht flush` sends on hooks that found no tunnel.
     static func script(work: Bool) -> String {
         #"""
         h="$HOME/.tako/bin/ht"; [ -x "$h" ] && { "$h" flush </dev/null >/dev/null 2>&1 & }
         echo "now $(date +%s)"
+        l=$(ss -ltnpH 2>/dev/null) && echo listening
         { tmux list-panes -a -F 'pane #{session_name} #{pane_dead} #{window_activity} #{pane_pid}' 2>/dev/null
-          cat "${TAKO_PROC_DIR:-/proc}"/[0-9]*/stat 2>/dev/null; } | awk '
+          printf '%s\n' "$l"
+          cat "${TAKO_PROC_DIR:-/proc}"/[0-9]*/stat 2>/dev/null; } | awk -v proc="${TAKO_PROC_DIR:-/proc}" '
+          function root_of(p, i) { for (i = 0; i < 64 && p > 1; i++) { if (p in root) return root[p]; p = up[p] }; return 0 }
+          function session_of(pid, c, v, id) {
+            c = "tr \"\\000\" \"\\n\" 2>/dev/null <\"" proc "/" pid "/environ\""; id = ""
+            while ((c | getline v) > 0) if (v ~ /^HT_SESSION_ID=[0-9A-Fa-f-]+$/) id = substr(v, 15)
+            close(c); return id
+          }
           $1 == "pane" { if (NF == 5) { n++; name[n] = $2; dead[n] = $3; seen[n] = $4; root[$5] = n }; next }
+          $1 == "LISTEN" { m++; addr[m] = $4; s = $0; while (match(s, /pid=[0-9]+/)) { who[m] = who[m] " " substr(s, RSTART + 4, RLENGTH - 4); s = substr(s, RSTART + RLENGTH) }; next }
+          NF == 0 { next }
           { pid = $1; sub(/^.*\) /, ""); up[pid] = $2; used[pid] = $12 + $13 + $14 + $15 }
           END {
-            for (pid in used) { p = pid; for (i = 0; i < 64 && p > 1; i++) { if (p in root) { sum[root[p]] += used[pid]; break }; p = up[p] } }
+            for (pid in used) if (r = root_of(pid)) sum[r] += used[pid]
             for (i = 1; i <= n; i++) print "pane", name[i], dead[i], seen[i], sum[i] + 0
+            for (i = 1; i <= m; i++) {
+              k = split(who[i], pids, " "); r = 0; id = ""
+              for (j = 1; j <= k && !r; j++) r = root_of(pids[j])
+              for (j = 1; j <= k && !r && id == ""; j++) id = session_of(pids[j])
+              if (r || id != "") print "port", (r ? name[r] : id), addr[i]
+            }
           }'
-        """# + (work ? "\n" + workScript : "")
+        """# + "\n" + BoxMemory.script + (work ? "\n" + workScript : "")
     }
 
-    /// Counted over every branch and worktree of the project's clone, leaving out Tako's and
-    /// Claude's own worktree folders, which git would list as new files.
+    /// Counted over every branch, stash and worktree of each clone, a worktree's own HEAD included:
+    /// commits made there may be on no branch. Tako's and Claude's worktree folders are left out of
+    /// the clone's status, which would list them as new files. "unread" stands for whatever git
+    /// can't look at, which is never taken for nothing. A worktree whose folder was deleted has no
+    /// files left to lose, and its commits still count.
+    /// Nothing here may wait for ever: the Mac gives up on a poll, but what it started would stay on
+    /// the box, one more every five minutes. So git gets no input, asks nothing, runs no program the
+    /// repository names, and ends after ten seconds where the box has `timeout` (Linux does).
     private static let workScript = #"""
-        for g in "$HOME"/work/*/.git; do
-          [ -d "$g" ] || continue
-          r="${g%/.git}"
-          u=$(git -C "$r" rev-list --count HEAD --branches --not --remotes 2>/dev/null) || continue
-          c=$(git -C "$r" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while IFS= read -r w; do
-            git --no-optional-locks -C "$w" status --porcelain -- . ':(exclude).tako' ':(exclude).claude/worktrees' 2>/dev/null
-          done | grep -c .)
-          echo "work $u $c"
+        export GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0
+        limit=$(command -v timeout) && limit="$limit -k 2 10"
+        for r in "$HOME"/work/*/; do
+          case "$r" in *.tako-clone/) continue ;; esac
+          [ -n "$(ls -A "$r" 2>/dev/null)" ] || continue
+          (
+            r=$(cd "$r" && pwd -P) || exit 1
+            # Named outright: from a broken folder git would go up and answer for the one around it.
+            of() { d="$1"; shift; $limit git -c core.fsmonitor=false -C "$d" --git-dir="$d/.git" --work-tree="$d" "$@"; }
+            list=$(of "$r" worktree list --porcelain) && stashes=$(of "$r" stash list) || exit 1
+            heads=$(printf '%s\n' "$list" | sed -n 's/^HEAD //p' | grep -v '^0*$')
+            u=$(of "$r" rev-list --count $heads --branches --not --remotes) || exit 1
+            c=$(printf '%s\n' "$list" | sed -n 's/^worktree //p' | while IFS= read -r w; do
+              [ -d "$w" ] || continue
+              of "$w" status --porcelain -- . ':(exclude).tako' ':(exclude).claude/worktrees' && continue
+              late=$?
+              echo unread
+              # One that had to be ended is enough: the rest would take as long.
+              [ "$late" -ge 124 ] && [ "$late" -ne 128 ] && break
+            done)
+            echo "work $u $(printf '%s\n' "$c" | grep -vx unread | grep -c .)"
+            echo "stashes $(printf '%s\n' "$stashes" | grep -c .)"
+            printf '%s\n' "$c" | grep -qx unread && exit 1
+            for w in "$r"/.tako/worktrees/*/ "$r"/.claude/worktrees/*/; do
+              [ -n "$(ls -A "$w")" ] || continue
+              printf '%s\n' "$list" | grep -qxF "worktree ${w%/}" || exit 1
+            done
+          ) </dev/null 2>/dev/null || echo unread
         done
         """#
 
@@ -55,21 +108,40 @@ struct BoxSnapshot: Equatable, Sendable {
         for line in output.split(separator: "\n") {
             let fields = line.split(separator: " ").map(String.init)
             switch fields.first {
-            case "now" where fields.count == 2: now = Int(fields[1])
+            case "now" where fields.count == 2: now = Self.number(fields[1])
             case "pane" where fields.count == 5:
-                guard let activity = Int(fields[3]), let ticks = Int(fields[4]) else { continue }
+                guard let activity = Self.number(fields[3]), let ticks = Self.number(fields[4]) else { continue }
                 let pane = Pane(alive: fields[2] == "0", activity: activity, ticks: ticks)
                 // A session with several panes runs while any does.
                 if panes[fields[1]]?.alive != true { panes[fields[1]] = pane }
+            case "mem": memory = BoxMemory(fields)
+            case "listening" where fields.count == 1: listeners = listeners ?? []
+            case "port" where fields.count == 3:
+                guard let listener = BoxListener(owner: fields[1], address: fields[2]), (listeners?.count ?? .max) < Self.maxListeners else { continue }
+                listeners?.append(listener)
             case "work" where fields.count == 3:
-                guard let ahead = Int(fields[1]), let files = Int(fields[2]) else { continue }
+                guard let ahead = Self.number(fields[1]), let files = Self.number(fields[2]) else { continue }
                 unpushed = (unpushed ?? 0) + ahead
                 changed = (changed ?? 0) + files
+            case "stashes" where fields.count == 2: stashes += Self.number(fields[1]) ?? 0
+            case "unread" where fields.count == 1: isUnread = true
             default: continue
             }
         }
         guard let now else { return nil }
         self.now = now
+    }
+
+    /// What the box holds that no remote has; nil from a poll that didn't look.
+    func work(at date: Date) -> BoxWork? {
+        guard isUnread || (unpushed != nil && changed != nil) else { return nil }
+        return BoxWork(unpushed: unpushed ?? 0, changed: changed ?? 0, stashes: stashes, isUnread: isUnread, checkedAt: date)
+    }
+
+    /// Anything on the box can print these lines: a number no clock or count gets to is dropped,
+    /// before a sum of such numbers could overflow and end Tako.
+    private static func number(_ text: String) -> Int? {
+        Int(text).flatMap { (0...1_000_000_000_000).contains($0) ? $0 : nil }
     }
 }
 

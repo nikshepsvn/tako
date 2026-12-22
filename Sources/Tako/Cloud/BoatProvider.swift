@@ -22,6 +22,7 @@ struct BoatProvider: BoxProvider {
         // Without `noEnv` boat puts the account's variables, secret files and sign-ins in the box.
         var body: [String: Any] = ["name": request.name, "ttlSeconds": request.ttlSeconds, "labels": request.labels, "noEnv": true]
         if !request.env.isEmpty { body["env"] = request.env }
+        if let size = request.size { body["type"] = size.rawValue }
         // A lost answer must not bill a second box: a retry with the same key returns the first.
         let object = try await send("POST", "sandboxes", body: body, headers: ["Idempotency-Key": request.idempotencyKey])
         return try Self.sandbox(in: object)
@@ -31,17 +32,22 @@ struct BoatProvider: BoxProvider {
         try Self.sandbox(in: try await send("GET", try Self.path(id, "")))
     }
 
-    func resume(_ id: String, ttlSeconds: Int) async throws {
-        _ = try await send("POST", try Self.path(id, "/resume"), body: ["ttlSeconds": ttlSeconds, "noEnv": true])
+    func resume(_ id: String, ttlSeconds: Int, size: BoxSize?) async throws {
+        var body: [String: Any] = ["ttlSeconds": ttlSeconds, "noEnv": true]
+        if let size { body["type"] = size.rawValue }
+        _ = try await send("POST", try Self.path(id, "/resume"), body: body)
     }
 
     func stop(_ id: String) async throws {
         _ = try await send("POST", try Self.path(id, "/stop"), body: [:])
     }
 
-    func fork(_ id: String) async throws -> BoxInfo {
-        let object = try await send("POST", try Self.path(id, "/fork"), body: ["noEnv": true],
-                                    headers: ["Idempotency-Key": UUID().uuidString])
+    /// boat names a fork itself, and never gives it the source's labels: without the request's own
+    /// Tako couldn't find the box again.
+    func fork(_ id: String, _ request: BoxCreateRequest) async throws -> BoxInfo {
+        var body: [String: Any] = ["ttlSeconds": request.ttlSeconds, "labels": request.labels, "noEnv": true]
+        if let size = request.size { body["type"] = size.rawValue }
+        let object = try await send("POST", try Self.path(id, "/fork"), body: body, headers: ["Idempotency-Key": request.idempotencyKey])
         return try Self.sandbox(in: object)
     }
 
@@ -59,6 +65,43 @@ struct BoatProvider: BoxProvider {
                                                                        URLQueryItem(name: "limit", value: "200")])
         guard let rows = object["sandboxes"] as? [[String: Any]] else { throw BoxError.badResponse("no sandboxes list") }
         return try rows.map(Self.parseSandbox)
+    }
+
+    // MARK: - Account
+
+    /// What boat says about a key that hasn't been used yet.
+    struct KeyCheck: Equatable, Sendable {
+        /// Whether the account may start a box now; nil when the key may not ask.
+        var canStart: Bool?
+        var reason: String?
+    }
+
+    /// Asks boat whether it takes the key, with the request Tako makes first for any project: it
+    /// only reads, and costs nothing. Throws boat's own answer when it doesn't.
+    func checkKey() async throws -> KeyCheck {
+        _ = try await list(label: BoxManager.macKey, value: CloudSettings.macID)
+        let limits = try await limits()
+        return KeyCheck(canStart: limits?.canStart, reason: limits?.reason)
+    }
+
+    func limits() async throws -> BoxAccountLimits? {
+        do {
+            // Starts wait for this answer and do without it when it doesn't come.
+            let limits = try await send("GET", "limits", timeout: 10)
+            let starts = limits["starts"] as? [String: Any], included = limits["startLimits"] as? [String: Any]
+            func window(_ name: String, _ plan: String) -> BoxAccountLimits.Window {
+                let window = starts?[name] as? [String: Any]
+                return .init(limit: window?["limit"] as? Int ?? included?[plan] as? Int, remaining: window?["remaining"] as? Int)
+            }
+            return BoxAccountLimits(mostBoxes: limits["maxActiveSandboxes"] as? Int, activeBoxes: limits["activeSandboxes"] as? Int,
+                                    canStart: limits["canStart"] as? Bool,
+                                    reason: limits["startBlockedReason"] as? String ?? limits["blockedReason"] as? String,
+                                    minute: window("minute", "perMinute"), hour: window("hour", "perHour"), day: window("day", "perDay"),
+                                    nextStartDollars: limits["nextStartDollars"] as? Double)
+        } catch BoxError.http(status: 403, _, _) {
+            // A key limited to boxes can't read the account, and doesn't need to.
+            return nil
+        }
     }
 
     // MARK: - Access
@@ -92,13 +135,13 @@ struct BoatProvider: BoxProvider {
         return process
     }
 
-    func result(_ id: String, process: Int) async throws -> BoxCommandResult? {
+    func status(_ id: String, process: Int) async throws -> BoxCommandStatus {
         let object = try await send("GET", try Self.path(id, "/commands/\(process)"))
         switch object["status"] as? String {
-        case "running": return nil
+        case "running": return .running(stdout: object["stdout"] as? String ?? "")
         case "exited":
-            return BoxCommandResult(exitCode: object["exitCode"] as? Int, stdout: object["stdout"] as? String ?? "",
-                                    stderr: object["stderr"] as? String ?? "", timedOut: false)
+            return .done(BoxCommandResult(exitCode: object["exitCode"] as? Int, stdout: object["stdout"] as? String ?? "",
+                                          stderr: object["stderr"] as? String ?? "", timedOut: false))
         case "lost": throw BoxError.command("the box lost track of the command, most likely because it restarted")
         case let other: throw BoxError.badResponse("command status \(other ?? "missing")")
         }
@@ -155,7 +198,13 @@ struct BoatProvider: BoxProvider {
             ?? String(decoding: data.prefix(200), as: UTF8.self)
         let details = nested?["details"] as? [String: Any]
         let retry = retryAfter ?? details?["retryAfter"] as? Int ?? object["retryAfterSeconds"] as? Int
+            ?? nested?["retryAfterSeconds"] as? Int ?? details?["retryAfterSeconds"] as? Int
         if isTemporary(code, details: details) { throw BoxError.temporary(code: code, message: message, retryAfter: retry) }
+        if status == 429, code == "rate_limited", let retry {
+            let limit = object["limit"] as? Int ?? nested?["limit"] as? Int ?? details?["limit"] as? Int
+            let window = object["window"] as? String ?? nested?["window"] as? String ?? details?["window"] as? String
+            throw BoxError.startRate(limit: limit, window: window, retryAfter: retry)
+        }
         switch status {
         case 401: throw BoxError.unauthorized(message)
         case 404: throw BoxError.notFound(path)
@@ -198,7 +247,8 @@ struct BoatProvider: BoxProvider {
                        labels: sandbox["labels"] as? [String: String] ?? [:],
                        dataExpiredAt: (sandbox["dataExpiredAt"] as? String).flatMap(parseDate),
                        billingMultiplier: sandbox["billingMultiplier"] as? Double, failure: failure,
-                       stoppedAt: (sandbox["stoppedAt"] as? String).flatMap(parseDate))
+                       stoppedAt: (sandbox["stoppedAt"] as? String).flatMap(parseDate),
+                       size: (sandbox["type"] as? String).flatMap(BoxSize.init(rawValue:)))
     }
 
     private static func parseDate(_ text: String) -> Date? {

@@ -85,7 +85,7 @@ extension SessionStore {
     /// carries on unchanged. Both work in the same folder.
     @discardableResult
     func fork(_ session: TerminalSession) -> Bool {
-        guard session.kind == .claude, let conversation = session.spec.agentSessionId else { return false }
+        guard session.kind == .claude, !session.isChromeHelper, let conversation = session.spec.agentSessionId else { return false }
         var spec = LaunchSpec(label: session.label + "-fork", kind: .claude, cwd: session.spec.workPath)
         spec.labelSource = .auto
         spec.forkOf = conversation
@@ -113,6 +113,7 @@ extension SessionStore {
                   models: [SessionKind: ModelChoice] = [:],
                   completion: @escaping @MainActor (Bool) -> Void = { _ in }) {
         let specs = dispatchSpecs(task, kinds: kinds, cwd: cwd, options: options, models: models)
+        specs.forEach { CloudSessions.startedByUser($0.id) }
         guard specs.count > 1 else {
             Task { @MainActor [weak self] in
                 guard let self, let spec = specs.first else { return completion(false) }
@@ -223,9 +224,9 @@ extension SessionStore {
 
     // MARK: - Recently closed
 
-    /// Every agent but Sumi is kept for reopening, with what it did and how it ended.
+    /// Every agent but Sumi and Chrome helpers is kept for reopening, with what it did and how it ended.
     func rememberClosed(_ session: TerminalSession) {
-        guard session.kind.isAgent, !session.isSumi else { return }
+        guard session.kind.isAgent, !session.isSumi, !session.isChromeHelper else { return }
         var spec = session.relaunchSpec
         spec.minimized = nil
         spec.asleep = nil

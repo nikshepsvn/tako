@@ -28,7 +28,9 @@ struct LimitActions: View {
     }
 
     @ViewBuilder private var buttons: some View {
-        if session.signInNeeded {
+        if session.signInNeeded, session.spec.isCloud {
+            CloudSignInButton(session: session, store: store, signIns: .shared)
+        } else if session.signInNeeded {
             Button("Sign In") { store.signIn(AccountStore.shared.given(session.spec.account, kind: session.kind)) }
                 .buttonStyle(.secondaryAction)
                 .help("Opens a terminal that signs this agent's account in. Restart the agent if it still says signed out afterwards.")
@@ -71,7 +73,6 @@ struct LimitActions: View {
 
     /// The user's other accounts for this CLI that are signed in.
     private func findAccounts() {
-        guard !session.spec.isCloud else { others = []; return }
         let current = session.spec.account ?? AgentAccount.defaultID
         others = AccountStore.shared.accounts(for: session.kind).filter { $0.id != current && AccountStore.signedInEmail($0) != nil }
     }

@@ -49,6 +49,8 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     var onLinkActivate: (() -> Void)?
     /// A banner about something an agent asks Tako itself to do was clicked: show the question.
     var onConfirmationActivate: (() -> Void)?
+    /// The user raised today's limit for cloud boxes from its warning.
+    var onCloudLimitRaised: (() -> Void)?
     /// Whether the user is looking at the session right now (its tile on screen in the key
     /// window): a banner would only repeat what they see.
     var isLooking: ((TerminalSession) -> Bool)?
@@ -70,6 +72,9 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// For a request too long for a banner: reading it comes before allowing it.
     private static let longApprovalCategory = "dev.tako.approval.long"
     private static let showAction = "show"
+    /// Today's limit for cloud boxes is near: one press raises it until midnight.
+    private static let cloudLimitCategory = "dev.tako.cloud.limit"
+    private static let raiseAction = "raise-cloud-limit"
 
     init(sink: NotificationSink? = nil) {
         self.sink = sink ?? (TestHost.isActive ? RecordingNotificationSink() : SystemNotificationSink())
@@ -84,7 +89,9 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         let category = UNNotificationCategory(identifier: Self.approvalCategory, actions: [allow, deny], intentIdentifiers: [], options: [])
         let show = UNNotificationAction(identifier: Self.showAction, title: "Read It", options: [.foreground])
         let long = UNNotificationCategory(identifier: Self.longApprovalCategory, actions: [show, deny], intentIdentifiers: [], options: [])
-        center.setNotificationCategories([category, long])
+        let raise = UNNotificationAction(identifier: Self.raiseAction, title: "Raise for Today", options: [.authenticationRequired])
+        let limit = UNNotificationCategory(identifier: Self.cloudLimitCategory, actions: [raise], intentIdentifiers: [], options: [])
+        center.setNotificationCategories([category, long, limit])
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
@@ -185,6 +192,11 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
                 subtitle: shown.isWhole ? "" : ApprovalBanner.partial, body: shown.lines.joined(separator: "\n"), confirmation: true)
     }
 
+    /// Belongs to every box, not to one agent, and replaces the earlier warning of the day.
+    func postCloudLimit(title: String, body: String, limit: Double) {
+        deliver(identifier: "cloud-limit", session: nil, title: title, body: body, category: Self.cloudLimitCategory, cloudLimit: limit)
+    }
+
     func clearConfirmation(id: UUID) { sink.removeDelivered(["confirm-" + id.uuidString]) }
 
     /// Allow or Deny was pressed on a banner about `request`. False when that request is no longer
@@ -208,16 +220,17 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     private func approvalIdentifier(_ session: TerminalSession) -> String { "approval-\(session.id.uuidString)" }
 
     private func deliver(identifier: String, session: UUID?, title: String, subtitle: String = "", body: String,
-                         category: String? = nil, request approval: UUID? = nil, confirmation: Bool = false) {
+                         category: String? = nil, request approval: UUID? = nil, confirmation: Bool = false, cloudLimit: Double? = nil) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.subtitle = subtitle
         content.body = body
         content.sound = .default
-        var info: [String: Any] = session.map { ["session": $0.uuidString] } ?? [confirmation ? "confirmation" : "link": true]
+        var info: [String: Any] = session.map { ["session": $0.uuidString] } ?? cloudLimit.map { ["cloudLimit": $0, "offered": Date()] }
+            ?? [confirmation ? "confirmation" : "link": true]
         if let approval { info["request"] = approval.uuidString }
         content.userInfo = info
-        content.threadIdentifier = session?.uuidString ?? (confirmation ? "tako-confirmation" : "tako-link")
+        content.threadIdentifier = session?.uuidString ?? (confirmation ? "tako-confirmation" : cloudLimit != nil ? "tako-cloud" : "tako-link")
         if let category { content.categoryIdentifier = category }
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         sink.add(request)
@@ -238,8 +251,14 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         let request = (info["request"] as? String).flatMap(UUID.init(uuidString:))
         let isLink = info["link"] != nil, isConfirmation = info["confirmation"] != nil
         let action = response.actionIdentifier
+        let cloudLimit = info["cloudLimit"] as? Double, offered = info["offered"] as? Date
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
+                if let cloudLimit {
+                    guard action == Self.raiseAction else { return NSApp.activate(ignoringOtherApps: true) }
+                    if CloudSettings.raiseToday(from: cloudLimit, offered: offered ?? .distantPast) != nil { self.onCloudLimitRaised?() }
+                    return
+                }
                 if isLink {
                     NSApp.activate(ignoringOtherApps: true)
                     self.onLinkActivate?()

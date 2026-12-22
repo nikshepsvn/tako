@@ -17,13 +17,22 @@ extension SessionStore {
     @discardableResult
     func openBrowser(url: URL? = nil) -> TerminalSession {
         let current = selected
-        let port = current?.ports.first ?? sessions.first { $0.kind == .server && !$0.ports.isEmpty }?.ports.first
+        // Its server runs on a box and isn't open here yet: the page comes once it is.
+        let there = url == nil && current?.ports.isEmpty == true ? current?.boxPorts.first : nil
+        let port = there != nil ? nil : current?.ports.first ?? sessions.first { $0.kind == .server && !$0.ports.isEmpty }?.ports.first
         var spec = LaunchSpec(label: "", kind: .browser, cwd: current?.spec.cwd ?? NSHomeDirectory())
-        spec.url = (url ?? port.flatMap { URL(string: "http://localhost:\($0)") })?.absoluteString
+        spec.url = (url ?? port.flatMap { DevServer(port: $0).url })?.absoluteString
         if let agent = current, agent.kind.isAgent, browsers(ownedBy: agent).isEmpty {
             spec.owner = agent.id
         }
-        return create(spec)
+        let browser = create(spec)
+        if let there {
+            Task { @MainActor in
+                guard let address = await there.open()?.url else { return NSSound.beep() }
+                (browser.surface as? BrowserSurfaceView)?.model.load(address)
+            }
+        }
+        return browser
     }
 
     /// Re-tags every browser's page so agents' tools can map pages to labels.

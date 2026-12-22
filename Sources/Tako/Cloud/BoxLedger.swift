@@ -12,6 +12,7 @@ struct BoxLedger: Codable, Equatable {
     struct Run: Codable, Equatable {
         /// The box's id, or the create request's key until boat has answered with one.
         var box: String
+        /// The project's key, the same for all its boxes.
         var project: String
         var start: Date
         /// When Tako saw it stop; nil while it runs.
@@ -26,8 +27,10 @@ struct BoxLedger: Codable, Equatable {
     }
 
     var runs: [Run] = []
-    /// Create requests whose outcome isn't known yet, by project, to repeat rather than redo.
+    /// Create requests whose outcome isn't known yet, by the box's key, to repeat rather than redo.
     var creating: [String: Pending] = [:]
+    /// Starts boat took extra money for. Optional: files from before have none.
+    var extraStarts: [ExtraStart]?
 
     struct Pending: Codable, Equatable {
         var request: BoxCreateRequest
@@ -45,7 +48,7 @@ struct BoxLedger: Codable, Equatable {
             if let multiplier { runs[index].multiplier = multiplier }
             return
         }
-        runs.append(Run(box: box, project: project, start: now, end: nil, deadline: deadline,
+        runs.append(Run(box: box, project: CloudProject.projectKey(of: project), start: now, end: nil, deadline: deadline,
                         multiplier: multiplier ?? runs.last { $0.box == box }?.multiplier ?? 1))
     }
 
@@ -66,6 +69,7 @@ struct BoxLedger: Codable, Equatable {
 
     mutating func prune(now: Date) {
         runs.removeAll { !$0.isOpen(at: now) && $0.stopped(by: now) < now.addingTimeInterval(-Self.kept) }
+        extraStarts?.removeAll { $0.at < now.addingTimeInterval(-Self.kept) }
     }
 
     func hasOpenRun(at now: Date) -> Bool { runs.contains { $0.isOpen(at: now) } }
@@ -76,7 +80,8 @@ struct BoxLedger: Codable, Equatable {
     /// Dollars spent since midnight.
     func spentToday(now: Date, calendar: Calendar = .current) -> Double {
         let midnight = calendar.startOfDay(for: now)
-        return runs.reduce(0) { $0 + max(0, $1.stopped(by: now).timeIntervalSince(max($1.start, midnight))) * $1.dollarsPerSecond }
+        let extra = (extraStarts ?? []).filter { $0.at >= midnight }.reduce(0) { $0 + $1.dollars }
+        return runs.reduce(extra) { $0 + max(0, $1.stopped(by: now).timeIntervalSince(max($1.start, midnight))) * $1.dollarsPerSecond }
     }
 
     /// The seconds `box` may be told to run from now: what is left of today's limit once every
@@ -97,7 +102,10 @@ enum BoxStop: Equatable, Sendable {
     /// An agent said it was working, but nothing on the box moved for this long.
     case silent(minutes: Int)
     case dailyLimit(dollars: Double)
+    /// What the user allowed for a task's cloud helpers is spent (`SwarmTerms`).
+    case swarmLimit(dollars: Double)
     case noPanes
+    case byUser
     /// boat stopped it: its auto-stop ran out while Tako couldn't extend it, or someone did.
     case itself
 
@@ -107,8 +115,11 @@ enum BoxStop: Equatable, Sendable {
         case .silent(let minutes):
             return "This project's box stopped: its agent was marked as working, but nothing on the box moved for \(minutes) minutes."
         case .dailyLimit(let dollars):
-            return "This project's box stopped: today's limit for cloud boxes (\(CloudSettings.dollars(dollars))) is reached. " + CloudSettings.raiseLimitHint
+            return "This project's box stopped: today's limit for cloud boxes (\(CloudSettings.dollars(dollars))) is reached. " + CloudSettings.raiseTodayHint + CloudSettings.raiseLimitHint
+        case .swarmLimit(let dollars):
+            return "This project's box stopped: the \(CloudSettings.dollars(dollars)) you allowed for its cloud helpers today is spent. Its files are kept."
         case .noPanes: return "This project's box stopped: none of its agents was open."
+        case .byUser: return "You stopped this project's box. Its files are kept."
         case .itself: return "This project's box stopped on its own: its auto-stop ran out, or it was stopped outside Tako."
         }
     }
@@ -119,8 +130,9 @@ enum BoxStop: Equatable, Sendable {
         switch self {
         case .idle: return soon + ": its agents are waiting. Answer one to keep it running; its files are kept either way."
         case .silent(let minutes): return soon + ": nothing on it will have moved for \(minutes) minutes. Send the agent a message to keep it running."
-        case .dailyLimit(let dollars): return soon + ": today's limit (\(CloudSettings.dollars(dollars))) is nearly used. " + CloudSettings.raiseLimitHint
-        case .noPanes, .itself: return soon + "."
+        case .dailyLimit(let dollars): return soon + ": today's limit (\(CloudSettings.dollars(dollars))) is nearly used. " + CloudSettings.raiseTodayHint + CloudSettings.raiseLimitHint
+        case .swarmLimit(let dollars): return soon + ": the \(CloudSettings.dollars(dollars)) you allowed for its cloud helpers is nearly spent. Its files are kept."
+        case .noPanes, .byUser, .itself: return soon + "."
         }
     }
 }

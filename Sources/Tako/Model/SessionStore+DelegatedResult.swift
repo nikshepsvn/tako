@@ -7,6 +7,13 @@ struct Delegator: Codable, Equatable {
     let label: String
     /// Its result went back; later turns are no longer the delegated task.
     var reported: Bool?
+    /// How many agents stand between it and one nobody delegated to: 1 for a helper, 2 for a
+    /// helper's helper. Nil in specs saved before it was counted, which is 1.
+    var depth: Int?
+
+    /// A cloud agent this deep starts no helpers of its own.
+    static let deepest = 2
+    static func depth(of spec: LaunchSpec) -> Int { spec.delegatedBy.map { $0.depth ?? 1 } ?? 0 }
 }
 
 /// A child's standing towards the parent it owes a result, in memory.
@@ -43,6 +50,13 @@ struct WorkFacts: Equatable {
     var folder: String?
     /// Changed since the branch was cut, uncommitted included; nil when that wasn't read.
     var files: [String]?
+    /// On the project's cloud box: other agents get at it through GitHub.
+    var isOnBox = false
+    /// On a box: commits no remote has, and files not committed; nil when it couldn't be asked.
+    var unpushed: Int?
+    var uncommitted: Int?
+    /// When `files` is cut short, how many there are.
+    var fileCount: Int?
 
     static let listed = 30
 
@@ -54,14 +68,23 @@ struct WorkFacts: Equatable {
 
     var line: String {
         var parts: [String] = []
-        if let branch { parts.append("Branch: \(branch)") }
+        if let branch { parts.append("Branch: \(branch)" + (isOnBox ? " (\(onGitHub))" : "")) }
         if let folder { parts.append("Folder: \(folder)") }
         if let files {
             let shown = files.prefix(Self.listed).joined(separator: ", ")
-            let more = files.count > Self.listed ? " and \(files.count - Self.listed) more (agent_changes lists them)" : ""
-            parts.append(files.isEmpty ? "Changed files: none" : "Changed files (\(files.count)): \(shown)\(more)")
+            let count = fileCount ?? files.count
+            let more = count > Self.listed ? " and \(count - Self.listed) more" + (isOnBox ? "" : " (agent_changes lists them)") : ""
+            parts.append(files.isEmpty ? "Changed files: none" : "Changed files (\(count)): \(shown)\(more)")
         }
         return parts.joined(separator: ". ")
+    }
+
+    /// What of a cloud agent's branch others can fetch.
+    private var onGitHub: String {
+        guard let unpushed else { return "on its cloud box; on GitHub only once it is pushed" }
+        let left = [unpushed > 0 ? "\(unpushed) commit\(unpushed == 1 ? "" : "s") not pushed" : nil,
+                    uncommitted.flatMap { $0 > 0 ? "\($0) file\($0 == 1 ? "" : "s") not committed" : nil }].compactMap { $0 }
+        return left.isEmpty ? "all of it is on GitHub" : "only on its cloud box: " + left.joined(separator: ", ")
     }
 }
 
@@ -75,6 +98,8 @@ extension SessionStore {
     static let interruptedDelay: TimeInterval = 60
     /// The longest reply put in the message itself; a longer one goes to a file.
     static let inlineReplyLimit = 3000
+    /// For a parent on a box, which can't open files on this Mac.
+    static let boxReplyLimit = 7000
 
     /// The child's turn ended, or its last subagent did: reports it once it stays at rest.
     func delegatedTurnSettled(_ child: TerminalSession) {
@@ -121,10 +146,15 @@ extension SessionStore {
         guard restsOn(turn, child), let result = child.turnLog.last, isWorthReporting(result.status, of: child) else {
             return delegatedReportOff(child)
         }
-        let path = child.spec.workPath, base = child.spec.baseBranch, isCloud = child.spec.isCloud
+        let path = child.spec.workPath, base = child.spec.baseBranch, isCloud = child.spec.isCloud, spec = child.spec
         Task { @MainActor [weak self, weak child] in
             // A cloud agent's files are on its box, not at this path here.
-            let facts = isCloud ? WorkFacts() : await Task.detached(priority: .userInitiated) { WorkFacts.read(at: path, base: base) }.value
+            let facts: WorkFacts
+            if isCloud {
+                facts = await CloudSessions.active?.workFacts(for: spec) ?? WorkFacts(branch: spec.worktreeBranch, isOnBox: true)
+            } else {
+                facts = await Task.detached(priority: .userInitiated) { WorkFacts.read(at: path, base: base) }.value
+            }
             guard let self, let child else { return }
             // The latest word on the turn: a limit can come to light while Git ran.
             guard self.restsOn(turn, child), let result = child.turnLog.last, self.isWorthReporting(result.status, of: child) else {
@@ -150,7 +180,8 @@ extension SessionStore {
         let result = TurnResult(number: last?.number ?? 0, status: status, reason: last?.status == status ? last?.reason : nil,
                                 reply: child.lastReply, messages: [], endedAt: Date())
         // Without Git: the folder may be gone a moment from now, and closing doesn't wait.
-        let facts = WorkFacts(branch: child.git?.branch ?? child.spec.worktreeBranch, folder: child.spec.isCloud ? nil : child.spec.workPath)
+        let facts = WorkFacts(branch: child.git?.branch ?? child.spec.worktreeBranch, folder: child.spec.isCloud ? nil : child.spec.workPath,
+                              isOnBox: child.spec.isCloud)
         reportDelegated(child, result, facts: facts)
     }
 
@@ -158,7 +189,8 @@ extension SessionStore {
         guard let parent = child.spec.delegatedBy else { return }
         let own = result.status == .finished ? result.report?.status : nil
         let stillRuns = result.status == .finished && own != .done && child.backgroundShells > 0 && !child.delegatedReport.saidUnfinished
-        let text = Self.delegatedReportText(child, result, facts: facts, stillRuns: stillRuns)
+        let toBox = sessions.first { $0.id == parent.session }?.spec.isCloud == true
+        let text = Self.delegatedReportText(child, result, facts: facts, stillRuns: stillRuns, forBox: toBox)
         child.delegatedReport.isDue = false
         if result.status != .finished {
             child.delegatedReport.lastSetback = result.status
@@ -210,7 +242,7 @@ extension SessionStore {
         return child.spec.delegatedBy?.session == caller
     }
 
-    static func delegatedReportText(_ child: TerminalSession, _ result: TurnResult, facts: WorkFacts, stillRuns: Bool) -> String {
+    static func delegatedReportText(_ child: TerminalSession, _ result: TurnResult, facts: WorkFacts, stillRuns: Bool, forBox: Bool = false) -> String {
         let report = result.status == .finished ? result.report : nil
         var parts = ["the task you gave me: \(report?.status.rawValue ?? result.status.words)" + (result.reason.map { " (\($0))" } ?? "") + "."]
         if let report { parts.append(report.details) }
@@ -219,7 +251,8 @@ extension SessionStore {
         if let own = child.delegatedReport.ownMessage, result.status == .finished {
             parts.append("What I did is in my message \(own).")
         } else if let reply = result.reply, !reply.isEmpty {
-            parts.append("Final reply: " + inlineOrFile(reply, name: "result-\(child.id.uuidString.prefix(8).lowercased())-\(result.number)"))
+            parts.append("Final reply: " + inlineOrFile(reply, name: "result-\(child.id.uuidString.prefix(8).lowercased())-\(result.number)",
+                                                               forBox: forBox))
         } else if report == nil {
             parts.append("There was no final reply; read_terminal shows the screen.")
         }
@@ -227,8 +260,9 @@ extension SessionStore {
     }
 
     /// `reply` whole, or its start and the file that has all of it.
-    static func inlineOrFile(_ reply: String, name: String) -> String {
-        guard reply.count > inlineReplyLimit else { return reply }
+    static func inlineOrFile(_ reply: String, name: String, forBox: Bool = false) -> String {
+        guard reply.count > (forBox ? boxReplyLimit : inlineReplyLimit) else { return reply }
+        if forBox { return String(reply.suffix(boxReplyLimit)) + "\n(The last \(boxReplyLimit) of \(reply.count) characters; read_terminal shows more.)" }
         guard let path = LongText.save(reply, name: name) else {
             return String(reply.prefix(inlineReplyLimit)) + "\n(The first \(inlineReplyLimit) of \(reply.count) characters; saving the rest to a file failed. read_terminal shows more.)"
         }

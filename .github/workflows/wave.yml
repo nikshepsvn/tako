@@ -56,6 +56,7 @@ jobs:
           grep -q "TEST BUILD SUCCEEDED" build.log
 
       - name: Run the changed tests
+        timeout-minutes: 12
         run: |
           base=$(git merge-base HEAD origin/main)
           only=()
@@ -67,6 +68,8 @@ jobs:
           if [ ${#only[@]} -eq 0 ]; then echo "no test files changed"; exit 0; fi
           printf '%s\n' "${only[@]}"
           xcodebuild -project Tako.xcodeproj -scheme Tako -configuration Debug \
-            -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO "${only[@]}" test-without-building > test.log 2>&1 || true
-          grep -E "error:|Test Case .* failed|Executed|TEST EXECUTE (SUCCEEDED|FAILED)" test.log || true
+            -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO "${only[@]}" \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 60 \
+            test-without-building > test.log 2>&1 || true
+          grep -E "error:|Test Case .* failed|exceeded|Restarting after|Executed|TEST EXECUTE (SUCCEEDED|FAILED)" test.log || true
           grep -q "TEST EXECUTE SUCCEEDED" test.log

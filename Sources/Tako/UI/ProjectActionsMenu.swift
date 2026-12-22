@@ -6,6 +6,8 @@ import AppKit
 final class ProjectActionsMenu: NSObject, NSMenuDelegate {
     private let store: SessionStore
     private let menu = NSMenu(title: "Actions")
+    private var cloudItems: [NSMenuItem] = []
+    private let carry = CarryMenu()
 
     init(store: SessionStore) {
         self.store = store
@@ -39,22 +41,43 @@ final class ProjectActionsMenu: NSObject, NSMenuDelegate {
         help.isEnabled = false
         menu.addItem(help)
         addCloudItems()
-        // The key was looked up when the menu last opened; look again, and show the items in the
-        // open menu if one has been added since.
+        // What is set up was looked up when the menu last opened; look again, and correct the open
+        // menu if that changed.
         Task { @MainActor [weak self] in
-            await CloudAvailability.shared.refresh()
-            self?.addCloudItems()
+            let cloud = CloudAvailability.shared
+            let before = (cloud.isKnown, cloud.isReady)
+            await cloud.refresh()
+            // Unchanged items stay: one may be under the pointer.
+            if before != (cloud.isKnown, cloud.isReady) { self?.addCloudItems() }
         }
     }
 
     /// Where the project's new agents run (this Mac, or the project's cloud box), and what its box
-    /// may use. Only with a boat key, or to switch back a project that is set to Cloud; added once
-    /// per opening.
+    /// may use. Until cloud is set up only the way there shows, beside the switch of a project
+    /// that is set to Cloud, to switch it back.
     private func addCloudItems() {
-        guard !menu.items.contains(where: { $0.action == #selector(toggleCloud(_:)) }),
-              let root = store.selected?.git?.mainRoot,
-              CloudAvailability.shared.hasKey || CloudSettings.isCloud(projectRoot: root) else { return }
-        menu.addItem(.separator())
+        cloudItems.filter { menu.items.contains($0) }.forEach(menu.removeItem)
+        cloudItems = []
+        let cloud = CloudAvailability.shared
+        guard cloud.isKnown else { return }
+        if let root = store.selected?.git?.mainRoot, cloud.isReady || CloudSettings.isCloud(projectRoot: root) {
+            cloudItems = [.separator()] + projectCloudItems(root)
+        }
+        if cloud.isReady || CloudSessions.active != nil {
+            let boxes = NSMenuItem(title: "Cloud Boxes…", action: #selector(AppDelegate.showCloudBoxes(_:)), keyEquivalent: "")
+            boxes.toolTip = "Every project's box: what runs on it, what it costs, and Stop"
+            cloudItems += (cloudItems.isEmpty ? [.separator()] : []) + [boxes]
+        }
+        if !cloud.isReady {
+            let setUp = NSMenuItem(title: "Set Up Cloud…", action: #selector(AccountsController.showCloud(_:)), keyEquivalent: "")
+            setUp.target = AccountsController.shared
+            setUp.toolTip = "Run agents on a cloud box instead of this Mac"
+            cloudItems += (cloudItems.isEmpty ? [.separator()] : []) + [setUp]
+        }
+        cloudItems.forEach(menu.addItem)
+    }
+
+    private func projectCloudItems(_ root: String) -> [NSMenuItem] {
         let item = NSMenuItem(title: "Run New Agents in the Cloud", action: #selector(toggleCloud(_:)), keyEquivalent: "")
         item.target = self
         item.representedObject = root
@@ -62,13 +85,12 @@ final class ProjectActionsMenu: NSObject, NSMenuDelegate {
         item.isEnabled = !CloudSettings.forced
         item.toolTip = CloudSettings.forced
             ? "TAKO_CLOUD=1 runs every project in the cloud"
-            : "Agents started from now on run on this project's box; running agents stay where they are"
-        menu.addItem(item)
+            : "Agents started from now on run on this project's cloud boxes; running agents stay where they are"
         let github = NSMenuItem(title: CloudSettings.githubTitle, action: #selector(toggleGitHub(_:)), keyEquivalent: "")
         github.target = self
         github.state = CloudSettings.sharesGitHub ? .on : .off
-        github.toolTip = "Sends this Mac's gh sign-in to every cloud box, to clone private repositories and push. Any code that runs on a box can use it"
-        menu.addItem(github)
+        github.toolTip = CloudSettings.githubWarning
+        return [item, github] + CloudMenu.items(projectRoot: root) + carry.items(root: root)
     }
 
     @objc private func toggleGitHub(_ sender: NSMenuItem) {

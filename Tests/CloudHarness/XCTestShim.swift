@@ -39,10 +39,26 @@ public func XCTAssertNil(_ v: @autoclosure () throws -> Any?, _ message: @autocl
 public func XCTAssertNotNil(_ v: @autoclosure () throws -> Any?, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
     if (try? v()) == nil { XCTestShim.fail("XCTAssertNotNil \(message())", file, line) }
 }
+public func XCTAssertThrowsError<T>(_ v: @autoclosure () throws -> T, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
+    if (try? v()) != nil { XCTestShim.fail("expected an error \(message())", file, line) }
+}
 public func XCTAssertNoThrow<T>(_ v: @autoclosure () throws -> T, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
     do { _ = try v() } catch { XCTestShim.fail("XCTAssertNoThrow: \(error) \(message())", file, line) }
 }
 public func XCTUnwrap<T>(_ v: @autoclosure () throws -> T?, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) throws -> T {
     guard let x = try v() else { XCTestShim.fail("XCTUnwrap nil \(message())", file, line); throw XCTUnwrapError() }
     return x
+}
+public func XCTAssertThrowsError<T>(_ v: @autoclosure () throws -> T, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line, _ check: (Error) -> Void = { _ in }) {
+    do { _ = try v() } catch { return check(error) }
+    XCTestShim.fail("XCTAssertThrowsError \(message())", file, line)
+}
+public func XCTAssertEqual<T: FloatingPoint>(_ a: T, _ b: T, accuracy: T, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
+    if abs(a - b) > accuracy { XCTestShim.fail("XCTAssertEqual: \(a) != \(b) \(message())", file, line) }
+}
+public func XCTAssertLessThan<T: Comparable>(_ a: T, _ b: T, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
+    if !(a < b) { XCTestShim.fail("XCTAssertLessThan: \(a) and \(b) \(message())", file, line) }
+}
+public func XCTAssertLessThanOrEqual<T: Comparable>(_ a: T, _ b: T, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
+    if !(a <= b) { XCTestShim.fail("XCTAssertLessThanOrEqual: \(a) and \(b) \(message())", file, line) }
 }

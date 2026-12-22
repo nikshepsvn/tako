@@ -12,6 +12,12 @@ struct Helper: Identifiable {
 @MainActor
 final class TerminalSession: ObservableObject, Identifiable {
     let id: UUID
+    /// Fixed for the session's life, and kept beside the spec: these are read many times for every
+    /// hook, and reading them from `spec` copied all of it each time.
+    let kind: SessionKind
+    let isSumi: Bool
+    /// Works in the user's own Chrome for a cloud agent: only the user answers it (ChromeHelpers).
+    let isChromeHelper: Bool
     @Published var spec: LaunchSpec
     @Published private(set) var state: AgentState = .starting
     @Published private(set) var stateSource = "launch"
@@ -26,6 +32,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Not published: agent TUIs animate their title many times a second and no view shows it.
     private(set) var title: String = ""
     @Published var ports: [Int] = []
+    /// Ports it listens on at its box that aren't open on this Mac, so `ports` doesn't have them.
+    @Published var boxPorts: [BoxPort] = []
     /// Whether `ports` are those of the process it runs now.
     var portsSeen = PortsSeen()
     @Published var foregroundProcess: String?
@@ -42,6 +50,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published var activity: String?
     /// The agent's own one-line status, posted with the set_status tool.
     @Published var agentStatus: String?
+    /// What is wrong with the cloud box it runs on, while it lasts (`BoxRoom`).
+    @Published var boxNote: String?
     /// The request an agent is blocked on ("Bash: pnpm prisma migrate dev"), when known.
     @Published var pendingRequest: String? {
         // The call belongs to the line describing it; set it after this one.
@@ -63,7 +73,13 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// What the agent asked with AskUserQuestion, while it waits for the answer.
     @Published var pendingQuestion: PendingQuestion?
     /// The user handed this session's waits to Sumi (saved with Sumi's desk).
-    @Published var delegation: Delegation? { didSet { if delegation != oldValue { store?.deskChanged() } } }
+    @Published var delegation: Delegation? {
+        didSet {
+            // A Chrome helper's waits are the user's alone, whoever tries to hand them over.
+            if isChromeHelper, delegation != nil { delegation = nil }
+            if delegation != oldValue { store?.deskChanged() }
+        }
+    }
     /// True while a PermissionRequest hook is held open, so approvals go through the CLI's API.
     @Published var hasHookApproval = false
     /// A held request nobody answered in time: Tako let go of it, and the agent's own prompt is
@@ -196,12 +212,13 @@ final class TerminalSession: ObservableObject, Identifiable {
     weak var store: SessionStore?
 
     var label: String { spec.label }
-    var kind: SessionKind { spec.kind }
     var isMinimized: Bool { spec.minimized == true }
-    var isSumi: Bool { spec.sumi == true }
 
     init(spec: LaunchSpec, resume: Bool, task: String? = nil) {
         self.id = spec.id
+        self.kind = spec.kind
+        self.isSumi = spec.sumi == true
+        self.isChromeHelper = spec.chromeHelperFor != nil
         self.spec = spec
         self.surface = TerminalSessionFactory.makeSurface(spec: spec)
         self.surface.events = self
@@ -335,6 +352,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         guardTyping()
         scheduleInitialInput(resume: true)
         ports = []
+        boxPorts = []
         agentProcessSeen = false
         createdAt = Date()
         lastHookSentAt = 0
@@ -515,6 +533,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         // A CLI that exited or relaunched took its subagents with it.
         if next == .starting { runningSubagents = [:] }
         if case .exited = next { runningSubagents = [:] }
+        if source == "cloud box" { runningSubagents = [:] }
         let previous = state
         state = next
         stateSource = source
@@ -645,6 +664,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// after SessionStart, so this runs for the first two minutes whatever the hooks said. True
     /// while one is on screen.
     private func answerStartupScreen() -> Bool {
+        // Its screen shows words from web pages, and those must never press a key.
+        guard !isChromeHelper else { return false }
         let screen = surface.readViewport()
         let keys: [String]
         let note: String
@@ -839,7 +860,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Claude's Remote Control continues this session on the phone or web; typed only at an idle,
     /// empty prompt.
     func openRemoteControl() {
-        guard kind == .claude else { return }
+        guard kind == .claude, !isChromeHelper else { return }
         if state == .idle && !isAsleep && !submitInFlight && inputIsEmpty && !dialogOnScreen {
             type("/remote-control", submit: true, countsAsWork: false)
         } else {
@@ -1242,9 +1263,11 @@ func abbreviateURL(_ address: String) -> String {
 
 /// Ids typed into shells: letters, digits, dash, underscore, dot. No spaces or metacharacters.
 func isSafeIdentifier(_ value: String) -> Bool {
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
-    return (4...128).contains(value.count) && value.unicodeScalars.allSatisfy { allowed.contains($0) }
+    (4...128).contains(value.count) && value.unicodeScalars.allSatisfy { safeIdentifierCharacters.contains($0) }
 }
+
+/// Built once: every hook has an id to check.
+private let safeIdentifierCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
 
 /// Reading agent TUIs from their screen text.
 enum PromptScreen {
