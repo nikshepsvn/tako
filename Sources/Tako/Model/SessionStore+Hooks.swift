@@ -112,8 +112,6 @@ extension SessionStore {
         var question: PendingQuestion?
         /// Tako never saw this turn working, so no state change will close it.
         var stoppedUnseen = false
-        // With a turn owed, the change to failed closes it.
-        let failedUnseen = event == "StopFailure" && !session.turnLog.running && session.turnLog.owed.isEmpty
         noteTurnEnding(session, event: event, error: json["error"] as? String)
         // Only conversations with at least one prompt can be resumed.
         if ["UserPromptSubmit", "Stop", "PostToolUse"].contains(event) {
@@ -186,7 +184,11 @@ extension SessionStore {
             session.activity = nil
             let reason = failureReason(type: json["error"] as? String, details: json["error_details"] as? String, limits: limits(for: session))
             session.record(.failure, reason)
+            // With a turn running or owed, the change to failed closes it; failing twice the same way
+            // is no change, and leaves the second one owed.
+            stoppedUnseen = !session.turnLog.running && session.turnLog.owed.isEmpty
             session.apply(.claudeHook(event: event, notificationType: nil, message: reason), source: source)
+            if stoppedUnseen || !session.turnLog.owed.isEmpty { turnStoppedUnseen(session) }
             return
         case "SessionEnd":
             session.activity = nil
@@ -235,7 +237,7 @@ extension SessionStore {
         let keepRequest = session.pendingRequest
         session.apply(.claudeHook(event: event, notificationType: notificationType, message: detail), source: source)
         if session.state.needsAttention { session.pendingRequest = keepRequest }
-        if stoppedUnseen || failedUnseen { turnStoppedUnseen(session) }
+        if stoppedUnseen { turnStoppedUnseen(session) }
         // A state change away from the wait clears the question; this one is still being asked.
         if let question { session.pendingQuestion = question }
     }

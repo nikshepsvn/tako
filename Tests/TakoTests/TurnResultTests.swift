@@ -88,6 +88,9 @@ final class TurnResultTests: XCTestCase {
         f.hook("StopFailure", f["web"], ["error": "rate_limit"])
         XCTAssertEqual(f["web"].turnLog.result(for: "m1")?.status, .limited)
         XCTAssertEqual(f["web"].turnLog.results.count, 1)
+        f.store.oweTurn(f["web"], for: "m2")
+        f.hook("StopFailure", f["web"], ["error": "rate_limit"])
+        XCTAssertEqual(f["web"].turnLog.result(for: "m2")?.status, .limited, "failing again the same way is a result too")
     }
 
     // MARK: - Delegated results
