@@ -177,6 +177,8 @@ actor CloudBrowserAgent {
             if result["isError"] as? Bool == true, let advice = BrowserToolList.inputAdvice(tool: call.tool, error: Self.words(result)) { notes.append(advice) }
             if !notes.isEmpty { result["content"] = (result["content"] as? [[String: Any]] ?? []) + [["type": "text", "text": notes.joined(separator: "\n")]] }
             return result
+        } catch CloudBrowserHelper.Failure.tooLong {
+            return Self.error("the answer was too large to take. Ask for less: one element, a smaller page, or a script that returns only what you need")
         } catch CloudBrowserHelper.Failure.timedOut {
             // It may be stuck on that call, and every later one would wait behind it.
             stopHelper()

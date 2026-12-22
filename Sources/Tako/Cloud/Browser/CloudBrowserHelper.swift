@@ -5,7 +5,7 @@ import Foundation
 /// it runs in a sandbox: it reaches the agent's gate and nothing else on the network, reads
 /// nothing in the user's home but its own code, and writes only to a folder of its own.
 final class CloudBrowserHelper: @unchecked Sendable {
-    enum Failure: Error { case gone, timedOut }
+    enum Failure: Error { case gone, timedOut, tooLong }
 
     /// The program and what comes before the server's own arguments.
     struct Program: Sendable {
@@ -21,7 +21,7 @@ final class CloudBrowserHelper: @unchecked Sendable {
     private let writes = DispatchQueue(label: "dev.tako.cloud-browser.helper")
     private var waiting: [Int: CheckedContinuation<[String: Any], Error>] = [:]
     private var nextID = 0
-    private var unread = Data()
+    private var lines = CloudBrowserLines()
     private var gone = false
 
     init(gate: DevToolsGateServer) {
@@ -133,15 +133,13 @@ final class CloudBrowserHelper: @unchecked Sendable {
     }
 
     private func read(_ data: Data) {
-        var lines: [Data] = []
-        lock.withLock {
-            unread.append(data)
-            while let end = unread.firstIndex(of: 0x0a) {
-                lines.append(Data(unread[unread.startIndex..<end]))
-                unread = Data(unread[unread.index(after: end)...])
+        for line in lock.withLock({ lines.read(data) }) {
+            guard let line else {
+                // Whose answer it was stood in what was thrown away.
+                let left = lock.withLock { defer { waiting = [:] }; return Array(waiting.values) }
+                left.forEach { $0.resume(throwing: Failure.tooLong) }
+                continue
             }
-        }
-        for line in lines {
             guard let message = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any], let id = message["id"] as? Int,
                   let continuation = take(id) else { continue }
             nonisolated(unsafe) let result = message["result"] as? [String: Any]
@@ -176,5 +174,41 @@ final class CloudBrowserHelper: @unchecked Sendable {
         guard let real = realpath(path, nil) else { return path }
         defer { free(real) }
         return String(cString: real)
+    }
+}
+
+/// Cuts what a helper writes into lines, each byte looked at once. How long a line gets is up to a
+/// page, so one past the limit is thrown away as it comes, and handed on as nil.
+struct CloudBrowserLines {
+    /// A screenshot before it is made to fit, in base64, stays well under it.
+    static let maxBytes = 32 << 20
+
+    private var unread = Data()
+    private var skipping = false
+    private let limit: Int
+
+    init(limit: Int = Self.maxBytes) { self.limit = limit }
+
+    mutating func read(_ data: Data) -> [Data?] {
+        var found: [Data?] = [], rest = data[...]
+        while let end = rest.firstIndex(of: 0x0a) {
+            add(rest[..<end])
+            found.append(skipping ? nil : unread)
+            unread = Data()
+            skipping = false
+            rest = rest[rest.index(after: end)...]
+        }
+        add(rest)
+        return found
+    }
+
+    private mutating func add(_ part: Data) {
+        guard !skipping else { return }
+        guard unread.count + part.count <= limit else {
+            skipping = true
+            unread = Data()
+            return
+        }
+        unread.append(part)
     }
 }
