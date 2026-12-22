@@ -32,6 +32,8 @@ struct TurnResult: Equatable {
     /// The messages this turn answers, by id ("m12"); `TurnTracker.launchTask` for the first task.
     var messages: [String]
     var endedAt: Date
+    /// What the agent itself said of its task in this turn, with task_result.
+    var report: TaskReport?
 }
 
 /// Which turn answers which message. "Idle" alone can't tell: right after a message is handed
@@ -57,10 +59,19 @@ struct TurnTracker {
     private(set) var neverStarted: String?
     /// What the hook that ends the turn said about it.
     var ending: (status: TurnResult.Status, reason: String?)?
+    /// What the agent said of its task in the running turn.
+    var report: TaskReport?
 
     /// Nothing is on its way to the agent and its last turn's result stands.
     var isQuiet: Bool { owed.isEmpty && settling == nil }
     var last: TurnResult? { results.last }
+
+    /// What the agent said of its task in the turn that is running or ended last; nil when it said
+    /// nothing in that turn. Right as soon as the turn ends, also before its result stands.
+    var taskReport: TaskReport? {
+        if running { return report }
+        return report ?? (settling ?? last)?.report
+    }
 
     mutating func owe(_ id: String) {
         if running { midTurn.append(id) } else { owed.append(id) }
@@ -88,19 +99,21 @@ struct TurnTracker {
         owed = []
         neverStarted = nil
         ending = nil
+        report = nil
     }
 
     /// The turn ended. `confirmed` when the agent itself said so. Returns whether the result
     /// stands already; otherwise `settle` closes it a moment later.
     mutating func ended(_ status: TurnResult.Status, reason: String?, reply: String?, confirmed: Bool, at now: Date = Date()) -> Bool {
         // Read before `began`, which clears it: the hook that ends an unseen turn is all there is.
-        let said = ending
+        let said = ending, reported = report
         if !running { began() }
         running = false
         settling = TurnResult(number: number, status: said?.status ?? status, reason: said?.reason ?? reason,
-                              reply: reply, messages: taken, endedAt: now)
+                              reply: reply, messages: taken, endedAt: now, report: reported)
         taken = []
         ending = nil
+        report = nil
         return confirmed && midTurn.isEmpty
     }
 
@@ -109,7 +122,9 @@ struct TurnTracker {
         settling?.status = ending?.status ?? status
         settling?.reason = ending?.reason ?? reason
         settling?.reply = reply
+        if let report { settling?.report = report }
         ending = nil
+        report = nil
     }
 
     /// No other turn followed: messages given mid-turn were read during it.

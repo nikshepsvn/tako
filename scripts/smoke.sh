@@ -243,7 +243,7 @@ tools = o["tools"].get("result", {}).get("tools", [])
 names = {t["name"] for t in tools}
 expected = {"list_terminals", "send_message", "read_terminal", "set_status", "rename_terminal", "restart_server",
             "start_agent", "open_in_browser", "start_server", "wait_for", "agent_changes", "team_board",
-            "server_logs", "notify_user"}
+            "server_logs", "notify_user", "task_result"}
 check("tools/list names (mcp__tako__*)", names == expected, sorted(names ^ expected))
 loaded = {t["name"] for t in tools if (t.get("_meta") or {}).get("anthropic/alwaysLoad")}
 check("tools/list _meta alwaysLoad", loaded == {"list_terminals", "send_message", "read_terminal", "set_status"}, sorted(loaded))

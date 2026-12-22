@@ -148,6 +148,41 @@ final class TurnResultTests: XCTestCase {
         XCTAssertNil(report.ownMessage)
     }
 
+    private func report(_ f: MessagingFixture, _ status: TaskReport.Status, _ summary: String, tests: String? = nil) {
+        _ = f.store.recordTaskReport(TaskReport(status: status, summary: summary, tests: tests), by: f["child"])
+    }
+
+    func testABlockedTaskStaysOpenUntilTheAgentSaysItIsDone() async throws {
+        let f = delegated()
+        report(f, .blocked, "The staging key is missing")
+        f.hook("Stop", f["child"], ["last_assistant_message": "I can't go on."])
+        try await eventually("the parent hears it is blocked") { self.results(f).count == 1 }
+        XCTAssertTrue(results(f)[0].contains("the task you gave me: blocked."), results(f)[0])
+        XCTAssertTrue(results(f)[0].contains("The staging key is missing"), results(f)[0])
+        XCTAssertNil(f["child"].spec.delegatedBy?.reported, "an answer brings more work")
+
+        f["child"].apply(.processStarted, source: "test", force: .working)
+        XCTAssertNil(f["child"].turnLog.taskReport, "a new turn starts without the old word")
+        report(f, .done, "Deployed", tests: "12 passed")
+        f.hook("Stop", f["child"], ["last_assistant_message": "All set."])
+        XCTAssertEqual(f["child"].turnLog.last?.report?.status, .done)
+        try await eventually("and that it is done") { self.results(f).count == 2 }
+        let done = try XCTUnwrap(results(f).first { $0.contains("the task you gave me: done.") })
+        XCTAssertTrue(done.contains("Deployed ⏎ Tests: 12 passed"), done)
+        XCTAssertEqual(f["child"].spec.delegatedBy?.reported, true)
+    }
+
+    /// The agent's word survives a turn Tako never saw working.
+    func testAReportFromAnUnseenTurnIsKeptWithItsResult() {
+        let f = MessagingFixture([("api", .idle), ("web", .working)])
+        f["api"].turnLog.report = TaskReport(status: .question, summary: "Which port?", tests: nil)
+        f.hook("Stop", f["api"], ["last_assistant_message": "Which port?"])
+        XCTAssertEqual(f["api"].turnLog.last?.report?.status, .question)
+        XCTAssertNil(f["api"].turnLog.report)
+        let wait = f.wait(for: "api", as: f["web"])
+        XCTAssertTrue(wait.text?.contains("It says of its task: question. Which port?") == true, wait.text ?? "no answer")
+    }
+
     func testAFailureIsReportedAndTheResultStillComes() async throws {
         let f = delegated()
         f.hook("StopFailure", f["child"], ["error": "rate_limit"])

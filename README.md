@@ -343,6 +343,7 @@ Every agent started in Tako gets a `tako` MCP server (tools `mcp__tako__*`; answ
 | `team_board` | A per-repository board shared across worktrees: signed notes for decisions and API contracts (kept in `.git/tako-board.json`), and file claims. A claim on a path someone else holds is refused and the holder is asked to release it; claims show in `list_terminals` and end when the agent exits |
 | `server_logs` | A server's output filtered by regex or to errors (with stack traces), and from a cursor so each read returns only new lines |
 | `notify_user` | A macOS notification mid-turn, for something you should see now (rate-limited per agent) |
+| `task_result` | How an agent's task ended (done, blocked, or a question), a summary and the tests it ran, when its brief asks for it. It goes back with the task's result |
 
 Sumi gets these plus its own: `standup`, `plan`, `remember` / `recall`, `arrange_view`, `save_layout` / `restore_layout`, `detach_terminals`, `watch_terminal`, `session_history`, `reopen_session`, `handle_waiting` / `stop_handling` / `answer_prompt`, `choose_option`, `trust_folder`, `sign_in`, `interrupt_agent`, `phone_mode`, `machine_status`, `set_policy`, and `close_terminal` (you confirm each close, outside Phone Mode).
 

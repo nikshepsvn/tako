@@ -304,6 +304,8 @@ struct ControlHandler {
             return board(request)
         case .logs:
             return logs(request)
+        case .result:
+            return taskResult(request)
         case .notify:
             guard let target = callerSession ?? (isUser ? resolve(request.target) : nil) else { return notFound(request.target) }
             store.sessionWantsAttention(target, title: "@\(target.label)", body: sanitizeMessage(request.text ?? ""))

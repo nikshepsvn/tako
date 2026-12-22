@@ -204,4 +204,14 @@ extension ControlHandler {
         case .failure(let error): return .failure(error.description)
         }
     }
+
+    // MARK: - task_result
+
+    func taskResult(_ request: ControlRequest) -> ControlResponse {
+        guard let agent = callerAgent, !agent.isSumi else { return .failure("task_result works from inside an agent that was given a task") }
+        switch TaskReport.read(status: request.text, summary: request.label, tests: request.note) {
+        case .success(let report): return .success(text: store.recordTaskReport(report, by: agent))
+        case .failure(let error): return .failure(error.description)
+        }
+    }
 }

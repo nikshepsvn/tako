@@ -30,7 +30,7 @@ struct DelegatedReport {
 
     /// Work after the message means the message wasn't the result. Housekeeping isn't work.
     mutating func usedTool(_ name: String) {
-        let housekeeping = ["set_status", "rename_terminal", "team_board", "send_message"]
+        let housekeeping = ["set_status", "rename_terminal", "team_board", "send_message", "task_result"]
         if !housekeeping.contains(where: name.hasSuffix) { ownMessage = nil }
     }
 }
@@ -139,14 +139,17 @@ extension SessionStore {
 
     func reportDelegated(_ child: TerminalSession, _ result: TurnResult, facts: WorkFacts) {
         guard let parent = child.spec.delegatedBy else { return }
-        let stillRuns = result.status == .finished && child.backgroundShells > 0 && !child.delegatedReport.saidUnfinished
+        let own = result.status == .finished ? result.report?.status : nil
+        let stillRuns = result.status == .finished && own != .done && child.backgroundShells > 0 && !child.delegatedReport.saidUnfinished
         let text = Self.delegatedReportText(child, result, facts: facts, stillRuns: stillRuns)
         child.delegatedReport.isDue = false
         if result.status != .finished {
             child.delegatedReport.lastSetback = result.status
+        } else if own == .blocked || own == .question {
+            // It said the task isn't done: an answer brings more work, and that result comes too.
         } else if stillRuns {
             child.delegatedReport.saidUnfinished = true
-        } else if child.delegatedReport.ownMessage != nil, child.delegatedReport.ownEndings + 1 < DelegatedReport.ownEndingsAllowed {
+        } else if own == nil, child.delegatedReport.ownMessage != nil, child.delegatedReport.ownEndings + 1 < DelegatedReport.ownEndingsAllowed {
             child.delegatedReport.ownEndings += 1
         } else {
             child.spec.delegatedBy?.reported = true
@@ -180,14 +183,16 @@ extension SessionStore {
     }
 
     static func delegatedReportText(_ child: TerminalSession, _ result: TurnResult, facts: WorkFacts, stillRuns: Bool) -> String {
-        var parts = ["the task you gave me: \(result.status.words)" + (result.reason.map { " (\($0))" } ?? "") + "."]
+        let report = result.status == .finished ? result.report : nil
+        var parts = ["the task you gave me: \(report?.status.rawValue ?? result.status.words)" + (result.reason.map { " (\($0))" } ?? "") + "."]
+        if let report { parts.append(report.details) }
         if stillRuns { parts.append("A background command of mine is still running; if it leads to more work, that result comes too.") }
         if !facts.line.isEmpty { parts.append(facts.line + ".") }
         if let own = child.delegatedReport.ownMessage, result.status == .finished {
             parts.append("What I did is in my message \(own).")
         } else if let reply = result.reply, !reply.isEmpty {
             parts.append("Final reply: " + inlineOrFile(reply, name: "result-\(child.id.uuidString.prefix(8).lowercased())-\(result.number)"))
-        } else {
+        } else if report == nil {
             parts.append("There was no final reply; read_terminal shows the screen.")
         }
         return parts.joined(separator: "\n")

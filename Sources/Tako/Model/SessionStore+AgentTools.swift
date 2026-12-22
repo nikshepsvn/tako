@@ -125,6 +125,7 @@ extension SessionStore {
             let number = session.turnLog.last?.number ?? 0
             text += "\nIts final reply:\n" + Self.inlineOrFile(reply, name: "reply-\(session.id.uuidString.prefix(8).lowercased())-\(number)")
         }
+        if session.state == .idle, let report = session.turnLog.taskReport { text += "\nIt says of its task: " + report.text }
         return text
     }
 

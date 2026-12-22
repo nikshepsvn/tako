@@ -73,6 +73,19 @@ let agentToolDefinitions: [[String: Any]] = [
             "required": ["text"],
         ],
     ],
+    [
+        "name": "task_result",
+        "description": "When a brief asks for it: say how your task ended, last thing before ending your turn. Tako adds branch and changed files.",
+        "inputSchema": [
+            "type": "object",
+            "properties": [
+                "status": ["type": "string", "enum": ["done", "blocked", "question"]],
+                "summary": ["type": "string", "description": "What you did, what blocks you, or the question"],
+                "tests": ["type": "string", "description": "Checks run and their result"],
+            ],
+            "required": ["status", "summary"],
+        ],
+    ],
 ]
 
 /// wait_for's timeout, in seconds. The cap stays under Claude Code's 30-minute idle limit for
@@ -119,6 +132,11 @@ func agentToolRequest(_ name: String, _ arguments: [String: Any]) -> ControlRequ
     case "notify_user":
         req = ControlRequest(cmd: .notify)
         req.text = arguments["text"] as? String
+    case "task_result":
+        req = ControlRequest(cmd: .result)
+        req.text = arguments["status"] as? String
+        req.label = arguments["summary"] as? String
+        req.note = arguments["tests"] as? String
     default:
         return nil
     }
