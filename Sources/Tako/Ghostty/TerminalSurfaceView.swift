@@ -22,6 +22,8 @@ protocol TerminalSurfaceEvents: AnyObject {
     func surfaceUserSubmitted()
     func surfaceSearch(total: Int?, selected: Int?, start: Bool)
     func surfaceUserEdited(clearsDraft: Bool)
+    /// Control-V with a picture on the clipboard: the program fetches it by itself, and shows it later.
+    func surfaceUserPastedPicture()
     /// The user typed @@: pick a session to name.
     func surfaceMentionRequested()
     /// True when the host takes this keystroke instead of the program (a sleeping agent).
@@ -691,6 +693,7 @@ final class TerminalSurfaceView: NSView, @preconcurrency NSTextInputClient {
             let control = event.modifierFlags.contains(.control)
             let chars = event.charactersIgnoringModifiers ?? ""
             let clears = event.keyCode == UInt16(kVK_Escape) || (control && ["c", "u"].contains(chars))
+            if control, chars == "v", NSPasteboard.general.holdsPicture { events?.surfaceUserPastedPicture() }
             if clears || (!control && !event.modifierFlags.contains(.command) && !(event.characters ?? "").isEmpty) {
                 events?.surfaceUserEdited(clearsDraft: clears)
             }

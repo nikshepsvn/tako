@@ -327,6 +327,9 @@ private func ghosttyCloseSurface(_ userdata: UnsafeMutableRawPointer?, _ process
 }
 
 extension NSPasteboard {
+    /// A picture itself, or a file, which may be one.
+    var holdsPicture: Bool { availableType(from: [.png, .tiff, .fileURL]) != nil }
+
     /// What was last selected in a terminal.
     static var takoSelection: NSPasteboard { NSPasteboard(name: NSPasteboard.Name("dev.tako.selection")) }
 }

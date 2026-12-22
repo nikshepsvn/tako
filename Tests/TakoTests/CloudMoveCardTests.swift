@@ -89,6 +89,29 @@ final class CloudMoveCardTests: XCTestCase {
         XCTAssertFalse(try mover.isResting())
     }
 
+    /// Claude reads the clipboard by itself at Control-V, so its prompt is blank for a moment longer.
+    func testAPastedPictureIsADraftBeforeItShows() throws {
+        let fixture = MessagingFixture([("alpha", .idle), ("bravo", .idle)])
+        let alpha = fixture["alpha"], mover = SessionMover(alpha, in: fixture.store)
+        alpha.surfaceUserPastedPicture()
+        XCTAssertFalse(try mover.isResting(), "a move would lose it")
+        _ = fixture.send("the build is green", to: "alpha", from: fixture["bravo"])
+        XCTAssertEqual(fixture.surface("alpha").typed, [], "a message would join it")
+        alpha.surfaceUserEdited(clearsDraft: true)
+        XCTAssertTrue(alpha.inputIsEmpty)
+    }
+
+    func testAPictureOnTheClipboardIsTold() {
+        let board = NSPasteboard(name: NSPasteboard.Name("tako-test-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        board.setString("text", forType: .string)
+        XCTAssertFalse(board.holdsPicture)
+        board.clearContents()
+        board.setData(Data([0]), forType: .png)
+        XCTAssertTrue(board.holdsPicture)
+    }
+
     /// The turn took longer than the yes holds, and nobody is at the Mac to give another.
     func testAYesThatIsTooOldIsntTakenForOneInPhoneMode() async throws {
         let fixture = MessagingFixture([("alpha", .idle)]), alpha = fixture["alpha"]

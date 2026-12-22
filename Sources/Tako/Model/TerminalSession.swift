@@ -344,6 +344,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         endSleep()
         isWaking = false
         resumeAwaitsExit = false
+        pictureDue = nil
         userDraftInProgress = false
         flushScheduled = false
         shellAtPrompt = false
@@ -775,12 +776,17 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// The user typed into this terminal since their last submit. Screen text can't separate a
     /// draft from Claude's dimmed prompt suggestion, so keystrokes decide.
     private(set) var userDraftInProgress = false
+    /// Until when a pasted picture may still be on its way into the prompt.
+    private var pictureDue: Date?
+    private static let pictureTakes: TimeInterval = 5
 
     /// The agent's input box holds nothing the user is in the middle of typing. Deleting a draft
     /// with Backspace leaves the keystroke flag set, so a prompt line drawn blank also counts as empty;
     /// a dimmed suggestion isn't blank, so it still holds messages back.
     var inputIsEmpty: Bool {
-        !userDraftInProgress || (kind.isAgent && PromptScreen.promptLineIsBlank(surface.readViewport(), kind: kind))
+        // A picture isn't in the prompt yet when it has just been pasted.
+        if let pictureDue, Date() < pictureDue { return false }
+        return !userDraftInProgress || (kind.isAgent && PromptScreen.promptLineIsBlank(surface.readViewport(), kind: kind))
     }
 
     /// Called on each poll: delivers queued messages once the agent is free.
@@ -1273,6 +1279,7 @@ extension TerminalSession: TerminalSurfaceEvents {
         userEdits += 1
         userSubmittedPending()
         userDraftInProgress = false
+        pictureDue = nil
         // Typed by the user, so the last prompt Tako sent doesn't describe this turn.
         lastPrompt = nil
         apply(.userSubmitted, source: "keyboard")
@@ -1281,6 +1288,12 @@ extension TerminalSession: TerminalSurfaceEvents {
     func surfaceUserEdited(clearsDraft: Bool) {
         userEdits += 1
         userDraftInProgress = !clearsDraft
+        if clearsDraft { pictureDue = nil }
+    }
+
+    func surfaceUserPastedPicture() {
+        surfaceUserEdited(clearsDraft: false)
+        pictureDue = Date().addingTimeInterval(Self.pictureTakes)
     }
 
     func surfaceSearch(total: Int?, selected: Int?, start: Bool) {
