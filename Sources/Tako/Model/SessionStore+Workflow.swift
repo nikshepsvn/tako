@@ -307,6 +307,17 @@ extension SessionStore {
     /// session opens in its repository. A session that can't come back stays in the list. Git
     /// runs off the main thread, so a second click meanwhile is ignored rather than opening it twice.
     func reopenExplained(_ spec: LaunchSpec, select: Bool = true) async -> (session: TerminalSession?, note: String?) {
+        // A crash right after a close leaves the session in both saved lists, and a second one
+        // would run a second agent on its conversation.
+        if let open = sessions.first(where: { $0.id == spec.id }) {
+            self.select(open)
+            return (nil, "@\(open.label) is already open; it's on screen")
+        }
+        if restoration.waiting[spec.id] != nil {
+            lastError = UserFacingError(headline: "Couldn't reopen @\(spec.label).",
+                                        detail: "@\(spec.label) is already coming back after Tako's restart; it opens by itself.")
+            return (nil, nil)
+        }
         guard reopening.insert(spec.id).inserted else { return (nil, "@\(spec.label) is already being reopened") }
         defer { reopening.remove(spec.id) }
         var spec = spec

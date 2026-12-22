@@ -144,6 +144,23 @@ final class RestoreTests: XCTestCase {
         await eventually("it comes back once the old copy is gone") { store.sessions.map(\.label) == ["api", "web"] }
     }
 
+    /// A crash just after a close leaves the session in both saved lists.
+    func testASessionThatIsOpenOrComingBackIsNotReopened() async throws {
+        let api = spec("api", .codex, conversation: "c1")
+        try save([api])
+        let store = loadedStore()
+        store.recentlyClosed = [api]
+        let early = await store.reopenExplained(api)
+        XCTAssertNil(early.session)
+        XCTAssertTrue(store.sessions.isEmpty)
+        XCTAssertEqual(store.lastError?.headline, "Couldn't reopen @api.")
+        await store.restoreSessions()
+        let late = await store.reopenExplained(api)
+        XCTAssertNil(late.session)
+        XCTAssertEqual(late.note, "@api is already open; it's on screen")
+        XCTAssertEqual(store.sessions.count, 1)
+    }
+
     // MARK: - What the user had marked
 
     func testMarksAndInterruptedAgentsSurviveARestart() async throws {

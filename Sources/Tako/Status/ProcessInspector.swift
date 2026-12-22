@@ -67,11 +67,24 @@ final class ProcessInspector: @unchecked Sendable {
     private var sessionTTYs: [String: Set<dev_t>] = [:]
     private var ledger = LedgerThrottle()
     private var ledgerFailed = false
+    private let ledgerURL: URL
+    /// What an earlier run started that still runs. Written to this run's ledger too, so the next
+    /// launch knows of it, but kept out of `recorded`: closing a terminal or quitting stops only
+    /// what this run started. Only touched on `queue`.
+    private var carried: Set<TrackedProcess> = []
     private let shells: Set<String> = ["login", "zsh", "bash", "sh", "fish", "-zsh", "-bash", "-sh", "-fish", "nu"]
     private let responsibleFor: (@convention(c) (pid_t) -> pid_t)? = {
         guard let symbol = dlsym(dlopen(nil, RTLD_NOW), "responsibility_get_pid_responsible_for_pid") else { return nil }
         return unsafeBitCast(symbol, to: (@convention(c) (pid_t) -> pid_t).self)
     }()
+
+    init(ledger url: URL = ProcessLedger.url) { ledgerURL = url }
+
+    /// Keeps an earlier run's processes on the ledger until each has gone. Call before `start`:
+    /// the first ledger this run writes replaces the one that names them.
+    func carry(_ processes: [TrackedProcess]) {
+        queue.async { self.carried.formUnion(processes) }
+    }
 
     func start(interval: TimeInterval = 2.5, onUpdate: @escaping @Sendable ([String: ProcessSnapshot]) -> Void) {
         self.timer?.cancel()
@@ -539,12 +552,16 @@ final class ProcessInspector: @unchecked Sendable {
             if !tree.isEmpty { next[session] = tree }
         }
         recorded = next
-        let all = Set(next.values.joined())
+        let stillCarried = carried.filter(SessionReaper.isRunning)
+        // Its session comes back now under the same id, which alone wouldn't make a write due.
+        let carriedEnded = stillCarried.count != carried.count
+        carried = stillCarried
+        let all = Set(next.values.joined()).union(carried)
         let now = Date()
-        guard ledger.isDue(all, now: now), let owner = SessionReaper.facts(mine) else { return }
+        guard carriedEnded || ledgerFailed || ledger.isDue(all, now: now), let owner = SessionReaper.facts(mine) else { return }
         do {
             let data = try JSONEncoder().encode(ProcessLedger(ownerPID: mine, ownerStart: owner.start, processes: Array(all)))
-            try data.write(to: ProcessLedger.url, options: .atomic)
+            try data.write(to: ledgerURL, options: .atomic)
             ledger.wrote(all, now: now)
             ledgerFailed = false
         } catch {
