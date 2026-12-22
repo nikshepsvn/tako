@@ -133,13 +133,21 @@ final class BoxPortsTests: XCTestCase {
         return (fd, try XCTUnwrap(port))
     }
 
+    /// The system hands out a number that is free on one address; another program of this Mac may hold
+    /// it on the other. So a number counts only if nobody else has it, and each case gets a few.
     func testAPortHeldOnAnyLocalAddressIsTaken() throws {
         for (host, v6Only, shared) in [("127.0.0.1", false, false), ("0.0.0.0", false, true), ("::1", true, true), ("::", false, true), ("::", true, true)] {
-            let server = try listen(host, v6Only: v6Only)
-            XCTAssertFalse(LocalPorts.isFree(server.port), "\(host) only6=\(v6Only)")
-            XCTAssertEqual(LocalPorts.isShared(server.port), shared, "\(host) only6=\(v6Only)")
-            close(server.fd)
-            XCTAssertTrue(LocalPorts.isFree(server.port), "\(host) closed")
+            let name = "\(host) only6=\(v6Only)"
+            var seen: [String] = []
+            let isRight = try (0..<5).contains { _ in
+                let server = try listen(host, v6Only: v6Only)
+                let held = (LocalPorts.isFree(server.port), LocalPorts.isShared(server.port))
+                close(server.fd)
+                let isFreeAgain = LocalPorts.isFree(server.port)
+                seen.append("free \(held.0), shared \(held.1), free once closed \(isFreeAgain)")
+                return held == (false, shared) && isFreeAgain
+            }
+            XCTAssertTrue(isRight, "\(name): \(seen)")
         }
     }
 
