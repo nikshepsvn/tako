@@ -96,6 +96,10 @@ extension ControlHandler {
             reply(.failure("@\(target.label) is a \(target.kind.displayName.lowercased()), not an agent with a workspace"))
             return
         }
+        guard !target.spec.isCloud else {
+            reply(.failure("@\(target.label) works on a cloud box, so its files aren't on this Mac. Ask it with send_message what it changed"))
+            return
+        }
         let root = store.workspaceRoot(of: target)
         let paths = (request.paths ?? []).compactMap { ClaimPath.normalize($0, root: root) }
         let (path, base, label) = (target.spec.workPath, target.spec.baseBranch, target.label)

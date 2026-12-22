@@ -22,7 +22,7 @@ extension SessionStore {
         let agents = orderedSessions.filter { session in
             !session.isSumi && session.kind != .browser && (wanted?.contains(session.id) ?? true)
         }
-        let probes: [GitProbe] = agents.filter(\.kind.isAgent).map { (id: $0.id, path: $0.spec.workPath, base: $0.spec.baseBranch) }
+        let probes: [GitProbe] = agents.filter { $0.kind.isAgent && !$0.spec.isCloud }.map { (id: $0.id, path: $0.spec.workPath, base: $0.spec.baseBranch) }
         DispatchQueue.global(qos: .userInitiated).async {
             let git = Self.probeGit(probes)
             var briefing: String?
