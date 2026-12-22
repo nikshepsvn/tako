@@ -597,6 +597,16 @@ an unpushed commit, work over the limits of `LocalWork`.
 Tested offline with real repositories, scripts and files, ssh and tmux played by stand-ins. Open: one
 signed-in round trip on a real box.
 
+`LIVE_MOVE=1 Tests/CloudHarness/run.sh features <repo>` is that round trip with a stand-in for Claude on both
+sides, for at most one box and $0.25; it hasn't been run yet. An agent on this Mac with an unpushed commit and
+staged, unstaged and new files first fails to move twice (signed out on the box; a copy that never reports in)
+and has to be the same process with the same files and conversation, with nothing left on the box. Then it
+moves, works there, is refused once on the way back over a file Claude would load by itself, and comes back
+into a new folder. Commit, files, what is staged and the conversation are compared each time, and every turn
+has to be in the conversation once. Until a move counts, both copies exist for some seconds, the new one with
+nothing to do; the check doesn't claim otherwise. Not covered: Claude itself, the menu and its question,
+moving in the middle of a turn, and a crash of Tako on a real box.
+
 ## Several boxes per project
 
 Code: `Cloud/ProjectBoxes.swift` (who goes where), `Model/SessionStore+Boxes.swift` (the question), and
@@ -631,7 +641,8 @@ the box's number in `CloudProject`. Tests: `ProjectBoxesTests`.
   both cases. `LIVE_COLD=1` runs only that part, with one agent and 11 minutes between stop and start, so that
   the agent has to resume. `LIVE_TEN=1` starts ten agents at once instead, and checks the boxes they went to,
   one env upload for each box, a folder for each agent and the questions asked, and prints the time until all
-  were ready and each box's free memory (with small programs in Claude's place). `LIVE_LINK=1` checks one agent's link instead. It refuses any box it isn't about, deletes
+  were ready and each box's free memory (with small programs in Claude's place). `LIVE_LINK=1` checks one agent's link instead,
+  and `LIVE_MOVE=1` one agent's way from this Mac to the box and back (see "Moving an agent"). It refuses any box it isn't about, deletes
   the ones it made, also after a failure or Ctrl-C, and asks boat about each. Not covered: Claude,
   Codex and agy themselves, their sign-ins, and Tako's real terminal. CI builds the driver (`cloud-harness` in app.yml); nothing runs it by itself.
 

@@ -6,6 +6,7 @@
 //        LIVE_COLD=1  only a box stopped for 11 minutes, when boat has let its memory go: 1 box, 18 minutes
 //        LIVE_TEN=1   only ten agents at once, on the boxes Tako picks for them: 3 boxes, 8 minutes
 //        LIVE_LINK=1  only the link between agent and Tako (FeaturesLink.swift): 1 box over mosh, 9 minutes
+//        LIVE_MOVE=1  only an agent that moves from this Mac to the box and back (FeaturesMove.swift): 1 box, 9 minutes
 // It works in a clone of its own and never in the checkout given. At most 2 boxes, $0.25 and 8
 // minutes unless said otherwise. HT_HOME/live/boxes-made lists the boxes it made, for whoever has to clean up after a kill.
 // Prints PASS or FAIL for each check, then RESULT OK or RESULT FAIL.
@@ -15,21 +16,25 @@ import Foundation
 @testable import Tako
 
 setvbuf(stdout, nil, _IOLBF, 0)
+if CommandLine.arguments.dropFirst().first == MacStandIn.hold {
+    while getppid() != 1 { sleep(1) }
+    exit(0)
+}
 
 /// Set when this program started itself again, for the check of a crash.
 let again = Again.read(ProcessInfo.processInfo.environment)
 let started = again?.started ?? Date()
 enum Mode: Sendable {
-    case all, cold, ten, link
+    case all, cold, ten, link, move
 
     /// At most so many boxes, each a request to boat that is let through.
     var boxes: Int { self == .all ? 2 : self == .ten ? 3 : 1 }
     /// Seconds after which the scenario is cut off; ending it and deleting the boxes takes up to a minute more.
-    var longest: Double { self == .cold ? 960 : self == .link ? 480 : 400 }
+    var longest: Double { self == .cold ? 960 : self == .link || self == .move ? 480 : 400 }
 
     /// Nil when more than one is asked for.
     static func chosen(_ environment: [String: String]) -> Mode? {
-        let asked = [("LIVE_COLD", Mode.cold), ("LIVE_TEN", .ten), ("LIVE_LINK", .link)].filter { environment[$0.0] == "1" }
+        let asked = [("LIVE_COLD", Mode.cold), ("LIVE_TEN", .ten), ("LIVE_LINK", .link), ("LIVE_MOVE", .move)].filter { environment[$0.0] == "1" }
         return asked.count > 1 ? nil : asked.first?.1 ?? .all
     }
 }
@@ -59,7 +64,14 @@ extension Pty {
 @MainActor
 final class PaneSurface: NSView, SessionSurface {
     weak var events: TerminalSurfaceEvents?
-    let pty = Pty()
+    let pty: Pty
+
+    /// An agent on this Mac starts in its folder and knows its session; a cloud agent's pane only reaches for the box.
+    init(_ spec: LaunchSpec) {
+        pty = spec.isCloud ? Pty() : Pty(folder: expandTilde(spec.cwd), extra: MacStandIn.environment(spec))
+        super.init(frame: .zero)
+    }
+    required init?(coder: NSCoder) { nil }
 
     func destroy() { pty.end() }
     func sendText(_ text: String) { pty.write(text) }
@@ -185,7 +197,7 @@ final class Scenario {
             DispatchQueue.main.async { answer(title.hasPrefix("Start another cloud box") && self.questions.count < self.mode.boxes) }
         }
         TerminalSessionFactory.store = store
-        TerminalSessionFactory.surfaceOverride = { _ in PaneSurface() }
+        TerminalSessionFactory.surfaceOverride = { PaneSurface($0) }
 
         let bridge = BridgeRouter(store: store)
         let server = HookServer(advisor: { _, _ in nil }, router: { bridge.route($0, session: $1, connection: $2) }) { [store] source, sessionID, body, sentAt in
@@ -198,7 +210,10 @@ final class Scenario {
         self.server = server
         Bridge.port = server.port
         ticking = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [unowned self] _ in
-            MainActor.assumeIsolated { self.sessions.tick(self.store.sessions) }
+            MainActor.assumeIsolated {
+                self.sessions.tick(self.store.sessions)
+                if self.mode == .move { self.lookAround() }
+            }
         }
     }
 
@@ -263,10 +278,10 @@ final class Scenario {
 
     /// The id git gives everything in a checkout but its .env.
     private static let treeCommands = [["read-tree", "HEAD"], ["add", "-A"], ["rm", "--cached", "-q", "--ignore-unmatch", "--", ".env"], ["write-tree"]]
-    func treeHere() throws -> String {
+    func treeHere(_ folder: URL? = nil) throws -> String {
         let index = ["GIT_INDEX_FILE": live.appendingPathComponent("index-\(random())").path]
         defer { index.values.forEach { try? FileManager.default.removeItem(atPath: $0) } }
-        return try Self.treeCommands.map { try git($0, index) }.last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return try Self.treeCommands.map { try git($0, at: folder, index) }.last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
     // MARK: - The box's side
@@ -451,14 +466,17 @@ final class Scenario {
             try await part("ten agents at once") { try await self.tenAtOnce() }
         case .link:
             try await link()
+        case .move:
+            try await thereAndBack()
         }
         lastChecks()
     }
 
     private func lastChecks() {
-        let more = mode.boxes - 1
+        let more = mode.boxes - 1, boxes = questions.filter { $0.hasPrefix("Start another cloud box") }.count
         check("only questions a user expects: the env files once, another box \(more == 0 ? "never" : more == 1 ? "once" : "at most \(more) times")",
-              envQuestions.count == 1 && (mode == .ten ? questions.count <= more : questions.count == more), "env files \(envQuestions.count) times; \(questions)")
+              envQuestions.count == 1 && (mode == .ten ? boxes <= more : boxes == more) && (mode == .move || boxes == questions.count),
+              "env files \(envQuestions.count) times; \(questions)")
         check("no secret went to boat but in standard input or a command's variables", Wire.shared.leaks.isEmpty, Wire.shared.leaks.joined(separator: ", "))
         if !Wire.shared.refused.isEmpty { say("     kept from boat: \(Wire.shared.refused.joined(separator: "; "))") }
     }
@@ -847,7 +865,7 @@ let home = ControlPaths.supportDirectory.path
 guard arguments.count == 2, let mode = chosen, environment["XCTestConfigurationFilePath"] != nil, environment["HT_HOME"]?.isEmpty == false,
       home != FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tako").path,
       again != nil || !["/cloud", "/live"].contains(where: { FileManager.default.fileExists(atPath: home + $0) }) else {
-    print("usage: FeaturesLive <repo>, at most one of LIVE_COLD=1, LIVE_TEN=1 and LIVE_LINK=1, with HT_HOME a new folder and XCTestConfigurationFilePath set (Tests/CloudHarness/run.sh features does that)")
+    print("usage: FeaturesLive <repo>, at most one of LIVE_COLD=1, LIVE_TEN=1, LIVE_LINK=1 and LIVE_MOVE=1, with HT_HOME a new folder and XCTestConfigurationFilePath set (Tests/CloudHarness/run.sh features does that)")
     exit(2)
 }
 // Only what is in the clone counts, not how this Mac's user has set git up.

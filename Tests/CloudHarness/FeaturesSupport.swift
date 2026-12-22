@@ -14,7 +14,8 @@ final class Pty: @unchecked Sendable {
     private var dropped = 0
     private static let kept = 200_000
 
-    init(columns: UInt16 = 120, rows: UInt16 = 40) {
+    /// `folder` and `extra`: where the shell starts, and what its environment has beside this program's.
+    init(columns: UInt16 = 120, rows: UInt16 = 40, folder: String? = nil, extra: [String: String] = [:]) {
         let fd = posix_openpt(O_RDWR | O_NOCTTY)
         guard fd >= 0, grantpt(fd) == 0, unlockpt(fd) == 0, let name = ptsname(fd).map({ String(cString: $0) }) else { return }
         // Held open until the shell has it: a size set while nobody has the terminal open is lost.
@@ -31,6 +32,7 @@ final class Pty: @unchecked Sendable {
         posix_spawn_file_actions_addopen(&actions, 0, name, O_RDWR, 0)
         posix_spawn_file_actions_adddup2(&actions, 0, 1)
         posix_spawn_file_actions_adddup2(&actions, 0, 2)
+        if let folder { posix_spawn_file_actions_addchdir_np(&actions, folder) }
         posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = (environment["PATH"] ?? "/usr/bin:/bin") + ":/opt/homebrew/bin:/usr/local/bin"
@@ -40,6 +42,7 @@ final class Pty: @unchecked Sendable {
         if environment["LC_ALL"] == nil, environment["LANG"]?.contains("UTF-8") != true { environment["LANG"] = "en_US.UTF-8" }
         environment["HISTFILE"] = "/dev/null"
         environment["BASH_SILENCE_DEPRECATION_WARNING"] = "1"
+        environment.merge(extra) { $1 }
         let words: [String] = ["/bin/sh", "-i"]
         var argv: [UnsafeMutablePointer<CChar>?] = words.map { strdup($0) } + [nil]
         var envp: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
@@ -85,6 +88,8 @@ final class Pty: @unchecked Sendable {
     func text(since mark: Int = 0) -> String {
         let shown = lock.withLock { Data(bytes.dropFirst(max(0, mark - dropped))) }
         return String(decoding: shown, as: UTF8.self)
+            // tmux and mosh may go to a line by its number instead of ending the one before.
+            .replacingOccurrences(of: "\u{1B}\\[[0-9;]*[Hd]", with: "\n", options: .regularExpression)
             .replacingOccurrences(of: "\u{1B}\\][^\u{07}\u{1B}]*(\u{07}|\u{1B}\\\\)|\u{1B}\\[[0-9;?>=]*[ -/]*[@-~]|\u{1B}[()][A-Z0-9]|\u{1B}[=>78]|\r|\u{0F}",
                                   with: "", options: .regularExpression)
     }
@@ -288,6 +293,8 @@ enum StandIn {
     static let folder = ".tako-live"
     static let ready = "LIVE_READY"
     static let heard = "LIVE_HEARD"
+    /// While this is in `folder`, it ends each turn and shows a prompt, as Claude does.
+    static let restsFile = "rests"
 
     static let program = #"""
     #!/bin/sh
@@ -322,9 +329,17 @@ enum StandIn {
       echo "token=$(printf '%s' "${CLAUDE_CODE_OAUTH_TOKEN:-}" | sha256sum | cut -c1-64)"
     } > "$live/$id.report"
     ht="$HOME/.tako/bin/ht"
+    # One that never gets as far as its first hook.
+    [ ! -f "$live/$id.mute" ] || { echo "LIVE_MUTE"; sleep 600; exit 1; }
+    rest() {
+      [ -f "$live/rests" ] || return 0
+      printf '{"hook_event_name":"Stop","session_id":"%s"}' "$id" | "$ht" hook claude
+      printf '❯ '
+    }
     printf '{"hook_event_name":"SessionStart","session_id":"%s","source":"startup"}' "$id" | "$ht" hook claude
     printf '{"hook_event_name":"UserPromptSubmit","session_id":"%s","prompt":"live check"}' "$id" | "$ht" hook claude
     printf 'LIVE_READY %s %s\n' "$how" "$id"
+    rest
     serve() {
       port=$(cat "$live/$id.serve")
       rm -f "$live/$id.serve"
@@ -336,7 +351,7 @@ enum StandIn {
         echo "LIVE_FAILED neither python3 nor node on the box"
       fi
     }
-    while :; do [ ! -f "$live/$id.serve" ] || serve; sleep 0.5; done &
+    while kill -0 $$ 2>/dev/null; do [ ! -f "$live/$id.serve" ] || serve; sleep 0.5; done &
     beats() {
       n=0
       while :; do
@@ -365,9 +380,17 @@ enum StandIn {
           printf '{"hookEventName":"PreInvocation","conversationId":"agy-1","invocationNum":0,"lastUserInput":"go"}' | "$ht" hook agy >/dev/null
           sleep 1
           printf '{"hookEventName":"Stop","conversationId":"agy-1"}' | "$ht" hook agy >/dev/null ;;
+        "live do work")
+          at=$(date +%s)
+          echo "done $at" > tako-live/done.txt && git add tako-live/done.txt &&
+            git -c user.name=Live -c user.email=live@example.invalid commit -q -m "live check: work on the box" -- tako-live/done.txt >/dev/null
+          echo "more $at" >> tako-live/staged.txt && git add tako-live/staged.txt
+          echo "more $at" >> tako-live/unstaged.txt
+          echo "later $at" > tako-live/later.txt ;;
         "live do beats") beats & ;;
         "live do leave") exit 0 ;;
       esac
+      rest
     done
     echo "LIVE_FAILED the pane's input ended"
     wait
