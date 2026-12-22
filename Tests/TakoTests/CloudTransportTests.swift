@@ -117,14 +117,16 @@ final class CloudTransportTests: XCTestCase {
     func testACloudAgentMakesNoWorktreeOnThisMac() throws {
         let repo = try makeRepo(origin: "git@github.com:me/web.git")
         defer { try? FileManager.default.removeItem(atPath: repo) }
-        let branch = try XCTUnwrap(GitInspector.query(repo)?.branch)
+        let info = try XCTUnwrap(GitInspector.query(repo))
+        let branch = info.branch
         for kind in [SessionKind.codex, .claude] {
             var spec = LaunchSpec(label: "site", kind: kind, cwd: repo)
             spec.cloud = true
+            if kind == .claude { spec.agentSessionId = "0b7e7c1e-1111-4222-8333-444455556666" }
             let before = try FileManager.default.subpathsOfDirectory(atPath: repo).sorted()
             let prepared = SessionLaunchPreparation.synchronous(spec, resume: false, worktree: true)
             XCTAssertNil(prepared.error)
-            XCTAssertEqual(prepared.spec.cwd, repo)
+            XCTAssertEqual(prepared.spec.cwd, info.mainRoot)
             XCTAssertEqual(prepared.spec.baseBranch, branch)
             XCTAssertFalse(prepared.spec.isWorktree, "nothing here to poll, warm, merge or remove")
             XCTAssertFalse(FileManager.default.fileExists(atPath: prepared.spec.workPath))

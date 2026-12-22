@@ -149,13 +149,21 @@ final class BoxBootstrapTests: XCTestCase {
         let repo = home.appendingPathComponent("work/web")
         try FileManager.default.createDirectory(at: repo.appendingPathComponent(".git"), withIntermediateDirectories: true)
         try "mine".write(to: repo.appendingPathComponent("notes"), atomically: true, encoding: .utf8)
+        stub("git", #"case "$*" in *fsck*) exit 1 ;; clone*) mkdir -p "$4/.git" ;; rev-parse*) exit 1 ;; worktree*) mkdir -p "$6" ;; esac; exit 0"#)
         let result = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
         XCTAssertEqual(result.status, 0, result.output)
         XCTAssertTrue(result.output.contains("cloned"), result.output)
         XCTAssertEqual(BoxBootstrap.notes(in: result.output).filter { $0.contains("was incomplete") }.count, 1)
         let kept = try FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent("work").path).filter { $0.contains(".broken-") }
-        XCTAssertEqual(kept.count, 1, "nothing on the box is deleted")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent("work/\(kept[0])/notes").path))
+        let aside = try XCTUnwrap(kept.first, "nothing on the box is deleted")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent("work/\(aside)/notes").path))
+        // A whole clone from before the marker existed is kept as it is.
+        try FileManager.default.removeItem(at: repo.appendingPathComponent(".git/tako-complete"))
+        try FileManager.default.removeItem(at: root.appendingPathComponent("tmux-session=tako-1a2b3c4d"))
+        stub("git", #"case "$*" in rev-parse*) exit 1 ;; clone*) exit 1 ;; worktree*) mkdir -p "$6" ;; esac; exit 0"#)
+        let again = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertEqual(again.status, 0, again.output)
+        XCTAssertFalse(again.output.contains("incomplete"), again.output)
     }
 
     func testACloneThatFailsOnceIsTriedAgainAndARefusalIsNot() throws {
