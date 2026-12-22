@@ -70,6 +70,14 @@ final class RequestDetailTests: XCTestCase {
         XCTAssertTrue(long.text.contains("more characters, readable only in Tako"))
     }
 
+    func testAFileChangeWithoutItsTextSaysSo() {
+        let request = detail("Edit", ["file_path": "/repo/a.ts"])
+        XCTAssertFalse(request.isComplete)
+        XCTAssertEqual(request.lines, ["Edit: a.ts", "(what changes shows only in its terminal)"])
+        XCTAssertEqual(banner(request, tool: "Edit").answers, .readOrDeny)
+        XCTAssertTrue(detail("Write", ["file_path": "/repo/a.ts", "content": ""]).isComplete)
+    }
+
     // MARK: - Banners
 
     private func banner(_ request: RequestDetail, tool: String = "Bash", question: PendingQuestion? = nil, plan: String? = nil) -> ApprovalBanner {

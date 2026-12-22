@@ -37,6 +37,8 @@ struct RequestDetail: Equatable, Identifiable {
     let summary: String
     /// Every line of the request. Never empty.
     let lines: [String]
+    /// False when the agent didn't say what it would write, only where: Codex's file changes.
+    let isComplete: Bool
     /// What `RiskyRequest` flags it for ("a recursive delete").
     let risk: String?
     /// The lines the flag is about, when it can be placed.
@@ -47,7 +49,8 @@ struct RequestDetail: Equatable, Identifiable {
     /// `workspace`: the agent's folder, which a write outside of counts as risky.
     init(tool: String, input: [String: Any], cwd: String?, workspace: String?) {
         summary = AgentText.describeTool(name: tool, input: input, cwd: cwd)
-        lines = Self.lines(tool: tool, input: input, cwd: cwd)
+        isComplete = !RiskyRequest.fileWriteTools.contains(tool) || input.keys.contains { Self.contentArguments.contains($0) }
+        lines = Self.lines(tool: tool, input: input, cwd: cwd) + (isComplete ? [] : ["(what changes shows only in its terminal)"])
         risk = RiskyRequest.reason(tool: tool, request: RiskyRequest.text(tool: tool, input: input), workspace: workspace)
         // For a file tool the flag is about the path, never the text being written.
         flagged = risk == nil ? [] : RiskyRequest.fileWriteTools.contains(tool)
@@ -58,16 +61,21 @@ struct RequestDetail: Equatable, Identifiable {
     init(summary: String) {
         self.summary = summary
         lines = Self.split(summary)
+        isComplete = true
         risk = nil
         flagged = []
     }
 
     // MARK: - The whole request as lines
 
+    /// Where a file tool carries what it writes.
+    private static let contentArguments: Set<String> = ["old_string", "new_string", "edits", "content", "new_source"]
+
     private static func lines(tool: String, input: [String: Any], cwd: String?) -> [String] {
         let label = AgentText.toolLabel(tool)
         var shown: Set<String> = []
         var body = AgentText.toolSubject(name: tool, input: input, cwd: cwd).map(split) ?? []
+        let hasSubject = !body.isEmpty
         func change(_ edit: [String: Any]) {
             body += marked("- ", edit["old_string"]) + marked("+ ", edit["new_string"])
             if edit["replace_all"] as? Bool == true { body.append("(everywhere it appears in the file)") }
@@ -101,7 +109,7 @@ struct RequestDetail: Equatable, Identifiable {
         }
         // Whatever else the call carries is part of what is being allowed.
         for key in input.keys.sorted() where !shown.contains(key) { body += argument(key, input[key]) }
-        guard let first = body.first else { return [label] }
+        guard hasSubject, let first = body.first else { return [label] + body }
         return ["\(label): \(first)"] + body.dropFirst()
     }
 

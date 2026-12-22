@@ -166,6 +166,16 @@ final class DelegationTests: XCTestCase {
         XCTAssertEqual(RiskyRequest.text(tool: "Write", input: ["file_path": "/a/b.ts", "content": "x"]), "/a/b.ts")
     }
 
+    func testSumiHearsTheWholeRequestOnOneLine() {
+        let (store, api, _) = fixture()
+        let call = PendingToolCall(tool: "Bash", input: ["command": "make\n" + String(repeating: "x", count: 600)], cwd: nil, workspace: nil)
+        api.pendingRequest = call.summary
+        api.pendingCall = call
+        let heard = store.waitDescription(api, reason: call.summary)
+        XCTAssertTrue(heard.contains("Bash: make ⏎ " + String(repeating: "x", count: 600)))
+        XCTAssertFalse(heard.contains("\n"), "a typed newline would submit it early")
+    }
+
     // MARK: - Helpers
 
     private func fixture() -> (SessionStore, TerminalSession, TerminalSession) {

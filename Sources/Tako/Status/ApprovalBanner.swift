@@ -41,7 +41,7 @@ struct ApprovalBanner: Equatable {
             body = shown.lines.joined(separator: "\n")
             let risk = request.risk.map { "Careful: " + $0 }
             subtitle = shown.isWhole ? risk ?? "" : risk.map { $0 + ". Not all shown." } ?? Self.partial
-            answers = shown.isWhole ? .allowOrDeny : .readOrDeny
+            answers = shown.isWhole && request.isComplete ? .allowOrDeny : .readOrDeny
         }
     }
 }

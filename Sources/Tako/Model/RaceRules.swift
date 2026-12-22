@@ -11,7 +11,7 @@ enum RaceRules {
     static func refusal(folder: String) -> UserFacingError? {
         let path = expandTilde(folder)
         let why: String, fix: String
-        if GitInspector.query(path) == nil {
+        if runGit(["-C", path, "rev-parse", "--git-dir"]) == nil {
             why = "isn't a Git repository"
             fix = "Start one agent, or run git init and commit there first."
         } else if runGit(["-C", path, "rev-parse", "--verify", "--quiet", "HEAD"]) == nil {

@@ -25,7 +25,7 @@ final class NotificationGateTests: XCTestCase {
     func testNeedsYouStaysTimelyButDoesNotFlap() {
         var gate = NotificationGate()
         guard case .deliver = gate.offer(item(a, "api", .needsYou), now: start) else { return XCTFail() }
-        XCTAssertEqual(gate.offer(item(a, "api", .needsYou), now: start + 2), .hold(until: start + NotificationGate.flapInterval))
+        XCTAssertEqual(gate.offer(item(a, "api", .needsYou), now: start + 2), .hold(until: start + max(NotificationGate.flapInterval, NotificationGate.burstWindow)))
         XCTAssertEqual(gate.flush(now: start + 4)?.sessionID, a, "a second wait right after the first is late, never lost")
         guard case .deliver = gate.offer(item(a, "api", .needsYou), now: start + 30) else { return XCTFail("a new wait in the same turn") }
     }
