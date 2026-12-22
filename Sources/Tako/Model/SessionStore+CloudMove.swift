@@ -239,7 +239,7 @@ struct CloudMoveQuestion: Sendable {
             }
             return .success(CloudMoveQuestion(toBox: !spec.isCloud, project: project, work: spec.isCloud ? nil : try MoveParcel.work(spec.workPath),
                                               sharing: spec.isCloud ? [] : sharing, hasOwnFolder: spec.hasOwnWorktree,
-                                              cost: CloudStart.read(folder: root, anywhere: true)))
+                                              cost: CloudStart.read(folder: root, asked: true)))
         } catch { return .failure(error as? MoveFailure ?? MoveFailure(error.localizedDescription)) }
     }
 

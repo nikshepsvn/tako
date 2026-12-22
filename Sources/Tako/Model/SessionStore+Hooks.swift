@@ -57,7 +57,28 @@ extension SessionStore {
         HookLog.append(source: source, sessionID: sessionID, json: json, bytes: payload.count)
         // Read here, off the main thread, so the stop is shown once with the right reset.
         if source == "claude", let record = LimitStop.record(forHook: json) { json["quota_limits"] = record }
+        // So is a test run's output, which can be long. Empty: it was no test run. Always set, so
+        // nothing a payload carries under this name is taken for it.
+        json[testSummaryKey] = testSummary(json) ?? ""
         return json
+    }
+
+    /// Where `parseHook` leaves what `testSummary` said.
+    private nonisolated static let testSummaryKey = "tako_test_summary"
+
+    /// The line that says how a test run went, from the hook that reports its end; nil for any other.
+    nonisolated private static func testSummary(_ json: [String: Any]) -> String? {
+        let event = json["hook_event_name"] as? String
+        guard event == "PostToolUse" || event == "PostToolUseFailure", json["tool_name"] as? String == "Bash",
+              let command = (json["tool_input"] as? [String: Any])?["command"] as? String,
+              TestCommand.matches(command) else { return nil }
+        let response = json["tool_response"] as? [String: Any]
+        // Sent to the background: it has only started, so there is no result yet.
+        guard response?["backgroundTaskId"] == nil else { return nil }
+        // Claude reports {stdout, stderr}; Codex the output as one string.
+        let output = [response?["stdout"] as? String, response?["stderr"] as? String, json["tool_response"] as? String, json["error"] as? String]
+            .compactMap { $0 }.joined(separator: "\n")
+        return TestCommand.summary(from: output, passed: event == "PostToolUse")
     }
 
     /// PostToolUse carries the tool's whole output; only Bash's is read (test evidence).
@@ -141,7 +162,9 @@ extension SessionStore {
             // A turn ending or a new prompt means nothing in line is still waiting either.
             if ["Stop", "StopFailure", "UserPromptSubmit"].contains(event) { dropAllApprovals(for: session) } else { dropApproval(for: session) }
             if event == "Stop" || event == "UserPromptSubmit" { session.allowedToolCalls = [] }
-            session.pendingQuestion = nil
+            // Only when there is one: setting it redraws the agent's row, and most tool calls end
+            // with nothing on it to change.
+            if session.pendingQuestion != nil { session.pendingQuestion = nil }
         }
 
         if session.isSumi, event == "Stop" || event == "StopFailure" { sumiConsent.turnEnded() }
@@ -171,9 +194,9 @@ extension SessionStore {
                     session.record(.prompt, summarize(prompt, limit: 200) ?? prompt)
                 }
             }
-            session.readyForReview = false
+            if session.readyForReview { session.readyForReview = false }
             session.editedThisTurn = false
-            session.agentStatus = nil
+            if session.agentStatus != nil { session.agentStatus = nil }
             if let prompt { messagesSeen(in: prompt, by: session) }
         case "PreToolUse":
             // Claude's own wait for the reset can go on without a new prompt. A subagent still
@@ -189,7 +212,7 @@ extension SessionStore {
                     session.pendingRequest = text
                     session.pendingCall = call
                     question = tool == "AskUserQuestion" ? PendingQuestion.parse(toolInput: input) : nil
-                    session.pendingQuestion = question
+                    if session.pendingQuestion != question { session.pendingQuestion = question }
                 }
                 let isEdit = ["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"].contains(tool)
                 if isEdit { session.editedThisTurn = true }
@@ -287,16 +310,7 @@ extension SessionStore {
     }
 
     private func recordTestEvidence(_ session: TerminalSession, _ json: [String: Any], failed: Bool) {
-        guard json["tool_name"] as? String == "Bash",
-              let command = (json["tool_input"] as? [String: Any])?["command"] as? String,
-              TestCommand.matches(command),
-              // Sent to the background: it has only started, so there is no result yet.
-              (json["tool_response"] as? [String: Any])?["backgroundTaskId"] == nil else { return }
-        // Claude reports {stdout, stderr}; Codex the output as one string.
-        let response = json["tool_response"] as? [String: Any]
-        let output = [response?["stdout"] as? String, response?["stderr"] as? String, json["tool_response"] as? String, json["error"] as? String]
-            .compactMap { $0 }.joined(separator: "\n")
-        let summary = TestCommand.summary(from: output, passed: !failed)
+        guard let summary = json[Self.testSummaryKey] as? String ?? Self.testSummary(json), !summary.isEmpty else { return }
         session.testEvidence = TestEvidence(passed: !failed, summary: summary, date: Date())
         session.record(.test, (failed ? "Tests failing: " : "Tests passed: ") + summary)
     }

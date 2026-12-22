@@ -67,6 +67,24 @@ final class SidebarRenderTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(own, 1, "the changed row redrew")
         XCTAssertLessThanOrEqual(own, 2, "another session's change redrew unrelated rows")
 
+        // What an agent is doing concerns neither the composer nor the footer; the layout and who
+        // is waiting do.
+        SidebarRenderCounter.chrome = 0
+        sessions[5].summary = "Read the tests"
+        store.objectWillChange.send()
+        settle(host)
+        XCTAssertEqual(SidebarRenderCounter.chrome, 0, "an agent's own news redrew the composer or the footer")
+        let savedLayout = UserDefaults.standard.string(forKey: "layout")
+        defer { UserDefaults.standard.set(savedLayout, forKey: "layout") }
+        store.setLayout(store.layout == .grid ? .split : .grid)
+        settle(host)
+        XCTAssertGreaterThanOrEqual(SidebarRenderCounter.chrome, 1, "the layout picker follows the layout")
+        SidebarRenderCounter.chrome = 0
+        sessions[2].apply(.processStarted, source: "render test", force: .needsInput("a question"))
+        store.objectWillChange.send()
+        settle(host)
+        XCTAssertGreaterThanOrEqual(SidebarRenderCounter.chrome, 1, "the footer says who is waiting")
+
         // A whole request laid out in one row leaves the others alone.
         SidebarRenderCounter.agentRows = 0
         let call = PendingToolCall(tool: "Bash", input: ["command": "make\nmake test"], cwd: nil, workspace: nil)

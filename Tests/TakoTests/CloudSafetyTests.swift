@@ -359,12 +359,12 @@ final class CloudSafetyTests: XCTestCase {
         let (store, server) = try serve([api, dev])
         defer { server.stop() }
         let offered = Set(mcpToolList(isSumi: false).compactMap { $0["name"] as? String })
-        for tool in offered.subtracting(BridgeScope.tools).union(["close_terminal", "answer_prompt", "anything_new", ""]) {
+        for tool in offered.subtracting(BridgeScope.tools).union(["answer_prompt", "anything_new", ""]) {
             let reply = try await call(server, as: api, tool, ["terminal": "devserver", "command": "true", "task": "x", "label": "x", "target": "file:///etc/passwd"])
             XCTAssertTrue(reply.isError, tool)
             XCTAssertFalse(reply.text.contains("devserver"), reply.text)
         }
-        for tool in ["restart_server", "start_server", "start_agent", "agent_changes", "team_board", "server_logs", "open_in_browser"] {
+        for tool in ["restart_server", "start_server", "agent_changes", "team_board", "server_logs", "open_in_browser"] {
             XCTAssertTrue(offered.contains(tool) && !BridgeScope.tools.contains(tool), tool)
         }
         XCTAssertEqual(store.sessions.count, 2)
@@ -379,9 +379,9 @@ final class CloudSafetyTests: XCTestCase {
 
     func testTheGitHubSignInIsSentOnlyWhenTurnedOn() {
         XCTAssertFalse(CloudSettings.sharesGitHub)
-        XCTAssertEqual(CloudSessions.secrets(claude: { "c" }, github: { XCTFail("not even read"); return "g" }), ["CLAUDE_CODE_OAUTH_TOKEN": "c"])
+        XCTAssertEqual(CloudSessions.secrets(github: { XCTFail("not even read"); return "g" }), [:])
         CloudSettings.sharesGitHub = true
-        XCTAssertEqual(CloudSessions.secrets(claude: { nil }, github: { "g" }), ["GH_TOKEN": "g"])
+        XCTAssertEqual(CloudSessions.secrets(github: { "g" }), ["GH_TOKEN": "g"])
     }
 
     // MARK: - Local or Cloud, per agent
@@ -426,13 +426,21 @@ final class CloudSafetyTests: XCTestCase {
         XCTAssertFalse(SessionLaunchPreparation.synchronous(spec, resume: false, worktree: false).spec.isCloud)
     }
 
-    func testCloudShowsOnlyWithAKey() async {
-        let without = CloudAvailability(lookup: { false }), with = CloudAvailability(lookup: { !Thread.isMainThread })
-        XCTAssertFalse(with.hasKey, "hidden until it has been looked up")
+    func testCloudIsReadyOnlyWithAKeyAndAWayToReachABox() async {
+        let without = CloudAvailability(lookup: { false }, sshKey: { true })
+        let with = CloudAvailability(lookup: { !Thread.isMainThread }, sshKey: { true })
+        let unreachable = CloudAvailability(lookup: { true }, sshKey: { false })
+        XCTAssertFalse(with.isKnown)
+        XCTAssertFalse(with.isReady, "not before it has been looked up")
+        await unreachable.refresh()
+        XCTAssertTrue(unreachable.hasKey && unreachable.isKnown)
+        XCTAssertFalse(unreachable.isReady)
         await without.refresh()
         await with.refresh()
         XCTAssertFalse(without.hasKey)
-        XCTAssertTrue(with.hasKey, "looked up off the main thread")
+        XCTAssertTrue(without.isKnown)
+        XCTAssertFalse(without.isReady)
+        XCTAssertTrue(with.isReady, "looked up off the main thread")
     }
 
     // MARK: - Nobody but the user starts a paid box

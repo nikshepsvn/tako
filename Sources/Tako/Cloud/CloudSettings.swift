@@ -14,6 +14,12 @@ enum CloudSettings {
     static let setupTitle = "Send My Agent Setup to Cloud Boxes"
     static let envTitle = "Env Files for Cloud Agents…"
     static let githubTitle = "Let Cloud Agents Use My GitHub Sign-In"
+    static let githubWarning = "Sends this Mac's gh sign-in to every cloud box, to clone private repositories and push. Any code that runs on a box can use it"
+    /// Whether Claude on boxes can run on a `claude setup-token` token kept on this Mac. Off:
+    /// Claude signs in once on each box, with its own sign-in. The screens and texts follow this.
+    static let usesClaudeToken = false
+    /// Ends every message about something cloud is missing.
+    static let setupHint = "Set it up in Settings › Cloud"
 
     static var forced: Bool { ProcessInfo.processInfo.environment["TAKO_CLOUD"] == "1" }
     /// `TAKO_CLOUD_TRANSPORT=ssh` skips mosh, for networks that drop UDP.
@@ -60,8 +66,11 @@ enum CloudSettings {
 
     /// Minutes with no agent activity before Tako stops a project's box.
     static var idleMinutes: Int {
-        let value = UserDefaults.standard.integer(forKey: idleKey)
-        return value > 0 ? value : 20
+        get {
+            let value = UserDefaults.standard.integer(forKey: idleKey)
+            return value > 0 ? value : 20
+        }
+        set { UserDefaults.standard.set(newValue, forKey: idleKey) }
     }
 
     /// Minutes an agent may claim to work while nothing on its box moves, before Tako stops it.
@@ -72,13 +81,14 @@ enum CloudSettings {
 
     /// Most dollars Tako's boxes may cost in one day on this Mac: about 27 hours of one box.
     static var dailyDollars: Double {
-        let value = UserDefaults.standard.double(forKey: dailyKey)
-        return value > 0 ? value : 1
+        get {
+            let value = UserDefaults.standard.double(forKey: dailyKey)
+            return value > 0 ? value : 1
+        }
+        set { UserDefaults.standard.set(newValue, forKey: dailyKey) }
     }
 
-    static var raiseLimitHint: String {
-        "To raise it, run in a terminal: defaults write \(Bundle.main.bundleIdentifier ?? "dev.hyperterm.app") \(dailyKey) 2"
-    }
+    static let raiseLimitHint = "You can raise it in Settings › Cloud."
 
     /// Names this Mac and Tako home in box labels: two Macs, or a dev build beside the app, never
     /// touch each other's boxes. A hash, so boat learns nothing about the machine from it.

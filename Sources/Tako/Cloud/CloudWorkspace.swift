@@ -4,14 +4,14 @@ import Foundation
 /// one costs this Mac no checkout and no disk.
 extension CloudTransport {
     /// The names `Workspaces.prepare` would give a local agent. Each carries the session's id:
-    /// this Mac can't see which branches the box has, and an agent must never be handed the
-    /// worktree of an earlier one with the same name.
+    /// this Mac can't see which branches the boxes have, and an agent must never be handed the
+    /// worktree of an earlier one with the same name, nor push to a branch of one on another box.
     static func workspace(for spec: LaunchSpec) -> Result<LaunchSpec, WorktreeError> {
         guard let info = GitInspector.query(expandTilde(spec.cwd)) else { return .failure(.notARepo(spec.cwd)) }
         var spec = spec
         spec.cwd = info.mainRoot
         spec.baseBranch = info.branch == "HEAD" ? nil : info.branch
-        let name = "\(spec.label)-\(spec.id.uuidString.lowercased().prefix(4))"
+        let name = "\(spec.label)-\(spec.id.uuidString.lowercased().prefix(8))"
         if spec.kind == .claude {
             spec.worktreeName = name
             spec.worktreeBranch = "worktree-\(name)"

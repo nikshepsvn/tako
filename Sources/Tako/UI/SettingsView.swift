@@ -49,12 +49,13 @@ extension Notification.Name {
 
 struct SettingsView: View {
     enum Pane: String, CaseIterable, Identifiable {
-        case general = "General", accounts = "Accounts", integrations = "Integrations", link = "Link"
+        case general = "General", accounts = "Accounts", cloud = "Cloud", integrations = "Integrations", link = "Link"
         var id: String { rawValue }
         var symbol: String {
             switch self {
             case .general: return "gearshape"
             case .accounts: return "person.crop.circle"
+            case .cloud: return "cloud"
             case .integrations: return "puzzlepiece.extension"
             case .link: return "antenna.radiowaves.left.and.right"
             }
@@ -63,11 +64,12 @@ struct SettingsView: View {
 
     @State var pane: Pane
     let signIn: (AgentAccount) -> Void
+    var newCloudAgent: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 0) {
             SegmentedTabs(options: Pane.allCases.map { ($0, $0.rawValue) }, selection: $pane)
-                .frame(width: 360)
+                .frame(width: 440)
             .padding(.vertical, Space.m)
             Hairline()
             switch pane {
@@ -76,6 +78,8 @@ struct SettingsView: View {
                 if let store = TerminalSessionFactory.store {
                     AccountsView(accounts: AccountStore.shared, usages: store.accountUsages, signIn: signIn)
                 }
+            case .cloud:
+                CloudSettingsView(setup: .shared, connectClaude: { TerminalSessionFactory.store?.openClaudeTokenPane() }, newCloudAgent: newCloudAgent)
             case .integrations: IntegrationSettings()
             case .link:
                 if let link = TerminalSessionFactory.store?.link { LinkSettings(link: link) }

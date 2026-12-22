@@ -24,6 +24,19 @@ protocol BoxProvider: Sendable {
     func result(_ id: String, process: Int) async throws -> BoxCommandResult?
     /// Stops a started command.
     func cancel(_ id: String, process: Int) async throws
+    /// How many boxes the account may run at once; nil when the provider doesn't say.
+    func limits() async throws -> BoxAccountLimits?
+}
+
+extension BoxProvider {
+    func limits() async throws -> BoxAccountLimits? { nil }
+}
+
+struct BoxAccountLimits: Equatable, Sendable {
+    var mostBoxes: Int?
+    var activeBoxes: Int?
+    var canStart: Bool?
+    var reason: String?
 }
 
 /// Saved until its outcome is known: sending the same request again, key and all, returns the
@@ -118,7 +131,7 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
     var description: String {
         switch self {
         case .noAPIKey:
-            return "No boat API key: add it to the Keychain as service tako-boat-api-key (account \(NSUserName()))"
+            return "No boat API key. " + CloudSettings.setupHint
         case .unauthorized(let message): return "boat refused the API key: \(message)"
         case .limit(let code, let message, let retry):
             return "boat limit reached (\(code)): \(message)" + (retry.map { " Retry in \($0) s." } ?? "")

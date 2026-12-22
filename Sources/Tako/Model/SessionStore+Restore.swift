@@ -75,6 +75,9 @@ extension SessionStore {
     /// Every session that exists, in list order, whether or not it has come back yet.
     var knownSpecs: [LaunchSpec] { restoration.merged(sessions.map(\.relaunchSpec)) }
 
+    /// What sessions.json holds. A Chrome helper ends with Tako: it is never opened again unasked.
+    var savedSpecs: [LaunchSpec] { knownSpecs.filter { $0.chromeHelperFor == nil } }
+
     // MARK: - Reading
 
     /// Reads what the last run saved, before anything can save over it. The sessions themselves
@@ -98,7 +101,7 @@ extension SessionStore {
         // A dev server whose agent is gone isn't restored, unless that agent may be an entry
         // this build can't read.
         let specs = saved.missing > 0 ? saved.entries : Self.ownedDevServers(saved.entries)
-        return cloudMovesSettled(specs).map { spec in
+        return cloudMovesSettled(specs.filter { $0.chromeHelperFor == nil }).map { spec in
             var spec = spec
             // Drop summaries derived from the old title-only heuristic.
             if spec.summary == spec.label { spec.summary = nil }
@@ -276,17 +279,29 @@ extension SessionStore {
         return marks
     }
 
+    /// Something the marks are made of may have changed: they are looked at in half a second, once
+    /// for everything that changes until then. Agents at work change many times a second, and
+    /// gathering every session's marks each time kept the main thread busy.
+    func marksMayHaveChanged() {
+        guard marksWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.marksWork = nil
+                self?.persistMarks()
+            }
+        }
+        marksWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
     /// Saves the marks when they changed, so a crash loses at most the last moment's.
     func persistMarks() {
         guard mayPersist else { return }
         let marks = currentMarks()
         guard marks != savedMarks else { return }
         savedMarks = marks
-        marksWork?.cancel()
         let url = marksFile
-        let work = DispatchWorkItem { marks.write(to: url) }
-        marksWork = work
-        Self.persistQueue.asyncAfter(deadline: .now() + 0.5, execute: work)
+        Self.persistQueue.async { marks.write(to: url) }
     }
 
     // MARK: - Interrupted agents

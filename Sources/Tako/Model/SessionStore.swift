@@ -171,8 +171,9 @@ final class SessionStore: ObservableObject {
     var confirmHandler: ((String, String, @escaping (Bool) -> Void) -> Void)?
 
     private var childCancellables: [UUID: AnyCancellable] = [:]
-    private var childChangeQueued = false
-    private var lastOutline: [SessionOutline] = []
+    /// Sessions that said they are changing since the store last compared them.
+    private var changedChildren: Set<UUID> = []
+    private var outlines: [UUID: SessionOutline] = [:]
     private var persistWork: DispatchWorkItem?
     let notifier = AttentionNotifier()
     /// Receipts for queued messages, gathered per sender.
@@ -187,6 +188,8 @@ final class SessionStore: ObservableObject {
     var messagesHeld: [SavedMessages.Item] = []
     /// Told of every turn whose result stands (TurnTracking).
     var onTurnSettled: [(TerminalSession, TurnResult) -> Void] = []
+    /// The helpers that work in the user's Chrome for cloud agents.
+    private(set) lazy var chromeHelpers = ChromeHelpers(store: self)
     /// Previews and tests post no banners.
     private(set) var notifiesUser = true
     /// Previews and tests write nothing to disk: the test host shares the app's support folder.
@@ -207,7 +210,7 @@ final class SessionStore: ObservableObject {
         tileOrder = []
         selectedID = previewSessions.first?.id
         recent = previewSessions.map(\.id)
-        lastOutline = previewSessions.map(SessionOutline.init)
+        for session in previewSessions { outlines[session.id] = SessionOutline(session) }
     }
 
     /// A store that loads and saves in `directory`, for tests of restoring.
@@ -339,7 +342,7 @@ final class SessionStore: ObservableObject {
     var projects: [(name: String, agents: [TerminalSession])] {
         var order: [String] = []
         var groups: [String: [TerminalSession]] = [:]
-        for session in sessions where session.kind.isAgent && !session.isSumi {
+        for session in sessions where session.kind.isAgent && !session.isSumi && !session.isChromeHelper {
             let name = session.git?.project ?? "Scratch"
             if groups[name] == nil { order.append(name) }
             groups[name, default: []].append(session)
@@ -370,20 +373,25 @@ final class SessionStore: ObservableObject {
 
     /// Rows observe their own session, so the store only re-publishes when something its own
     /// views read (grouping, ordering, counts, the attention queue) actually changed. Coalesced:
-    /// a poll that touches every session costs one comparison, not one re-render per property.
-    private func childWillChange() {
-        guard !childChangeQueued else { return }
-        childChangeQueued = true
+    /// a poll that touches every session costs one comparison, not one re-render per property. Only
+    /// the sessions that changed are compared; which ones there are, `sessions` publishes itself.
+    private func childWillChange(_ id: UUID) {
+        let queued = !changedChildren.isEmpty
+        changedChildren.insert(id)
+        guard !queued else { return }
         // objectWillChange fires before the value lands; compare once it has.
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.childChangeQueued = false
-                self.persistMarks()
-                let outline = self.sessions.map(SessionOutline.init)
-                guard outline != self.lastOutline else { return }
-                self.lastOutline = outline
-                self.objectWillChange.send()
+                let changed = self.changedChildren
+                self.changedChildren = []
+                self.marksMayHaveChanged()
+                var differs = false
+                for session in self.sessions where changed.contains(session.id) {
+                    let outline = SessionOutline(session)
+                    if self.outlines.updateValue(outline, forKey: session.id) != outline { differs = true }
+                }
+                if differs { self.objectWillChange.send() }
             }
         }
     }
@@ -412,6 +420,7 @@ final class SessionStore: ObservableObject {
         }
         let prepared = await SessionLaunchPreparation.prepare(spec, resume: resume, worktree: worktree,
                                                              isolateIfPossible: isolateIfPossible)
+        if !resume, prepared.spec.isCloud { return await finishOnBox(prepared) { finishLaunch($0, resume: false, select: select, task: task) } }
         return finishLaunch(prepared, resume: resume, select: select, task: task)
     }
 
@@ -426,6 +435,7 @@ final class SessionStore: ObservableObject {
         }
         let prepared = await SessionLaunchPreparation.prepare(spec, worktree: true)
         guard prepared.spec.hasOwnWorktree else { return .failure(RaceRefusal(why: prepared.isolationFailure ?? "no worktree was made")) }
+        if prepared.spec.isCloud { return .success(await finishOnBox(prepared) { finishLaunch($0, resume: false, select: select, task: task) }) }
         return .success(finishLaunch(prepared, resume: false, select: select, task: task))
     }
 
@@ -484,8 +494,8 @@ final class SessionStore: ObservableObject {
         if let task, !task.isEmpty { oweTurn(session, for: TurnTracker.launchTask) }
         sessions.insert(session, at: restoration.position(of: session.id, among: sessions.map(\.id)))
         if session.kind.isAgent, !session.isSumi { FirstRun.noteAgentStarted() }
-        childCancellables[session.id] = session.objectWillChange.sink { [weak self] _ in
-            self?.childWillChange()
+        childCancellables[session.id] = session.objectWillChange.sink { [weak self, id = session.id] _ in
+            self?.childWillChange(id)
         }
         onSurfaceChange?(session)
         if select { self.select(session) }
@@ -535,6 +545,7 @@ final class SessionStore: ObservableObject {
         // a Chromium renderer.
         // Its workspace's dev server goes too: restored without it, it would hold the port forever.
         if session.kind.isAgent { (browsers(ownedBy: session) + servers(ownedBy: session)).forEach(close) }
+        chromeHelpers.sessionClosed(session)
         dropAllApprovals(for: session)
         delegatedChildGone(session, .closed)
         messagesDropped(from: session, reason: "@\(session.label) was closed")
@@ -562,9 +573,12 @@ final class SessionStore: ObservableObject {
         forgetOverlaps(with: session)
         agentToolsSessionClosed(session)
         startupHealth.forget(session.id)
+        // Reopened, it comes back under the same id: nothing said about it before holds then.
+        sumiConsent.forget(prefix: "\(session.id)|")
         sumiHeard[session.id] = nil
         interrupted.remove(session.id)
         childCancellables[session.id] = nil
+        outlines[session.id] = nil
         addressBook.forget(session.id)
         recent.removeAll { $0 == session.id }
         onRemove?(session)
@@ -601,7 +615,7 @@ final class SessionStore: ObservableObject {
         // set: its window becoming key reports back as a choice of what is already chosen.
         if let session, session.isDetached { onShowDetached?(session) }
         onArrangementChange?()
-        persistMarks()
+        marksMayHaveChanged()
     }
 
     @discardableResult
@@ -673,7 +687,7 @@ final class SessionStore: ObservableObject {
 
     /// Sidebar order: agents by project, then servers and shells.
     var navigationOrder: [TerminalSession] {
-        projects.flatMap { $0.agents.flatMap { [$0] + browsers(ownedBy: $0) } } + utilities + looseBrowsers
+        projects.flatMap { $0.agents.flatMap { [$0] + chromeHelpers(ownedBy: $0) + browsers(ownedBy: $0) } } + utilities + looseBrowsers
     }
 
     func selectRelative(_ offset: Int) {
@@ -696,9 +710,11 @@ final class SessionStore: ObservableObject {
         notifier.updateBadge(count: attentionCount)
         if previous == .working { markFinished(session) }
         onStatusChange?()
-        reportToSumi(session, from: previous)
+        chromeHelpers.stateChanged(session)
+        // Sumi hears nothing of a Chrome helper: what it says comes from the user's signed-in pages.
+        if !session.isChromeHelper { reportToSumi(session, from: previous) }
         healthStateChanged(session, from: previous)
-        adoptIntoPhoneMode(session)
+        if !session.isChromeHelper { adoptIntoPhoneMode(session) }
         delegationStateChanged(session, from: previous)
         watchOverlaps(session, from: previous)
         agentToolsStateChanged(session)
@@ -726,6 +742,8 @@ final class SessionStore: ObservableObject {
             }
         case .failed(let reason):
             if !isVisible { session.unread = true }
+            // A box that stops takes all its agents with it: that is one notification, not ten.
+            if session.stateSource == "cloud box" { break }
             notifier.post(session: session, title: "@\(session.label) failed", body: reason, foreground: !isVisible, kind: .failed)
         case .exited(let code) where session.kind == .server && code != 0:
             session.unread = true
@@ -804,7 +822,7 @@ final class SessionStore: ObservableObject {
     func persist() {
         guard mayPersist else { return }
         persistWork?.cancel()
-        let specs = knownSpecs, unreadable = restoration.unreadable
+        let specs = savedSpecs, unreadable = restoration.unreadable
         let url = stateFile
         let work = DispatchWorkItem { Self.write(specs, unreadable: unreadable, to: url) }
         persistWork = work
@@ -821,7 +839,7 @@ final class SessionStore: ObservableObject {
         marksWork = nil
         // On screen until this moment.
         if NSApp.isActive { selected?.lastViewedAt = Date() }
-        let specs = knownSpecs, unreadable = restoration.unreadable, marks = currentMarks()
+        let specs = savedSpecs, unreadable = restoration.unreadable, marks = currentMarks()
         let url = stateFile, marksURL = marksFile
         Self.persistQueue.sync {
             Self.write(specs, unreadable: unreadable, to: url)
@@ -837,7 +855,7 @@ final class SessionStore: ObservableObject {
         persistWork?.cancel()
         persistWork = nil
         messagesChanged()
-        let specs = knownSpecs, unreadable = restoration.unreadable, url = stateFile
+        let specs = savedSpecs, unreadable = restoration.unreadable, url = stateFile
         return await withCheckedContinuation { continuation in
             Self.persistQueue.async {
                 let done: Void? = try? SavedListFile.encode(specs, unreadable: unreadable, pretty: true).write(to: url, options: .atomic)
@@ -926,7 +944,7 @@ struct SessionLabelReservations {
 }
 
 struct PreparedSessionLaunch {
-    let spec: LaunchSpec
+    var spec: LaunchSpec
     let config: ProjectConfig?
     let error: UserFacingError?
     /// Why the agent has no worktree though one was asked for.

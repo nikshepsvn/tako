@@ -17,21 +17,44 @@ struct BoxSnapshot: Equatable, Sendable {
     /// Commits and files no remote has; only from a poll that asked for it.
     var unpushed: Int?
     var changed: Int?
+    /// TCP ports the agents' processes listen on; nil when the box couldn't say.
+    var listeners: [BoxListener]?
+    /// More than any project opens; the box writes this list.
+    private static let maxListeners = 256
 
     /// Runs on the box. A process's CPU time counts for the agent whose pane started it; when a
     /// child ends, Linux adds its time to the parent's, so the sum only grows while work is done.
+    /// A listening socket is an agent's by the same tree, or by the session id in its environment
+    /// when it has left the tree. `ss` names the processes of this user only, so sshd, DNS and
+    /// other services are nobody's and never listed.
     /// `ht flush` sends on hooks that found no tunnel.
     static func script(work: Bool) -> String {
         #"""
         h="$HOME/.tako/bin/ht"; [ -x "$h" ] && { "$h" flush </dev/null >/dev/null 2>&1 & }
         echo "now $(date +%s)"
+        l=$(ss -ltnpH 2>/dev/null) && echo listening
         { tmux list-panes -a -F 'pane #{session_name} #{pane_dead} #{window_activity} #{pane_pid}' 2>/dev/null
-          cat "${TAKO_PROC_DIR:-/proc}"/[0-9]*/stat 2>/dev/null; } | awk '
+          printf '%s\n' "$l"
+          cat "${TAKO_PROC_DIR:-/proc}"/[0-9]*/stat 2>/dev/null; } | awk -v proc="${TAKO_PROC_DIR:-/proc}" '
+          function root_of(p, i) { for (i = 0; i < 64 && p > 1; i++) { if (p in root) return root[p]; p = up[p] }; return 0 }
+          function session_of(pid, c, v, id) {
+            c = "tr \"\\000\" \"\\n\" 2>/dev/null <\"" proc "/" pid "/environ\""; id = ""
+            while ((c | getline v) > 0) if (v ~ /^HT_SESSION_ID=[0-9A-Fa-f-]+$/) id = substr(v, 15)
+            close(c); return id
+          }
           $1 == "pane" { if (NF == 5) { n++; name[n] = $2; dead[n] = $3; seen[n] = $4; root[$5] = n }; next }
+          $1 == "LISTEN" { m++; addr[m] = $4; s = $0; while (match(s, /pid=[0-9]+/)) { who[m] = who[m] " " substr(s, RSTART + 4, RLENGTH - 4); s = substr(s, RSTART + RLENGTH) }; next }
+          NF == 0 { next }
           { pid = $1; sub(/^.*\) /, ""); up[pid] = $2; used[pid] = $12 + $13 + $14 + $15 }
           END {
-            for (pid in used) { p = pid; for (i = 0; i < 64 && p > 1; i++) { if (p in root) { sum[root[p]] += used[pid]; break }; p = up[p] } }
+            for (pid in used) if (r = root_of(pid)) sum[r] += used[pid]
             for (i = 1; i <= n; i++) print "pane", name[i], dead[i], seen[i], sum[i] + 0
+            for (i = 1; i <= m; i++) {
+              k = split(who[i], pids, " "); r = 0; id = ""
+              for (j = 1; j <= k && !r; j++) r = root_of(pids[j])
+              for (j = 1; j <= k && !r && id == ""; j++) id = session_of(pids[j])
+              if (r || id != "") print "port", (r ? name[r] : id), addr[i]
+            }
           }'
         """# + (work ? "\n" + workScript : "")
     }
@@ -55,14 +78,18 @@ struct BoxSnapshot: Equatable, Sendable {
         for line in output.split(separator: "\n") {
             let fields = line.split(separator: " ").map(String.init)
             switch fields.first {
-            case "now" where fields.count == 2: now = Int(fields[1])
+            case "now" where fields.count == 2: now = Self.number(fields[1])
             case "pane" where fields.count == 5:
-                guard let activity = Int(fields[3]), let ticks = Int(fields[4]) else { continue }
+                guard let activity = Self.number(fields[3]), let ticks = Self.number(fields[4]) else { continue }
                 let pane = Pane(alive: fields[2] == "0", activity: activity, ticks: ticks)
                 // A session with several panes runs while any does.
                 if panes[fields[1]]?.alive != true { panes[fields[1]] = pane }
+            case "listening" where fields.count == 1: listeners = listeners ?? []
+            case "port" where fields.count == 3:
+                guard let listener = BoxListener(owner: fields[1], address: fields[2]), (listeners?.count ?? .max) < Self.maxListeners else { continue }
+                listeners?.append(listener)
             case "work" where fields.count == 3:
-                guard let ahead = Int(fields[1]), let files = Int(fields[2]) else { continue }
+                guard let ahead = Self.number(fields[1]), let files = Self.number(fields[2]) else { continue }
                 unpushed = (unpushed ?? 0) + ahead
                 changed = (changed ?? 0) + files
             default: continue
@@ -70,6 +97,12 @@ struct BoxSnapshot: Equatable, Sendable {
         }
         guard let now else { return nil }
         self.now = now
+    }
+
+    /// Anything on the box can print these lines: a number no clock or count gets to is dropped,
+    /// before a sum of such numbers could overflow and end Tako.
+    private static func number(_ text: String) -> Int? {
+        Int(text).flatMap { (0...1_000_000_000_000).contains($0) ? $0 : nil }
     }
 }
 

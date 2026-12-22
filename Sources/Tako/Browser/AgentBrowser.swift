@@ -19,6 +19,8 @@ final class AgentBrowser {
         let stored = UserDefaults.standard.integer(forKey: "browserPort")
         return stored > 0 ? stored : 9339
     }
+    /// How many ports from there it tries.
+    nonisolated static let portTries = 40
     /// The port Chromium actually listens on once started.
     private(set) static var port = preferredPort
     static var endpoint: String { "http://127.0.0.1:\(port)" }
@@ -28,7 +30,10 @@ final class AgentBrowser {
     /// agents stay inside Tako's browsers.
     nonisolated static var agentsMayUseOutsideChrome: Bool {
         get { UserDefaults.standard.bool(forKey: "agentsUseOutsideChrome") }
-        set { UserDefaults.standard.set(newValue, forKey: "agentsUseOutsideChrome") }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "agentsUseOutsideChrome")
+            if !newValue { ChromeHelpers.settingTurnedOff() }
+        }
     }
 
     private(set) var startError: String?
@@ -54,7 +59,7 @@ final class AgentBrowser {
     func start() -> Bool {
         if isRunning { return true }
         if startError != nil { return false }
-        guard let free = (Self.preferredPort..<Self.preferredPort + 40).first(where: { !Self.portIsTaken($0) }) else {
+        guard let free = (Self.preferredPort..<Self.preferredPort + Self.portTries).first(where: { !Self.portIsTaken($0) }) else {
             startError = "No free port for the browser near \(Self.preferredPort)."
             return false
         }

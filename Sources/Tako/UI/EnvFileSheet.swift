@@ -72,18 +72,17 @@ enum EnvFileSheet {
 /// The Run menu's items for what goes along to a project's box.
 @MainActor
 final class CarryMenu: NSObject {
-    func add(to menu: NSMenu, root: String) {
+    func items(root: String) -> [NSMenuItem] {
         let env = NSMenuItem(title: CloudSettings.envTitle, action: #selector(chooseEnvFiles(_:)), keyEquivalent: "")
         env.target = self
         env.representedObject = root
         env.toolTip = "Which of this project's env files Tako sends to its boxes"
-        menu.addItem(env)
         let setup = NSMenuItem(title: CloudSettings.setupTitle, action: #selector(toggleSetup(_:)), keyEquivalent: "")
         setup.target = self
         setup.state = CloudSettings.sendsSetup ? .on : .off
         setup.toolTip = "Your own CLAUDE.md, AGENTS.md, skills, agents and commands, never settings, hooks or sign-ins. "
             + "Turned off, the next start takes them off the box again"
-        menu.addItem(setup)
+        return [env, setup]
     }
 
     @objc private func toggleSetup(_ sender: NSMenuItem) { CloudSettings.sendsSetup.toggle() }

@@ -36,6 +36,40 @@ final class SumiConsentTests: XCTestCase {
         XCTAssertNotNil(consent.userAnswered("push"))
     }
 
+    func testAPromptBehindAnotherQueuedOneIsNoYesToWhatCameAfterBoth() {
+        var consent = SumiConsent()
+        consent.turnStarted(byUser: true, at: at(0))
+        // Two prompts typed at 2 and 3 wait in the queue; Sumi hears of the push after them.
+        consent.tell("push", at: at(5))
+        consent.turnEnded(at: at(10))
+        consent.turnStarted(byUser: true, at: at(10.2))
+        consent.turnEnded(at: at(20))
+        consent.turnStarted(byUser: true, at: at(20.2))
+        XCTAssertNil(consent.userAnswered("push"), "the second may be as old as the first")
+        consent.turnEnded(at: at(30))
+        consent.turnStarted(byUser: false, at: at(30.5))
+        consent.turnEnded(at: at(40))
+        consent.turnStarted(byUser: true, at: at(40.2))
+        XCTAssertNil(consent.userAnswered("push"), "nor does a digest in between make it newer")
+
+        // Asked again, Sumi stops, and the user answers.
+        consent.turnEnded(at: at(50))
+        consent.turnStarted(byUser: true, at: at(55))
+        XCTAssertEqual(consent.userAnswered("push"), at(55))
+    }
+
+    func testAnInterruptedTurnIsNoDeadEnd() {
+        var consent = SumiConsent()
+        consent.turnStarted(byUser: true, at: at(0))
+        consent.tell("push", at: at(5))
+        // Esc: Claude reports no end of the turn.
+        consent.turnStarted(byUser: true, at: at(60))
+        XCTAssertNil(consent.userAnswered("push"))
+        consent.turnEnded(at: at(65))
+        consent.turnStarted(byUser: true, at: at(90))
+        XCTAssertNotNil(consent.userAnswered("push"))
+    }
+
     func testTypingInSumisTerminalMidTurnCounts() {
         var consent = SumiConsent()
         consent.turnStarted(byUser: false, at: at(0))
@@ -215,6 +249,59 @@ final class SumiConsentTests: XCTestCase {
             return XCTFail("told, then the user said yes")
         }
         XCTAssertTrue(second?.contains("\"allow\"") == true)
+    }
+
+    // MARK: - Always
+
+    /// The CLI's suggestions can reach far past the request, and "always" applies all of them.
+    func testAlwaysNamesEveryRuleItSetsAndAYesCoversOnlyThose() throws {
+        let (store, sumi) = fixture()
+        let api = store.sessions[0]
+        _ = store.delegate(api, scope: .count(5), note: nil)
+        func asks(_ rules: [[String: Any]]) -> String {
+            let suggestions: [[String: Any]] = [["type": "addRules", "behavior": "allow", "destination": "localSettings", "rules": rules],
+                                                ["type": "setMode", "mode": "acceptEdits", "destination": "session"]]
+            let payload: [String: Any] = ["tool_name": "Bash", "tool_input": ["command": "pnpm lint"], "cwd": "/workspace/atlas",
+                                          "permission_suggestions": suggestions]
+            return String(decoding: (try? JSONSerialization.data(withJSONObject: payload)) ?? Data(), as: UTF8.self)
+        }
+        let lint = ["toolName": "Bash", "ruleContent": "pnpm lint:*"], push = ["toolName": "Bash", "ruleContent": "git push:*"]
+        var first: String?, second: String?
+        store.registerApproval(for: api, source: "claude", payload: asks([lint])) { first = $0.text }
+        store.phoneModeSince = Date()
+        guard case .failure(let asked) = store.answerForSumi(api, .always, reason: nil) else { return XCTFail("always, unasked") }
+        for part in ["Bash(pnpm lint:*) in this project", "acceptEdits"] {
+            XCTAssertTrue(asked.description.contains(part), asked.description)
+        }
+        hook(store, sumi, "yes, always")
+
+        // The same command again, with a wider suggestion.
+        store.dropApproval(for: api)
+        first = nil
+        store.phoneModeSince = nil
+        store.registerApproval(for: api, source: "claude", payload: asks([lint, push])) { second = $0.text }
+        store.phoneModeSince = Date()
+        guard case .failure(let wider) = store.answerForSumi(api, .always, reason: nil, userApproved: true) else {
+            return XCTFail("a yes to one rule set another")
+        }
+        XCTAssertTrue(wider.description.contains("Bash(git push:*)"), wider.description)
+        store.sumiConsent.userTyped()
+        guard case .success = store.answerForSumi(api, .always, reason: nil, userApproved: true) else { return XCTFail("told, then a yes") }
+        XCTAssertTrue(try XCTUnwrap(second).contains("git push:*"))
+        XCTAssertNil(first)
+    }
+
+    func testEveryLastingChangeIsPutInWords() {
+        XCTAssertEqual(LastingGrant.describe([
+            ["type": "addRules", "rules": [["toolName": "WebFetch"], ["toolName": "Bash", "ruleContent": "ls:*"]], "destination": "userSettings"],
+            ["type": "addDirectories", "directories": ["/workspace/other"], "destination": "session"],
+            ["type": "codexDecision", "decision": "acceptForSession"],
+            ["type": "codexDecision", "decision": ["acceptWithExecpolicyAmendment": ["execpolicy_amendment": ["git", "push"]]]],
+            ["type": "somethingNew", "all": true],
+        ]), ["WebFetch in every project", "Bash(ls:*) in every project", "working in /workspace/other until it quits",
+             "requests like this one until it quits", "every command starting with git push", #"{"all":true,"type":"somethingNew"}"#])
+        XCTAssertEqual(PromptScreen.alwaysOption(" Proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for make\n   3. No\n", kind: .claude),
+                       "Yes, and don't ask again for make", "with no hook, what the dialog offers")
     }
 
     private func respond(_ store: SessionStore, _ sumi: TerminalSession, _ answer: String, request id: String?) -> ControlResponse {
