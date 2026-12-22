@@ -38,10 +38,16 @@ struct MoveLimits: Sendable {
     func check(files: Int, root: String) throws { try check((files, false), root: root) }
 
     private func check(_ bytes: (partialValue: Int, overflow: Bool), root: String) throws {
-        let free = min(room(root), room(FileManager.default.temporaryDirectory.path))
-        guard !bytes.overflow, bytes.partialValue <= free - spare else {
-            throw MoveFailure("this Mac has \(Self.size(max(0, free))) free, too little for the agent's \(Self.size(bytes.partialValue)) and some room to spare")
-        }
+        guard !bytes.overflow, bytes.partialValue <= left(root) else { throw tooFull(root, for: "the agent's \(Self.size(bytes.partialValue))") }
+    }
+
+    private func free(_ root: String) -> Int { min(room(root), room(FileManager.default.temporaryDirectory.path)) }
+
+    /// Bytes a move may still fill.
+    func left(_ root: String) -> Int { free(root) - spare }
+
+    func tooFull(_ root: String, for what: String) -> MoveFailure {
+        MoveFailure("this Mac has \(Self.size(max(0, free(root)))) free, too little for \(what) and some room to spare")
     }
 }
 

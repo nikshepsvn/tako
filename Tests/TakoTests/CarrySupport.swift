@@ -40,7 +40,7 @@ final class LocalBox: BoxProvider, @unchecked Sendable {
         """#)
     }
 
-    private func stub(_ name: String, _ body: String) {
+    func stub(_ name: String, _ body: String) {
         let url = bin.appendingPathComponent(name)
         try? ("#!/bin/sh\n" + body + "\n").write(to: url, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)

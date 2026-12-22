@@ -655,6 +655,8 @@ only lends it connections, so the tests run it as it is, on the real `BoxManager
 - *How much comes home.* At most 200 MB zipped, 1 GB unpacked and 200,000 files, and it must fit on this Mac's disk with
   500 MB to spare (`MoveLimits`). What the box says is checked before anything is fetched; the limits are
   then kept here too, whatever it said.
+  What the agent's folder will take is measured by this Mac before a file of it is written (`MoveMeasure`): its
+  commit's files, counted only up to the room there is, and what the patches make, read from the patches.
 - *Ending copies.* A copy to be ended is written down first. It is off the list only after a run that
   was asked to end it and worked. When the box never answered a start, the copy may still appear: it
   stays on the list, and `endStragglers` ends it when it shows.

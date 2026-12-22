@@ -55,8 +55,8 @@ enum MoveGit {
         return result.output
     }
 
-    static func line(_ arguments: [String], at folder: String, environment: [String: String] = [:], or why: String) throws -> String {
-        String(decoding: try run(arguments, at: folder, environment: environment, or: why), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    static func line(_ arguments: [String], at folder: String, environment: [String: String] = [:], input: Data? = nil, or why: String) throws -> String {
+        String(decoding: try run(arguments, at: folder, environment: environment, input: input, or: why), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// The staged part as a diff on top of the commit, and the index it makes. Files `work` leaves
@@ -311,12 +311,7 @@ struct MoveLanding: Sendable {
             if !wanted.isEmpty { _ = try MoveGit.run(["fetch", "-q", "--no-tags", bundle] + wanted, at: root, or: "git couldn't read the commits from the box") }
         }
         guard has(commit) else { throw MoveFailure("commit \(commit.prefix(8)) didn't arrive") }
-        // By git here: what the box said of its folder isn't proven, and a small commit can hold a very large file.
-        let files = try MoveGit.line(["ls-tree", "-r", "-l", commit], at: root, or: "git couldn't read commit \(commit.prefix(8))")
-        try limits.check(files: files.split(separator: "\n").reduce(0) { sum, line in
-            let parts = line.split(separator: " ", omittingEmptySubsequences: true)
-            return sum + (parts.count > 3 ? Int(parts[3].prefix { $0.isNumber }) ?? 0 : 0)
-        }, root: root)
+        try MoveMeasure.check(commit, patches: ["changes", "staged"].map(folder.appendingPathComponent), root: root, limits)
         for extra in new {
             guard try MoveGit.line(["rev-parse", "\(refs)/\(extra.number)"], at: root, or: "\(extra.title) didn't arrive") == extra.id else { throw MoveFailure("\(extra.title) didn't arrive") }
             // The zeros: only where there is none of that name.

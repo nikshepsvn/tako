@@ -315,6 +315,71 @@ final class MoveHomeTests: XCTestCase {
         await refused(scene, from: cloud, "this Mac has 3 MB free")
     }
 
+    /// The box says its folder takes nothing. 40 MB of zeros are a patch of 50 KB, and a file repeated
+    /// forty times is one of a few hundred bytes.
+    func testWhatThePatchesUnpackToIsMeasuredHere() async throws {
+        let scene = try MoveScene(), noise = Data((0..<1_000_000).map { _ in UInt8.random(in: 0...255) })
+        try noise.write(to: URL(fileURLWithPath: scene.folder + "/noise.bin"))
+        scene.mac.git(scene.folder, "add", "noise.bin")
+        scene.mac.git(scene.folder, "commit", "-q", "-m", "noise")
+        let (cloud, place) = try await moved(scene)
+        scene.box.stub("awk", "case \"$*\" in *'$4'*) cat > /dev/null; echo 0;; *) exec /usr/bin/awk \"$@\";; esac")
+        scene.limits.room = { _ in 12_000_000 }
+        var repeated = Data()
+        for _ in 0..<40 { repeated.append(noise) }
+        for (name, large) in [("zeros.bin", Data(count: 40_000_000)), ("noise.bin", repeated)] {
+            try large.write(to: URL(fileURLWithPath: place + "/" + name))
+            await refused(scene, from: cloud, "this Mac has 12 MB free")
+            scene.limits.room = { _ in 1_000_000_000 }
+            scene.limits.unpacked = 30_000_000
+            await refused(scene, from: cloud, "30 MB home at most")
+            // Only staged, and gone from the folder.
+            scene.mac.git(place, "add", name)
+            try FileManager.default.removeItem(atPath: place + "/" + name)
+            await refused(scene, from: cloud, "30 MB home at most")
+            scene.limits = MoveLimits(spare: 0, room: { _ in 12_000_000 })
+            scene.mac.git(place, "reset", "-q", "--hard")
+        }
+        scene.limits.room = { _ in 1_000_000_000 }
+        try repeated.write(to: URL(fileURLWithPath: place + "/noise.bin"))
+        let here = try await scene.move(from: cloud)
+        XCTAssertEqual(FileManager.default.contents(atPath: here.workPath + "/noise.bin"), repeated)
+    }
+
+    func testAPatchTakoCantMeasureIsRefused() throws {
+        let git = try GitFixture(), file = URL(fileURLWithPath: git.folder + "/patch")
+        func size(_ text: String) throws -> Int {
+            try Data(text.utf8).write(to: file)
+            return try MovePatch.size(file, limit: 1000)
+        }
+        let text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-literal 5000\n+copy from y\n"
+        XCTAssertEqual(try size(text), text.utf8.count + 4096)
+        let binary = "diff --git a/x b/x\nGIT binary patch\nliteral 900\nzabc\n\nliteral 800\nzabc\n"
+        XCTAssertEqual(try size(binary), binary.utf8.count + 4096 + 900)
+        for bad in ["literal +5", "literal -5", "literal  5", "literal 5x", "literal 99999999999999999999", "literal 1001", "delta 4\nzzz", "delta 4",
+                    "copy from a", "rename from a"] {
+            XCTAssertThrowsError(try size("diff --git a/x b/x\nGIT binary patch\n\(bad)\n"), bad)
+        }
+        XCTAssertThrowsError(try size("GIT binary patch\nliteral 600\nz\nGIT binary patch\nliteral 600\nz\n"), "together")
+    }
+
+    /// Ten folders in each of nine levels, all the same one: a billion files in ten small objects.
+    func testAFolderThatNeverEndsIsntReadToItsEnd() throws {
+        let git = try GitFixture()
+        git.write(git.root, "leaf", "x")
+        git.git(git.root, "add", "leaf")
+        var tree = git.git(git.root, "write-tree")
+        for _ in 0..<9 {
+            let list = git.folder + "/list"
+            try (0..<10).map { "040000 tree \(tree)\td\($0)\n" }.joined().write(toFile: list, atomically: true, encoding: .utf8)
+            tree = try MoveGit.line(["mktree"], at: git.root, input: Data(contentsOf: URL(fileURLWithPath: list)), or: "mktree")
+        }
+        let commit = git.git(git.root, "commit-tree", "-m", "all", tree), start = Date()
+        XCTAssertNil(try MoveMeasure.files(of: commit, at: git.root, most: 50_000_000))
+        XCTAssertThrowsError(try MoveMeasure.files(of: String(repeating: "0", count: 40), at: git.root, most: 50_000_000))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
+    }
+
     // MARK: - Nothing stays on the box
 
     func testTheParcelIsGoneFromTheBoxAfterEveryMove() async throws {
