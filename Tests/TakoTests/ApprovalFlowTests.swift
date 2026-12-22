@@ -205,8 +205,8 @@ final class ApprovalFlowTests: XCTestCase {
     func testConfirmationsWaitTheirTurn() throws {
         let queue = AgentConfirmations(notifier: AttentionNotifier(sink: RecordingNotificationSink())) { nil }
         var answers: [String] = []
-        queue.ask("First?", "a") { answers.append("first \($0)") }
-        queue.ask("Second?", "b") { answers.append("second \($0)") }
+        _ = queue.ask("First?", "a") { answers.append("first \($0)") }
+        _ = queue.ask("Second?", "b") { answers.append("second \($0)") }
         XCTAssertFalse(queue.waiting[1].panel.isVisible)
         try XCTUnwrap(queue.waiting.first?.buttons).deny.performClick(nil)
         XCTAssertEqual(answers, ["first false"])
