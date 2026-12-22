@@ -86,18 +86,21 @@ struct BoatProvider: BoxProvider {
 
     func limits() async throws -> BoxAccountLimits? {
         do {
-            // Starts wait for this answer and do without it when it doesn't come.
+            // Starts wait for this answer, and the user is asked when it doesn't come.
             let limits = try await send("GET", "limits", timeout: 10)
             let starts = limits["starts"] as? [String: Any], included = limits["startLimits"] as? [String: Any]
             func window(_ name: String, _ plan: String) -> BoxAccountLimits.Window {
                 let window = starts?[name] as? [String: Any]
-                return .init(limit: window?["limit"] as? Int ?? included?[plan] as? Int, remaining: window?["remaining"] as? Int)
+                return .init(limit: window?["limit"] as? Int ?? included?[plan] as? Int, remaining: window?["remaining"] as? Int,
+                             used: window?["used"] as? Int)
             }
+            let prices = (limits["overagePrices"] as? [String: Any])?["startBrackets"] as? [[String: Any]] ?? []
             return BoxAccountLimits(mostBoxes: limits["maxActiveSandboxes"] as? Int, activeBoxes: limits["activeSandboxes"] as? Int,
                                     canStart: limits["canStart"] as? Bool,
                                     reason: limits["startBlockedReason"] as? String ?? limits["blockedReason"] as? String,
                                     minute: window("minute", "perMinute"), hour: window("hour", "perHour"), day: window("day", "perDay"),
-                                    nextStartDollars: limits["nextStartDollars"] as? Double)
+                                    nextStartDollars: limits["nextStartDollars"] as? Double,
+                                    highestStartDollars: prices.compactMap { $0["dollars"] as? Double }.max())
         } catch BoxError.http(status: 403, _, _) {
             // A key limited to boxes can't read the account, and doesn't need to.
             return nil

@@ -9,8 +9,43 @@ import Foundation
 struct LocalWork: Equatable, Sendable {
     struct Limits: Sendable {
         var file = 5_000_000
+        /// Of what is sent. Changed files are held to it by their size on disk, before one is read.
         var total = 25_000_000
+        /// Changed files.
+        var count = 10_000
+        /// What unpushed commits may take in `.git`. Often far more than they take when sent, as
+        /// every version of a file can lie there whole, so only their bundle is held to `total`.
+        var stored = 100_000_000
+        /// For all of it, from the first git command on.
+        var seconds = 15.0
     }
+
+    /// The time left for one look at this Mac's work. Every git command ends with it, and nothing
+    /// goes on once it is over: the agent has started without the work by then.
+    struct Clock: Sendable {
+        private let limit: Double
+        private let end: TimeInterval
+
+        init(_ seconds: Double) { (limit, end) = (seconds, ProcessInfo.processInfo.systemUptime + seconds) }
+
+        func left() throws -> TimeInterval {
+            let left = end - ProcessInfo.processInfo.systemUptime
+            guard left > 0 else {
+                throw Refusal(why: "checking it takes longer than \(Int(limit.rounded(.up))) seconds\(LocalWork.wayOut)")
+            }
+            return left
+        }
+
+        /// Nil when git fails; throws when the time is over.
+        fileprivate func git(_ arguments: [String], at root: String) throws -> String? {
+            let said = Git.run(arguments, at: root, timeout: min(30, try left()))
+            if said == nil { _ = try left() }
+            return said
+        }
+    }
+
+    /// For work that is too much, not for work that holds a secret.
+    fileprivate static let wayOut = " (to have it there, push it, or leave less uncommitted)"
 
     var branch: String?
     var commit: String
@@ -38,9 +73,11 @@ struct LocalWork: Equatable, Sendable {
     /// The checkout a new agent carries on from. An agent with a worktree of its own is planned
     /// from the main checkout, but it was asked for on `base`, which may be checked out in a
     /// linked worktree: a branch is checked out in one place only.
-    static func source(root: String, base: String?) -> String {
-        guard let base, Git.run(["rev-parse", "--abbrev-ref", "HEAD"], at: root) != base,
-              let list = Git.run(["worktree", "list", "--porcelain"], at: root) else { return root }
+    static func source(root: String, base: String?) -> String { (try? source(root: root, base: base, clock: Clock(60))) ?? root }
+
+    private static func source(root: String, base: String?, clock: Clock) throws -> String {
+        guard let base, try clock.git(["rev-parse", "--abbrev-ref", "HEAD"], at: root) != base,
+              let list = try clock.git(["worktree", "list", "--porcelain"], at: root) else { return root }
         for block in list.components(separatedBy: "\n\n") {
             let lines = block.components(separatedBy: "\n")
             if lines.contains("branch refs/heads/" + base), let path = lines.first(where: { $0.hasPrefix("worktree ") }) {
@@ -50,29 +87,40 @@ struct LocalWork: Equatable, Sendable {
         return root
     }
 
+    /// What a new agent planned from `root` takes along: `source`, then `pack`, in one time limit.
+    static func find(root: String, base: String?, limits: Limits = Limits()) -> Outcome {
+        outcome(limits) { clock in try pack(try source(root: root, base: base, clock: clock), base: base, limits: limits, clock: clock) }
+    }
+
     /// `base`: the branch the agent's own worktree would start from; nil when it works in the clone,
     /// on GitHub's default branch. Blocking: many git commands, and reads what it sends.
     static func pack(_ folder: String, base: String?, limits: Limits = Limits()) -> Outcome {
-        guard let root = Git.run(["rev-parse", "--show-toplevel"], at: folder),
-              let commit = Git.run(["rev-parse", "--verify", "HEAD^{commit}"], at: root) else {
+        outcome(limits) { clock in try pack(folder, base: base, limits: limits, clock: clock) }
+    }
+
+    private static func outcome(_ limits: Limits, _ work: (Clock) throws -> Outcome) -> Outcome {
+        do { return try work(Clock(limits.seconds)) } catch let refusal as Refusal {
+            return .refused(refusal.why)
+        } catch {
+            return .refused(error.localizedDescription)
+        }
+    }
+
+    private static func pack(_ folder: String, base: String?, limits: Limits, clock: Clock) throws -> Outcome {
+        guard let root = try clock.git(["rev-parse", "--show-toplevel"], at: folder),
+              let commit = try clock.git(["rev-parse", "--verify", "HEAD^{commit}"], at: root) else {
             return .refused("this Mac's checkout has no commit yet")
         }
         for unfinished in ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
-            if let path = Git.run(["rev-parse", "--path-format=absolute", "--git-path", unfinished], at: root), FileManager.default.fileExists(atPath: path) {
+            if let path = try clock.git(["rev-parse", "--path-format=absolute", "--git-path", unfinished], at: root), FileManager.default.fileExists(atPath: path) {
                 return .refused("a merge or rebase is in progress on this Mac")
             }
         }
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("tako-carry-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: scratch) }
-        do {
-            try FileManager.default.createDirectory(at: scratch.appendingPathComponent("objects"), withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
-            return try Packer(root: root, commit: commit, scratch: scratch, limits: limits).pack(base: base)
-        } catch let refusal as Refusal {
-            return .refused(refusal.why)
-        } catch {
-            return .refused(error.localizedDescription)
-        }
+        try FileManager.default.createDirectory(at: scratch.appendingPathComponent("objects"), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        return try Packer(root: root, commit: commit, scratch: scratch, limits: limits, clock: clock).pack(base: base)
     }
 
     fileprivate struct Refusal: Error { var why: String }
@@ -91,7 +139,9 @@ struct LocalWork: Equatable, Sendable {
     // MARK: - Words
 
     static func size(_ bytes: Int) -> String {
-        bytes >= 1_000_000 ? String(format: bytes % 1_000_000 == 0 ? "%.0f MB" : "%.1f MB", Double(bytes) / 1_000_000) : "\(max(1, bytes / 1000)) KB"
+        if bytes >= 1_000_000_000 { return String(format: "%.1f GB", Double(bytes) / 1_000_000_000) }
+        if bytes >= 1_000_000 { return String(format: bytes % 1_000_000 == 0 ? "%.0f MB" : "%.1f MB", Double(bytes) / 1_000_000) }
+        return "\(max(1, bytes / 1000)) KB"
     }
 
     /// For the pane, once the box has proven it has it.
@@ -108,16 +158,22 @@ struct LocalWork: Equatable, Sendable {
     }
 }
 
+/// In this order: what is too much is refused by its size alone, before a file is read; then the
+/// changes are staged, looked through for secrets and written out as a diff; the commits last.
 private struct Packer {
+    /// Files are read this much at a time.
+    private static let portion = 4_000_000
+
     var root: String
     var commit: String
     var scratch: URL
     var limits: LocalWork.Limits
+    var clock: LocalWork.Clock
     private var environment: [String: String]
 
-    init(root: String, commit: String, scratch: URL, limits: LocalWork.Limits) throws {
-        (self.root, self.commit, self.scratch, self.limits) = (root, commit, scratch, limits)
-        guard let objects = Git.run(["rev-parse", "--path-format=absolute", "--git-path", "objects"], at: root) else {
+    init(root: String, commit: String, scratch: URL, limits: LocalWork.Limits, clock: LocalWork.Clock) throws {
+        (self.root, self.commit, self.scratch, self.limits, self.clock) = (root, commit, scratch, limits, clock)
+        guard let objects = try clock.git(["rev-parse", "--path-format=absolute", "--git-path", "objects"], at: root) else {
             throw LocalWork.Refusal(why: "git can't find its objects")
         }
         environment = [
@@ -134,8 +190,10 @@ private struct Packer {
         process.executableURL = URL(fileURLWithPath: Git.executable)
         process.arguments = ["-C", root, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"] + arguments
         process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
-        let result = try ChildProcess.run(process, input: input, capturesErrors: true, timeout: 120)
+        // A git that runs into the limit is stopped, with everything it started.
+        let result = try autoreleasepool { try ChildProcess.run(process, input: input, capturesErrors: true, timeout: try clock.left()) }
         guard result.succeeded else {
+            _ = try clock.left()
             let said = GitResult(errors: String(decoding: result.errors, as: UTF8.self), exitCode: result.exitCode, timedOut: result.timedOut).reason
             throw LocalWork.Refusal(why: "git \(arguments.first ?? "") failed: \(said)")
         }
@@ -152,17 +210,22 @@ private struct Packer {
         let name = try text(["rev-parse", "--abbrev-ref", "HEAD"])
         var work = LocalWork(branch: name == "HEAD" ? nil : name, commit: commit, tree: "")
         let unpushed = Int(try text(["rev-list", "--count", commit, "--not", "--remotes=origin"])) ?? 0
-        try stage(into: &work)
+        if unpushed > 0 { try checkStored(unpushed) }
+        let paths = try changedPaths(&work.leftOut)
+        try stage(paths, into: &work)
         work.tree = try text(["write-tree"])
-        work.diff = try git(["diff-tree", "-r", "-p", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
-                             "--src-prefix=a/", "--dst-prefix=b/", commit, work.tree])
+        work.diff = try diff(to: work.tree)
         if unpushed == 0, work.diff.isEmpty, startsThere(work.branch, base: base) { return .nothing(leftOut: work.leftOut) }
         if unpushed > 0 { try bundle(unpushed, into: &work) }
-        let size = work.diff.count + (work.bundle?.count ?? 0)
-        guard size <= limits.total else {
-            throw LocalWork.Refusal(why: "it is \(LocalWork.size(size)), over the \(LocalWork.size(limits.total)) Tako sends")
-        }
         return .work(work)
+    }
+
+    private func tooMuch(_ what: String) -> LocalWork.Refusal {
+        LocalWork.Refusal(why: "\(what) over the \(LocalWork.size(limits.total)) Tako sends\(LocalWork.wayOut)")
+    }
+
+    private func size(of file: URL) throws -> Int {
+        try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int ?? 0
     }
 
     /// Whether the box starts the agent on this branch by itself.
@@ -174,42 +237,76 @@ private struct Packer {
 
     // MARK: - Uncommitted changes
 
-    /// Fills the temporary index with the working tree as it is, but for what must stay here.
-    private func stage(into work: inout LocalWork) throws {
-        _ = try git(["read-tree", commit])
-        // The user's own index and ignore rules say what changed; only the paths are taken from it.
-        var paths: [String] = []
-        for record in try status() {
-            let isNew = record.hasPrefix("??"), path = String(record.dropFirst(3))
-            let full = (root as NSString).appendingPathComponent(path)
-            let attributes = try? FileManager.default.attributesOfItem(atPath: full)
-            if path.hasSuffix("/") { work.leftOut.append(LeftOut(path: path, why: "a repository of its own")); continue }
-            if attributes?[.type] as? FileAttributeType == .typeDirectory, !record.prefix(2).contains("D") { work.leftOut.append(LeftOut(path: path, why: "a submodule")); continue }
-            if attributes != nil {
-                if let why = CarrySecrets.name(path) { work.leftOut.append(LeftOut(path: path, why: why)); continue }
-                if let size = attributes?[.size] as? Int, size > limits.file {
-                    work.leftOut.append(LeftOut(path: path, why: "over \(LocalWork.size(limits.file))"))
+    /// What `git status` says of one path.
+    private struct Change {
+        var path: String
+        var isNew: Bool
+        var isDeleted: Bool
+        /// Its contents in the commit, when it is there.
+        var old: String?
+    }
+
+    /// The user's own index and ignore rules say what changed; only the paths are taken from it.
+    private func status() throws -> [Change] {
+        var own = self
+        own.environment["GIT_INDEX_FILE"] = nil
+        own.environment["GIT_OBJECT_DIRECTORY"] = nil
+        own.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = nil
+        let said = try own.git(["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none"])
+        return try records(said).map { record in
+            if record.hasPrefix("? ") { return Change(path: String(record.dropFirst(2)), isNew: true, isDeleted: false) }
+            // "1 <XY> <sub> <3 modes> <id in HEAD> <id in the index> <path>"; "u" is a conflict, with 4
+            // modes and 3 ids, the second one HEAD's.
+            let isConflict = record.hasPrefix("u ")
+            let fields = record.split(separator: " ", maxSplits: isConflict ? 10 : 8, omittingEmptySubsequences: false).map(String.init)
+            guard isConflict || record.hasPrefix("1 "), fields.count == (isConflict ? 11 : 9), let path = fields.last else {
+                throw LocalWork.Refusal(why: "git described a change in a way Tako doesn't know")
+            }
+            let old = fields[isConflict ? 8 : 6]
+            return Change(path: path, isNew: false, isDeleted: fields[1].contains("D"), old: old.contains { $0 != "0" } ? old : nil)
+        }
+    }
+
+    /// The paths to stage. Looks at names and sizes only, and no further than the limits.
+    private func changedPaths(_ leftOut: inout [LeftOut]) throws -> [String] {
+        var paths: [String] = [], deleted: [String] = [], total = 0
+        for change in try status() {
+            let path = change.path
+            let attributes = try? FileManager.default.attributesOfItem(atPath: (root as NSString).appendingPathComponent(path))
+            if path.hasSuffix("/") { leftOut.append(LeftOut(path: path, why: "a repository of its own")); continue }
+            if attributes?[.type] as? FileAttributeType == .typeDirectory, !change.isDeleted { leftOut.append(LeftOut(path: path, why: "a submodule")); continue }
+            if let attributes {
+                if let why = CarrySecrets.name(path) { leftOut.append(LeftOut(path: path, why: why)); continue }
+                let size = attributes[.size] as? Int ?? 0
+                if size > limits.file {
+                    leftOut.append(LeftOut(path: path, why: "over \(LocalWork.size(limits.file))"))
                     continue
                 }
-            } else if isNew { continue }
+                total += size
+            } else if change.isNew { continue } else if let old = change.old { deleted.append(old) }
             paths.append(path)
+            guard total <= limits.total else { throw tooMuch("its changed files are") }
+            guard paths.count <= limits.count else {
+                throw LocalWork.Refusal(why: "it has more than the \(limits.count) changed files Tako sends\(LocalWork.wayOut)")
+            }
         }
+        // A diff that deletes a file holds all of it.
+        total += try objects(deleted).values.reduce(0) { $0 + $1.size }
+        guard total <= limits.total else { throw tooMuch("its changed and deleted files are") }
+        return paths
+    }
+
+    /// Fills the temporary index with the working tree as it is, but for what must stay here.
+    private func stage(_ paths: [String], into work: inout LocalWork) throws {
+        _ = try git(["read-tree", commit])
         guard !paths.isEmpty else { return }
         let list = Data(paths.flatMap { Array($0.utf8) + [0] })
         _ = try git(["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], input: list)
         try unstageSecrets(into: &work)
     }
 
-    private func status() throws -> [String] {
-        var own = self
-        own.environment["GIT_INDEX_FILE"] = nil
-        own.environment["GIT_OBJECT_DIRECTORY"] = nil
-        own.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = nil
-        return records(try own.git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none"]))
-    }
-
     /// Looks at what was staged rather than at the files, which may change meanwhile, and puts
-    /// back GitHub's version of any that holds a secret.
+    /// back GitHub's version of any that holds a secret or has grown too big.
     private func unstageSecrets(into work: inout LocalWork) throws {
         var undo = ""
         // ":<old mode> <new mode> <old id> <new id> <status>", then the path.
@@ -219,11 +316,18 @@ private struct Packer {
             guard info.count == 5 else { throw LocalWork.Refusal(why: "git described a change in a way Tako doesn't know") }
             return (info, fields[index + 1])
         }
-        let blobs = try blobs(changes.flatMap { [$0.info[2], $0.info[3]] })
+        let staged = try objects(changes.map { $0.info[3] })
+        var pieces: [String: [String: String]] = [:]
+        try read(staged.filter { $0.value.isFile && $0.value.size <= limits.file }) { id, contents in
+            let found = CarrySecrets.pieces(in: contents)
+            if !found.isEmpty { pieces[id] = found }
+        }
         for (info, path) in changes {
             let isNew = info[4] == "A"
-            if info[4] != "D", let contents = blobs[info[3]], let what = CarrySecrets.added(contents, since: blobs[info[2]]) {
-                work.leftOut.append(LeftOut(path: path, why: "holds \(what)"))
+            // 160000 is a submodule's commit, which is no file.
+            if info[4] != "D", info[1] != "160000",
+               let why = try reasonToStay(staged[info[3]], pieces: pieces[info[3]] ?? [:], old: isNew ? nil : info[2]) {
+                work.leftOut.append(LeftOut(path: path, why: why))
                 undo += isNew ? "0 \(String(repeating: "0", count: info[3].count))\t\(path)\0" : "\(info[0]) \(info[2])\t\(path)\0"
                 continue
             }
@@ -232,22 +336,47 @@ private struct Packer {
         if !undo.isEmpty { _ = try git(["update-index", "-z", "--index-info"], input: Data(undo.utf8)) }
     }
 
+    private func reasonToStay(_ staged: Stored?, pieces: [String: String], old: String?) throws -> String? {
+        guard let staged, staged.isFile else { return "git can't read it" }
+        guard staged.size <= limits.file else { return "over \(LocalWork.size(limits.file))" }
+        guard !pieces.isEmpty else { return nil }
+        let known = try old.flatMap { try contents(of: $0, upTo: limits.file) }.map(CarrySecrets.pieces(in:)) ?? [:]
+        return pieces.filter { known[$0.key] == nil }.values.min().map { "holds \($0)" }
+    }
+
+    private func diff(to tree: String) throws -> Data {
+        let file = scratch.appendingPathComponent("changes")
+        _ = try git(["diff-tree", "-r", "-p", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
+                     "--src-prefix=a/", "--dst-prefix=b/", "--output=" + file.path, commit, tree])
+        guard try size(of: file) <= limits.total else { throw tooMuch("its changes are \(LocalWork.size(try size(of: file))),") }
+        return try Data(contentsOf: file)
+    }
+
     // MARK: - Commits
+
+    private func their(_ count: Int) -> String { "its \(count) unpushed commit\(count == 1 ? " is" : "s are")" }
+
+    /// Packing commits that hold gigabytes would take minutes; adding up what they take in `.git` doesn't.
+    private func checkStored(_ count: Int) throws {
+        guard let stored = Int(try text(["rev-list", "--objects", "--disk-usage", commit, "--not", "--remotes=origin"])) else {
+            throw LocalWork.Refusal(why: "git couldn't say how big its unpushed commits are")
+        }
+        guard stored <= limits.stored else { throw tooMuch("\(their(count)) \(LocalWork.size(stored)),") }
+    }
 
     private func bundle(_ count: Int, into work: inout LocalWork) throws {
         let file = scratch.appendingPathComponent("commits")
         _ = try git(["bundle", "create", "--quiet", file.path, "HEAD", "--not", "--remotes=origin"])
-        let data = try Data(contentsOf: file)
-        guard data.count <= limits.total else {
-            throw LocalWork.Refusal(why: "its \(count) unpushed commit\(count == 1 ? " is" : "s are") \(LocalWork.size(data.count)), "
-                + "over the \(LocalWork.size(limits.total)) Tako sends")
-        }
+        let packed = try size(of: file)
+        guard packed <= limits.total else { throw tooMuch("\(their(count)) \(LocalWork.size(packed)),") }
+        let all = work.diff.count + packed
+        guard all <= limits.total else { throw tooMuch("it is \(LocalWork.size(all)),") }
         // HEAD moved since it was read: the diff wouldn't fit the commits.
         guard try text(["rev-parse", "--verify", "HEAD^{commit}"]) == commit else { throw LocalWork.Refusal(why: "a commit was made just now") }
         work.needs = try text(["rev-list", "--boundary", commit, "--not", "--remotes=origin"]).split(separator: "\n")
             .filter { $0.hasPrefix("-") }.map { String($0.dropFirst()) }
         try checkCommits(needs: work.needs)
-        work.bundle = data
+        work.bundle = try Data(contentsOf: file)
         work.commits = count
     }
 
@@ -258,34 +387,79 @@ private struct Packer {
             let parts = line.split(separator: " ", maxSplits: 1)
             if parts.count == 2 { paths[String(parts[0])] = String(parts[1]) }
         }
-        for (id, contents) in try blobs(paths.keys.sorted()) {
+        let files = try objects(Array(paths.keys)).filter { $0.value.isFile }
+        for (id, file) in files {
             let path = paths[id] ?? ""
             if let why = CarrySecrets.name(path) { throw LocalWork.Refusal(why: "an unpushed commit holds \(path) (\(why))") }
-            let found = CarrySecrets.pieces(in: contents)
-            guard !found.isEmpty else { continue }
-            let known = needs.compactMap { try? git(["cat-file", "blob", "\($0):\(path)"]) }.map(CarrySecrets.pieces(in:))
+            // Too big to look through is too big to send.
+            guard file.size <= limits.total else { throw tooMuch("an unpushed commit holds \(path), which is \(LocalWork.size(file.size)),") }
+        }
+        try read(files) { id, contents in
+            let found = CarrySecrets.pieces(in: contents), path = paths[id] ?? ""
+            guard !found.isEmpty else { return }
+            let known = try needs.compactMap { try self.contents(of: "\($0):\(path)", upTo: limits.total) }.map(CarrySecrets.pieces(in:))
             if let what = found.filter({ piece in !known.contains { $0[piece.key] != nil } }).values.min() {
                 throw LocalWork.Refusal(why: "an unpushed commit holds \(what) in \(path)")
             }
         }
     }
 
-    /// The contents of those ids that are files, in one git process.
-    private func blobs(_ ids: [String]) throws -> [String: Data] {
-        let ids = Set(ids).filter { $0.contains { $0 != "0" } }
-        guard !ids.isEmpty else { return [:] }
-        let out = try git(["cat-file", "--batch"], input: Data(ids.map { $0 + "\n" }.joined().utf8))
-        var found: [String: Data] = [:]
-        var rest = out[...]
-        while let end = rest.firstIndex(of: 10) {
-            // "<id> <type> <size>", the contents and a line break; "<id> missing" has neither.
-            let head = String(decoding: rest[..<end], as: UTF8.self).split(separator: " ").map(String.init)
-            rest = rest[(end + 1)...]
-            guard head.count == 3, let size = Int(head[2]) else { continue }
-            guard rest.count > size else { throw LocalWork.Refusal(why: "git stopped half way through a file") }
-            if head[1] == "blob" { found[head[0]] = Data(rest.prefix(size)) }
-            rest = rest.dropFirst(size + 1)
+    // MARK: - Objects
+
+    /// What git says of an object without giving its contents.
+    private struct Stored {
+        var isFile: Bool
+        var size: Int
+    }
+
+    /// By name as given, an id or "<commit>:<path>"; without those that aren't there.
+    private func objects(_ names: [String]) throws -> [String: Stored] {
+        // A name with a line break in it would be two.
+        let names = Set(names).filter { $0.contains { $0 != "0" } && !$0.contains("\n") }.sorted()
+        guard !names.isEmpty else { return [:] }
+        let said = String(decoding: try git(["cat-file", "--batch-check=%(objecttype) %(objectsize)"], input: Data(names.map { $0 + "\n" }.joined().utf8)), as: UTF8.self)
+        let lines = said.split(separator: "\n", omittingEmptySubsequences: false)
+        var found: [String: Stored] = [:]
+        for (name, line) in zip(names, lines) {
+            // "<type> <size>", or "<name> missing".
+            let parts = line.split(separator: " ")
+            guard parts.count == 2, let size = Int(parts[1]) else { continue }
+            found[name] = Stored(isFile: parts[0] == "blob", size: size)
         }
         return found
+    }
+
+    /// Hands over the contents of each, a portion in memory at a time.
+    private func read(_ objects: [String: Stored], _ body: (String, Data) throws -> Void) throws {
+        var portion: [String] = [], size = 0
+        for (id, object) in objects.sorted(by: { $0.key < $1.key }) {
+            if size + object.size > Self.portion, !portion.isEmpty {
+                try readPortion(portion, body)
+                (portion, size) = ([], 0)
+            }
+            portion.append(id)
+            size += object.size
+        }
+        if !portion.isEmpty { try readPortion(portion, body) }
+    }
+
+    private func readPortion(_ ids: [String], _ body: (String, Data) throws -> Void) throws {
+        let out = try git(["cat-file", "--batch=%(objectsize)"], input: Data(ids.map { $0 + "\n" }.joined().utf8))
+        var rest = out[...]
+        for id in ids {
+            // The size, the contents and a line break.
+            guard let end = rest.firstIndex(of: 10), let size = Int(String(decoding: rest[..<end], as: UTF8.self)), rest.endIndex - end > size + 1 else {
+                throw LocalWork.Refusal(why: "git stopped half way through a file")
+            }
+            _ = try clock.left()
+            try body(id, rest[(end + 1)..<(end + 1 + size)])
+            rest = rest[(end + size + 2)...]
+        }
+    }
+
+    /// Nil when it isn't there or is bigger than that: nothing in it counts as known then.
+    private func contents(of name: String, upTo limit: Int) throws -> Data? {
+        guard let object = try objects([name])[name], object.isFile, object.size <= limit else { return nil }
+        return try git(["cat-file", "blob", name])
     }
 }

@@ -88,6 +88,7 @@ struct BoxStart: Sendable {
         var setup = await first
         if home != Self.home { setup = await attempt(request, box: box, signIns: signIns, carried: carried, home: home) }
         let output = try setup.get()
+        clock.setUp(output)
         for note in BoxBootstrap.notes(in: output) { request.tell(.note(note)) }
         request.tell(.step("Opening the agent"))
         // After this start, and beside everything that follows.
@@ -125,10 +126,15 @@ struct BoxStart: Sendable {
                                      home: home, ended: record?.ended ?? []).merging(carried) { $1 }
         }
         let launcher = BoxBootstrap.launcher(for: plan)
-        let setup = BoxSetup(provider: provider, boxID: box, pause: pause, onStep: { request.tellAll(.step($0)) })
+        let setup = BoxSetup(provider: provider, boxID: box, pause: pause, onStep: { request.tellAll(.step($0)) },
+                             onWait: { request.tellAll(.step($0)) }, look: BoxBootstrap.look(session: plan.tmuxSession))
+        // The light script does this agent's part only, so the other panes have nothing to hear of it.
+        var own = setup
+        own.onStep = { request.tell(.step($0)) }
+        let light = own
         let result = try await gate.run(
             box: box, stamp: BoxBootstrap.stamp(files), known: known,
-            light: { try await setup.answer(BoxBootstrap.script(files: files, light: true), env: try await env(), stdin: launcher, isSetUp: true) },
+            light: { try await light.answer(BoxBootstrap.script(files: files, light: true), env: try await env(), stdin: launcher, isSetUp: true) },
             full: { try await setup.answer(BoxBootstrap.script(files: files), env: try await env(), stdin: launcher, isSetUp: known) })
         let output = try BoxSetup.checked(result).stdout
         if !known { await boxes.markBootstrapped(project, version: BoxBootstrap.version) }

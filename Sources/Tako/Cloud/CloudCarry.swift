@@ -43,6 +43,7 @@ final class CloudCarry {
     private let directory: URL
     var home = NSHomeDirectory()
     var patience = 120.0
+    var workLimits = LocalWork.Limits()
     var pause: @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
     /// The paths the user picked; nil when they couldn't be asked.
     var ask: @MainActor (EnvQuestion) async -> Set<String>? = EnvFileSheet.ask
@@ -136,8 +137,8 @@ final class CloudCarry {
         let root = plan.localRoot ?? plan.projectRoot, base = plan.worktreePath == nil ? nil : plan.worktreeBase
         let key = root + "\n" + (base ?? "")
         if let running = packing[key] { return running }
-        let task = Task {
-            let outcome = await Task.detached { LocalWork.pack(LocalWork.source(root: root, base: base), base: base) }.value
+        let task = Task { [workLimits] in
+            let outcome = await Task.detached { LocalWork.find(root: root, base: base, limits: workLimits) }.value
             self.packing[key] = nil
             return outcome
         }

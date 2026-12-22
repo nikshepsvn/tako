@@ -13,6 +13,8 @@
 #                  that crashes and starts again; one box
 #     LIVE_MOVE=1  instead: an agent on this Mac moves to the box, works there and comes back, after two moves
 #                  that fail and one refused; one box. A stand-in takes Claude's place here too
+#     LIVE_BIG=1   instead: two agents in a big project with 1.2 GB of files git doesn't know; one box
+#     LIVE_SEARCH=1  also, alone or with LIVE_COLD: times the two looks for unpushed work beside a real node_modules; 4 minutes longer
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 H="$ROOT/Tests/CloudHarness"
@@ -28,7 +30,7 @@ cp "$H/XCTestShim.swift" "$W/Sources/XCTest/XCTest.swift"
 cp "$H/FeaturesLive.swift" "$W/Sources/FeaturesLive/main.swift"
 cp "$H/FeaturesSupport.swift" "$H/FeaturesLink.swift" "$H/FeaturesMove.swift" "$W/Sources/FeaturesLive/"
 rm -f "$W"/Sources/Runner/*Tests.swift
-for t in BoatProviderTests BoxManagerTests CloudTransportTests BoxBootstrapTests CloudBridgeTests CloudSafetyTests CloudFastTests CloudSetupTests BridgeTests BoxPortsTests SwarmTests BoxListTests BoxWorkTests ProjectBoxesTests BoxSignInTests CloudSignInsTests CarrySupport CarryEnvTests CarryWorkTests CarrySetupTests GitFixture ChromeHelperTests MessagingTestSupport; do
+for t in BoatProviderTests BoxManagerTests CloudTransportTests BoxBootstrapTests CloudBridgeTests CloudSafetyTests CloudFastTests CloudSetupTests BridgeTests BoxPortsTests SwarmTests BoxListTests BoxWorkTests ProjectBoxesTests BoxSignInTests CloudSignInsTests CarrySupport CarryEnvTests CarryWorkTests CarryLimitsTests CarrySecretsTests CarrySetupTests GitFixture ChromeHelperTests MessagingTestSupport; do
   ln -sfn "$ROOT/Tests/TakoTests/$t.swift" "$W/Sources/Runner/$t.swift"
 done
 cat > "$W/Package.swift" <<PKG

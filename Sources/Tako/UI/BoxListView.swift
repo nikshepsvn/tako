@@ -60,7 +60,7 @@ struct BoxListView: View {
             TableColumn("Today") { Text(CloudSettings.dollars($0.dollarsToday)).font(Typeface.body.monospacedDigit()) }
                 .width(60)
             TableColumn("Not pushed") { row in
-                Text(row.workText).foregroundStyle(row.loss.isSerious ? Palette.attention : Tone.muted).lineLimit(2).help(row.workText)
+                Text(row.workText).foregroundStyle(row.isAtRisk ? Palette.attention : Tone.muted).lineLimit(2).help(row.workText)
             }
             .width(min: 130, ideal: 170)
             TableColumn("Action") { action($0) }

@@ -31,6 +31,8 @@ struct BoxLedger: Codable, Equatable {
     var creating: [String: Pending] = [:]
     /// Starts boat took extra money for. Optional: files from before have none.
     var extraStarts: [ExtraStart]?
+    /// When the user last agreed to a day's starts with a key that can't read what they cost.
+    var unpricedYes: Date?
 
     struct Pending: Codable, Equatable {
         var request: BoxCreateRequest
