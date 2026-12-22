@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = MainWindowController(store: store)
         windowController = controller
         controller.showWindow(nil)
+        LaunchTiming.watchWindow(controller.window)
 
         statusBar = StatusBarController(store: store)
         startControlServer()
@@ -87,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.startLink()
         NSApp.activate(ignoringOtherApps: true)
         restoreWhenReady()
+        LaunchTiming.mark(.didFinish)
     }
 
     /// The launch sweep and the rest of launch, each of which calls `restoreWhenReady`.
@@ -99,6 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stepsBeforeRestore -= 1
         guard stepsBeforeRestore == 0 else { return }
         _ = store.restore()
+        LaunchTiming.watchRestore(store.sessions)
         store.collectLeftoverWork()
     }
 
@@ -181,6 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             try server.start()
             controlServer = server
+            LaunchTiming.socketListening()
         } catch {
             NSLog("tako: control socket failed: %@", String(describing: error))
         }

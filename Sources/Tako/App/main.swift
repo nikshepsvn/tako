@@ -15,6 +15,7 @@ private func scrubInheritedSessionEnvironment() {
     }
 }
 
+MainActor.assumeIsolated { LaunchTiming.mark(.main) }
 scrubInheritedSessionEnvironment()
 // First, before anything resolves ControlPaths.supportDirectory (the store, the socket, the
 // hand-off check), so every path this launch uses is the moved one.
@@ -30,5 +31,6 @@ MainActor.assumeIsolated {
     let delegate = AppDelegate()
     app.delegate = delegate
     app.setActivationPolicy(.regular)
+    MainThreadProbe.installIfAsked()
     withExtendedLifetime(delegate) { app.run() }
 }
