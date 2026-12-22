@@ -420,8 +420,8 @@ final class CloudSessions {
             pulses[id, default: AgentPulse()].note(pane, boxNow: snapshot.now, at: now)
         }
         openPorts(snapshot, box: box)
-        guard let unpushed = snapshot.unpushed, let changed = snapshot.changed, let key = boxIDs.first(where: { $0.value == box })?.key else { return }
-        Task { await boxes.note(BoxWork(unpushed: unpushed, changed: changed, checkedAt: now), project: key) }
+        guard let work = snapshot.work(at: now), let key = boxIDs.first(where: { $0.value == box })?.key else { return }
+        Task { await boxes.note(work, project: key) }
     }
 
     /// Opens on this Mac what the box's running agents listen on. Only a link that is up can.
