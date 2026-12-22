@@ -704,7 +704,9 @@ Each move keeps the box it reached for itself, so another one that connects, or 
 it; the ssh link is one per box. What a failed move couldn't take off the box is written down
 (`MoveJournal.leave`), named on the card, and tried again whenever Tako connects to that box, its link comes
 back, or a move reaches it (`MoveBoxes.tidy`): with the comparison above, and never ending the agent itself if
-it lives on that box by then.
+it lives on that box by then. A move that fails while Tako runs takes its copy away by the same comparison: the
+copy may have run for a moment, or somebody was in its folder. Files git ignores count when they are newer than the
+mark that is made once everything has arrived.
 
 Not offered: Codex (it finds a copied rollout, but asks which folder to use) and agy (unknown). Refused in
 words, by the same script on both sides (`MoveScripts.refusals`): a repository inside the project, a submodule

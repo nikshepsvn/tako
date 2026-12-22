@@ -81,6 +81,16 @@ struct MoveRecord: Codable, Equatable {
         (direction == .toMac ? "What it had packed is still on the box" : "A copy of its work is still on the box" + (copied.map { ", in \(place($0))" } ?? ""))
             + ". Tako takes it away once it reaches that box again"
     }
+    func words(for left: MoveBoxes.Left) -> String? {
+        switch left {
+        case .nothing: return nil
+        case .work: return changedOnBox
+        case .unknown: return stillOnBox
+        }
+    }
+    var changedOnBox: String {
+        "The copy that a move had left on the box has changes of its own, so it stays" + (copied.map { ", in " + place($0) } ?? "")
+    }
     func place(_ copied: Copied) -> String { "~/work/\(project.name)/\(copied.path) on branch \(copied.branch)" }
 
     /// What the agent's card says of a move that Tako didn't live to finish. `left`: what is still

@@ -83,14 +83,15 @@ final class CloudMoveTests: XCTestCase {
 
     // MARK: - Failures
 
-    private func assertStaysHere(_ scene: MoveScene, _ part: String, file: StaticString = #filePath, line: UInt = #line) async {
+    private func assertStaysHere(_ scene: MoveScene, _ part: String, keepsCopy: Bool = false, file: StaticString = #filePath, line: UInt = #line) async {
         do {
             _ = try await scene.move()
             XCTFail("it moved", file: file, line: line)
         } catch { XCTAssertTrue("\(error)".contains(part), "\(error)", file: file, line: line) }
         XCTAssertFalse(scene.agent.did.contains("end"), "the one here was never touched", file: file, line: line)
         XCTAssertFalse(scene.box.isRunning(scene.tmux), "and there is no other", file: file, line: line)
-        XCTAssertEqual(scene.boxTalks(), [], file: file, line: line)
+        XCTAssertEqual(scene.boxTalks().isEmpty, !keepsCopy, file: file, line: line)
+        XCTAssertEqual(scene.current?.left?.contains("changes of its own, so it stays"), keepsCopy ? true : nil, "and the card says so", file: file, line: line)
         XCTAssertEqual(scene.journal.unfinished().records, [], file: file, line: line)
         XCTAssertFalse(scene.agent.saved.contains { $0 != nil }, "nobody is told of a move", file: file, line: line)
     }
@@ -99,10 +100,10 @@ final class CloudMoveTests: XCTestCase {
         let scene = try MoveScene()
         try scene.makeWork()
         scene.afterFill = { scene.mac.write($0, "edited", "somebody else's\n") }
-        await assertStaysHere(scene, "isn't what this Mac has")
+        await assertStaysHere(scene, "isn't what this Mac has", keepsCopy: true)
         let more = try MoveScene()
         more.afterFill = { more.mac.write($0, "extra", "x\n") }
-        await assertStaysHere(more, "isn't what this Mac has")
+        await assertStaysHere(more, "isn't what this Mac has", keepsCopy: true)
     }
 
     func testAConversationThatArrivesDamagedStopsTheMove() async throws {
@@ -202,8 +203,9 @@ final class CloudMoveTests: XCTestCase {
 
     func testOrdinaryWorkComesHomeUnasked() async throws {
         let (scene, spec) = try await comeHome { scene, box in
-            scene.mac.write(box, "a.txt", "the agent's work\n")
-            scene.mac.commit(box, "more.txt")
+            // Code would be asked about: the settings here run a file of the project, which may load it.
+            scene.mac.write(box, "README.md", "the agent's work\n")
+            scene.mac.commit(box, "more.md")
         }
         XCTAssertEqual(spec?.isCloud, false)
         XCTAssertEqual(scene.agent.askedAbout, [])

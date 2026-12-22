@@ -324,6 +324,29 @@ final class MoveBoxesTests: XCTestCase {
         XCTAssertEqual(cleaned.map { $0.env["TAKO_LIVES"] }, ["1"])
     }
 
+    /// The copy had run for a moment when the move failed, or somebody was in its folder.
+    func testWhatWasMadeInTheCopyIsntDeletedWithIt() async throws {
+        for (what, path) in [("nothing", ""), ("ignored", "out/deep/result.bin"), ("new", "new.txt"), ("commit", "")] {
+            let scene = try MoveScene()
+            scene.mac.write(scene.folder, ".gitignore", "out/\n.env\n")
+            // As the env files that Tako sends along itself.
+            scene.afterFill = { folder in scene.mac.write(folder, ".env", "A=1\n"); scene.mac.write(folder, "out/deep/before", "x\n") }
+            scene.onStart = { [unowned scene] in
+                guard let folder = (scene.current?.record.new).map(scene.onBox) else { return false }
+                if !path.isEmpty { scene.mac.write(folder, path, "made there\n") }
+                if what == "commit" { scene.mac.commit(folder, "made-there") }
+                return false
+            }
+            await refused(scene, "didn't report in")
+            let folder = scene.onBox(try XCTUnwrap(scene.current?.record.new)), isKept = what != "nothing"
+            XCTAssertEqual(FileManager.default.fileExists(atPath: folder), isKept, what)
+            XCTAssertEqual(scene.boxTalks().isEmpty, !isKept, what)
+            XCTAssertEqual(scene.current?.left?.contains("has changes of its own, so it stays"), isKept ? true : nil, "\(what): \(scene.current?.left ?? "-")")
+            XCTAssertEqual(scene.journal.leftBehind(), [], "\(what): it isn't tried again")
+            if !path.isEmpty { XCTAssertEqual(try String(contentsOfFile: folder + "/" + path, encoding: .utf8), "made there\n") }
+        }
+    }
+
     func testAParcelThatCouldntBeTakenAwayIsTriedAgainToo() async throws {
         let scene = try MoveScene(), cloud = try await scene.move()
         scene.box.refuses = "refs/tako/move/$TAKO_SESSION\" | while"

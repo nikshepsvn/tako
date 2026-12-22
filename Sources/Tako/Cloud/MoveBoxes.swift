@@ -220,14 +220,14 @@ final class MoveBoxes {
         case unknown
     }
 
-    private func undo(_ record: MoveRecord, _ env: [String: String], at stay: Stay) async -> Bool {
+    private func undo(_ record: MoveRecord, _ env: [String: String], at stay: Stay) async -> Left {
         // Nothing was sent.
-        guard let box = stay.at?.boxID else { return true }
-        let script = record.direction == .toBox ? MoveScripts.undo : MoveScripts.clear
-        let ran = try? await provider.run(box, command: script, env: env, stdin: nil, timeoutSeconds: 120)
-        guard ran?.succeeded != true else { return true }
+        guard let box = stay.at?.boxID else { return .nothing }
+        if record.direction == .toBox { return await takeBack(record, from: box) }
+        let ran = try? await provider.run(box, command: MoveScripts.clear, env: env, stdin: nil, timeoutSeconds: 120)
+        guard ran?.succeeded != true else { return .nothing }
         leave(record)
-        return false
+        return .unknown
     }
 
     private func leave(_ record: MoveRecord) {
@@ -267,22 +267,26 @@ final class MoveBoxes {
         switch await takeBack(record, isAgentThere: lives) {
         case .unknown: return
         case .nothing: host.tell(record.session, "The copy of its work that a move had left on the box is gone")
-        case .work: host.tell(record.session, "The copy that a move had left on the box has changes of its own, so it stays" + (record.copied.map { ", in " + record.place($0) } ?? ""))
+        case .work: host.tell(record.session, record.changedOnBox)
         }
         host.journal.forget(record)
     }
 
-    /// Takes away what a move that was cut off had copied to a box, as long as all of it is on this Mac
+    /// Takes away what a move that was cut off or failed had copied to a box, as long as all of it is on this Mac
     /// or GitHub too. What can't be asked now is tried again later. Starts no box. `isAgentThere`: the
     /// agent itself runs on that box by now, in another folder, and isn't ended.
     func takeBack(_ record: MoveRecord, isAgentThere: Bool = false) async -> Left {
-        guard let copied = record.copied, let talk = record.old.agentSessionId else { return record.new == nil ? .nothing : .work }
-        let project = record.project
-        guard let box = await boxes.record(for: project)?.boxID else { return .nothing }
-        guard await boxes.running.contains(project.key) else {
+        guard let box = await boxes.record(for: record.project)?.boxID else { return .nothing }
+        guard await boxes.running.contains(record.project.key) else {
             leave(record)
             return .unknown
         }
+        return await takeBack(record, from: box, isAgentThere: isAgentThere)
+    }
+
+    private func takeBack(_ record: MoveRecord, from box: String, isAgentThere: Bool = false) async -> Left {
+        guard let copied = record.copied, let talk = record.old.agentSessionId else { return record.new == nil ? .nothing : .work }
+        let project = record.project
         var env = ["TAKO_REPO_NAME": project.name, "TAKO_SESSION": CloudTransport.tmuxSession(for: record.session), "TAKO_TALK": talk,
                    "TAKO_WT_PATH": copied.path, "TAKO_WT_BRANCH": copied.branch, "TAKO_AT": "\(copied.commit) \(copied.tree)", "TAKO_TALK_SUM": copied.talk]
         env["TAKO_CLAUDE_HOME"] = copied.claudeHome

@@ -51,9 +51,9 @@ struct MovePlaces {
     var start: (CloudSessionPlan, BoxSignIn?) async throws -> Void
     /// Ends the box's copy, now or as soon as the box can be reached.
     var end: (CloudSessionPlan) async -> Void
-    /// Takes away what a move that failed had put or packed on the box. False when it couldn't be:
-    /// then it is tried again once the box is reached.
-    var undo: (MoveRecord, [String: String]) async -> Bool
+    /// Takes away what a move that failed had put or packed on the box, unless there is work in it. When
+    /// the box can't be asked it is tried again once it is reached.
+    var undo: (MoveRecord, [String: String]) async -> MoveBoxes.Left
     /// The box's copy of this session may not reach Tako any more.
     var letGo: (UUID) -> Void
     var plan: (LaunchSpec) async throws -> CloudSessionPlan
@@ -319,7 +319,7 @@ final class CloudMove {
         } catch {
             places.letGo(record.session)
             await places.end(plan)
-            if await !places.undo(record, MoveScripts.environment(plan, signIn, talk: id)) { left = record.stillOnBox }
+            left = record.words(for: await places.undo(record, MoveScripts.environment(plan, signIn, talk: id)))
             throw error
         }
         // From here on the agent is on the box, whatever happens.
@@ -342,7 +342,7 @@ final class CloudMove {
         do { return try await bringHome(plan, env, shell) } catch let error as Crash {
             throw error
         } catch {
-            if await !places.undo(record, env) { left = record.stillOnBox }
+            left = record.words(for: await places.undo(record, env))
             throw error
         }
     }

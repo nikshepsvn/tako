@@ -150,6 +150,8 @@ enum MoveScripts {
     cp "$scratch/x/talk/$id.jsonl" "$place/$id.tako-tmp" && mv -f "$place/$id.tako-tmp" "$place/$id.jsonl" || fail "the box couldn't store the conversation"
     echo "talk $(sum "$place/$id.jsonl")"
     rm -rf "$move"
+    # Files git ignores that are older came from this Mac too (its env files); see `takeBack`.
+    touch "$(git rev-parse --git-path tako-arrived)" || fail "the box has no room for the agent"
     """#
 
     /// The box's clone keeps one list of branches and one of stashes for all its agents. Those with
@@ -223,10 +225,6 @@ enum MoveScripts {
     echo "count-ignored $(($(wc -l < "$scratch/ignored")))"
     """#
 
-    /// Takes back what a move that failed put on the box: the folder and branch it had made there,
-    /// and the copy of the conversation. Only while that agent never ran a turn.
-    static let undo = "#!/bin/sh\n" + remove
-
     private static let remove = #"""
     \#(claude)
     if [ -z "${TAKO_LIVES:-}" ]; then
@@ -242,12 +240,13 @@ enum MoveScripts {
 
     """#
 
-    /// The same after a crash, days later perhaps: only when nothing is there but what this Mac sent
-    /// or GitHub has. Says "gone" once nothing of it is left, and "differs" when it stays for that.
+    /// Takes back what a move that failed or was cut off put on the box: the folder and branch it had made
+    /// there, and the copy of the conversation. Right away or days later, only when nothing is there but
+    /// what this Mac sent or GitHub has: the copy may have run for a moment. Says "gone" once nothing of it is left, and "differs" when it stays for that.
     /// With `TAKO_LIVES` the agent itself is on the box by now, elsewhere.
     static let takeBack = #"""
     #!/bin/sh
-    # The setup that the last run of Tako sent may still be at work.
+    # A setup that never answered may still be at work.
     exec 8>"${TAKO_SHM_DIR:-/dev/shm}/tako-$TAKO_SESSION.lock"
     flock -w 60 8 || exit 1
     differs() { echo differs; exit 0; }
@@ -268,6 +267,12 @@ enum MoveScripts {
       # Cut off before all of it had arrived.
       changes "$scratch/said" && [ ! -s "$scratch/status" ] || differs
       [ "$commit" = "${TAKO_AT% *}" ] || [ -z "$(git rev-list -n 1 HEAD --not --remotes=origin 2>&1)" ] || differs
+    fi
+    # Without the mark nothing was ever started here.
+    mark=$(git rev-parse --path-format=absolute --git-path tako-arrived)
+    if [ -e "$mark" ]; then
+      git ls-files -z --others --ignored --exclude-standard --directory | xargs -0 -I '{}' find './{}' -cnewer "$mark" -print > "$scratch/since" 2>/dev/null || differs
+      [ ! -s "$scratch/since" ] || differs
     fi
 
     """# + remove + #"""
