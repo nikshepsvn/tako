@@ -52,7 +52,10 @@ final class BoxBootstrapTests: XCTestCase {
         let env = BoxBootstrap.environment(for: plan, secrets: ["GH_TOKEN": "gho_abc123", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-xyz"])
         let first = try run(env: env, stdin: BoxBootstrap.launcher(for: plan))
         XCTAssertEqual(first.status, 0, first.output)
-        XCTAssertEqual(first.output.split(separator: "\n"), ["bootstrapped", "cloned", "worktree", "created"])
+        // Whether mosh is there yet is up to its own job.
+        let said = first.output.split(separator: "\n").filter { $0 != "no-mosh" && !$0.hasPrefix("note: this pane starts over ssh") }
+        XCTAssertEqual(said, ["bootstrapped", "step: Cloning the project", "cloned", "box-ready", "step: Making the agent's worktree", "worktree", "created"])
+        try waitForMosh()
         let calls = try String(contentsOf: log, encoding: .utf8)
         XCTAssertTrue(calls.contains("install -y -qq mosh"), calls)
         XCTAssertTrue(calls.contains("ufw allow 60000:60100/udp"), calls)
@@ -85,6 +88,7 @@ final class BoxBootstrapTests: XCTestCase {
     func testTheFirewallOpensOncePerBoot() throws {
         let env = BoxBootstrap.environment(for: plan, secrets: [:])
         _ = try run(env: env, stdin: "")
+        try waitForMosh()
         try FileManager.default.removeItem(at: shm.appendingPathComponent("tako-firewall"))
         try FileManager.default.removeItem(at: root.appendingPathComponent("tmux-session=tako-1a2b3c4d"))
         try FileManager.default.removeItem(at: log)
@@ -92,6 +96,7 @@ final class BoxBootstrapTests: XCTestCase {
         let calls = try String(contentsOf: log, encoding: .utf8)
         XCTAssertTrue(calls.contains("ufw allow 60000:60100/udp"), "a resumed box lost its RAM marker, so the rule is applied again")
         XCTAssertFalse(calls.contains("apt-get"))
+        XCTAssertFalse(calls.contains("fetch"), "the clone is seconds old")
     }
 
     func testFailuresAreReported() throws {
@@ -132,6 +137,7 @@ final class BoxBootstrapTests: XCTestCase {
         let outputs = results.all.map(\.output)
         XCTAssertEqual(outputs.filter { $0.contains("cloned") }.count, 1)
         XCTAssertEqual(outputs.filter { $0.contains("created") }.count, 3)
+        try waitForMosh()
         let calls = try String(contentsOf: log, encoding: .utf8)
         XCTAssertEqual(calls.components(separatedBy: "git clone").count - 1, 1)
         XCTAssertEqual(calls.components(separatedBy: "install -y -qq mosh").count - 1, 1)
@@ -194,11 +200,16 @@ final class BoxBootstrapTests: XCTestCase {
     /// ssh works without mosh, so a box that can't have it is still a box.
     func testNoMoshIsNotedAndNotFatal() throws {
         stub("sudo", "exit 1")
-        let result = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        _ = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        try waitForMosh()
+        var next = plan
+        next.tmuxSession = "tako-next"
+        next.worktreePath = ".tako/worktrees/next"
+        let result = try run(env: BoxBootstrap.environment(for: next, secrets: [:]), stdin: "")
         XCTAssertEqual(result.status, 0, result.output)
         XCTAssertTrue(BoxBootstrap.said("no-mosh", in: result.output))
         XCTAssertTrue(BoxBootstrap.said("created", in: result.output))
-        XCTAssertTrue(BoxBootstrap.notes(in: result.output).contains { $0.contains("uses ssh") }, result.output)
+        XCTAssertTrue(BoxBootstrap.notes(in: result.output).contains { $0.contains("couldn't be installed") }, result.output)
     }
 
     func testAMissingBranchAndAFailedFetchAreSaid() throws {
@@ -208,9 +219,72 @@ final class BoxBootstrapTests: XCTestCase {
         next.tmuxSession = "tako-next"
         next.worktreePath = ".tako/worktrees/next"
         next.worktreeBase = "feature/x"
+        try "0".write(to: shm.appendingPathComponent("tako-fetched-web"), atomically: true, encoding: .utf8)
         let notes = BoxBootstrap.notes(in: try run(env: BoxBootstrap.environment(for: next, secrets: [:]), stdin: "").output)
         XCTAssertTrue(notes.contains { $0.contains("couldn't fetch") }, "\(notes)")
         XCTAssertTrue(notes.contains("branch feature/x isn't on GitHub, so the agent starts from trunk."), "\(notes)")
+    }
+
+    // MARK: - The light script
+
+    func testTheLightScriptLeavesABoxThatIsNotSetUpToTheFullOne() throws {
+        let config = RemoteAgentConfig(port: 47_830, home: home.path)
+        let env = BoxBootstrap.environment(for: plan, secrets: ["GH_TOKEN": "gho_abc123"], home: home.path)
+        XCTAssertEqual(try run(env: env, stdin: "", files: config.files(), light: true).status, Int32(BoxBootstrap.notReady))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("work/web").path), "it touches nothing")
+        XCTAssertEqual(try run(env: env, stdin: "", files: config.files()).status, 0)
+
+        try? FileManager.default.removeItem(at: log)
+        var next = plan
+        next.tmuxSession = "tako-next"
+        next.worktreePath = ".tako/worktrees/next"
+        let light = try run(env: BoxBootstrap.environment(for: next, secrets: [:], home: home.path), stdin: "", files: config.files(), light: true)
+        XCTAssertEqual(light.status, 0, light.output)
+        XCTAssertTrue(BoxBootstrap.said("created", in: light.output), light.output)
+        let calls = try String(contentsOf: log, encoding: .utf8)
+        XCTAssertFalse(calls.contains("clone") || calls.contains("fetch") || calls.contains("apt-get"), calls)
+        XCTAssertTrue(BoxBootstrap.script(files: config.files(), light: true).utf8.count < BoxBootstrap.script(files: config.files()).utf8.count / 2)
+
+        // Files from another version of Tako: the running agent gets the new ones first.
+        let newer = RemoteAgentConfig(port: 47_831, home: home.path)
+        XCTAssertEqual(try run(env: env, stdin: "", files: newer.files(), light: true).status, Int32(BoxBootstrap.notReady))
+        XCTAssertEqual(try run(env: env, stdin: "", files: newer.files()).output, "attached\n")
+        XCTAssertEqual(try run(env: env, stdin: "", files: newer.files(), light: true).output, "attached\n")
+    }
+
+    /// With the real git: the checkout happens outside the lock, and one that was cut off is
+    /// finished by the next start instead of leaving the agent an empty folder.
+    func testWorktreesAreCheckedOutWholeByRealGit() throws {
+        let origin = root.appendingPathComponent("origin")
+        let make = """
+        git init -q -b main "$1" && cd "$1" && echo hi > file && git add . && git -c user.name=t -c user.email=t@t commit -q -m first
+        """
+        XCTAssertEqual(try execute(["/bin/sh", "-c", make, "sh", origin.path], env: ["HOME": home.path], stdin: "", stubs: false).status, 0)
+        try FileManager.default.removeItem(at: bin.appendingPathComponent("git"))
+        var plan = self.plan
+        plan.repoURL = origin.path
+        let tree = home.appendingPathComponent("work/web/.tako/worktrees/w")
+        let first = try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "")
+        XCTAssertEqual(first.status, 0, first.output)
+        XCTAssertEqual(try String(contentsOf: tree.appendingPathComponent("file"), encoding: .utf8), "hi\n")
+
+        try FileManager.default.removeItem(at: root.appendingPathComponent("tmux-session=tako-1a2b3c4d"))
+        try FileManager.default.removeItem(at: tree.appendingPathComponent("file"))
+        try Data().write(to: home.appendingPathComponent("work/web/.git/tako-pending-tako-1a2b3c4d"))
+        XCTAssertEqual(try run(env: BoxBootstrap.environment(for: plan, secrets: [:]), stdin: "").status, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tree.appendingPathComponent("file").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("work/web/.git/tako-pending-tako-1a2b3c4d").path))
+    }
+
+    func testTheMoshJobCarriesNoSecret() throws {
+        stub("sudo", #"case "$*" in *apt-get*) env >> "$ROOT/job-env" ;; esac; echo "sudo $*" >> "$LOG"; exit 0"#)
+        let bridge = BoxBootstrap.bridgeEnvironment(for: plan, token: "tok123", port: 47_830)
+        _ = try run(env: BoxBootstrap.environment(for: plan, secrets: ["GH_TOKEN": "gho_abc123"], bridge: bridge), stdin: "")
+        try waitForMosh()
+        let calls = try String(contentsOf: log, encoding: .utf8)
+        XCTAssertTrue(calls.contains("install -y -qq mosh"), calls)
+        let job = try String(contentsOf: root.appendingPathComponent("job-env"), encoding: .utf8)
+        XCTAssertFalse(job.contains("gho_abc123") || job.contains("tok123"), "it outlives the setup, so its environment holds nothing")
     }
 
     func testAgentsClosedWhileTheBoxWasAwayAreEnded() throws {
@@ -307,9 +381,9 @@ final class BoxBootstrapTests: XCTestCase {
     }
 
     private func run(env: [String: String], stdin: String, files: [RemoteAgentConfig.File] = [],
-                     name: String = "bootstrap.sh") throws -> (status: Int32, output: String) {
+                     name: String = "bootstrap.sh", light: Bool = false) throws -> (status: Int32, output: String) {
         let script = root.appendingPathComponent(name)
-        try BoxBootstrap.script(files: files).write(to: script, atomically: true, encoding: .utf8)
+        try BoxBootstrap.script(files: files, light: light).write(to: script, atomically: true, encoding: .utf8)
         var environment = env
         environment["HOME"] = home.path
         environment["TAKO_SHM_DIR"] = shm.path
@@ -319,12 +393,21 @@ final class BoxBootstrapTests: XCTestCase {
         return try execute(["/bin/sh", script.path], env: environment, stdin: stdin)
     }
 
-    private func execute(_ argv: [String], env: [String: String], stdin: String) throws -> (status: Int32, output: String) {
+    /// mosh is installed by a job nobody waits for, except here.
+    private func waitForMosh() throws {
+        let deadline = Date().addingTimeInterval(20)
+        while !FileManager.default.fileExists(atPath: shm.appendingPathComponent("tako-mosh-tried").path) {
+            guard Date() < deadline else { return XCTFail("the mosh job never ended") }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+
+    private func execute(_ argv: [String], env: [String: String], stdin: String, stubs: Bool = true) throws -> (status: Int32, output: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: argv[0])
         process.arguments = Array(argv.dropFirst())
         var environment = env
-        environment["PATH"] = bin.path + ":/usr/bin:/bin"
+        environment["PATH"] = (stubs ? bin.path + ":" : "") + "/usr/bin:/bin"
         process.environment = environment
         let input = Pipe()
         let out = Pipe()
