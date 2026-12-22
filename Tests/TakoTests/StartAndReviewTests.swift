@@ -67,6 +67,21 @@ final class StartAndReviewTests: XCTestCase {
         XCTAssertTrue(OwnChanges.happened(in: turn(), at: repo, session: session))
     }
 
+    func testAnEmptyDiffLeavesNothingToReview() {
+        let session = TerminalSession(spec: LaunchSpec(label: "api", kind: .claude, cwd: "/tmp"), resume: false)
+        addTeardownBlock { @MainActor in session.terminate() }
+        session.apply(.processStarted, source: "test", force: .idle)
+        let some = DiffStat(added: 3, removed: 0, files: 1), none = DiffStat(added: 0, removed: 0, files: 0)
+        session.takeDiff(some, changed: true, turnEnded: true)
+        XCTAssertTrue(session.readyForReview)
+        session.takeDiff(nil, changed: false, turnEnded: true)
+        XCTAssertTrue(session.hasUnreviewedWork, "a folder that couldn't be read says nothing")
+        session.takeDiff(none, changed: false, turnEnded: false)
+        XCTAssertFalse(session.readyForReview)
+        session.takeDiff(some, changed: false, turnEnded: true)
+        XCTAssertFalse(session.readyForReview, "someone else's change, after the agent's own was committed")
+    }
+
     func testCleanupListsProjectsWithNothingOpen() {
         let record = WorktreeRecord(path: "/a/wt", session: "s", root: "/a", base: "main", created: Date())
         var closed = LaunchSpec(label: "old", kind: .claude, cwd: "/b")

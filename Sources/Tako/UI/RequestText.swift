@@ -6,14 +6,12 @@ struct RequestText: View {
     let request: RequestDetail
     @Binding var open: Bool
 
-    /// What fits the card closed, at the sidebar's usual width.
-    private static let rows = 6, columns = 34
     /// Opened past this many rows it scrolls, so the buttons stay in reach.
     private static let openRows = 18
     private static let openHeight: CGFloat = 260
 
     var body: some View {
-        let preview = request.preview(rows: Self.rows, columns: Self.columns)
+        let preview = request.cardPreview
         VStack(alignment: .leading, spacing: Space.xs) {
             if let note = request.riskNote(open ? RequestDetail.Preview(lines: request.lines) : preview) {
                 Label(note, systemImage: "exclamationmark.triangle.fill")
@@ -23,12 +21,16 @@ struct RequestText: View {
             }
             if !open || preview.isWhole {
                 VStack(alignment: .leading, spacing: 0) { rows(preview.lines) }
-            } else if request.preview(rows: Self.openRows, columns: Self.columns).isWhole {
+            } else if request.preview(rows: Self.openRows, columns: RequestDetail.cardColumns).isWhole {
                 VStack(alignment: .leading, spacing: 0) { rows(request.lines) }
             } else {
-                ScrollView { LazyVStack(alignment: .leading, spacing: 0) { rows(request.lines) } }
-                    .scrollIndicators(.visible)
-                    .frame(height: Self.openHeight)
+                ScrollViewReader { scroll in
+                    ScrollView { LazyVStack(alignment: .leading, spacing: 0) { rows(request.lines) } }
+                        .scrollIndicators(.visible)
+                        .frame(height: Self.openHeight)
+                        // Opens on what it is flagged for, which can be far down.
+                        .onAppear { if let line = request.flagged.min() { scroll.scrollTo(line, anchor: .center) } }
+                }
             }
             if !preview.isWhole {
                 ShowMoreButton(title: open ? "Show less" : request.showAllTitle) { open.toggle() }

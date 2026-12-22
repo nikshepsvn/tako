@@ -236,7 +236,7 @@ struct AgentRow: View {
 
     private func answer(_ choice: PromptAnswer) {
         let reason = choice == .deny && session.pendingPlan != nil ? "Keep planning; the user wants to refine the plan before you start." : nil
-        switch store.answer(session, choice, reason: reason) {
+        switch store.pressAnswer(session, choice, reason: reason) {
         case .success: answerError = nil
         case .failure(let failure):
             answerError = failure.description
@@ -512,8 +512,6 @@ private struct ApprovalStrip: View {
     let actions: SessionActions
     let error: String?
     let answer: (PromptAnswer) -> Void
-    /// The request opened to its full length. The next one starts closed.
-    @State private var opened: RequestDetail.ID?
 
     private var asksTrust: Bool { session.asksTrust }
 
@@ -544,7 +542,9 @@ private struct ApprovalStrip: View {
                     .lineLimit(2)
                 ShowMoreButton(title: "Read the plan (\(lineCount(plan)))") { actions.showPlan(session) }
             } else if let request = session.pendingDetail {
-                RequestText(request: request, open: Binding(get: { opened == request.id }, set: { opened = $0 ? request.id : nil }))
+                RequestText(request: request, open: Binding(
+                    get: { session.openedRequest?.id == request.id },
+                    set: { session.openedRequest = $0 ? OpenedRequest(id: request.id) : nil }))
             } else {
                 Text(session.pendingRequest ?? session.state.detail ?? "Waiting for you")
                     .font(Typeface.callout)
@@ -579,6 +579,9 @@ private struct ApprovalStrip: View {
                 .fixedSize()
                 .help("More")
                 .accessibilityLabel("More answers")
+            }
+            if let opened = session.openedRequest, opened.byAllow != nil, opened.id == session.pendingDetail?.id {
+                Text(SessionStore.readFirst).font(Typeface.caption).foregroundStyle(Palette.attention)
             }
             if let error {
                 Text(error).font(Typeface.caption).foregroundStyle(Tone.muted)

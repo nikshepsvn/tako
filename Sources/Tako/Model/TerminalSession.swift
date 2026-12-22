@@ -47,6 +47,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     var pendingCall: PendingToolCall?
     /// All of that request, for whoever is about to allow it.
     var pendingDetail: RequestDetail? { pendingCall?.detail }
+    /// The request whose card shows all of it. Another request's starts closed.
+    @Published var openedRequest: OpenedRequest?
     /// Which request of several this is, while more wait in line behind it.
     @Published var approvalPlace: ApprovalPlace?
     /// What the agent asked with AskUserQuestion, while it waits for the answer.

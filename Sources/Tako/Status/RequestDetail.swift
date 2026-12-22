@@ -9,14 +9,16 @@ final class PendingToolCall {
     private let input: [String: Any]
     private let cwd: String?
     private let workspace: String?
-    private(set) lazy var detail = RequestDetail(tool: tool, input: input, cwd: cwd, workspace: workspace)
+    private let statedReason: String?
+    private(set) lazy var detail = RequestDetail(tool: tool, input: input, cwd: cwd, workspace: workspace, statedReason: statedReason)
 
-    init(tool: String, input: [String: Any], cwd: String?, workspace: String?) {
+    init(tool: String, input: [String: Any], cwd: String?, workspace: String?, statedReason: String? = nil) {
         summary = AgentText.describeTool(name: tool, input: input, cwd: cwd)
         self.tool = tool
         self.input = input
         self.cwd = cwd
         self.workspace = workspace
+        self.statedReason = statedReason
     }
 }
 
@@ -37,8 +39,11 @@ struct RequestDetail: Equatable, Identifiable {
     let summary: String
     /// Every line of the request. Never empty.
     let lines: [String]
-    /// False when the agent didn't say what it would write, only where: Codex's file changes.
+    /// False when part of it is missing: a command not given, or a file change that says where
+    /// and not what, as Codex's do.
     let isComplete: Bool
+    /// Set when the agent didn't say what it asks to run or which file to change.
+    let unnamed: String?
     /// What `RiskyRequest` flags it for ("a recursive delete").
     let risk: String?
     /// The lines the flag is about, when it can be placed.
@@ -46,15 +51,20 @@ struct RequestDetail: Equatable, Identifiable {
 
     var text: String { lines.joined(separator: "\n") }
 
-    /// `workspace`: the agent's folder, which a write outside of counts as risky.
-    init(tool: String, input: [String: Any], cwd: String?, workspace: String?) {
+    /// `workspace`: the agent's folder, which a write outside of counts as risky. `statedReason`:
+    /// why the agent says it needs this, for one that does.
+    init(tool: String, input: [String: Any], cwd: String?, workspace: String?, statedReason: String? = nil) {
         summary = AgentText.describeTool(name: tool, input: input, cwd: cwd)
-        isComplete = !RiskyRequest.fileWriteTools.contains(tool) || input.keys.contains { Self.contentArguments.contains($0) }
-        lines = Self.lines(tool: tool, input: input, cwd: cwd) + (isComplete ? [] : ["(what changes shows only in its terminal)"])
-        risk = RiskyRequest.reason(tool: tool, request: Self.guarded(tool: tool, input: input, workspace: workspace), workspace: workspace)
+        unnamed = Self.unnamed(tool: tool, input: input)
+        let missing = Self.missing(tool: tool, input: input)
+        isComplete = missing.isEmpty
+        let asked = Self.lines(tool: tool, input: input, cwd: cwd, statesReason: statedReason != nil)
+        let why = Self.isBlank(statedReason) ? [] : statedReason.map(Self.split) ?? []
+        lines = asked + missing + (why.first.map { ["Reason given: " + $0] + why.dropFirst().map { "  " + $0 } } ?? [])
+        risk = unnamed ?? RiskyRequest.reason(tool: tool, request: Self.guarded(tool: tool, input: input, workspace: workspace), workspace: workspace)
         // For a file tool the flag is about the path, never the text being written.
         flagged = risk == nil ? [] : RiskyRequest.fileWriteTools.contains(tool)
-            ? (input["also_changes"] == nil ? [0] : []) : Self.flaggedLines(lines, tool: tool, workspace: workspace)
+            ? (input["also_changes"] == nil ? [0] : []) : Self.flaggedLines(asked, tool: tool, workspace: workspace)
     }
 
     /// A request known only by the line describing it.
@@ -62,6 +72,7 @@ struct RequestDetail: Equatable, Identifiable {
         self.summary = summary
         lines = Self.split(summary)
         isComplete = true
+        unnamed = nil
         risk = nil
         flagged = []
     }
@@ -71,10 +82,31 @@ struct RequestDetail: Equatable, Identifiable {
     /// Where a file tool carries what it writes.
     private static let contentArguments: Set<String> = ["old_string", "new_string", "edits", "content", "new_source"]
 
-    private static func lines(tool: String, input: [String: Any], cwd: String?) -> [String] {
+    private static func isBlank(_ value: Any?) -> Bool {
+        let text = value as? String ?? (value as? [String])?.joined(separator: " ")
+        return text?.allSatisfy(\.isWhitespace) ?? true
+    }
+
+    /// Why a call can't be judged at all: it doesn't say what it runs or which file it changes.
+    static func unnamed(tool: String, input: [String: Any]) -> String? {
+        if tool == "Bash" { return isBlank(input["command"]) ? "a command it didn't show" : nil }
+        if tool == "apply_patch" { return input.values.allSatisfy { isBlank($0) } ? "a file change that doesn't say which file" : nil }
+        guard RiskyRequest.fileWriteTools.contains(tool) else { return nil }
+        return isBlank(input["file_path"]) && isBlank(input["notebook_path"]) ? "a file change that doesn't say which file" : nil
+    }
+
+    /// What the call leaves out, said in its place.
+    private static func missing(tool: String, input: [String: Any]) -> [String] {
+        if tool == "Bash" { return unnamed(tool: tool, input: input) == nil ? [] : ["(the command shows only in its terminal)"] }
+        guard RiskyRequest.fileWriteTools.contains(tool) else { return [] }
+        return (unnamed(tool: tool, input: input) == nil ? [] : ["(which file shows only in its terminal)"])
+            + (input.keys.contains { contentArguments.contains($0) } ? [] : ["(what changes shows only in its terminal)"])
+    }
+
+    private static func lines(tool: String, input: [String: Any], cwd: String?, statesReason: Bool) -> [String] {
         let label = AgentText.toolLabel(tool)
-        var shown: Set<String> = []
-        var body = AgentText.toolSubject(name: tool, input: input, cwd: cwd).map(split) ?? []
+        var shown: Set<String> = statesReason ? ["description"] : []
+        var body = AgentText.toolSubject(name: tool, input: input, cwd: cwd).flatMap { isBlank($0) ? nil : split($0) } ?? []
         let hasSubject = !body.isEmpty
         func change(_ edit: [String: Any]) {
             body += marked("- ", edit["old_string"]) + marked("+ ", edit["new_string"])
@@ -91,10 +123,11 @@ struct RequestDetail: Equatable, Identifiable {
             (input["edits"] as? [[String: Any]] ?? []).forEach(change)
             shown.formUnion(["file_path", "edits"])
         case "Write":
-            body += marked("+ ", input["content"])
+            body += (input["content"] as? String)?.isEmpty == true ? ["(empties the file)"] : marked("+ ", input["content"])
             shown.formUnion(["file_path", "content"])
         case "NotebookEdit":
-            body += marked("+ ", input["new_source"])
+            let empties = (input["new_source"] as? String)?.isEmpty == true && input["edit_mode"] as? String != "delete"
+            body += empties ? ["(empties the cell)"] : marked("+ ", input["new_source"])
             shown.formUnion(["notebook_path", "new_source"])
         case "Read":
             shown.insert("file_path")
@@ -215,13 +248,28 @@ struct RequestDetail: Equatable, Identifiable {
         return result
     }
 
-    /// The warning over a request, saying so when the flagged line isn't among those shown.
+    /// What fits the card before it is opened, at the sidebar's usual width.
+    static let cardRows = 6, cardColumns = 34
+    var cardPreview: Preview { preview(rows: Self.cardRows, columns: Self.cardColumns) }
+
+    /// The first flagged line `preview` leaves out, or cuts.
+    private func hiddenFlag(_ preview: Preview) -> Int? {
+        flagged.filter { $0 >= lines.count - preview.hiddenLines }.min()
+    }
+
+    /// Whether the closed card leaves out what the request is flagged for, or may: a flag that
+    /// can't be placed could be about any line.
+    var hidesRisk: Bool {
+        guard risk != nil else { return false }
+        let preview = cardPreview
+        return hiddenFlag(preview) != nil || (flagged.isEmpty && !preview.isWhole)
+    }
+
+    /// The warning over a request, saying so when a flagged line isn't among those shown.
     func riskNote(_ preview: Preview) -> String? {
         guard let risk else { return nil }
-        let whole = lines.count - preview.hiddenLines
-        guard let first = flagged.min() else { return "Careful: \(risk)" + (preview.isWhole ? "" : ". Not all of it is shown yet") }
-        guard first >= whole else { return "Careful: \(risk)" }
-        return "Careful: \(risk) on line \(first + 1), not shown yet"
+        if let line = hiddenFlag(preview) { return "Careful: \(risk) on line \(line + 1), not shown yet" }
+        return "Careful: \(risk)" + (flagged.isEmpty && !preview.isWhole ? ". Not all of it is shown yet" : "")
     }
 
     /// "Show all (12 lines)", or the length when it is one long line.

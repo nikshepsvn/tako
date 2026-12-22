@@ -35,9 +35,12 @@ extension SessionStore {
             self.codexTurnFailed(session, kind: kind, message: message)
         }
         server.onClose = { [weak self, weak session, weak server] in
-            guard let self, let session, let server, self.codexServers[session.id] === server else { return }
+            guard let self, let session, let server else { return }
+            // Already out of the table when a new server is taking its place.
+            let current = self.codexServers[session.id]
+            guard current == nil || current === server else { return }
             self.codexServers[session.id] = nil
-            self.codexHeldRequests[session.id] = nil
+            self.releaseCodexApprovals(for: session)
         }
         codexServers[session.id] = server
         server.connect()
@@ -62,6 +65,15 @@ extension SessionStore {
         }
         session.record(.failure, reason)
         session.apply(.processStarted, source: TerminalSession.codexFailure, force: .failed(reason))
+    }
+
+    /// The connection those requests came over is gone, so no answer from Tako can reach Codex: its
+    /// cards go, rather than say "approved" about something that never heard it.
+    private func releaseCodexApprovals(for session: TerminalSession) {
+        // Those in line first, so none of them is held when the one before it goes.
+        for held in (codexHeldRequests.removeValue(forKey: session.id) ?? []).reversed() {
+            approvalSettledInTerminal(held.approval, for: session)
+        }
     }
 
     /// A Codex hook names its thread: follow it, which also catches a resumed conversation that

@@ -78,6 +78,39 @@ final class RequestDetailTests: XCTestCase {
         XCTAssertTrue(detail("Write", ["file_path": "/repo/a.ts", "content": ""]).isComplete)
     }
 
+    func testAnEmptyWriteSaysItEmptiesTheFile() {
+        XCTAssertEqual(detail("Write", ["file_path": "/repo/a.ts", "content": ""]).lines, ["Write: a.ts", "(empties the file)"])
+    }
+
+    func testAMissingCommandOrPathIsNeverComplete() {
+        for input in [[:], ["command": ""], ["command": " \n"]] as [[String: Any]] {
+            let request = detail("Bash", input)
+            XCTAssertFalse(request.isComplete)
+            XCTAssertEqual(request.lines, ["Bash", "(the command shows only in its terminal)"])
+            XCTAssertNotNil(request.risk)
+            XCTAssertEqual(banner(request).answers, .readOrDeny)
+        }
+        XCTAssertEqual(detail("Edit", [:]).risk, "a file change that doesn't say which file")
+        XCTAssertNil(RequestDetail.unnamed(tool: "NotebookEdit", input: ["notebook_path": "/repo/a.ipynb"]))
+        XCTAssertNil(RequestDetail.unnamed(tool: "apply_patch", input: ["command": "*** Begin Patch"]))
+        XCTAssertNil(RequestDetail.unnamed(tool: "Read", input: [:]))
+    }
+
+    func testAStatedReasonIsShownAndNeverFlagged() {
+        let request = RequestDetail(tool: "Bash", input: ["command": "rm -rf build", "description": "rm -rf is needed\nto rebuild"],
+                                    cwd: nil, workspace: nil, statedReason: "rm -rf is needed\nto rebuild")
+        XCTAssertEqual(request.lines, ["Bash: rm -rf build", "Reason given: rm -rf is needed", "  to rebuild"])
+        XCTAssertEqual(request.flagged, [0], "the reason isn't what runs")
+    }
+
+    func testTheCardKnowsWhenItHidesTheRisk() {
+        let long = (1...8).map { "echo \($0)" }.joined(separator: "\n")
+        XCTAssertTrue(detail("Bash", ["command": long + "\nrm -rf build"]).hidesRisk)
+        XCTAssertTrue(detail("Bash", ["command": "rm -rf a\n" + long + "\nrm -rf b"]).hidesRisk, "one of two flagged lines is out of sight")
+        XCTAssertFalse(detail("Bash", ["command": "rm -rf build\n" + long]).hidesRisk)
+        XCTAssertFalse(detail("Bash", ["command": long]).hidesRisk, "nothing flagged")
+    }
+
     // MARK: - Banners
 
     private func banner(_ request: RequestDetail, tool: String = "Bash", question: PendingQuestion? = nil, plan: String? = nil) -> ApprovalBanner {
