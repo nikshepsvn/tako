@@ -1,0 +1,178 @@
+import Foundation
+
+/// One cloud agent's chrome-devtools-mcp, the same pinned server local agents use, run on this
+/// Mac and spoken to over its stdin and stdout. It is given pages and arguments a box chose, so
+/// it runs in a sandbox: it reaches the agent's gate and nothing else on the network, reads
+/// nothing in the user's home but its own code, and writes only to a folder of its own.
+final class CloudBrowserHelper: @unchecked Sendable {
+    enum Failure: Error { case gone, timedOut }
+
+    /// The program and what comes before the server's own arguments.
+    struct Program: Sendable {
+        var node: String
+        var script: String
+    }
+
+    let gate: DevToolsGateServer
+    private let process = Process()
+    private let input = Pipe(), output = Pipe()
+    private let folder: URL
+    private let lock = NSLock()
+    private let writes = DispatchQueue(label: "dev.tako.cloud-browser.helper")
+    private var waiting: [Int: CheckedContinuation<[String: Any], Error>] = [:]
+    private var nextID = 0
+    private var unread = Data()
+    private var gone = false
+
+    init(gate: DevToolsGateServer) {
+        self.gate = gate
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("tako-browser-" + UUID().uuidString)
+    }
+
+    var isRunning: Bool { lock.withLock { !gone } }
+
+    /// Starts the server on the gate and shakes hands.
+    func start(_ program: Program) async -> Bool {
+        guard let port = await gate.start() else { return false }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let folder = realPath(self.folder.path)
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+            process.arguments = ["-p", Self.sandbox(program, folder: folder, gate: port), program.node, program.script,
+                                 "--ws-endpoint", "ws://127.0.0.1:\(port)/", "--ws-headers", #"{"\#(DevToolsGateServer.secretHeader)":"\#(gate.secret)"}"#]
+                + Self.arguments
+            process.environment = ["PATH": "/usr/bin:/bin", "HOME": folder, "TMPDIR": folder, "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"]
+            process.currentDirectoryURL = self.folder
+            process.standardInput = input
+            process.standardOutput = output
+            process.standardError = FileHandle.nullDevice
+            output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                let data = handle.availableData
+                data.isEmpty ? self?.ended() : self?.read(data)
+            }
+            process.terminationHandler = { [weak self] _ in self?.ended() }
+            // A write to a helper that just died must be an error, not a signal.
+            _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            try process.run()
+        } catch {
+            stop()
+            return false
+        }
+        let hello: [String: Any] = ["protocolVersion": "2025-06-18", "capabilities": [String: Any](), "clientInfo": ["name": "tako", "version": "1"]]
+        guard (try? await request("initialize", hello, seconds: 30)) != nil else {
+            stop()
+            return false
+        }
+        send(["jsonrpc": "2.0", "method": "notifications/initialized"])
+        return true
+    }
+
+    /// Source maps are off because the server fetches them itself, from this Mac, wherever a page
+    /// says they are.
+    static let arguments = ["--no-usage-statistics", "--no-performance-crux", "--no-source-maps",
+                            "--screenshot-max-width", "2000", "--screenshot-max-height", "2000"]
+
+    static func sandbox(_ program: Program, folder: String, gate: UInt16) -> String {
+        func quoted(_ path: String) -> String {
+            "\"" + path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        }
+        // The package's dependencies lie beside it.
+        let parts = program.script.components(separatedBy: "/node_modules/")
+        let package = parts.count > 1 ? parts.dropLast().joined(separator: "/node_modules/") + "/node_modules" : (program.script as NSString).deletingLastPathComponent
+        // <prefix>/bin/node, whose libraries are under the same prefix.
+        let node = ((program.node as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+        let own = [package, node, folder].map { "(subpath \(quoted($0)))" }.joined(separator: " ")
+        return """
+        (version 1)
+        (allow default)
+        (deny network*)
+        (allow network-outbound (remote tcp "localhost:\(gate)"))
+        (deny file-write*)
+        (allow file-write* (subpath \(quoted(folder))) (literal "/dev/null") (literal "/dev/dtracehelper"))
+        (deny file-read-data (subpath "/Users") (subpath "/Volumes") (subpath "/private/tmp") (subpath "/private/var/folders"))
+        (allow file-read-data \(own))
+        (deny process-fork)
+        (deny mach-lookup)
+        (deny appleevent-send)
+        """
+    }
+
+    // MARK: - Calls
+
+    func call(_ tool: String, _ arguments: [String: Any], seconds: Double) async throws -> [String: Any] {
+        try await request("tools/call", ["name": tool, "arguments": arguments], seconds: seconds)
+    }
+
+    private func request(_ method: String, _ params: [String: Any], seconds: Double) async throws -> [String: Any] {
+        nonisolated(unsafe) let params = params
+        nonisolated(unsafe) let result: [String: Any] = try await withCheckedThrowingContinuation { continuation in
+            let id = lock.withLock { () -> Int? in
+                guard !gone else { return nil }
+                nextID += 1
+                waiting[nextID] = continuation
+                return nextID
+            }
+            guard let id else { return continuation.resume(throwing: Failure.gone) }
+            send(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { [weak self] in
+                self?.take(id)?.resume(throwing: Failure.timedOut)
+            }
+        }
+        return result
+    }
+
+    private func take(_ id: Int) -> CheckedContinuation<[String: Any], Error>? { lock.withLock { waiting.removeValue(forKey: id) } }
+
+    private func send(_ message: [String: Any]) {
+        let line = Bridge.json(message) + Data("\n".utf8)
+        writes.async { [self] in
+            do { try input.fileHandleForWriting.write(contentsOf: line) } catch { ended() }
+        }
+    }
+
+    private func read(_ data: Data) {
+        var lines: [Data] = []
+        lock.withLock {
+            unread.append(data)
+            while let end = unread.firstIndex(of: 0x0a) {
+                lines.append(Data(unread[unread.startIndex..<end]))
+                unread = Data(unread[unread.index(after: end)...])
+            }
+        }
+        for line in lines {
+            guard let message = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any], let id = message["id"] as? Int,
+                  let continuation = take(id) else { continue }
+            nonisolated(unsafe) let result = message["result"] as? [String: Any]
+            if let result {
+                continuation.resume(returning: result)
+            } else {
+                let text = (message["error"] as? [String: Any])?["message"] as? String ?? "the browser tools gave no answer"
+                nonisolated(unsafe) let failed: [String: Any] = ["content": [["type": "text", "text": text]], "isError": true]
+                continuation.resume(returning: failed)
+            }
+        }
+    }
+
+    private func ended() {
+        let left = lock.withLock { () -> [CheckedContinuation<[String: Any], Error>] in
+            gone = true
+            defer { waiting = [:] }
+            return Array(waiting.values)
+        }
+        output.fileHandleForReading.readabilityHandler = nil
+        left.forEach { $0.resume(throwing: Failure.gone) }
+        gate.close()
+    }
+
+    func stop() {
+        if process.isRunning { ProcessGroup.terminateSoon(leader: process.processIdentifier, grace: 1) }
+        ended()
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private func realPath(_ path: String) -> String {
+        guard let real = realpath(path, nil) else { return path }
+        defer { free(real) }
+        return String(cString: real)
+    }
+}

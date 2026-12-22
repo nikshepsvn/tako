@@ -1,5 +1,5 @@
 #!/bin/sh
-# Regenerates Sources/ht/BrowserMCPTools.swift: chrome-devtools-mcp's initialize and tools/list
+# Regenerates Sources/Shared/BrowserMCPTools.swift: chrome-devtools-mcp's initialize and tools/list
 # replies, which `ht browser-mcp` serves without starting the server. Run after bumping the
 # chrome-devtools-mcp version in BrowserMCP.swift.
 set -e
@@ -8,7 +8,7 @@ package=$(sed -n 's/^let chromeDevtoolsMCP = "\(.*\)"$/\1/p' Sources/ht/BrowserM
 [ -n "$package" ] || { echo "no chromeDevtoolsMCP in BrowserMCP.swift" >&2; exit 1; }
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-out=Sources/ht/BrowserMCPTools.swift
+out=Sources/Shared/BrowserMCPTools.swift
 
 CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1 PACKAGE="$package" OUT="$out" node -e '
 const { spawn } = require("child_process");
