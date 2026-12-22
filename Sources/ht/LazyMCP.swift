@@ -80,16 +80,14 @@ private func selfPath() -> String {
 /// The main checkout's root for a repository or any of its worktrees.
 private func gitRoot(_ directory: String) -> String? {
     let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-    process.arguments = ["git", "-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"]
-    let output = Pipe()
-    process.standardOutput = output
-    process.standardError = FileHandle.nullDevice
-    guard (try? process.run()) != nil else { return nil }
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    let path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-    guard process.terminationStatus == 0, path.hasSuffix("/.git") else { return nil }
+    // Every Claude start waits for this one, so it skips Apple's stand-in; without developer
+    // tools, whatever git is on the PATH.
+    let git = GitBinary.installed
+    process.executableURL = URL(fileURLWithPath: git ?? "/usr/bin/env")
+    process.arguments = (git == nil ? ["git"] : []) + ["-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"]
+    guard let result = try? ChildProcess.run(process), result.succeeded else { return nil }
+    let path = String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard path.hasSuffix("/.git") else { return nil }
     return String(path.dropLast(5))
 }
 

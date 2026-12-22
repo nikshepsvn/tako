@@ -81,45 +81,7 @@ enum CommitWriter {
         // Never inherit a session's identity: this isn't a Tako terminal.
         for key in ["HT_SESSION_ID", "HT_LABEL", "HT_SOCKET", "HT_CHANNELS"] { environment[key] = nil }
         process.environment = environment
-        let stdin = Pipe(), stdout = Pipe()
-        process.standardInput = stdin
-        process.standardOutput = stdout
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        let killer = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 90, execute: killer)
-        // A CLI that exits without reading all of stdin (none installed, a failed sign-in, the
-        // timeout) must not take the app down: no SIGPIPE, and a write error is just ignored.
-        let writer = stdin.fileHandleForWriting
-        _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
-        DispatchQueue.global().async {
-            try? writer.write(contentsOf: Data(input.utf8))
-            try? writer.close()
-        }
-        // Read on another thread with a deadline: a helper the CLI spawned can keep the pipe open
-        // after the CLI itself is gone, and that must not hang the caller.
-        let output = Output()
-        let reader = stdout.fileHandleForReading
-        DispatchQueue.global().async {
-            output.finish(reader.readDataToEndOfFile())
-        }
-        guard output.done.wait(timeout: .now() + 95) == .success else {
-            if process.isRunning { process.terminate() }
-            return nil
-        }
-        process.waitUntilExit()
-        killer.cancel()
-        guard process.terminationStatus == 0 else { return nil }
-        return String(decoding: output.data, as: UTF8.self)
-    }
-
-    private final class Output: @unchecked Sendable {
-        let done = DispatchSemaphore(value: 0)
-        private(set) var data = Data()
-
-        func finish(_ data: Data) {
-            self.data = data
-            done.signal()
-        }
+        guard let result = try? ChildProcess.run(process, input: Data(input.utf8), timeout: 90), result.succeeded else { return nil }
+        return String(decoding: result.output, as: UTF8.self)
     }
 }
