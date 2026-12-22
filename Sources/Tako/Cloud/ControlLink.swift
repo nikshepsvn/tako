@@ -4,8 +4,9 @@ import Foundation
 /// The bridge's carrier to one box: a single `ssh -N -R 127.0.0.1:<boxPort>:127.0.0.1:<Bridge.port>`
 /// that agents on the box reach Tako through (hooks, permissions, MCP). It is also the
 /// ControlMaster the liveness poll (`tmux list-panes`) rides on, so the poll costs no new
-/// connection. It reconnects with backoff while wanted, alternating between the box's IPv6
-/// alias and its IPv4 NAT alias when a try dies early.
+/// connection. It reconnects with backoff while wanted. It dials the box's IPv6 alias at once and
+/// changes to the IPv4 NAT alias when only that answers (BoxRoutes); when a try dies early, the
+/// next one takes the other.
 @MainActor
 final class ControlLink {
     /// The bridge's port on every box (any fixed number: one Mac per box).
@@ -14,7 +15,13 @@ final class ControlLink {
     let boxID: String
     let configPath: String
     let socketPath: String
-    private let aliases: [String]
+    /// The box as it was last reached: its addresses change when it restarts.
+    var endpoint: BoxEndpoint
+    private let routes: BoxRoutes?
+    /// Answered, but ssh got no further there: the next try takes the other, whatever answers.
+    private var avoided: BoxRoute?
+    /// ssh got through on this dial, so its address works even if the connection drops soon after.
+    private var hasSignedIn = false
     private let localPort: () -> UInt16?
     private let onConnect: () -> Void
     /// Whether the box runs (nil: can't tell now). Asked before every redial, so a box that
@@ -47,12 +54,12 @@ final class ControlLink {
     init(endpoint: BoxEndpoint, configPath: String, socketPath: String,
          localPort: @escaping () -> UInt16? = { Bridge.port }, freePort: @escaping () async -> Void = {},
          boxIsUp: @escaping () async -> Bool? = { true }, ssh: String = ControlLink.sshPath,
-         onConnect: @escaping () -> Void) {
+         routes: BoxRoutes? = nil, onConnect: @escaping () -> Void) {
         boxID = endpoint.boxID
+        self.endpoint = endpoint
+        self.routes = routes
         self.configPath = configPath
         self.socketPath = socketPath
-        aliases = [endpoint.ipv6 != nil ? endpoint.hostKeyAlias : nil, endpoint.host4 != nil ? endpoint.hostKeyAlias + "-4" : nil]
-            .compactMap { $0 }
         self.localPort = localPort
         self.onConnect = onConnect
         self.freePort = freePort
@@ -61,6 +68,10 @@ final class ControlLink {
     }
 
     nonisolated static let sshPath = "/usr/bin/ssh"
+
+    private var aliases: [String] {
+        [endpoint.ipv6 != nil ? endpoint.hostKeyAlias : nil, endpoint.host4 != nil ? endpoint.hostKeyAlias + "-4" : nil].compactMap { $0 }
+    }
 
     var alias: String { aliases.isEmpty ? "" : aliases[aliasIndex % aliases.count] }
 
@@ -160,6 +171,7 @@ final class ControlLink {
             NSLog("Tako cloud: no bridge listener yet, so agents on \(boxID) can't reach Tako; trying again")
             return retryLater()
         }
+        if let known = routes?.known(endpoint), known != avoided { take(known) }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: ssh)
         task.arguments = Self.arguments(configPath: configPath, socketPath: socketPath, alias: alias, boxPort: Self.boxPort, localPort: port)
@@ -178,9 +190,30 @@ final class ControlLink {
             return retryLater()
         }
         process = task
+        hasSignedIn = false
         missed = 0
         startedAt = Date()
         waitUntilUp(task)
+        lookForRoute(besides: task)
+    }
+
+    /// Only asked where both addresses exist.
+    private func take(_ route: BoxRoute) { aliasIndex = route == .ipv6 ? 0 : 1 }
+
+    /// While ssh dials, so that nothing waits for the look: ssh starts over only if the other
+    /// address is the one that answers.
+    private func lookForRoute(besides task: Process) {
+        guard let routes, aliases.count == 2, routes.known(endpoint) == nil else { return }
+        let endpoint = endpoint, avoided = avoided
+        Task { [weak self] in
+            guard let route = await routes.find(endpoint), route != avoided, let self, self.process === task, !self.connected,
+                  self.aliasIndex % 2 != (route == .ipv6 ? 0 : 1), !FileManager.default.fileExists(atPath: self.socketPath) else { return }
+            NSLog("Tako cloud: \(self.alias) doesn't answer, so the bridge link to \(self.boxID) takes the box's other address")
+            self.process = nil
+            task.terminate()
+            self.take(route)
+            self.dial()
+        }
     }
 
     /// ssh -N says nothing when it's up, but it creates its master socket once it has signed in;
@@ -191,10 +224,12 @@ final class ControlLink {
             MainActor.assumeIsolated {
                 guard let self, self.process === task, task.isRunning else { return }
                 guard signedIn else {
-                    return self.waitUntilUp(task, signedIn: FileManager.default.fileExists(atPath: self.socketPath))
+                    self.hasSignedIn = FileManager.default.fileExists(atPath: self.socketPath)
+                    return self.waitUntilUp(task, signedIn: self.hasSignedIn)
                 }
                 self.connected = true
                 self.attempt = 0
+                self.avoided = nil
                 self.onConnect()
             }
         }
@@ -212,6 +247,7 @@ final class ControlLink {
         guard process === task else { return }
         process = nil
         connected = false
+        routes?.forget(endpoint)
         guard wanted else { return }
         // Died before it was up: say why, and try the other address family next time.
         if Date().timeIntervalSince(startedAt) < 20 {
@@ -226,7 +262,12 @@ final class ControlLink {
                         self?.freeing = false
                     }
                 }
+            } else if hasSignedIn, aliasIndex % 2 == 1 {
+                // IPv4 worked and was cut off: leaving it for an IPv6 that may be dead costs ten seconds.
             } else {
+                // ssh's words when no connection stood; BoxRoutes sees that for itself.
+                let isUnreached = said.contains("connect to host")
+                avoided = isUnreached || aliases.count < 2 ? nil : aliasIndex % 2 == 0 ? .ipv6 : .ipv4
                 aliasIndex += 1
             }
         }
