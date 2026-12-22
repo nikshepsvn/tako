@@ -23,7 +23,10 @@ final class Stage {
     let window: NSWindow
     let out: URL
 
-    init(out: URL, size: CGSize = CGSize(width: 1000, height: 742)) {
+    /// A runner's screen is 768 points high, and a window that doesn't fit is cut.
+    nonisolated static let size = CGSize(width: 1000, height: 640)
+
+    init(out: URL, size: CGSize = Stage.size) {
         self.out = out
         window = NSWindow(contentRect: NSRect(origin: CGPoint(x: 60, y: 60), size: size), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.title = "BrowserLive"
@@ -80,12 +83,13 @@ final class Stage {
         }
     }
 
-    static let codes: [Character: Int] = ["a": 0, "s": 1, "d": 2, "h": 4, "x": 7, "e": 14, "r": 15, "y": 16, "t": 17, "o": 31, "i": 34, "p": 35, "l": 37, "n": 45, "w": 13, "g": 5, " ": 49]
-    enum Key { static let `return` = 36, delete = 51, left = 123, right = 124, down = 125, quote = 39 }
+    static let codes: [Character: Int] = ["a": 0, "s": 1, "d": 2, "h": 4, "x": 7, "c": 8, "e": 14, "r": 15, "y": 16, "t": 17, "o": 31, "i": 34, "p": 35, "l": 37, "n": 45, "w": 13, "g": 5, " ": 49]
+    enum Key { static let `return` = 36, delete = 51, k = 40, left = 123, right = 124, down = 125, quote = 39 }
 
     func type(_ text: String) async {
         for character in text {
-            if let code = Self.codes[character] { key(code) }
+            guard let code = Self.codes[character] else { return print("FAIL the driver has no key for \(character)") }
+            key(code)
             await rest(0.03)
         }
     }
@@ -138,10 +142,16 @@ extension CefMetalHostView {
     /// Where an open list is, in the page's points.
     var listFrame: CGRect? { part(1).flatMap { $0.isHidden || $0.contents == nil ? nil : $0.frame } }
 
+    private var picture: IOSurface? {
+        guard let contents = part(0)?.contents, CFGetTypeID(contents as CFTypeRef) == IOSurfaceGetTypeID() else { return nil }
+        return unsafeBitCast(contents as AnyObject, to: IOSurface.self)
+    }
+
+    var pictureSize: CGSize? { picture.map { CGSize(width: $0.width, height: $0.height) } }
+
     /// The colour the tile shows there.
     func pixel(_ point: CGPoint) -> UInt32? {
-        guard let contents = part(0)?.contents, CFGetTypeID(contents as CFTypeRef) == IOSurfaceGetTypeID() else { return nil }
-        let surface = unsafeBitCast(contents as AnyObject, to: IOSurface.self)
+        guard let surface = picture else { return nil }
         surface.lock(options: .readOnly, seed: nil)
         defer { surface.unlock(options: .readOnly, seed: nil) }
         let x = Int(point.x / bounds.width * CGFloat(surface.width - 1)), y = Int(point.y / bounds.height * CGFloat(surface.height - 1))

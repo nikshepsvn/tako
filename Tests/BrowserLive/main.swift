@@ -1,7 +1,7 @@
 // The cloud browsers' own process with real Chromium: pages from this machine in Tako's own tiles,
 // used the way the user and an agent do. CI only (.github/workflows/browser-live.yml, run.sh): it
 // opens windows, changes the keyboard layout and writes the clipboard.
-// usage: Tako.app/Contents/MacOS/BrowserLive <page|death|cost <cloud|own|none> <page>|input|fence|stay [quit]>
+// usage: Tako.app/Contents/MacOS/Tako <page|death|cost <cloud|own|none> <page>|input|fence|stay [quit]>
 //        (env: HT_HOME, a new folder; LIVE_SITE and LIVE_SECRET, the ports of serve.py; LIVE_OUT, for screenshots)
 // Prints PASS, FAIL or NOTE for each check.
 import AppKit

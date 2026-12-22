@@ -73,6 +73,12 @@ extension Checks {
             await rest(0.2)
             check(await value() == wanted, what, await value())
         }
+        // "x" stands at the end; the line is cut from its start with one of the Control keys of every Mac field.
+        stage.key(0, .maskControl)
+        await rest(0.2)
+        stage.key(Stage.Key.k, .maskControl)
+        await rest(0.3)
+        check(await value() == "", "Control-A and Control-K empty the line", await value())
         await fresh()
         await stage.type("one")
         stage.key(0, .maskCommand)
@@ -130,7 +136,7 @@ extension Checks {
         stage.key(Stage.Key.return)
         await rest(0.5)
         check(await wire.run("pick.value") == "Pear", "the keyboard chooses in it", await wire.run("pick.value"))
-        check(view.listFrame == nil, "the list closes")
+        check(opened != nil && view.listFrame == nil, "the list closes")
         stage.click(view, pick)
         await until(3) { view.listFrame != nil }
         await rest(0.3)
@@ -182,6 +188,7 @@ extension Checks {
     }
 
     private func moving(_ stage: Stage, _ wire: Wire, _ view: CefMetalHostView, _ tile: BrowserSurfaceView) async {
+        check(await wire.run("scrollY") == "0", "nothing the user did so far scrolled the page", await wire.run("scrollY"))
         stage.wheel(view, by: -300)
         await rest(1)
         let scrolled = Double(await wire.run("scrollY")) ?? 0

@@ -47,7 +47,8 @@ OUT="$(cd "$OUT" && pwd)"
 rm -rf "$APP"
 ditto "$2" "$APP"
 # In the app's own folder, so that it finds the framework, the helpers and Tako Browser.app as Tako does.
-cp "$W/.build/release/BrowserLive" "$APP/Contents/MacOS/BrowserLive"
+# In Tako's place, as Chromium finds its helpers by the program's name.
+cp "$W/.build/release/BrowserLive" "$APP/Contents/MacOS/Tako"
 codesign --force --sign - "$APP" || { echo "FAIL the app with the driver in it can't be signed"; exit 1; }
 
 # Its own data, never ~/.tako; short, as sockets are in it.
@@ -69,7 +70,7 @@ say() { sed -e "s#$HOME#~#g" -e "s#$W#<work>#g" | tee -a "$RESULTS"; }
 go() { # seconds arguments...
   local limit=$1; shift
   echo "== $*" | say
-  "$APP/Contents/MacOS/BrowserLive" "$@" -browserPort 9447 > "$W/log" 2> "$W/errors" &
+  "$APP/Contents/MacOS/Tako" "$@" -browserPort 9447 > "$W/log" 2> "$W/errors" &
   local pid=$! waited=0
   while kill -0 $pid 2>/dev/null; do
     sleep 0.5; waited=$((waited + 1))
@@ -103,7 +104,7 @@ go 150 fence
 # Ended without a chance to clear up, and as Tako ends: nothing of it may be left.
 for how in killed quit; do
   echo "== $how" | say
-  "$APP/Contents/MacOS/BrowserLive" stay $([ $how = quit ] && echo quit) -browserPort 9447 > "$W/log" 2>/dev/null &
+  "$APP/Contents/MacOS/Tako" stay $([ $how = quit ] && echo quit) -browserPort 9447 > "$W/log" 2>/dev/null &
   pid=$!
   for _ in $(seq 120); do grep -qE "^(STAY|FAIL)" "$W/log" && break; sleep 0.5; done
   pids=$(sed -n 's/^STAY //p' "$W/log")
@@ -133,7 +134,7 @@ UNCHECKED two screens, and a tile moved between them
 UNCHECKED VoiceOver, drag and drop and a DevTools window: not there yet
 LIST
 # Crashes, without anybody's folders.
-for report in "$HOME"/Library/Logs/DiagnosticReports/*{Tako,BrowserLive}*.ips; do
+for report in "$HOME"/Library/Logs/DiagnosticReports/*Tako*.ips; do
   [ -f "$report" ] && sed "s#$HOME#~#g" "$report" | head -c 60000 > "$OUT/crash-$(basename "$report")"
 done
 find "$OUT" -name 'errors-*' -empty -delete

@@ -60,8 +60,13 @@ final class Checks {
         return await Wire(port: AgentBrowser.port) { ($0["url"] as? String)?.hasPrefix("http://127.0.0.1") == true }
     }
 
-    func half(_ index: Int) -> CGRect { CGRect(x: CGFloat(index) * 500, y: 0, width: 500, height: 742) }
-    let whole = CGRect(x: 0, y: 0, width: 1000, height: 742)
+    func half(_ index: Int) -> CGRect { CGRect(x: CGFloat(index) * 500, y: 0, width: 500, height: Stage.size.height) }
+    let whole = CGRect(origin: .zero, size: Stage.size)
+
+    /// Whether the tile shows hello.html: one green from edge to edge below its words.
+    func isGreen(_ view: CefMetalHostView) -> Bool {
+        view.pixel(CGPoint(x: view.bounds.midX, y: view.bounds.height * 0.8)).map { abs(Int($0 >> 16)) < 40 && abs(Int($0 >> 8 & 255) - 0xaa) < 40 && abs(Int($0 & 255) - 0x55) < 40 } ?? false
+    }
 
     // MARK: 1. A page in a tile
 
@@ -75,21 +80,28 @@ final class Checks {
         check(ProcessUsage.path(pid)?.hasSuffix("Tako.app/Contents/Frameworks/Tako Browser.app/Contents/MacOS/Tako Browser") == true, "it is painted by the Tako Browser.app inside Tako.app")
         check(!AgentBrowser.shared.isRunning, "Tako's own Chromium didn't start for it")
         guard let view = tile.first(CefMetalHostView.self) else { return check(false, "the tile has its view") }
-        // hello.html is one green from edge to edge below its words.
-        let pixel = view.pixel(CGPoint(x: 500, y: 600))
-        let isGreen = pixel.map { abs(Int($0 >> 16)) < 40 && abs(Int($0 >> 8 & 255) - 0xaa) < 40 && abs(Int($0 & 255) - 0x55) < 40 } ?? false
-        check(isGreen, "the picture in the tile is the page's", pixel.map { String($0, radix: 16) } ?? "no picture")
+        check(isGreen(view), "the picture in the tile is the page's", view.pixel(CGPoint(x: 500, y: 480)).map { String($0, radix: 16) } ?? "no picture")
         let wire = await wire(tile)
         check(wire != nil, "an agent's tools reach the page")
         let size = await wire?.run("innerWidth+' '+innerHeight") ?? ""
-        check(size == "1000 700", "the page has the tile's size", size)
-        let second = Date(), another = browser("input.html", in: CGRect(x: 500, y: 0, width: 500, height: 742), on: stage)
+        check(size == "1000 598", "the page has the tile's size", size)
+        tile.frame = half(0)
+        let second = Date(), another = browser("input.html", in: half(1), on: stage)
         check(await isUp(another, "input") != nil, "a second one opens beside it", ms(Date().timeIntervalSince(second)))
+        await rest(1)
+        stage.shoot("1-two")
+        // The blue box of input.html.
+        let box = await self.wire(another)?.middle(of: "pad") ?? .zero
+        let other = another.first(CefMetalHostView.self)?.pixel(box)
+        check(isGreen(view) && other.map { $0 & 255 > 200 && $0 >> 16 < 80 } == true, "both show their own page at once", other.map { String($0, radix: 16) } ?? "no picture")
         stage.window.setContentSize(CGSize(width: 800, height: 600))
         tile.frame = CGRect(x: 0, y: 0, width: 400, height: 600)
         await rest(1)
         let resized = await wire?.run("innerWidth+' '+innerHeight") ?? ""
         check(resized == "400 558", "the page follows its tile's size", resized)
+        let picture = view.pictureSize ?? .zero, scale = stage.window.backingScaleFactor
+        check(picture == CGSize(width: 400 * scale, height: 558 * scale) && isGreen(view), "and so does its picture", "\(Int(picture.width))x\(Int(picture.height))")
+        stage.shoot("1-resized")
     }
 
     // MARK: 2. Killed, stuck, flooded
