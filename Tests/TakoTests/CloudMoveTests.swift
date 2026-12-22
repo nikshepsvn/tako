@@ -448,6 +448,10 @@ final class MoveScene {
     var lastCheck: (BoxSignIn?) -> BoxSignIn? = { $0 }
     /// What CloudSessions was asked for, and how often the box is still held up.
     var log: [String] = []
+    /// What came onto its card once a move was over.
+    var told: [String] = []
+    private var isMoving = false
+    var isListUnread = false
     var held = 0
     var onLocalStart: () -> Void = {}
     private let carry: CloudCarry
@@ -578,6 +582,8 @@ final class MoveScene {
             move?.reportedIn()
         }
         current = move
+        isMoving = true
+        defer { isMoving = false }
         return try await move.run(interrupting: false)
     }
 
@@ -626,9 +632,12 @@ final class MoveScene {
                 let beside = [(transcript as NSString).deletingPathExtension, "file-history/\(Self.id)", "tasks/\(Self.id)"]
                 return MoveHistory(root: home, items: beside.filter { FileManager.default.fileExists(atPath: home.appendingPathComponent($0).path) } + [transcript])
             },
+            agent: { [self] in isListUnread ? .unknown : $0 != agent.spec.id ? .closed : isMoving ? .moving(from: current?.record.old ?? agent.spec) : .at(agent.spec) },
+            tell: { [self] in told.append($1) },
+            journal: journal,
             home: { box.home(of: MoveBoxProvider.disk($0.boxID)).path }))
         self.moves = moves
-        var places = moves.places(mayStart: mayStart)
+        var places = moves.places(mayStart: mayStart, for: agent.spec.id)
         let (fill, start) = (places.fill, places.start)
         places.fill = { [self] plan, work, signIn in
             let result = try await fill(plan, work, signIn)

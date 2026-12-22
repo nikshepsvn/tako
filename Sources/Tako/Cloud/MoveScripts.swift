@@ -229,8 +229,10 @@ enum MoveScripts {
 
     private static let remove = #"""
     \#(claude)
-    tmux kill-session -t "=$TAKO_SESSION" 2>/dev/null
-    rm -rf "$HOME/.tako/moves/$TAKO_SESSION" "$HOME/.tako/sessions/$TAKO_SESSION.sh" "${TAKO_SHM_DIR:-/dev/shm}/tako-carry/$TAKO_SESSION"
+    if [ -z "${TAKO_LIVES:-}" ]; then
+      tmux kill-session -t "=$TAKO_SESSION" 2>/dev/null
+      rm -rf "$HOME/.tako/moves/$TAKO_SESSION" "$HOME/.tako/sessions/$TAKO_SESSION.sh" "${TAKO_SHM_DIR:-/dev/shm}/tako-carry/$TAKO_SESSION"
+    fi
     cd "$HOME/work/$TAKO_REPO_NAME" 2>/dev/null || exit 0
     place="$claude/projects/$(printf '%s' "$(pwd -P)/$TAKO_WT_PATH" | sed 's/[^a-zA-Z0-9]/-/g' | cut -c1-200)"
     [ -d "$TAKO_WT_PATH" ] && [ "$(git -C "$TAKO_WT_PATH" symbolic-ref -q --short HEAD)" = "$TAKO_WT_BRANCH" ] || exit 0
@@ -241,28 +243,31 @@ enum MoveScripts {
     """#
 
     /// The same after a crash, days later perhaps: only when nothing is there but what this Mac sent
-    /// or GitHub has. Says "gone" once nothing of it is left.
+    /// or GitHub has. Says "gone" once nothing of it is left, and "differs" when it stays for that.
+    /// With `TAKO_LIVES` the agent itself is on the box by now, elsewhere.
     static let takeBack = #"""
     #!/bin/sh
     # The setup that the last run of Tako sent may still be at work.
     exec 8>"${TAKO_SHM_DIR:-/dev/shm}/tako-$TAKO_SESSION.lock"
     flock -w 60 8 || exit 1
-    tmux kill-session -t "=$TAKO_SESSION" 2>/dev/null
+    differs() { echo differs; exit 0; }
+    [ -n "${TAKO_LIVES:-}" ] || tmux kill-session -t "=$TAKO_SESSION" 2>/dev/null
     cd "$HOME/work/$TAKO_REPO_NAME" 2>/dev/null || { echo gone; exit 0; }
     if [ ! -e "$TAKO_WT_PATH" ]; then
-      git show-ref -q --verify "refs/heads/$TAKO_WT_BRANCH" || echo gone
+      git show-ref -q --verify "refs/heads/$TAKO_WT_BRANCH" && differs
+      echo gone
       exit 0
     fi
 
     """# + common + #"""
-    [ "$(git symbolic-ref -q --short HEAD)" = "$TAKO_WT_BRANCH" ] || exit 1
+    [ "$(git symbolic-ref -q --short HEAD)" = "$TAKO_WT_BRANCH" ] || differs
     talk="$claude/projects/$(pwd -P | sed 's/[^a-zA-Z0-9]/-/g' | cut -c1-200)/$TAKO_TALK.jsonl"
-    [ ! -e "$talk" ] || [ "$(sum "$talk")" = "$TAKO_TALK_SUM" ] || exit 1
+    [ ! -e "$talk" ] || [ "$(sum "$talk")" = "$TAKO_TALK_SUM" ] || differs
     look > "$scratch/now"
     if [ "$(cat "$scratch/now")" != "at $TAKO_AT" ]; then
       # Cut off before all of it had arrived.
-      changes "$scratch/said" && [ ! -s "$scratch/status" ] || exit 1
-      [ "$commit" = "${TAKO_AT% *}" ] || [ -z "$(git rev-list -n 1 HEAD --not --remotes=origin 2>&1)" ] || exit 1
+      changes "$scratch/said" && [ ! -s "$scratch/status" ] || differs
+      [ "$commit" = "${TAKO_AT% *}" ] || [ -z "$(git rev-list -n 1 HEAD --not --remotes=origin 2>&1)" ] || differs
     fi
 
     """# + remove + #"""

@@ -695,6 +695,12 @@ Where the copy goes is in the record before any of it is there. A copy on a box 
 otherwise the agent's card names its folder and branch. What had arrived on this Mac is never deleted,
 since the box may be gone by then: the card names the folder, the branches and any hidden refs.
 
+Each move keeps the box it reached for itself, so another one that connects, or fails to, changes nothing for
+it; the ssh link is one per box. What a failed move couldn't take off the box is written down
+(`MoveJournal.leave`), named on the card, and tried again whenever Tako connects to that box, its link comes
+back, or a move reaches it (`MoveBoxes.tidy`): with the comparison above, and never ending the agent itself if
+it lives on that box by then.
+
 Not offered: Codex (it finds a copied rollout, but asks which folder to use) and agy (unknown). Refused in
 words, by the same script on both sides (`MoveScripts.refusals`): a repository inside the project, a submodule
 with changes or commits that aren't pushed, files under a git filter such as LFS, also in unpushed commits. A filter git can't run

@@ -231,6 +231,113 @@ final class MoveBoxesTests: XCTestCase {
         XCTAssertEqual(scene.moves?.isAtWork(on: scene.project.key), false)
     }
 
+    // MARK: - Two on one box, and what couldn't be cleaned up
+
+    /// The second move to a box made the first one's "the box isn't up", in its clean-up as well.
+    func testAMoveKeepsItsBoxWhateverAnotherOneDoes() async throws {
+        let scene = try MoveScene()
+        _ = try await scene.move()
+        let moves = try XCTUnwrap(scene.moves), one = moves.places(mayStart: true, for: UUID()), two = moves.places(mayStart: true, for: UUID())
+        _ = try await one.reach(scene.project)
+        scene.linkFails = true
+        do { _ = try await two.reach(scene.project); XCTFail("it has no link") } catch {}
+        let said = try await one.run(scene.project, "echo here", [:])
+        XCTAssertEqual(said.stdout, "here\n")
+        two.leave(scene.project)
+        XCTAssertTrue(moves.isAtWork(on: scene.project.key), "the first still needs it")
+        one.leave(scene.project)
+        XCTAssertFalse(moves.isAtWork(on: scene.project.key))
+    }
+
+    /// Fails once its folder is on the box, and then can't take that away again.
+    private func leavesItsCopy(_ scene: MoveScene) async throws -> (MoveRecord, String) {
+        scene.onStart = { scene.box.refuses = "git worktree remove"; return false }
+        await refused(scene, "didn't report in")
+        scene.onStart = { true }
+        let record = try XCTUnwrap(scene.current?.record), folder = scene.onBox(try XCTUnwrap(record.new))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder))
+        XCTAssertEqual(scene.current?.left?.contains(try XCTUnwrap(record.copied).path), true, "the card says where: \(scene.current?.left ?? "-")")
+        XCTAssertEqual(scene.journal.leftBehind(), [record])
+        return (record, folder)
+    }
+
+    func testACopyThatCouldntBeTakenAwayIsTriedAgain() async throws {
+        let scene = try MoveScene(), (_, folder) = try await leavesItsCopy(scene)
+        // Where the agent is now can't be told.
+        scene.box.refuses = nil
+        scene.isListUnread = true
+        await scene.moves?.tidy(scene.project)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder))
+        scene.isListUnread = false
+        scene.box.refuses = "git worktree remove"
+        // Still out of reach.
+        await scene.moves?.tidy(scene.project)
+        XCTAssertEqual(scene.journal.leftBehind().count, 1)
+        XCTAssertEqual(scene.told, [])
+        scene.box.refuses = nil
+        await scene.moves?.tidy(scene.project)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
+        XCTAssertEqual(scene.boxTalks(), [])
+        XCTAssertEqual(scene.journal.leftBehind(), [])
+        XCTAssertEqual(scene.told, ["The copy of its work that a move had left on the box is gone"])
+    }
+
+    func testTheAgentsNextMoveTakesItAwayFirst() async throws {
+        let scene = try MoveScene(), (record, folder) = try await leavesItsCopy(scene)
+        scene.box.refuses = nil
+        let cloud = try await scene.move()
+        XCTAssertEqual(scene.journal.leftBehind(), [])
+        XCTAssertEqual(scene.onBox(cloud), folder, "the name is free again")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder))
+        XCTAssertTrue(scene.box.isRunning(scene.tmux))
+        // Written down once more, it is the agent's own place now.
+        try scene.journal.leave(record)
+        scene.agent.spec = cloud
+        await scene.moves?.tidy(scene.project)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder))
+        XCTAssertTrue(scene.box.isRunning(scene.tmux))
+    }
+
+    /// The agent has moved there since, into another folder. Cleaning up the first must not end it.
+    func testCleaningUpNeverEndsTheAgent() async throws {
+        let scene = try MoveScene(), (_, folder) = try await leavesItsCopy(scene)
+        let cloud = try await scene.move()
+        XCTAssertNotEqual(scene.onBox(cloud), folder)
+        scene.agent.spec = cloud
+        scene.box.refuses = nil
+        await scene.moves?.tidy(scene.project)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scene.onBox(cloud)))
+        XCTAssertTrue(scene.box.isRunning(scene.tmux))
+        XCTAssertEqual(scene.boxTalks(), [scene.boxTalk(cloud)])
+    }
+
+    func testCleaningUpOnTheWayHomeNeverEndsTheAgentEither() async throws {
+        let scene = try MoveScene(), (_, folder) = try await leavesItsCopy(scene)
+        let cloud = try await scene.move()
+        scene.agent.spec = cloud
+        scene.box.refuses = nil
+        let before = scene.box.calls.count
+        _ = try await scene.move(from: cloud)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
+        let cleaned = scene.box.calls.dropFirst(before).filter { $0.command == MoveScripts.takeBack }
+        XCTAssertEqual(cleaned.map { $0.env["TAKO_LIVES"] }, ["1"])
+    }
+
+    func testAParcelThatCouldntBeTakenAwayIsTriedAgainToo() async throws {
+        let scene = try MoveScene(), cloud = try await scene.move()
+        scene.box.refuses = "refs/tako/move/$TAKO_SESSION\" | while"
+        scene.agent.reports = false
+        do { _ = try await scene.move(from: cloud); XCTFail("it moved") } catch {}
+        XCTAssertNotEqual(scene.parcels(), [])
+        XCTAssertEqual(scene.current?.left?.contains("What it had packed"), true)
+        scene.box.refuses = nil
+        scene.agent.spec = cloud
+        await scene.moves?.tidy(scene.project)
+        XCTAssertEqual(scene.parcels(), [])
+        XCTAssertTrue(scene.box.isRunning(scene.tmux))
+    }
+
     func testACopyThatCantBeEndedNowIsEndedLater() async throws {
         let scene = try MoveScene()
         let cloud = try await scene.move()

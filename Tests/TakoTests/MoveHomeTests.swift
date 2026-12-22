@@ -376,12 +376,12 @@ final class MoveHomeTests: XCTestCase {
             XCTAssertTrue(FileManager.default.fileExists(atPath: folder), when)
             XCTAssertEqual(scene.boxTalks().count, step == nil ? 0 : 1, when)
             let gone = await scene.moves?.takeBack(record)
-            XCTAssertEqual(gone, true, when)
+            XCTAssertEqual(gone, .nothing, when)
             XCTAssertFalse(FileManager.default.fileExists(atPath: folder), when)
             XCTAssertFalse(branches(scene, at: scene.scene.clone).contains(record.new?.worktreeBranch ?? ""), when)
             XCTAssertEqual(scene.boxTalks(), [], when)
             let again = await scene.moves?.takeBack(record)
-            XCTAssertEqual(again, true, "\(when): the next launch may find the record again")
+            XCTAssertEqual(again, .nothing, "\(when): the next launch may find the record again")
             XCTAssertTrue(FileManager.default.fileExists(atPath: scene.folder + "/edited"), "the agent's own folder")
         }
     }
@@ -398,7 +398,7 @@ final class MoveHomeTests: XCTestCase {
             let (record, folder) = try await cutOff(scene) { try await scene.move(crashAt: .starting) }
             try work(scene, folder, try XCTUnwrap(record.new))
             let gone = await scene.moves?.takeBack(record)
-            XCTAssertEqual(gone, false, what)
+            XCTAssertEqual(gone, .work, what)
             XCTAssertTrue(FileManager.default.fileExists(atPath: folder), what)
             XCTAssertEqual(scene.boxTalks().count, 1, what)
         }
@@ -410,7 +410,8 @@ final class MoveHomeTests: XCTestCase {
         try await scene.boxes.stop(scene.project)
         let starts = scene.boat.count("resume")
         let gone = await scene.moves?.takeBack(record)
-        XCTAssertEqual(gone, false, "so the card names it")
+        XCTAssertEqual(gone, .unknown, "so the card names it")
+        XCTAssertEqual(scene.journal.leftBehind(), [record])
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder))
         XCTAssertEqual(scene.boat.count("resume"), starts)
     }

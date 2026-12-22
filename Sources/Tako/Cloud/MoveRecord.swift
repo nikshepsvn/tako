@@ -76,6 +76,13 @@ struct MoveRecord: Codable, Equatable {
         return BoxText.printable(names.prefix(20).joined(separator: ", ")) + (names.count > 20 ? " and \(names.count - 20) more" : "")
     }
 
+    /// What the move put on the box, or packed there, and couldn't take away; for the agent's card.
+    var stillOnBox: String {
+        (direction == .toMac ? "What it had packed is still on the box" : "A copy of its work is still on the box" + (copied.map { ", in \(place($0))" } ?? ""))
+            + ". Tako takes it away once it reaches that box again"
+    }
+    func place(_ copied: Copied) -> String { "~/work/\(project.name)/\(copied.path) on branch \(copied.branch)" }
+
     /// What the agent's card says of a move that Tako didn't live to finish. `left`: what is still
     /// at the place it didn't get to.
     func afterCrash(left: String?) -> String {
@@ -123,6 +130,28 @@ struct MoveJournal: Sendable {
 
     func left(of id: UUID) -> MoveLeft? { (try? Data(contentsOf: leftFile(id))).flatMap { try? JSONDecoder().decode(MoveLeft.self, from: $0) } }
     func forgetLeft(_ id: UUID) { try? FileManager.default.removeItem(at: leftFile(id)) }
+
+    /// What a failed move couldn't take off a box again, for when that is next reached.
+    private var behind: URL { folder.appendingPathComponent("behind") }
+    private func behindFile(_ record: MoveRecord) -> URL {
+        behind.appendingPathComponent("\(record.session.uuidString)-\(record.direction.rawValue)\(record.new?.worktreeName.map { "-" + $0 } ?? "").json")
+    }
+
+    func leave(_ record: MoveRecord) throws {
+        try CloudSettings.makePrivateFolder(behind)
+        try JSONEncoder().encode(record).write(to: behindFile(record), options: .atomic)
+    }
+
+    func leftBehind() -> [MoveRecord] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: behind.path)) ?? []).sorted().compactMap { name in
+            do { return try JSONDecoder().decode(MoveRecord.self, from: Data(contentsOf: behind.appendingPathComponent(name))) } catch {
+                EventLog.record("error", "couldn't read what a move left on a box, \(name): \(error)")
+                return nil
+            }
+        }
+    }
+
+    func forget(_ record: MoveRecord) { try? FileManager.default.removeItem(at: behindFile(record)) }
 
     func remove(_ id: UUID) { try? FileManager.default.removeItem(at: file(id)) }
 

@@ -50,6 +50,9 @@ struct MovePlaces {
     var start: (CloudSessionPlan, BoxSignIn?) async throws -> Void
     /// Ends the box's copy, now or as soon as the box can be reached.
     var end: (CloudSessionPlan) async -> Void
+    /// Takes away what a move that failed had put or packed on the box. False when it couldn't be:
+    /// then it is tried again once the box is reached.
+    var undo: (MoveRecord, [String: String]) async -> Bool
     /// The box's copy of this session may not reach Tako any more.
     var letGo: (UUID) -> Void
     var plan: (LaunchSpec) async throws -> CloudSessionPlan
@@ -93,6 +96,8 @@ final class CloudMove {
     private(set) var wasInterrupted = false
     /// Branches from the box that have another name here, for the user.
     private(set) var renamed: String?
+    /// What a move that failed couldn't take off the box again, for the user.
+    private(set) var left: String?
 
     struct Crash: Error {}
 
@@ -288,7 +293,7 @@ final class CloudMove {
         } catch {
             places.letGo(record.session)
             await places.end(plan)
-            _ = try? await places.run(project, MoveScripts.undo, MoveScripts.environment(plan, signIn, talk: id))
+            if await !places.undo(record, MoveScripts.environment(plan, signIn, talk: id)) { left = record.stillOnBox }
             throw error
         }
         // From here on the agent is on the box, whatever happens.
@@ -311,7 +316,7 @@ final class CloudMove {
         do { return try await bringHome(plan, env, shell) } catch let error as Crash {
             throw error
         } catch {
-            _ = try? await places.run(project, MoveScripts.clear, env)
+            if await !places.undo(record, env) { left = record.stillOnBox }
             throw error
         }
     }

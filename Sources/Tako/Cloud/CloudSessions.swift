@@ -409,6 +409,7 @@ final class CloudSessions {
         Task { [routes] in _ = await routes.find(endpoint) }
         await leftoversEnded.value
         startLink(endpoint, configPath: config.path, project: project)
+        Task { await moves.tidy(project) }
     }
 
     // MARK: - Telling the pane
@@ -525,6 +526,7 @@ final class CloudSessions {
             // Back in touch (a restart, a wake, a new network): the box's clock restarts.
             guard let self else { return }
             Task { await self.boxes.extend([project.key], ttlSeconds: nil) }
+            Task { await self.moves.tidy(project) }
             self.pollPanes()
         }
         link.onDrop = { [weak self] in
@@ -978,14 +980,21 @@ final class CloudSessions {
                 let cwd = expandTilde(spec.cwd), cwds = [spec.workPath, cwd] + (GitInspector.query(cwd).map { [$0.mainRoot] } ?? [])
                 return MoveHistory(root: root, items: spec.agentSessionId.flatMap { spec.kind.adapter?.conversationItems(id: $0, cwds: cwds, root: root) } ?? [])
             }.value
-        }))
+        },
+        agent: { id in
+            guard let store = TerminalSessionFactory.store else { return .unknown }
+            if let move = store.cloudMoves[id] { return .moving(from: move.record.old) }
+            if let spec = store.knownSpecs.first(where: { $0.id == id }) { return .at(spec) }
+            return store.restoration.isLoaded && !store.restoration.hidesSessions ? .closed : .unknown
+        },
+        tell: { Self.session($0.uuidString)?.record(.note, $1) }, journal: MoveJournal()))
 
-    func movePlaces(mayStart: Bool) -> MovePlaces { moves.places(mayStart: mayStart) }
+    func movePlaces(mayStart: Bool, for session: UUID) -> MovePlaces { moves.places(mayStart: mayStart, for: session) }
 
     /// Ends what a move that was cut off left on a box.
     func endCopy(of id: UUID, project: CloudProject) async { await moves.end(id, on: project) }
-    /// And takes away its folder there. False when that may still be there.
-    func takeBack(_ record: MoveRecord) async -> Bool { await moves.takeBack(record) }
+    /// And takes away its folder there.
+    func takeBack(_ record: MoveRecord) async -> MoveBoxes.Left { await moves.takeBack(record) }
     /// The same for what it had packed on a box where the agent goes on.
     func clearMove(of id: UUID, project: CloudProject) async { await moves.clear(id, on: project) }
 

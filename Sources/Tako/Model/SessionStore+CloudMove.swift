@@ -87,7 +87,7 @@ extension SessionStore {
         let toBox = !session.spec.isCloud
         let mover = SessionMover(session, in: self, yes: yes)
         let move = CloudMove(mover, direction: toBox ? .toBox : .toMac, spec: session.spec, project: project,
-                             places: places ?? CloudSessions.shared.movePlaces(mayStart: yes?.cost != nil), journal: moveJournal)
+                             places: places ?? CloudSessions.shared.movePlaces(mayStart: yes?.cost != nil, for: session.id), journal: moveJournal)
         move.usualMode = AppSettings.defaultMode
         cloudMoves[session.id] = move
         session.cloudMove = CloudMoveProgress(text: "Moving")
@@ -109,7 +109,7 @@ extension SessionStore {
             } catch {
                 let why = "\(error)", place = toBox ? "on this Mac" : "in the cloud"
                 if toBox { BoxPlaces.shared.givenUp(by: session.id) }
-                session.record(.note, "Not moved, it goes on \(place): \(why)")
+                session.record(.note, "Not moved, it goes on \(place): \(why)" + (move.left.map { ". " + $0 } ?? ""))
                 if (error as? MoveFailure)?.isCancel != true {
                     self.report(UserFacingError(headline: "@\(session.label) is still \(place).", detail: MoveFailure.sentence(why)))
                 }
@@ -199,8 +199,12 @@ extension SessionStore {
         if record.leavesCopyOnBox { await CloudSessions.shared.endCopy(of: record.session, project: record.project) }
         if record.leavesParcelOnBox { await CloudSessions.shared.clearMove(of: record.session, project: record.project) }
         guard record.direction == .toBox, !record.hasSwitched else { return await Task.detached { record.leftHere() }.value }
-        guard let copied = record.copied, !(await CloudSessions.shared.takeBack(record)) else { return nil }
-        return "~/work/\(record.project.name)/\(copied.path) on branch \(copied.branch), if it isn't gone already"
+        guard let copied = record.copied else { return nil }
+        switch await CloudSessions.shared.takeBack(record) {
+        case .nothing: return nil
+        case .work: return record.place(copied) + ". It has changes of its own, so it stays there"
+        case .unknown: return record.place(copied) + ". Tako takes it away once it reaches that box again"
+        }
     }
 }
 
