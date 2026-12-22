@@ -175,8 +175,9 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
 
 - **Checked on a real box** once, with the generated `ht` standing in for an agent: hooks (Claude's and agy's),
   an approval, MCP calls, the sleep TTL, a killed link, a taken port, and a crash and relaunch of Tako.
-  `LIVE_LINK=1 Tests/CloudHarness/run.sh features <repo>` checks all of these again, and mosh (see the live
-  check of several boxes, below); it is written, not run yet. Not yet seen
+  `LIVE_LINK=1 Tests/CloudHarness/run.sh features <repo>` checks all of these again (see the live
+  check of several boxes, below), and that a new box's first pane changes from ssh to mosh when it attaches
+  again and comes back after mosh is killed; the mosh part hasn't passed on a real box yet. Not yet seen
   with a signed-in Claude, Codex or agy on the box (phase 3 signs them in). boat's `default` box
   checked here had no `agy` installed.
 
