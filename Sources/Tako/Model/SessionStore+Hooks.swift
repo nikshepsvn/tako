@@ -263,10 +263,9 @@ extension SessionStore {
     /// After a turn: recompute the diff and mark the agent ready for review when it changed files.
     func refreshReview(_ session: TerminalSession) {
         guard !session.spec.isCloud else { return }
-        let path = session.spec.workPath
-        let base = session.spec.baseBranch
+        let target = WorkspaceStats.Target(session.spec)
         DispatchQueue.global(qos: .utility).async {
-            let stat = Review.diffStat(at: path, base: base)
+            let stat = WorkspaceStats.shared.reading(target, fresh: true).diff
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     session.diffStat = stat
