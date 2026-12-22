@@ -18,8 +18,8 @@ final class HostedPage: CefOSRHost, CefBrowserDelegate {
     private let closed: () -> Void
     private var browser: CefBrowser?
     /// What Tako asked for before Chromium had made the page, which until then takes nothing: that it is
-    /// seen, has the focus, or is closed again.
-    private var waiting: [BrowserWire.Command]? = []
+    /// seen, has the focus, or is closed again. The last of each kind; nil once the page is there.
+    private var waiting: [(kind: Int, command: BrowserWire.Command)]? = []
     private var frame: BrowserWire.Frame
     private var isShown = false, isUsed = true
     private var state = CefPageState()
@@ -48,7 +48,23 @@ final class HostedPage: CefOSRHost, CefBrowserDelegate {
     private func created() {
         let commands = waiting ?? []
         waiting = nil
-        commands.forEach(perform)
+        commands.forEach { perform($0.command) }
+    }
+
+    private func wait(with command: BrowserWire.Command) {
+        let kind: Int
+        switch command {
+        case .load: kind = 0
+        case .zoom: kind = 1
+        case .frame: kind = 2
+        case .attention: kind = 3
+        case .focus: kind = 4
+        case .close: kind = 5
+        // The mouse and the keys mean a page that can be seen.
+        default: return
+        }
+        waiting?.removeAll { $0.kind == kind }
+        waiting?.append((kind, command))
     }
 
     var isRunning: Bool { isShown || isUsed }
@@ -56,10 +72,7 @@ final class HostedPage: CefOSRHost, CefBrowserDelegate {
     // MARK: - Tako's commands
 
     func perform(_ command: BrowserWire.Command) {
-        guard waiting == nil else {
-            waiting?.append(command)
-            return
-        }
+        guard waiting == nil else { return wait(with: command) }
         guard let browser else { return }
         switch command {
         case .open, .forget, .areYouThere: break
