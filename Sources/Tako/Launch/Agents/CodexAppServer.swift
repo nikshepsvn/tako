@@ -107,12 +107,19 @@ final class CodexAppServer {
         case response(id: Int, succeeded: Bool)
         /// A file change item started, with the paths it touches.
         case fileChange(itemID: String, paths: [String])
+        /// The account's usage windows, asked for or changed.
+        case limits(RateLimits)
+        /// A turn ended in an error, with Codex's name for it ("usageLimitExceeded") and its words.
+        case turnFailed(thread: String, kind: String?, message: String)
         case other
     }
 
     static func parse(_ data: Data) -> Message {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .other }
         guard let method = json["method"] as? String else {
+            if let snapshot = (json["result"] as? [String: Any])?["rateLimits"] as? [String: Any] {
+                return CodexUsage.limits(fromSnapshot: snapshot).map(Message.limits) ?? .other
+            }
             guard let id = json["id"] as? Int else { return .other }
             return .response(id: id, succeeded: json["error"] == nil)
         }
@@ -140,6 +147,13 @@ final class CodexAppServer {
                   let id = item["id"] as? String else { return .other }
             let paths = (item["changes"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
             return .fileChange(itemID: id, paths: paths)
+        case "account/rateLimits/updated":
+            return (params["rateLimits"] as? [String: Any]).flatMap(CodexUsage.limits(fromSnapshot:)).map(Message.limits) ?? .other
+        case "turn/completed":
+            guard let thread = params["threadId"] as? String, let turn = params["turn"] as? [String: Any],
+                  turn["status"] as? String == "failed" else { return .other }
+            let error = turn["error"] as? [String: Any]
+            return .turnFailed(thread: thread, kind: error?["codexErrorInfo"] as? String, message: error?["message"] as? String ?? "")
         default:
             return .other
         }
@@ -159,6 +173,9 @@ final class CodexAppServer {
     /// Called with each approval request for a followed thread.
     var onApproval: ((Approval) -> Void)?
     var onResolved: ((RequestID) -> Void)?
+    var onLimits: ((RateLimits) -> Void)?
+    /// A followed thread's turn failed: Codex's name for the error, and its words.
+    var onTurnFailed: ((_ kind: String?, _ message: String) -> Void)?
     /// The connection ended (the session's Codex quit, or the server went away).
     var onClose: (() -> Void)?
 
@@ -186,6 +203,8 @@ final class CodexAppServer {
         send(method: "initialize", params: ["clientInfo": ["name": "tako", "title": "Tako", "version": "1"],
                                             "capabilities": ["experimentalApi": true, "requestAttestation": false]])
         send(["jsonrpc": "2.0", "method": "initialized"])
+        // Usage as of now, rather than after the first turn.
+        send(method: "account/rateLimits/read", params: [:])
         receive()
     }
 
@@ -259,6 +278,10 @@ final class CodexAppServer {
         case .fileChange(let itemID, let paths):
             fileChanges[itemID] = paths
             if fileChanges.count > 50 { fileChanges.removeAll() }
+        case .limits(let limits):
+            onLimits?(limits)
+        case .turnFailed(let thread, let kind, let message):
+            if followed.contains(thread) { onTurnFailed?(kind, message) }
         case .other:
             break
         }

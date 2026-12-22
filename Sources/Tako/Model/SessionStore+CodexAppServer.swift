@@ -24,6 +24,14 @@ extension SessionStore {
             // Answered in the terminal: Tako's copy of the dialog goes.
             self.dropApproval(for: session)
         }
+        server.onLimits = { [weak self, weak session] limits in
+            guard let self, let session else { return }
+            self.recordLimits(limits.filling(from: self.limits(for: session)).read(at: Date()), for: session)
+        }
+        server.onTurnFailed = { [weak self, weak session] kind, message in
+            guard let self, let session else { return }
+            self.codexTurnFailed(session, kind: kind, message: message)
+        }
         server.onClose = { [weak self, weak session, weak server] in
             guard let self, let session, let server, self.codexServers[session.id] === server else { return }
             self.codexServers[session.id] = nil
@@ -32,6 +40,26 @@ extension SessionStore {
         codexServers[session.id] = server
         server.connect()
         session.record(.note, "Codex approvals come from its app-server")
+    }
+
+    /// A turn Codex says failed. Its hooks report only that the turn ended, so a limit or a lost
+    /// sign-in would otherwise look like an agent that finished.
+    func codexTurnFailed(_ session: TerminalSession, kind: String?, message: String) {
+        let reason: String
+        switch kind {
+        case "usageLimitExceeded":
+            var stop = LimitStop.reached(limits(for: session)) ?? LimitStop(scope: .unknown)
+            stop.words = message.isEmpty ? nil : message
+            session.limitStop = stop
+            reason = stop.text()
+        case "unauthorized":
+            session.signInNeeded = true
+            reason = "Signed out · sign in to carry on"
+        default:
+            reason = summarize(message) ?? "Turn ended with an error"
+        }
+        session.record(.failure, reason)
+        session.apply(.processStarted, source: TerminalSession.codexFailure, force: .failed(reason))
     }
 
     /// A Codex hook names its thread: follow it, which also catches a resumed conversation that
