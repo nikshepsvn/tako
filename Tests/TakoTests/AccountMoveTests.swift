@@ -169,6 +169,61 @@ final class AccountMoveTests: XCTestCase {
         XCTAssertEqual(agent.lastHookAt, .distantPast, "its trust and account questions are looked for")
     }
 
+    func testAMovedCodexLogSaysNothingAboutTheNewAccount() async throws {
+        func tokens(_ percent: Int, at date: Date) -> String {
+            #"{"timestamp":"\#(ISO8601DateFormatter().string(from: date))","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":\#(percent),"window_minutes":10080}}}}"# + "\n"
+        }
+        let parts = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: Date())
+        let log = String(format: "sessions/%04d/%02d/%02d/rollout-\(id).jsonl", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+        let old = AgentAccount(id: "a", kind: .codex, name: "A"), new = AgentAccount(id: "b", kind: .codex, name: "B")
+        let before = tokens(97, at: Date(timeIntervalSinceNow: -5))
+        try write(before, log, in: old.homeDirectory)
+        var spec = LaunchSpec(label: "api", kind: .codex, cwd: "/tmp/app")
+        spec.account = old.id
+        spec.agentSessionId = id
+        let agent = TerminalSession(spec: spec, resume: false)
+        addTeardownBlock { @MainActor in agent.terminate() }
+        let store = SessionStore(previewSessions: [agent], previewLayout: .focus)
+        agent.usage.limits = RateLimits(sevenDayPercent: 97)
+        XCTAssertTrue(store.move(agent, to: new))
+        for _ in 0..<150 where agent.isMoving { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertEqual(read(log, in: new.homeDirectory), before)
+        XCTAssertNil(agent.usage.limits)
+
+        // Tako starts again, and Codex has written to the copy without a turn.
+        let data = try XCTUnwrap(store.savedUsage.data())
+        let next = SessionStore(previewSessions: [], previewLayout: .focus)
+        next.restore(try XCTUnwrap(SessionStore.SavedUsage.read(data)), signedIn: [:])
+        try write(before + #"{"type":"session_meta","payload":{}}"# + "\n", log, in: new.homeDirectory)
+        next.takeLogs([(new, try XCTUnwrap(CodexUsage.newestReading(in: new.homeDirectory)))])
+        XCTAssertNil(next.reading(of: new))
+        try write(before + tokens(12, at: Date(timeIntervalSinceNow: 5)), log, in: new.homeDirectory)
+        next.takeLogs([(new, try XCTUnwrap(CodexUsage.newestReading(in: new.homeDirectory)))])
+        XCTAssertEqual(next.reading(of: new)?.sevenDayPercent, 12, "its first turn there counts")
+    }
+
+    func testTheFirstLookAfterAMoveIsNotTheOldAccountsLimit() async throws {
+        var spec = LaunchSpec(label: "api", kind: .codex, cwd: "/tmp/app")
+        spec.account = "b"
+        spec.agentSessionId = id
+        let agent = TerminalSession(spec: spec, resume: false)
+        addTeardownBlock { @MainActor in agent.terminate() }
+        let store = SessionStore(previewSessions: [agent], previewLayout: .focus)
+        let account = AgentAccount(id: "b", kind: .codex, name: "B")
+        store.usageOwners.startLogs(of: account)
+        let whole = SessionStore.readUsage
+        defer { SessionStore.readUsage = whole }
+        let old = Date(timeIntervalSinceNow: -60)
+        SessionStore.readUsage = { _, _, _ in
+            CodexUsage.Reading(contextPercent: 40, limits: RateLimits(sevenDayPercent: 100), limitReached: true, at: old)
+        }
+        store.refreshUsage(agent)
+        for _ in 0..<100 where agent.usage.contextPercent == nil { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(agent.usage.contextPercent, 40, "the conversation is the same one")
+        XCTAssertNil(store.reading(of: account))
+        XCTAssertNil(agent.limitStop)
+    }
+
     func testAFailedMoveLeavesTheAgentWhereItWas() async throws {
         let a = AccountStore.root.appendingPathComponent("claude/a"), b = AccountStore.root.appendingPathComponent("claude/b")
         let file = "\(folder)/\(id).jsonl"

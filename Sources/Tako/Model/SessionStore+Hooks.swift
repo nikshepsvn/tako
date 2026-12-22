@@ -342,33 +342,32 @@ extension SessionStore {
             let five = window("five_hour"), seven = window("seven_day")
             let parsed = RateLimits(fiveHourPercent: five.0, fiveHourResets: five.1, sevenDayPercent: seven.0, sevenDayResets: seven.1)
             usage.limits = parsed
-            // A box's word stays on its own card: the account's limits steer the other agents.
-            if !session.spec.isCloud {
-                recordLimits(parsed.read(at: Date()), for: session)
-            }
+            recordLimits(parsed.read(at: Date()), for: session)
         }
         if session.usage != usage { session.usage = usage }
     }
 
     /// The word of the account `session` runs on, kept under that account and no other.
     func recordLimits(_ limits: RateLimits, for session: TerminalSession) {
-        record(limits, kind: session.kind, key: limitsKey(for: session))
+        // A box's word stays on its own card: the account's limits steer the other agents.
+        guard !session.spec.isCloud else { return }
+        record(limits, of: AccountStore.shared.given(session.spec.account, kind: session.kind))
     }
 
-    /// `key` is the account's (`AgentAccount.key`).
-    func record(_ reading: RateLimits, kind: SessionKind, key: String) {
+    func record(_ reading: RateLimits, of account: AgentAccount) {
         var limits = reading
         // Each keeps the time it was read itself.
-        if limits.scoped == nil { limits.scoped = accountLimits[key]?.scoped }
-        guard limits.isNews(over: accountLimits[key]) else { return }
-        accountLimits[key] = limits
-        switch kind {
+        if limits.scoped == nil { limits.scoped = accountLimits[account.key]?.scoped }
+        guard limits.isNews(over: accountLimits[account.key]) else { return }
+        accountLimits[account.key] = limits
+        switch account.kind {
         case .claude: rateLimits = limits
         case .codex: codexRateLimits = limits
         case .agy: agyRateLimits = limits
         case .shell, .server, .browser: break
         }
         saveUsage()
+        if usageOwners.isDue(account) { checkOwners(of: [account]) }
     }
 
     // MARK: - Usage from the session log
@@ -392,9 +391,11 @@ extension SessionStore {
     private func applyCLIUsage(_ reading: CodexUsage.Reading, to session: TerminalSession) {
         var usage = session.usage
         usage.contextPercent = reading.contextPercent ?? usage.contextPercent
-        if let limits = reading.limits {
+        let account = AccountStore.shared.given(session.spec.account, kind: session.kind)
+        // Until its first turn on an account it was moved to, the log's last word is the old one's.
+        if let limits = reading.limits, usageOwners.counts(logAt: reading.at, for: account) {
             usage.limits = limits
-            recordLimits(limits.read(at: Date()), for: session)
+            recordLimits(limits.read(at: reading.at ?? Date()), for: session)
             // The log says the account is at its limit, not that this turn failed on it: the card
             // offers what to do, and the reply stays readable. The app-server says when a turn did.
             if reading.limitReached, session.limitStop == nil, session.state != .working {

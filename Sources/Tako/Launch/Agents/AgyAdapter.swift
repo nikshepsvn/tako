@@ -172,7 +172,7 @@ struct AgyAdapter: AgentAdapter {
     /// The account's quota from `agy usage --json`. The transcript counts tokens but not the
     /// model's window, so context use isn't known.
     func usage(id: String, root: URL) -> CodexUsage.Reading? {
-        AgyCLI.usageLimits().map { CodexUsage.Reading(contextPercent: nil, limits: $0, limitReached: false) }
+        AgyCLI.usageLimits().map { CodexUsage.Reading(contextPercent: nil, limits: $0, limitReached: false, at: Date()) }
     }
 
     /// agy fires SessionStart only with the first prompt, so its prompt on screen says it is up.

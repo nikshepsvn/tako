@@ -113,6 +113,11 @@ final class SessionStore: ObservableObject {
     /// Usage windows per account ("claude/work", "codex/default"), so the Accounts window can
     /// show which account still has room.
     @Published var accountLimits: [String: RateLimits] = [:]
+    /// Whose readings those are, and from when each account's logs count.
+    var usageOwners = UsageOwners()
+    /// Who an account is signed in as. Previews and tests look at no real sign-in.
+    var whoIsSignedIn: @Sendable (AgentAccount) -> String? = { AccountStore.signedInEmail($0) }
+    var ownerWatch: AnyCancellable?
     /// Every account with its usage, for an accounts screen.
     lazy var accountUsages = AccountUsages(store: self)
     /// Set while Phone Mode is on (SessionStore+PhoneMode). Never persisted: quitting turns it off.
@@ -184,6 +189,7 @@ final class SessionStore: ObservableObject {
         layout = previewLayout
         notifiesUser = false
         persists = false
+        whoIsSignedIn = { _ in nil }
         tileOrder = []
         selectedID = previewSessions.first?.id
         recent = previewSessions.map(\.id)
@@ -195,6 +201,7 @@ final class SessionStore: ObservableObject {
         layout = .grid
         notifiesUser = false
         stateDirectory = directory
+        whoIsSignedIn = { _ in nil }
         tileOrder = []
     }
     #endif
@@ -528,6 +535,8 @@ final class SessionStore: ObservableObject {
             if sumiHears { addToSumiDigest(SumiEvent(label: session.label, kind: .stoppedHandling("it was closed"))) }
         }
         session.terminate()
+        // A sign-in terminal, done with.
+        if session.spec.accountKind != nil { checkOwners() }
         CloudSessions.active?.sessionClosed(session.spec)
         collectWorktree(afterClosing: session.spec)
         codexServers.removeValue(forKey: session.id)?.close()

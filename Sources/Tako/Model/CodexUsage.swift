@@ -8,6 +8,8 @@ enum CodexUsage {
         var limits: RateLimits?
         /// Set when Codex says a limit was hit (e.g. "primary").
         var limitReached: Bool
+        /// When the CLI said so. A log's file date won't do: a copy keeps it, and any line moves it.
+        var at: Date?
     }
 
     /// The newest reading in a session log's text, scanning from the end.
@@ -16,7 +18,9 @@ enum CodexUsage {
             guard let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                   let payload = json["payload"] as? [String: Any],
                   payload["type"] as? String == "token_count" else { continue }
-            return reading(from: payload)
+            var found = reading(from: payload)
+            found.at = (json["timestamp"] as? String).flatMap(LimitStop.timestamp)
+            return found
         }
         return nil
     }
@@ -107,6 +111,11 @@ enum CodexUsage {
             if newest != nil { break }
         }
         return newest?.url
+    }
+
+    /// The last reading in the newest log under an account's root.
+    static func newestReading(in root: URL) -> Reading? {
+        newestLog(in: root).flatMap { tail(of: $0) }.flatMap { latest(in: $0) }
     }
 
     /// The last 256 KB of a log: token_count events are written at the end of every turn.

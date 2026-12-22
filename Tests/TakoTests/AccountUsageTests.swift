@@ -7,6 +7,7 @@ import XCTest
 final class AccountUsageTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let work = AgentAccount(id: "work", kind: .claude, name: "Work")
+    private let claude = AgentAccount(id: "default", kind: .claude, name: "Default")
 
     private func script(_ body: String) throws -> String {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -73,7 +74,7 @@ final class AccountUsageTests: XCTestCase {
 
     func testRefreshingFillsInEachAccountAndKeepsTheOldReadingWhenItFails() async throws {
         let (store, usages) = fixture(ask: { $0.kind == .codex ? .failure(.noAnswer) : .success(RateLimits(fiveHourPercent: 10, sevenDayPercent: 20)) })
-        store.record(RateLimits(sevenDayPercent: 60).read(at: Date(timeIntervalSinceNow: -7200)), kind: .codex, key: "codex/default")
+        store.record(RateLimits(sevenDayPercent: 60).read(at: Date(timeIntervalSinceNow: -7200)), of: AgentAccount(id: "default", kind: .codex, name: "Default"))
         usages.identifyAll()
         XCTAssertEqual(Set(usages.all.map(\.account.kind)), [.claude, .codex, .agy])
         usages.refreshStale()
@@ -90,7 +91,7 @@ final class AccountUsageTests: XCTestCase {
         final class Who: @unchecked Sendable { var email = "one@example.com" }
         let who = Who()
         let (store, usages) = fixture(email: { _ in who.email }, ask: { _ in .failure(.noAnswer) })
-        store.record(RateLimits(sevenDayPercent: 60).read(at: Date()), kind: .claude, key: "claude/default")
+        store.record(RateLimits(sevenDayPercent: 60).read(at: Date()), of: claude)
         usages.identifyAll()
         XCTAssertEqual(usages.accounts(.claude).first?.windows.last?.used, 60)
         who.email = "two@example.com"
@@ -98,12 +99,72 @@ final class AccountUsageTests: XCTestCase {
         XCTAssertEqual(usages.accounts(.claude).first?.windows, [])
     }
 
+    func testTheFirstAnswerForANewSignInIsKept() async throws {
+        final class Who: @unchecked Sendable { var email = "one@example.com" }
+        let who = Who()
+        let (store, usages) = fixture(email: { _ in who.email }, ask: { _ in .success(RateLimits(sevenDayPercent: 5)) })
+        store.record(RateLimits(sevenDayPercent: 60).read(at: now), of: claude)
+        who.email = "two@example.com"
+        usages.refresh(claude)
+        try await settle(usages)
+        XCTAssertEqual(store.reading(of: claude)?.sevenDayPercent, 5)
+    }
+
+    /// What the next launch does with what `store` saved.
+    private func relaunched(_ store: SessionStore, signedInAs email: String?) throws -> SessionStore {
+        let data = try XCTUnwrap(store.savedUsage.data())
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("example.com"), "never the address")
+        let next = SessionStore(previewSessions: [], previewLayout: .focus)
+        next.restore(try XCTUnwrap(SessionStore.SavedUsage.read(data)), signedIn: email.map { [claude.key: $0] } ?? [:])
+        return next
+    }
+
+    func testASavedReadingIsOnlyForWhoItWasReadFrom() throws {
+        let store = SessionStore(previewSessions: [], previewLayout: .focus)
+        store.checkOwner(of: claude, email: "one@example.com")
+        store.record(RateLimits(sevenDayPercent: 60).read(at: now), of: claude)
+        XCTAssertEqual(try relaunched(store, signedInAs: "One@example.com").reading(of: claude)?.sevenDayPercent, 60)
+        let signedOut = try relaunched(store, signedInAs: nil)
+        XCTAssertEqual(signedOut.reading(of: claude)?.sevenDayPercent, 60, "signed out is not somebody else")
+        let another = try relaunched(signedOut, signedInAs: "two@example.com")
+        XCTAssertNil(another.reading(of: claude), "who it was for is kept while signed out")
+        XCTAssertNil(another.rateLimits, "Sumi plans by this one")
+    }
+
+    func testUsageSavedBeforeOwnersWereKeptStillLoads() throws {
+        let old = #"{"claude":{"sevenDayPercent":60},"accounts":{"claude/default":{"sevenDayPercent":60,"readAt":"2026-12-01T10:00:00Z"}}}"#
+        let store = SessionStore(previewSessions: [], previewLayout: .focus)
+        store.restore(try XCTUnwrap(SessionStore.SavedUsage.read(Data(old.utf8))), signedIn: [claude.key: "one@example.com"])
+        XCTAssertEqual(store.reading(of: claude)?.sevenDayPercent, 60)
+        XCTAssertNil(try relaunched(store, signedInAs: "two@example.com").reading(of: claude))
+    }
+
+    func testANewSignInIsNoticedWithoutTheAccountsScreen() async throws {
+        let store = SessionStore(previewSessions: [], previewLayout: .focus)
+        store.checkOwner(of: claude, email: "one@example.com")
+        store.record(RateLimits(sevenDayPercent: 60).read(at: now), of: claude)
+        store.whoIsSignedIn = { $0.kind == .claude ? "two@example.com" : nil }
+        store.checkOwners()
+        for _ in 0..<100 where store.reading(of: claude) != nil { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNil(store.reading(of: claude))
+    }
+
+    func testTheLogsOfWhoeverWasSignedInBeforeDoNotCount() {
+        let store = SessionStore(previewSessions: [], previewLayout: .focus)
+        let codex = AgentAccount(id: "default", kind: .codex, name: "Default")
+        store.checkOwner(of: codex, email: "one@example.com")
+        store.checkOwner(of: codex, email: "two@example.com")
+        let log = CodexUsage.Reading(limits: RateLimits(sevenDayPercent: 60), limitReached: false, at: Date(timeIntervalSinceNow: -60))
+        store.takeLogs([(codex, log)])
+        XCTAssertNil(store.reading(of: codex))
+    }
+
     func testAStatusLineReadingKeepsTheModelLimitsItDoesNotMention() {
         let store = SessionStore(previewSessions: [], previewLayout: .focus)
         var whole = RateLimits(sevenDayPercent: 50)
         whole.scoped = [ScopedLimit(name: "Opus", isWeekly: true, percent: 90)]
-        store.record(whole.read(at: now), kind: .claude, key: "claude/default")
-        store.record(RateLimits(sevenDayPercent: 51).read(at: now.addingTimeInterval(600)), kind: .claude, key: "claude/default")
+        store.record(whole.read(at: now), of: claude)
+        store.record(RateLimits(sevenDayPercent: 51).read(at: now.addingTimeInterval(600)), of: claude)
         XCTAssertEqual(store.accountLimits["claude/default"]?.scoped?.first?.readAt, now, "with the time it was read, not the newer one")
         XCTAssertEqual(store.accountLimits["claude/default"]?.sevenDayPercent, 51)
     }
