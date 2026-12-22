@@ -19,10 +19,11 @@ struct BoatProvider: BoxProvider {
     // MARK: - Lifecycle
 
     func create(_ request: BoxCreateRequest) async throws -> BoxInfo {
-        var body: [String: Any] = ["name": request.name, "ttlSeconds": request.ttlSeconds, "labels": request.labels]
+        // Without `noEnv` boat puts the account's variables, secret files and sign-ins in the box.
+        var body: [String: Any] = ["name": request.name, "ttlSeconds": request.ttlSeconds, "labels": request.labels, "noEnv": true]
         if !request.env.isEmpty { body["env"] = request.env }
         // A lost answer must not bill a second box: a retry with the same key returns the first.
-        let object = try await send("POST", "sandboxes", body: body, headers: ["Idempotency-Key": UUID().uuidString])
+        let object = try await send("POST", "sandboxes", body: body, headers: ["Idempotency-Key": request.idempotencyKey])
         return try Self.sandbox(in: object)
     }
 
@@ -31,7 +32,7 @@ struct BoatProvider: BoxProvider {
     }
 
     func resume(_ id: String, ttlSeconds: Int) async throws {
-        _ = try await send("POST", try Self.path(id, "/resume"), body: ["ttlSeconds": ttlSeconds])
+        _ = try await send("POST", try Self.path(id, "/resume"), body: ["ttlSeconds": ttlSeconds, "noEnv": true])
     }
 
     func stop(_ id: String) async throws {
@@ -39,7 +40,7 @@ struct BoatProvider: BoxProvider {
     }
 
     func fork(_ id: String) async throws -> BoxInfo {
-        let object = try await send("POST", try Self.path(id, "/fork"), body: [:],
+        let object = try await send("POST", try Self.path(id, "/fork"), body: ["noEnv": true],
                                     headers: ["Idempotency-Key": UUID().uuidString])
         return try Self.sandbox(in: object)
     }
@@ -54,7 +55,8 @@ struct BoatProvider: BoxProvider {
     }
 
     func list(label: String, value: String) async throws -> [BoxInfo] {
-        let object = try await send("GET", "sandboxes", query: [URLQueryItem(name: "label", value: "\(label)=\(value)")])
+        let object = try await send("GET", "sandboxes", query: [URLQueryItem(name: "label", value: "\(label)=\(value)"),
+                                                                       URLQueryItem(name: "limit", value: "200")])
         guard let rows = object["sandboxes"] as? [[String: Any]] else { throw BoxError.badResponse("no sandboxes list") }
         return try rows.map(Self.parseSandbox)
     }
@@ -79,6 +81,31 @@ struct BoatProvider: BoxProvider {
                                 stdout: object["stdout"] as? String ?? "",
                                 stderr: object["stderr"] as? String ?? "",
                                 timedOut: object["timedOut"] as? Bool ?? false)
+    }
+
+    func start(_ id: String, command: String, env: [String: String], stdin: String?) async throws -> Int {
+        var body: [String: Any] = ["command": command, "detached": true]
+        if !env.isEmpty { body["env"] = env }
+        if let stdin { body["stdin"] = stdin }
+        let object = try await send("POST", try Self.path(id, "/commands"), body: body, timeout: 135)
+        guard let process = object["processId"] as? Int else { throw BoxError.badResponse("no processId for a started command") }
+        return process
+    }
+
+    func result(_ id: String, process: Int) async throws -> BoxCommandResult? {
+        let object = try await send("GET", try Self.path(id, "/commands/\(process)"))
+        switch object["status"] as? String {
+        case "running": return nil
+        case "exited":
+            return BoxCommandResult(exitCode: object["exitCode"] as? Int, stdout: object["stdout"] as? String ?? "",
+                                    stderr: object["stderr"] as? String ?? "", timedOut: false)
+        case "lost": throw BoxError.command("the box lost track of the command, most likely because it restarted")
+        case let other: throw BoxError.badResponse("command status \(other ?? "missing")")
+        }
+    }
+
+    func cancel(_ id: String, process: Int) async throws {
+        _ = try await send("DELETE", try Self.path(id, "/commands/\(process)"))
     }
 
     // MARK: - Requests
@@ -128,6 +155,7 @@ struct BoatProvider: BoxProvider {
             ?? String(decoding: data.prefix(200), as: UTF8.self)
         let details = nested?["details"] as? [String: Any]
         let retry = retryAfter ?? details?["retryAfter"] as? Int ?? object["retryAfterSeconds"] as? Int
+        if isTemporary(code, details: details) { throw BoxError.temporary(code: code, message: message, retryAfter: retry) }
         switch status {
         case 401: throw BoxError.unauthorized(message)
         case 404: throw BoxError.notFound(path)
@@ -141,6 +169,18 @@ struct BoatProvider: BoxProvider {
         }
     }
 
+    /// The codes boat documents as "ask again shortly" (docs.boat.dev/api/v1.md, readiness.md,
+    /// ssh-access.md). `sandbox_resuming` isn't here: for a resume it means "already on its way".
+    private static let temporaryCodes: Set<String> = [
+        "sandbox_restoring", "sandbox_starting", "sandbox_securing", "sandbox_stopping", "idempotency_in_progress",
+        "ssh_host_key_unavailable", "no_ready_machine", "service_unavailable",
+    ]
+
+    private static func isTemporary(_ code: String, details: [String: Any]?) -> Bool {
+        if temporaryCodes.contains(code) { return true }
+        return ["sandbox_direct_failed", "sandbox_unresponsive"].contains(code) && details?["retryable"] as? Bool == true
+    }
+
     static func sandbox(in object: [String: Any]) throws -> BoxInfo {
         guard let sandbox = object["sandbox"] as? [String: Any] else { throw BoxError.badResponse("no sandbox in answer") }
         return try parseSandbox(sandbox)
@@ -148,11 +188,17 @@ struct BoatProvider: BoxProvider {
 
     static func parseSandbox(_ sandbox: [String: Any]) throws -> BoxInfo {
         guard let id = sandbox["id"] as? String else { throw BoxError.badResponse("sandbox without id") }
+        // Ids name files and ssh aliases on this Mac.
+        _ = try checked(id)
         let state = (sandbox["state"] as? String).flatMap(BoxState.init(rawValue:)) ?? .unknown
-        let archiveAfter = (sandbox["archiveAfter"] as? String).flatMap(parseDate)
+        let failure = sandbox["error"] as? String ?? (sandbox["error"] as? [String: Any])?["message"] as? String
         return BoxInfo(id: id, name: sandbox["name"] as? String ?? id, state: state,
                        ip: sandbox["ip"] as? String, sshEndpoint: sandbox["sshEndpoint"] as? String,
-                       ttlSeconds: sandbox["ttlSeconds"] as? Int, archiveAfter: archiveAfter)
+                       ttlSeconds: sandbox["ttlSeconds"] as? Int, archiveAfter: (sandbox["archiveAfter"] as? String).flatMap(parseDate),
+                       labels: sandbox["labels"] as? [String: String] ?? [:],
+                       dataExpiredAt: (sandbox["dataExpiredAt"] as? String).flatMap(parseDate),
+                       billingMultiplier: sandbox["billingMultiplier"] as? Double, failure: failure,
+                       stoppedAt: (sandbox["stoppedAt"] as? String).flatMap(parseDate))
     }
 
     private static func parseDate(_ text: String) -> Date? {

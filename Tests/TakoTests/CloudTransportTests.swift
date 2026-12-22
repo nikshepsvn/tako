@@ -113,6 +113,82 @@ final class CloudTransportTests: XCTestCase {
         XCTAssertNil(plan.worktreePath)
     }
 
+    /// Codex and agy name their conversation after the plan was written: a box set up again after
+    /// an idle stop must carry on with it, not begin a new one.
+    func testASecondStartResumesTheConversationNamedSinceTheFirst() throws {
+        let repo = try makeRepo(origin: "git@github.com:me/web.git")
+        defer { try? FileManager.default.removeItem(atPath: repo) }
+        for (kind, resumes) in [(SessionKind.codex, "codex resume 'thread-1'"), (.agy, "agy --conversation 'thread-1'")] {
+            var spec = LaunchSpec(label: "w", kind: kind, cwd: repo)
+            var plan = try CloudTransport.plan(for: spec, resume: false, task: "go").get()
+            spec.agentSessionId = "thread-1"
+            XCTAssertEqual(plan.again(for: spec), plan, "a first start that failed half way is still the first")
+            // What `prepare` saves once the agent has run.
+            plan.firstCommand = nil
+            plan.firstStart = false
+            XCTAssertFalse(plan.command.contains("thread-1"))
+            XCTAssertTrue(plan.again(for: spec).command.hasSuffix(resumes), plan.again(for: spec).command)
+            XCTAssertTrue(BoxBootstrap.launcher(for: plan.again(for: spec)).contains(resumes))
+            XCTAssertEqual(plan.again(for: nil), plan)
+        }
+    }
+
+    /// A cloud agent's worktree is a name on this Mac and a folder on the box.
+    func testACloudAgentMakesNoWorktreeOnThisMac() throws {
+        let repo = try makeRepo(origin: "git@github.com:me/web.git")
+        defer { try? FileManager.default.removeItem(atPath: repo) }
+        let info = try XCTUnwrap(GitInspector.query(repo))
+        let branch = info.branch
+        for kind in [SessionKind.codex, .claude] {
+            var spec = LaunchSpec(label: "site", kind: kind, cwd: repo)
+            spec.cloud = true
+            if kind == .claude { spec.agentSessionId = "0b7e7c1e-1111-4222-8333-444455556666" }
+            let before = try FileManager.default.subpathsOfDirectory(atPath: repo).sorted()
+            let prepared = SessionLaunchPreparation.synchronous(spec, resume: false, worktree: true)
+            XCTAssertNil(prepared.error)
+            XCTAssertEqual(prepared.spec.cwd, info.mainRoot)
+            XCTAssertEqual(prepared.spec.baseBranch, branch)
+            XCTAssertFalse(prepared.spec.isWorktree, "nothing here to poll, warm, merge or remove")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: prepared.spec.workPath))
+            XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: repo).sorted(), before)
+            XCTAssertEqual(runGit(["-C", repo, "worktree", "list"])?.split(separator: "\n").count, 1)
+
+            let name = "site-" + spec.id.uuidString.lowercased().prefix(4)
+            let plan = try CloudTransport.plan(for: prepared.spec, resume: false, task: nil).get()
+            if kind == .codex {
+                XCTAssertEqual(plan.worktreePath, ".tako/worktrees/" + name)
+                XCTAssertEqual(plan.worktreeBranch, "ht/" + name)
+                XCTAssertEqual(plan.worktreeBase, branch)
+                XCTAssertEqual(plan.remoteDir, ".tako/worktrees/" + name)
+            } else {
+                XCTAssertNil(plan.worktreePath, "Claude makes its own")
+                XCTAssertTrue(plan.command.contains("--worktree '\(name)'"), plan.command)
+            }
+        }
+    }
+
+    func testWhatStaysOnThisMacIsSaid() throws {
+        let repo = try makeRepo(origin: nil)
+        let origin = repo + "-origin"
+        defer { [repo, origin].forEach { try? FileManager.default.removeItem(atPath: $0) } }
+        let branch = try XCTUnwrap(GitInspector.query(repo)?.branch)
+        _ = runGit(["clone", "-q", "--bare", repo, origin])
+        _ = runGit(["-C", repo, "remote", "add", "origin", origin])
+        _ = runGit(["-C", repo, "fetch", "-q", "origin"])
+        _ = runGit(["-C", repo, "remote", "set-head", "origin", branch])
+        let clean = try XCTUnwrap(LocalState.read(repo))
+        XCTAssertNil(clean.note(base: branch), "nothing is left behind, so nothing is said")
+        XCTAssertNil(clean.note(base: nil))
+
+        _ = runGit(["-C", repo, "checkout", "-q", "-b", "feature"])
+        _ = runGit(["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "mine"])
+        try "x".write(toFile: repo + "/new", atomically: true, encoding: .utf8)
+        let state = try XCTUnwrap(LocalState.read(repo))
+        XCTAssertEqual(state.note(base: "feature"), "Not on the box, only on this Mac: 1 unpushed commit, 1 new file (branch feature). "
+            + "The agent starts from GitHub's \(branch), not from feature. Commit and push to use it there.")
+        XCTAssertNil(LocalState.read(repo + "/missing"))
+    }
+
     func testPlanRefusesProjectsItCannotClone() throws {
         let repo = try makeRepo(origin: nil)
         defer { try? FileManager.default.removeItem(atPath: repo) }
@@ -175,7 +251,7 @@ final class CloudTransportTests: XCTestCase {
             if let line = try? String(contentsOf: request, encoding: .utf8) {
                 try? FileManager.default.removeItem(at: request)
                 let parsed = CloudSessions.attachRequest(line)
-                asked.append(parsed.mayStart)
+                asked.append(parsed.ask.mayStart)
                 try answers.removeFirst().write(to: file("ready.\(parsed.nonce)"), atomically: true, encoding: .utf8)
                 if asked.count == 2 {
                     // The agent ended. Let the pane settle, then type as a late message would,
@@ -204,6 +280,55 @@ final class CloudTransportTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: marks, encoding: .utf8).split(separator: "\n").map(String.init),
                        Array(repeating: "\(process.processIdentifier)", count: 3), "attached exactly while a link runs")
         XCTAssertFalse(FileManager.default.fileExists(atPath: file("pid").path), "the pid file goes with the loop")
+    }
+
+    /// A box that is gone: notes are shown, and only Return after the question asks for a new one.
+    func testAGoneBoxIsReplacedOnlyAfterReturn() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lost-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for name in ["requests", "sessions"] {
+            try FileManager.default.createDirectory(at: dir.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        let script = dir.appendingPathComponent("tako-cloud-attach")
+        try CloudTransport.attachScript.write(to: script, atomically: true, encoding: .utf8)
+        let id = UUID().uuidString
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [script.path, id, "start"]
+        let input = Pipe(), out = Pipe()
+        process.standardInput = input
+        process.standardOutput = out
+        process.standardError = out
+        try process.run()
+        let request = dir.appendingPathComponent("requests/\(id)")
+        func next() -> (nonce: String, ask: BoxManager.Ask)? {
+            for _ in 0..<150 {
+                if let line = try? String(contentsOf: request, encoding: .utf8) {
+                    try? FileManager.default.removeItem(at: request)
+                    return CloudSessions.attachRequest(line)
+                }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            return nil
+        }
+        func answer(_ suffix: String, _ text: String) throws {
+            try text.write(to: dir.appendingPathComponent("sessions/\(id).\(suffix)"), atomically: true, encoding: .utf8)
+        }
+        let first = try XCTUnwrap(next())
+        XCTAssertEqual(first.ask, .start)
+        try answer("note.\(first.nonce).1", "Not on the box: 2 changed files.")
+        try answer("lost.\(first.nonce)", "The old box is gone.")
+        Thread.sleep(forTimeInterval: 3)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request.path), "nothing is asked for yet")
+        input.fileHandleForWriting.write(Data("\n".utf8))
+        let second = try XCTUnwrap(next())
+        XCTAssertEqual(second.ask, .replace)
+        try input.fileHandleForWriting.close()
+        try answer("error.\(second.nonce)", "stop here")
+        process.waitUntilExit()
+        let output = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertTrue(output.contains("Not on the box: 2 changed files."), output)
+        XCTAssertTrue(output.contains("The old box is gone.") && output.contains("new, empty box"), output)
     }
 
     // MARK: - Helpers

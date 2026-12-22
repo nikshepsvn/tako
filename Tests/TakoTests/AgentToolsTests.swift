@@ -9,7 +9,7 @@ final class AgentToolsTests: XCTestCase {
 
     func testDefinitionsMapToTheirRequests() throws {
         let names = agentToolDefinitions.compactMap { $0["name"] as? String }
-        XCTAssertEqual(names, ["wait_for", "agent_changes", "team_board", "server_logs", "notify_user"])
+        XCTAssertEqual(names, ["wait_for", "agent_changes", "team_board", "server_logs", "notify_user", "task_result"])
         for name in names { XCTAssertNotNil(agentToolRequest(name, [:]), name) }
         XCTAssertNil(agentToolRequest("list_terminals", [:]), "other tools stay with the server's own switch")
 
@@ -18,8 +18,8 @@ final class AgentToolsTests: XCTestCase {
         XCTAssertEqual(wait.target, "@api")
         XCTAssertEqual(wait.pattern, "ready")
         XCTAssertEqual(agentToolSocketTimeout(wait), 45, "the socket outlasts the wait")
-        XCTAssertTrue(agentToolBlocks("wait_for"))
-        XCTAssertFalse(agentToolBlocks("team_board"))
+        XCTAssertEqual(mcpToolLane("wait_for"), .alone)
+        XCTAssertEqual(mcpToolLane("team_board"), .ordered)
 
         let board = try XCTUnwrap(agentToolRequest("team_board", ["action": "claim", "paths": "src/a.ts", "minutes": 30, "since": 4]))
         XCTAssertEqual(board.text, "claim")
@@ -31,13 +31,13 @@ final class AgentToolsTests: XCTestCase {
         XCTAssertEqual([logs.pattern, logs.since], ["GET", "abc"])
         XCTAssertEqual(logs.flag, true)
         XCTAssertEqual(logs.lines, 20)
-        XCTAssertNil(agentToolSocketTimeout(logs))
+        XCTAssertEqual(agentToolSocketTimeout(logs), 30, "no call waits on Tako for good")
     }
 
     /// Every agent pays for these definitions on every turn.
     func testDefinitionsStayWithinTheirTokenBudget() throws {
         let bytes = try JSONSerialization.data(withJSONObject: agentToolDefinitions).count
-        XCTAssertLessThan(bytes, 2900, "about 700 tokens for all five tools")
+        XCTAssertLessThan(bytes, 3400, "about 820 tokens for all six tools")
     }
 
     // MARK: - wait_for
@@ -142,7 +142,15 @@ final class AgentToolsTests: XCTestCase {
         request.flag = nil
         request.since = cursor
         request.pattern = "GET"
-        let next = try XCTUnwrap(response(store, me, request).text)
+        // A pattern is searched for off the main thread.
+        let answered = expectation(description: "searched")
+        let replies = Replies()
+        handler(store, me).handle(request) { response in
+            replies.add(response)
+            answered.fulfill()
+        }
+        wait(for: [answered], timeout: 3)
+        let next = try XCTUnwrap(replies.texts.first)
         XCTAssertTrue(next.hasPrefix("GET /c 200\nGET /d 200\n──"), next)
     }
 
@@ -160,6 +168,16 @@ final class AgentToolsTests: XCTestCase {
             "@sh is a shell; agents can't read shells",
             "until must be done, needs-input or exited (or pass a pattern)",
         ])
+    }
+
+    func testATaskOverTheLimitIsRefusedNotCut() {
+        let (store, me, _) = fixture()
+        var request = ControlRequest(cmd: .new)
+        request.kind = "claude"
+        request.text = String(repeating: "a", count: MessageLimit.characters + 1)
+        let answer = response(store, me, request)
+        XCTAssertEqual(answer.error, "not sent: the task is 8001 characters and the limit is 8000. Write it to a file and send the path instead")
+        XCTAssertEqual(store.sessions.count, 2)
     }
 
     // MARK: - wait_for on several
@@ -289,7 +307,7 @@ final class AgentToolsTests: XCTestCase {
         let all = board(store, api, "read").text ?? ""
         XCTAssertTrue(all.contains("1. @me, "), all)
         XCTAssertTrue(all.contains(": POST /orders takes {sku, qty}"), all)
-        XCTAssertTrue(all.hasSuffix("No files claimed."), all)
+        XCTAssertTrue(all.hasPrefix("No files claimed."), all)
 
         var since = ControlRequest(cmd: .board)
         since.text = "read"
@@ -316,10 +334,12 @@ final class AgentToolsTests: XCTestCase {
 
     func testCursorReturnsOnlyNewerLines() {
         let first = ["boot", "", "GET /a 200", "GET /b 200"]
-        let cursor = LogTail.cursor(first)
-        XCTAssertEqual(LogTail.after(cursor, in: first + ["GET /c 500", ""]), ["GET /c 500", ""])
-        XCTAssertEqual(LogTail.after(cursor, in: ["GET /c 500"]), nil, "scrolled away")
-        XCTAssertEqual(LogTail.after("0", in: ["x"]), ["x"], "no output yet means everything is new")
+        let session = UUID()
+        var marks = LogMarks()
+        let cursor = marks.add(first, of: session), empty = marks.add([], of: session)
+        XCTAssertEqual(marks.newer(than: cursor, in: first + ["GET /c 500", ""], of: session), ["GET /c 500", ""])
+        XCTAssertNil(marks.newer(than: cursor, in: ["GET /c 500"], of: session), "scrolled away")
+        XCTAssertEqual(marks.newer(than: empty, in: ["x"], of: session), ["x"], "no output yet means everything is new")
         XCTAssertEqual(LogTail.lines("a\nb\n\n  \n"), ["a", "b"])
     }
 
@@ -343,13 +363,35 @@ final class AgentToolsTests: XCTestCase {
         XCTAssertTrue(text.hasSuffix("(pass as since for newer lines) ──"), text)
     }
 
+    // MARK: - task_result
+
+    func testTaskResultMapsItsArgumentsAndRefusesWhatItCantUse() throws {
+        let request = try XCTUnwrap(agentToolRequest("task_result", ["status": "blocked", "summary": "No API key", "tests": "none"]))
+        XCTAssertEqual(request.cmd, .result)
+        XCTAssertEqual([request.text, request.label, request.note], ["blocked", "No API key", "none"])
+
+        let (store, me, _) = fixture()
+        XCTAssertEqual(response(store, me, request).text, "recorded: blocked. End your turn now; it counts from then")
+        XCTAssertEqual(me.turnLog.taskReport, TaskReport(status: .blocked, summary: "No API key", tests: "none"))
+
+        var bad = request
+        bad.text = "finished"
+        XCTAssertEqual(response(store, me, bad).error, "status must be done, blocked or question")
+        bad.text = "done"
+        bad.label = " "
+        XCTAssertTrue(response(store, me, bad).error?.hasPrefix("summary is empty") == true)
+        bad.label = String(repeating: "a", count: TaskReport.summaryLimit + 1)
+        XCTAssertTrue(response(store, me, bad).error?.contains("2001 characters and the limit is 2000") == true)
+        XCTAssertEqual(me.turnLog.taskReport?.status, .blocked, "a refused call changes nothing")
+    }
+
     // MARK: - notify_user
 
     func testNotifyIsRateLimitedPerAgent() {
         let (store, me, _) = fixture()
         var request = ControlRequest(cmd: .notify)
         request.text = "PR is ready\nfor review"
-        XCTAssertEqual(response(store, me, request).text, "the user was notified")
+        XCTAssertEqual(response(store, me, request).text, BannerOutcome.cardOnly.report, "previews show no banner, and the reply says so")
         XCTAssertEqual(me.timeline.last?.text, "Notified the user: PR is ready for review")
         XCTAssertTrue(response(store, me, request).error?.hasPrefix("you notified the user") == true)
         request.text = " "
@@ -392,6 +434,18 @@ final class AgentToolsTests: XCTestCase {
         let replies = Replies()
         handler(store, me).handle(request, reply: replies.add)
         XCTAssertEqual(replies.errors, ["@web is a server, not an agent with a workspace"])
+    }
+
+    /// The Mac's checkout isn't what a cloud agent changed, so it isn't shown as if it were.
+    func testChangesOfACloudAgentAreRefusedWithTheReason() {
+        var spec = LaunchSpec(label: "remote", kind: .claude, cwd: "/workspace/atlas")
+        spec.cloud = true
+        let (store, me, _) = fixture(extra: [TerminalSession(spec: spec, resume: false)])
+        var request = ControlRequest(cmd: .changes)
+        request.target = "remote"
+        let replies = Replies()
+        handler(store, me).handle(request, reply: replies.add)
+        XCTAssertEqual(replies.errors, ["@remote runs in a cloud box, so its files aren't on this Mac. Ask it with send_message, or read what it reported with read_terminal"])
     }
 
     // MARK: - Helpers

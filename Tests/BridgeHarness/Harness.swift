@@ -189,14 +189,34 @@ func runChecks(scratch: String) async throws {
     let permissionHooks = ((settingsJSON?["hooks"] as? [String: Any])?["PermissionRequest"] as? [[String: Any]])?.first?["hooks"] as? [[String: Any]]
     check(!config.claudeSettings().contains("'/"), "raw settings text escapes slashes (why the old assertion failed)")
     check(permissionHooks?.first?["command"] as? String == "'\(home)/.tako/bin/ht' permission claude", "permission hook runs the box ht")
-    let env = ["HT_SESSION_ID": id, "HT_HOOK_TOKEN": token, "PATH": "/usr/bin:/bin"]
+    // Linux has flock; this is the same lock for a Mac.
+    let bin = scratch + "/box-bin", flock = bin + "/flock"
+    try FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
+    try """
+    #!/usr/bin/perl
+    use Fcntl ':flock';
+    my $wait = 0;
+    if ($ARGV[0] eq '-w') { shift; $wait = shift; }
+    open(my $file, '>&=', $ARGV[0]) or exit 1;
+    $SIG{ALRM} = sub { exit 1 };
+    alarm $wait if $wait;
+    exit(flock($file, LOCK_EX) ? 0 : 1);
+    """.write(toFile: flock, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: flock)
+    let path = bin + ":/usr/bin:/bin"
+    let env = ["HT_SESSION_ID": id, "HT_HOOK_TOKEN": token, "PATH": path, "TAKO_SHM_DIR": scratch + "/box-shm"]
+    /// Hooks go out in the background, one after the other.
+    func arrives(_ found: @escaping () -> Bool) async throws -> Bool {
+        for _ in 0..<50 where !found() { try await Task.sleep(nanoseconds: 100_000_000) }
+        return found()
+    }
     let hooked = shell(config.htPath, ["hook", "claude"], stdin: #"{"hook_event_name":"UserPromptSubmit"}"#, env: env)
-    try await Task.sleep(nanoseconds: 200_000_000)
-    check(hooked.0 == 0 && hooks.all().contains { $0.0 == "claude" && $0.2.contains("UserPromptSubmit") }, "ht shim: hook claude over the bridge")
+    let claudeArrived = try await arrives { hooks.all().contains { $0.0 == "claude" && $0.2.contains("UserPromptSubmit") } }
+    check(hooked.0 == 0 && claudeArrived, "ht shim: hook claude over the bridge")
     _ = shell(config.htPath, ["hook", "codex-notify", #"{"type":"agent-turn-complete"}"#], env: env)
-    try await Task.sleep(nanoseconds: 200_000_000)
-    check(hooks.all().contains { $0.0 == "codex-notify" && $0.2.contains("agent-turn-complete") }, "ht shim: codex notify payload as argument")
-    let bad = shell(config.htPath, ["hook", "claude"], stdin: "{}", env: ["HT_SESSION_ID": id, "HT_HOOK_TOKEN": "nope", "PATH": "/usr/bin:/bin"])
+    let codexArrived = try await arrives { hooks.all().contains { $0.0 == "codex-notify" && $0.2.contains("agent-turn-complete") } }
+    check(codexArrived, "ht shim: codex notify payload as argument")
+    let bad = shell(config.htPath, ["hook", "claude"], stdin: "{}", env: ["HT_SESSION_ID": id, "HT_HOOK_TOKEN": "nope", "PATH": path, "TAKO_SHM_DIR": scratch + "/box-shm-refused"])
     check(bad.0 == 0 && bad.1.isEmpty, "ht shim never fails the agent on a refusal")
     Task { @MainActor in
         while store.pendingPermission == nil { try await Task.sleep(nanoseconds: 50_000_000) }

@@ -26,11 +26,15 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Not published: agent TUIs animate their title many times a second and no view shows it.
     private(set) var title: String = ""
     @Published var ports: [Int] = []
+    /// Whether `ports` are those of the process it runs now.
+    var portsSeen = PortsSeen()
     @Published var foregroundProcess: String?
     /// Background shells under the agent CLI, from the last process snapshot (see `canSleep`).
     var backgroundShells = 0
     /// Scripts running in a shell or server terminal, from the last process snapshot.
     var nestedShells = 0
+    /// The agent CLI someone started by hand in this shell ("agy"), from the last process snapshot.
+    var agentCLI: String?
     @Published var unread = false
     /// Finished a turn the user hasn't looked at since: its tile is marked until they do.
     @Published var finishedUnseen = false
@@ -39,11 +43,27 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// The agent's own one-line status, posted with the set_status tool.
     @Published var agentStatus: String?
     /// The request an agent is blocked on ("Bash: pnpm prisma migrate dev"), when known.
-    @Published var pendingRequest: String?
+    @Published var pendingRequest: String? {
+        // The call belongs to the line describing it; set it after this one.
+        didSet {
+            if pendingRequest != oldValue { requestID = nil }
+            if pendingCall?.summary != pendingRequest { pendingCall = nil }
+        }
+    }
+    /// The tool call that request is about.
+    var pendingCall: PendingToolCall? { didSet { if pendingCall !== oldValue { requestID = nil } } }
+    /// What Sumi calls that request by, once it was shown one (SumiRequestID). The next one gets another.
+    var requestID: String?
+    /// All of that request, for whoever is about to allow it.
+    var pendingDetail: RequestDetail? { pendingCall?.detail }
+    /// The request whose card shows all of it. Another request's starts closed.
+    @Published var openedRequest: OpenedRequest?
+    /// Which request of several this is, while more wait in line behind it.
+    @Published var approvalPlace: ApprovalPlace?
     /// What the agent asked with AskUserQuestion, while it waits for the answer.
     @Published var pendingQuestion: PendingQuestion?
-    /// The user handed this session's waits to Sumi (in memory only).
-    @Published var delegation: Delegation?
+    /// The user handed this session's waits to Sumi (saved with Sumi's desk).
+    @Published var delegation: Delegation? { didSet { if delegation != oldValue { store?.deskChanged() } } }
     /// True while a PermissionRequest hook is held open, so approvals go through the CLI's API.
     @Published var hasHookApproval = false
     /// A held request nobody answered in time: Tako let go of it, and the agent's own prompt is
@@ -51,6 +71,9 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published var expiredRequest: ExpiredRequest?
     /// The tool call the held hook asks about, so a parallel tool finishing doesn't release it.
     var heldToolCall: HeldToolCall?
+    /// Calls allowed from Tako and not yet reported done: one finishing says nothing about the
+    /// next request, which may be held by then.
+    var allowedToolCalls: [HeldToolCall] = []
     @Published var git: GitInfo?
     @Published var timeline: [TimelineEvent] = []
     @Published var usage = UsageSnapshot()
@@ -69,6 +92,10 @@ final class TerminalSession: ObservableObject, Identifiable {
     }
     /// Finished a turn with changes that the user hasn't opened in review yet.
     @Published var readyForReview = false
+    /// This agent changed files since the user last opened its review, whatever turns came after.
+    var hasUnreviewedWork = false
+    /// An edit tool ran in the current turn.
+    var editedThisTurn = false
     /// Servers normally sit in the canvas's strip; pinned ones get a grid tile.
     @Published var pinnedToGrid = false
     /// Popped out of the canvas into its own window (in memory only; it rejoins the grid on relaunch).
@@ -79,8 +106,25 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published var turns: [Checkpoints.Turn] = []
     /// The plan an agent in plan mode is waiting to have approved.
     @Published var pendingPlan: String?
-    /// Set while a "continue at reset" is scheduled after a rate limit.
-    @Published var resumeAt: Date?
+    /// Set while a "continue at reset" is scheduled after a usage limit. Saved with the session,
+    /// since most resets are days away and Tako may restart before then.
+    var resumeAt: Date? {
+        get { spec.resumeAt }
+        set { spec.resumeAt = newValue }
+    }
+    /// The usage limit its last turn stopped on, until it works again.
+    @Published var limitStop: LimitStop?
+    /// Its last turn failed because its account isn't signed in any more.
+    @Published var signInNeeded = false
+    /// Being taken to another account: its CLI is ending and nothing may be typed or reported.
+    private(set) var isMoving = false
+
+    /// It is at work again, or somewhere else: what stopped it, and a scheduled continue, are past.
+    func forgetFailure() {
+        if limitStop != nil { limitStop = nil }
+        if signInNeeded { signInNeeded = false }
+        if resumeAt != nil { resumeAt = nil; store?.persist() }
+    }
     /// Review comments drafted in the Changes tab and not yet sent.
     @Published var reviewComments: [ReviewComment] = []
     /// Files that would conflict with each other live agent's workspace, by session.
@@ -105,7 +149,15 @@ final class TerminalSession: ObservableObject, Identifiable {
     var turnIsMessage = false
     /// The agent's whole closing message for its last turn (Stop's last_assistant_message);
     /// `summary` holds only its first line. Cleared when a turn starts.
-    var lastReply: String?
+    var lastReply: String? { didSet { if lastReply != nil { replyCount += 1 } } }
+    /// How many closing messages this agent has reported. An agent can go from working to idle
+    /// again without a new one (a background task ending, a restart on the same conversation),
+    /// and Sumi shouldn't hear the old one twice.
+    private(set) var replyCount = 0
+    /// Commands it sent to the background and hasn't heard back from, by task id (BackgroundJobs).
+    var backgroundJobs: [String: BackgroundJob] = [:]
+    /// Its last prompt, report and edit with their times (AgentFacts).
+    var facts = AgentFacts() { didSet { if facts != oldValue { store?.deskChanged() } } }
     /// The current turn began with the user's own prompt: not another agent's message, not a
     /// Tako event digest, not a channel event. Sumi's `user_requested` counts only in such a turn.
     var turnFromUser = true
@@ -125,8 +177,14 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Messages for an agent that is blocked on a prompt or mid-turn; delivered when it is free
     /// so typed text can't land in a permission dialog or interrupt the turn. Each carries an id
     /// and its sender, so the sender hears when it lands, or that it never did.
-    @Published private(set) var queue: [QueuedMessage] = []
+    @Published private(set) var queue: [AgentMessage] = [] { didSet { store?.messagesChanged() } }
     var pendingMessages: [String] { queue.map(\.text) }
+    /// Agents' messages submitted here lately, until its prompt hook shows they were read.
+    var recentlySubmitted: [AgentMessage] = []
+    /// Which turn answers which message (TurnTracking).
+    var turnLog = TurnTracker()
+    /// Started by another agent: its result goes back there (SessionStore+DelegatedResult).
+    var delegatedReport = DelegatedReport()
     /// The command to type once the shell shows its first prompt.
     private var pendingInput: String?
     /// The shell reported a prompt (OSC 7) and nothing was typed since, so input lands at it.
@@ -201,6 +259,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     private func scheduleInitialInput(resume: Bool, task: String? = nil) {
         inputGeneration += 1
         let generation = inputGeneration
+        // A relaunch passes the model again, and would otherwise undo a /model since the launch.
+        if resume { spec = relaunchSpec }
         pendingInput = AgentIntegration.initialInput(for: spec, resume: resume, task: task)
         guard pendingInput != nil else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
@@ -226,21 +286,48 @@ final class TerminalSession: ObservableObject, Identifiable {
         }
     }
 
+    /// Before the agent is taken to another account: ends everything it runs and hands `body` the
+    /// word once that is gone, off the main thread, so nothing still writes to its conversation.
+    /// `restart()` follows, whatever came of the move.
+    func endForMove(_ body: @escaping @Sendable () -> Void) {
+        endSleep()
+        // A launch line not typed yet has no terminal to go to any more.
+        inputGeneration += 1
+        pendingInput = nil
+        apply(.processStarted, source: "move", force: .starting)
+        isMoving = true
+        // The terminal is about to lose its shell; that must not close the session.
+        surface.events = nil
+        ProcessInspector.shared.takeProcesses(ofSession: id.uuidString) { processes in
+            DispatchQueue.global(qos: .userInitiated).async {
+                SessionReaper.stopAndWait(processes, grace: 4)
+                body()
+            }
+        }
+    }
+
     /// Kills the current process and starts the same spec again. Queued messages survive.
     func restart() {
+        isMoving = false
         store?.dropAllApprovals(for: self)
-        // Typed once the relaunched agent is ready, instead of lost with the old channel.
-        (store?.dropChannel(for: self) ?? []).forEach { enqueue($0, from: nil) }
+        // Typed once the relaunched agent is ready, instead of lost with the old channel or prompt.
+        requeueUnsubmitted()
+        queue += store?.dropChannel(for: self) ?? []
         endSleep()
         isWaking = false
         resumeAwaitsExit = false
         wakeDraft = ""
         userDraftInProgress = false
-        submitInFlight = false
         flushScheduled = false
         shellAtPrompt = false
         surface.events = nil
-        destroySurface()
+        let number = portsSeen.restarted()
+        destroySurface { [weak self] in
+            let gone = Date()
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.portsSeen.oldProcessGone(restart: number, at: gone) }
+            }
+        }
         surface.removeFromSuperview()
         surface = TerminalSessionFactory.makeSurface(spec: spec)
         surface.events = self
@@ -251,6 +338,8 @@ final class TerminalSession: ObservableObject, Identifiable {
         agentProcessSeen = false
         createdAt = Date()
         lastHookSentAt = 0
+        // The new CLI hasn't reported yet: until it does, its trust and sign-in screens are looked for.
+        lastHookAt = .distantPast
         apply(.processStarted, source: "restart", force: kind.isAgent ? .starting : .running)
         store?.recordAgentStart(self, restarted: true)
         store?.sessionSurfaceReplaced(self)
@@ -268,6 +357,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Quits the agent CLI with its own exit command, holding its last frame on screen. The
     /// store checks it is idle at an empty prompt first.
     func fallAsleep() {
+        // A message is about to be submitted: it isn't idle after all.
+        guard !submitInFlight else { return }
         asleepScreen = surface.readText(lastLines: 2000)
         (surface as? TerminalSurfaceView)?.freezeFrame()
         isAsleep = true
@@ -326,6 +417,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         pendingInput = nil
         inputGeneration += 1
         _ = surface.pressKey(named: "esc")
+        abandonReturn()
         fellAsleepAt = nil
         record(.note, "Stayed awake: the agent didn't quit when asked")
         agentProcessSeen = true
@@ -337,6 +429,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     func abortSleep() {
         guard isAsleep else { return }
         _ = surface.pressKey(named: "esc")
+        abandonReturn()
         endSleep()
         fellAsleepAt = nil
         (surface as? TerminalSurfaceView)?.thawFrame()
@@ -380,7 +473,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         let chars = event.characters ?? ""
         switch chars {
         case "\r":
-            if !wakeDraft.isEmpty { enqueue(wakeDraft, from: nil) }
+            if !wakeDraft.isEmpty { enqueue(AgentMessage(text: wakeDraft, from: nil)) }
             wakeDraft = ""
         case "\u{7f}":
             if !wakeDraft.isEmpty { wakeDraft.removeLast() }
@@ -395,9 +488,13 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// Closing the terminal hangs up its shell; this also stops what it started that wouldn't
     /// hang up with it (nohup, setsid, daemons).
-    private func destroySurface() {
+    /// `whenGone` runs, on another queue, once everything that ran in it has ended.
+    private func destroySurface(whenGone: (@Sendable () -> Void)? = nil) {
         if kind != .browser {
-            ProcessInspector.shared.takeProcesses(ofSession: id.uuidString) { SessionReaper.stop($0) }
+            ProcessInspector.shared.takeProcesses(ofSession: id.uuidString) { processes in
+                SessionReaper.stop(processes)
+                if let whenGone { SessionReaper.whenGone(processes, whenGone) }
+            }
         }
         surface.destroy()
     }
@@ -405,10 +502,12 @@ final class TerminalSession: ObservableObject, Identifiable {
     // MARK: - Status
 
     func apply(_ event: StatusEvent, source: String, force: AgentState? = nil) {
-        // Asleep, the agent's process is gone on purpose; its exit is not news.
-        guard !isAsleep else { return }
+        // Asleep or being moved, the agent's process is gone on purpose; its exit is not news.
+        guard !isAsleep, !isMoving else { return }
         let next = force ?? reduceState(state, kind: kind, event: event)
         guard next != state else { return }
+        // Codex's hook, notify and OSC 9 all say a failed turn merely ended; its app-server said why.
+        if force == nil, next == .idle, stateSource == Self.codexFailure, case .failed = state, !event.startsConversation { return }
         if !next.needsAttention { pendingRequest = nil; pendingQuestion = nil }
         expiredRequest = ExpiredRequest.reduce(expiredRequest, .stateChanged(needsAttention: next.needsAttention))
         if next == .idle || next == .exited(0) { activity = nil }
@@ -420,6 +519,9 @@ final class TerminalSession: ObservableObject, Identifiable {
         state = next
         stateSource = source
         stateChangedAt = Date()
+        // Only a message or a prompt is a new turn (hooks report theirs themselves): Return in
+        // Claude's own limit menu isn't, nor is the registry's "busy" while it starts.
+        if next == .working, source == "message" || (source == "keyboard" && kind.adapter?.reportsPrompts == false) { forgetFailure() }
         if isWaking, next != .starting { finishWaking() } else if !isWaking, !wakeDraft.isEmpty { deliverWakeDraft() }
         // Without a prompt hook a turn starts when work starts from rest. Claude's turns come
         // from its UserPromptSubmit and Stop hooks instead.
@@ -444,6 +546,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     }
 
     func record(_ kind: TimelineEvent.Kind, _ text: String) {
+        facts.note(kind, text)
         timeline.append(TimelineEvent(date: Date(), kind: kind, text: String(text.prefix(300))))
         if timeline.count > 300 { timeline.removeFirst(timeline.count - 300) }
     }
@@ -463,7 +566,9 @@ final class TerminalSession: ObservableObject, Identifiable {
         let screen = surface.readViewport()
         // Trust and sign-in screens too: a queued message's Return there would answer them.
         return PromptScreen.hasDialog(screen, kind: kind) || PromptScreen.hasTrustDialog(screen) || PromptScreen.hasSignIn(screen, kind: kind)
-            || PromptScreen.autoModeOfferKeys(screen) != nil
+            || PromptScreen.autoModeOfferKeys(screen) != nil || accountDialogIsUp(screen)
+            // Claude's own menu of what to do about a limit has no wording to go by.
+            || (limitStop != nil && !PromptScreen.menu(screen, kind: kind).isEmpty)
     }
 
     /// Claude Code and Codex ask to trust a new folder, and Codex to sign in, before any hook
@@ -473,6 +578,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         guard kind.isAgent, !isAsleep else { return }
         if kind == .claude, Date().timeIntervalSince(startupScreensSince) < 120, answerStartupScreen() { return }
         let mayShow = lastHookAt == .distantPast && (state == .starting || Date().timeIntervalSince(createdAt) < 120)
+        if kind == .claude, checkAccountDialog() { return }
         guard showingTrustPrompt || mayShow else { return }
         let screen = surface.readViewport()
         if PromptScreen.hasSignIn(screen, kind: kind) {
@@ -495,6 +601,27 @@ final class TerminalSession: ObservableObject, Identifiable {
             trustPromptSeen(trust)
             if trust, showingTrustPrompt { store?.trustPromptShown(self) }
         }
+    }
+
+    /// Since 2.1.339 Claude asks before a conversation goes on under another account than it began
+    /// on, with "Exit" selected. That is the user's to answer, so it shows on the card; nothing is
+    /// typed at it. Looked for while startup screens may come, whatever the hooks said. True while
+    /// it is up.
+    private func checkAccountDialog() -> Bool {
+        guard showingTrustPrompt || Date().timeIntervalSince(startupScreensSince) < 120 else { return false }
+        let screen = surface.readViewport()
+        guard accountDialogIsUp(screen) else { return false }
+        trustPromptSeen(true, reason: Self.accountReason)
+        if state == .needsInput(Self.accountReason), pendingQuestion == nil, !PromptScreen.menu(screen).isEmpty {
+            pendingQuestion = PendingQuestion.fromScreen(screen, question: Self.accountReason)
+        }
+        return true
+    }
+
+    /// Only near a start, or while it is known to be up: later the words are just conversation.
+    private func accountDialogIsUp(_ screen: String) -> Bool {
+        guard kind == .claude, PromptScreen.hasAccountDialog(screen) else { return false }
+        return state == .needsInput(Self.accountReason) || Date().timeIntervalSince(startupScreensSince) < 120
     }
 
     /// Claude reports SessionStart as soon as it's up. Running for a while without it, and not
@@ -540,12 +667,16 @@ final class TerminalSession: ObservableObject, Identifiable {
         return true
     }
 
+    /// The state source of a turn Codex's app-server reported failed.
+    nonisolated static let codexFailure = "codex app-server failure"
     nonisolated static let trustReason = "Trust this folder?"
     nonisolated static let startupScreenReason = "Claude is showing a startup screen"
+    nonisolated static let accountReason = "This conversation began on another account. Continue it here?"
 
-    /// Waits only the user can answer: trusting a folder, signing in, a screen Tako doesn't know.
+    /// Waits only the user can answer: trusting a folder, signing in, carrying a conversation to
+    /// another account, a screen Tako doesn't know.
     static func isUsersOwn(_ reason: String) -> Bool {
-        reason == trustReason || reason.hasPrefix("Sign in to ") || reason == startupScreenReason
+        reason == trustReason || reason.hasPrefix("Sign in to ") || reason == startupScreenReason || reason == accountReason
     }
 
     func trustPromptSeen(_ onScreen: Bool, reason: String = TerminalSession.trustReason) {
@@ -580,22 +711,24 @@ final class TerminalSession: ObservableObject, Identifiable {
         guard !queue.isEmpty, kind.isAgent else { return }
         noticeStaleQueued()
         if isAsleep { store?.wake(self); return }
-        guard atRest, !isWaking else { return }
+        guard nextToLand != nil, !isWaking else { return }
         flushPendingMessages()
     }
 
     /// At its prompt between turns. Queued messages wait for this: not mid-turn, not before the
     /// agent CLI is running (they'd run as shell commands), not after it exited. Codex stays
-    /// "starting" until its first turn, so a running CLI counts as ready.
+    /// "starting" until its first turn, so a running CLI counts as ready once its prompt is drawn.
     var atRest: Bool {
-        if isAsleep || !reachable { return false }
+        if isAsleep || isMoving || !reachable { return false }
         switch state {
         case .idle, .failed: return true
         // Claude reports SessionStart once up; before that, a running CLI may still be on a
-        // startup screen a typed Return would answer, unless its prompt is what's drawn.
+        // startup screen a typed Return would answer, unless its prompt is what's drawn. A hook
+        // from before a restart says nothing about the CLI that is starting now.
         case .starting:
-            return agentProcessSeen && (kind != .claude || lastHookAt != .distantPast
-                || PromptScreen.showsClaudePrompt(surface.readViewport()))
+            guard agentProcessSeen else { return false }
+            guard kind == .claude else { return showsAgentPrompt }
+            return lastHookAt > createdAt || PromptScreen.showsClaudePrompt(surface.readViewport())
         default: return false
         }
     }
@@ -697,7 +830,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     private func applyPendingNativeRename() {
         guard let name = pendingNativeRename, kind == .claude, state == .idle, !isAsleep else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) { [weak self] in
-            guard let self, self.state == .idle, self.inputIsEmpty, !self.dialogOnScreen else { return }
+            guard let self, self.state == .idle, !self.submitInFlight, self.inputIsEmpty, !self.dialogOnScreen else { return }
             self.pendingNativeRename = nil
             self.type("/rename \(name)", submit: true, countsAsWork: false)
         }
@@ -707,86 +840,132 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// empty prompt.
     func openRemoteControl() {
         guard kind == .claude else { return }
-        if state == .idle && !isAsleep && inputIsEmpty && !dialogOnScreen {
+        if state == .idle && !isAsleep && !submitInFlight && inputIsEmpty && !dialogOnScreen {
             type("/remote-control", submit: true, countsAsWork: false)
         } else {
-            enqueue("/remote-control", from: nil)
+            enqueue(AgentMessage(text: "/remote-control", from: nil))
             if isAsleep { store?.wake(self) }
         }
+    }
+
+    /// Opens the CLI's own model picker, at an empty prompt; false when it isn't at one.
+    func openModelPicker() -> Bool {
+        guard atRest, showsAgentPrompt, inputIsEmpty else { return false }
+        type("/model", submit: true, countsAsWork: false)
+        return true
     }
 
     /// Starts a fresh conversation in the same agent (Claude's /clear, Codex's /new). Typed only
     /// at rest with an empty prompt; false when it couldn't be.
     func startFreshConversation() -> Bool {
-        guard kind.isAgent, atRest, inputIsEmpty, !dialogOnScreen else { return false }
+        guard kind.isAgent, atRest, !submitInFlight, inputIsEmpty, !dialogOnScreen else { return false }
         guard let command = kind.adapter?.newConversationCommand else { return false }
         type(command, submit: true, countsAsWork: false)
         usage.contextPercent = nil
+        usage.contextTokens = nil
         return true
     }
 
     // MARK: - Messaging
 
-    /// Types `text` into the terminal and submits it. For agents, text never lands in a dialog
-    /// or a half-typed prompt: it waits until the agent is at an empty prompt.
+    /// `post`, for callers that only pass the words on. `sender` is the label of the agent it is
+    /// from, looked up now: from here on the message follows that terminal, not its label.
     func deliver(_ text: String, submit: Bool = true, from sender: String?) -> String {
+        post(text, submit: submit, from: sender.map { store?.sender(labeled: $0) ?? MessageSender(id: nil, label: $0) }).reply
+    }
+
+    /// Types `text` into the terminal and submits it. For agents, text never lands in a dialog
+    /// or a half-typed prompt: it waits until the agent is at an empty prompt. The result says
+    /// whether Tako took the message; what becomes of it later reaches its sender as a receipt.
+    @discardableResult
+    func post(_ text: String, submit: Bool = true, from sender: MessageSender?) -> Delivery {
+        let message = AgentMessage(text: text, from: sender)
+        store?.noteSent(message, to: self, .queued)
+        let delivery = accept(message, submit: submit)
+        // Refused, the caller hears it from the result itself: no receipt on top.
+        if delivery.outcome.failure != nil { store?.logMessage(message, to: self, delivery.outcome) }
+        if delivery.outcome != .delivered { store?.sentMessages.update(message.id, delivery.outcome) }
+        return delivery
+    }
+
+    /// Puts `message` on its way: into the queue, the channel or the prompt. A message whose
+    /// channel failed comes through here again, with the id its sender knows.
+    func accept(_ message: AgentMessage, submit: Bool = true) -> Delivery {
+        func refused(_ why: String, _ reply: String) -> Delivery { Delivery(id: message.id, outcome: .refused(why), reply: reply) }
         if kind == .browser {
-            return "@\(label) is a browser; use the browser tools (pageId for @\(label)) to act on it"
+            return refused("@\(label) is a browser", "@\(label) is a browser; use the browser tools (pageId for @\(label)) to act on it")
         }
         // The CLI is gone and a shell holds the terminal: typed text would run as a command there.
         if kind.isAgent, case .exited = state {
-            return "not delivered: @\(label) has exited; restart it first"
+            return refused("@\(label) has exited", "not delivered: @\(label) has exited; restart it first")
         }
         if kind.isAgent, isAsleep || isWaking {
-            let message = enqueue(text, from: sender)
-            if isAsleep { store?.wake(self) }
-            return queuedReply(message, "was asleep; it wakes with the same conversation and gets the message once ready")
+            defer { if isAsleep { store?.wake(self) } }
+            return queued(message, "was asleep; it wakes with the same conversation and gets the message once ready")
         }
-        if submit, store?.pushViaChannel(text, to: self) == true {
-            if let sender { record(.message, "Message from @\(sender)") }
+        if submit, let store, store.pushViaChannel(message, to: self) {
+            if let sender = message.sender { record(.message, "Message from @\(sender)") }
             // A confirming poller hasn't said it reached Claude yet; Tako types it if it doesn't.
-            return (store?.channelConfirms(self) == true ? "sent to @" : "delivered to @") + "\(label) (channel)"
+            let confirms = store.channelConfirms(self)
+            let handedOver = !confirms && store.channelInbox[id]?.contains { $0.id == message.id } != true
+            return Delivery(id: message.id, outcome: handedOver ? .delivered : .channelUnconfirmed,
+                            reply: (confirms ? "sent to @" : "delivered to @") + "\(label) (channel)")
         }
         if !reachable {
-            return queuedReply(enqueue(text, from: sender), "isn't connected to its cloud box; it gets the message once it is")
+            return queued(message, "isn't connected to its cloud box; it gets the message once it is")
         }
         if kind.isAgent && (state.needsAttention || dialogOnScreen || !inputIsEmpty) {
-            return queuedReply(enqueue(text, from: sender), "is busy at a prompt; it gets the message as soon as that clears")
+            var message = message
+            message.steers = message.from != nil && !atRest
+            return queued(message, "is busy at a prompt; it gets the message as soon as that clears")
         }
         // Typed into a CLI that hasn't drawn its prompt yet, a message is lost; typed before the
         // previous one's Return, two messages merge into one.
         if kind.isAgent, submit, state == .starting || submitInFlight {
-            let message = enqueue(text, from: sender)
-            return queuedReply(message, state == .starting ? "is starting; it gets the message once it's ready"
+            return queued(message, state == .starting ? "is starting; it gets the message once it's ready"
                 : "just got another message; it gets this one after that turn")
         }
-        // At rest with messages still queued, this one goes after them, not ahead.
-        if kind.isAgent, submit, atRest, !queue.isEmpty {
-            let message = enqueue(text, from: sender)
-            flushPendingMessages()
-            return queuedReply(message, "gets it after the \(queue.count - 1) before it")
+        // At rest with messages still queued, this one goes after them, not ahead. So does one for
+        // the running turn, behind those a dialog held back.
+        if kind.isAgent, submit, let next = nextToLand {
+            var message = message
+            message.steers = queue[next].steers && message.from != nil
+            defer { flushPendingMessages() }
+            return queued(message, "gets it after the \(queue.count) before it")
         }
-        type(text, submit: submit)
-        if let sender { record(.message, "Message from @\(sender)") }
-        return "delivered to @\(label)"
+        type(message.text, submit: submit, message: message)
+        if let sender = message.sender { record(.message, "Message from @\(sender)") }
+        return Delivery(id: message.id, outcome: .delivered, reply: "delivered to @\(label)")
     }
 
     /// Sends a follow-up. While the agent is mid-turn it waits in the queue and goes out when the
     /// turn ends; `now` types it straight in (Claude reads it as steering the current turn).
-    func send(_ text: String, now: Bool) -> String {
+    func send(_ text: String, now: Bool) -> String { sendFollowUp(text, now: now)?.reply ?? "" }
+
+    /// `send` with its outcome, for a caller that must keep the text when it isn't taken. Nil when
+    /// there was nothing to send.
+    func sendFollowUp(_ text: String, now: Bool) -> Delivery? {
         let text = sanitizeMessage(text)
-        guard !text.isEmpty else { return "" }
-        if kind.isAgent, !now, state == .working || state == .starting {
-            enqueue(text, from: nil)
-            return "queued"
-        }
-        return deliver(text, from: nil)
+        guard !text.isEmpty else { return nil }
+        return now ? post(text, from: nil) : postLater(text, from: nil)
+    }
+
+    /// Sends `text` without steering the current turn: mid-turn it waits for the turn to end.
+    @discardableResult
+    func postLater(_ text: String, from sender: MessageSender?) -> Delivery {
+        guard kind.isAgent, state == .working || state == .starting else { return post(text, from: sender) }
+        let message = AgentMessage(text: text, from: sender)
+        store?.noteSent(message, to: self, .queued)
+        enqueue(message)
+        return Delivery(id: message.id, outcome: .queued, reply: "queued")
     }
 
     /// Types exactly what a person at the keyboard would, straight in: no queueing behind a dialog
     /// or a draft, no "Message from" framing. For Sumi answering a free-text field or a menu.
     func typeAsUser(_ text: String, submit: Bool) {
-        type(text, submit: submit, countsAsWork: submit && !dialogOnScreen)
+        // A dialog that is up is what they are answering; one that opens meanwhile isn't.
+        let answering = state.needsAttention || dialogOnScreen
+        type(text, submit: submit, countsAsWork: submit && !dialogOnScreen, answersDialog: answering)
     }
 
     func removeQueued(at index: Int) {
@@ -804,39 +983,53 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// itself is kept: the target may be in a long build, and dropping it would lose the work.
     static let staleQueuedMessage: TimeInterval = 60 * 60
 
-    @discardableResult
-    private func enqueue(_ text: String, from sender: String?) -> QueuedMessage {
-        let message = QueuedMessage(text: text, sender: sender)
+    private func enqueue(_ message: AgentMessage) {
         queue.append(message)
-        return message
     }
 
-    /// What send_message tells the sender: plainly not delivered yet, and that it will hear.
-    private func queuedReply(_ message: QueuedMessage, _ reason: String) -> String {
-        guard message.sender != nil else { return "queued: @\(label) " + reason }
-        return "Queued (message \(message.id)): NOT delivered yet; @\(label) \(reason). You'll be told when it lands, or if it can't."
+    /// Queues `message` and says what send_message tells the sender: plainly not delivered yet, and
+    /// that it will hear.
+    private func queued(_ message: AgentMessage, _ reason: String) -> Delivery {
+        var message = message
+        message.toldWaiting = message.from != nil
+        enqueue(message)
+        let reply = message.from == nil ? "queued: @\(label) " + reason
+            : "Queued (message \(message.id)): NOT delivered yet; @\(label) \(reason). You'll be told when it lands, or if it can't."
+        return Delivery(id: message.id, outcome: .queued, reply: reply)
     }
 
-    private func land(_ message: QueuedMessage) {
+    private func land(_ message: AgentMessage) {
         // Tako's own slash commands start no turn, so they mustn't hold the queue.
-        type(message.text, submit: true, countsAsWork: !message.text.hasPrefix("/remote-control"))
+        type(message.text, submit: true, countsAsWork: !message.text.hasPrefix("/remote-control"), message: message)
         if let sender = message.sender { record(.message, "Message from @\(sender)") }
-        store?.messageOutcome(message, to: self, .delivered)
     }
+
+    /// The queued message that may be typed now: the first one at rest; mid-turn, only one a dialog
+    /// held back from that turn.
+    private var nextToLand: Int? {
+        if atRest { return queue.isEmpty ? nil : 0 }
+        guard state == .working, !isAsleep, reachable else { return nil }
+        return queue.firstIndex(where: \.steers)
+    }
+
+    /// Messages saved by the run of Tako before this one.
+    func restoreQueue(_ messages: [AgentMessage]) { queue = messages + queue }
 
     func noticeStaleQueued(now: Date = Date()) {
-        let minutes = Int(Self.staleQueuedMessage / 60)
         for index in queue.indices
         where !queue[index].staleNoticed && now.timeIntervalSince(queue[index].queuedAt) >= Self.staleQueuedMessage {
             queue[index].staleNoticed = true
-            store?.messageOutcome(queue[index], to: self, .stale("waiting over \(minutes) min"))
+            store?.messageOutcome(queue[index], to: self, .stillWaiting)
         }
     }
 
-    /// Everything still queued, for when the terminal closes.
-    func takeQueue() -> [QueuedMessage] {
-        defer { queue = [] }
-        return queue
+    /// Takes out what is still queued, or the part of it that `matches`, for when the terminal
+    /// closes or its agent exits.
+    func takeQueue(where matches: (AgentMessage) -> Bool = { _ in true }) -> [AgentMessage] {
+        requeueUnsubmitted()
+        let taken = queue.filter(matches)
+        if !taken.isEmpty { queue.removeAll(where: matches) }
+        return taken
     }
 
     /// One flush in flight at a time: two landing together (the idle transition and the poll)
@@ -850,9 +1043,9 @@ final class TerminalSession: ObservableObject, Identifiable {
             self?.flushScheduled = false
             // One message per turn: the rest wait for the agent to finish the one just sent.
             // Not inside another message's paste-to-Return window: the two would merge.
-            guard let self, self.atRest, !self.submitInFlight, !self.dialogOnScreen,
-                  self.inputIsEmpty, !self.queue.isEmpty else { return }
-            self.land(self.queue.removeFirst())
+            guard let self, !self.submitInFlight, let next = self.nextToLand, !self.dialogOnScreen,
+                  self.inputIsEmpty else { return }
+            self.land(self.queue.remove(at: next))
             if !self.queue.isEmpty { self.flushPendingMessages() }
         }
     }
@@ -860,32 +1053,58 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// The last prompt Tako typed, used to title Codex checkpoints.
     private var lastPrompt: String?
 
+    /// Typed and not submitted yet (TerminalSession+Submit).
+    var pendingReturn: PendingReturn? {
+        didSet { if oldValue?.message?.id != pendingReturn?.message?.id { store?.messagesChanged() } }
+    }
     /// Between a message's paste and its Return.
-    private var submitInFlight = false
+    var submitInFlight: Bool { pendingReturn != nil }
+    /// Counts the user's keystrokes here, to notice typing between a paste and its Return.
+    private(set) var userEdits = 0
 
-    private func type(_ text: String, submit: Bool, countsAsWork: Bool = true) {
+    private func type(_ text: String, submit: Bool, countsAsWork: Bool = true, answersDialog: Bool = false, message: AgentMessage? = nil) {
         guard reachable else { return }
+        if let pending = pendingReturn {
+            // A shell runs one line after the other.
+            if !kind.isAgent { pressReturn(pending) } else if answersDialog, submit { return answerOverHeld(text) } else {
+                // Two texts in one prompt would go out as one.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                    self?.type(text, submit: submit, countsAsWork: countsAsWork, answersDialog: answersDialog, message: message)
+                }
+                return
+            }
+        }
         if submit, countsAsWork { lastPrompt = summarize(text) ?? text }
         // A message ending in "@name" leaves Claude Code's mention picker open, and the picker
         // takes the Return; a trailing space closes it.
         let text = submit && kind.isAgent && text.range(of: #"@[^\s@]+$"#, options: .regularExpression) != nil ? text + " " : text
         surface.sendText(text)
-        guard submit else { return }
-        submitInFlight = true
-        // Let the paste land before Return so TUIs don't treat it as part of the paste.
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
-            self?.submitInFlight = false
-            guard self?.reachable == true else { return }
-            self?.surface.sendReturn()
-            if countsAsWork, self?.kind.isAgent == true { self?.apply(.userSubmitted, source: "message") }
+        guard submit else {
+            if let message { store?.messageOutcome(message, to: self, .delivered, via: "typed, not submitted") }
+            return
         }
+        if countsAsWork, let message { store?.oweTurn(self, for: message.id) }
+        submitTyped(PendingReturn(message: message, text: text, countsAsWork: countsAsWork, answersDialog: answersDialog, userEdits: userEdits))
     }
+
+    /// Back at the front of the queue: it was typed, but never submitted, and is gone from the prompt.
+    func requeueFront(_ message: AgentMessage) {
+        turnLog.forgive(message.id)
+        queue.insert(message, at: 0)
+    }
+
+    /// Whether the prompt holds unsent text, as Tako's own Return or a command left in it decides.
+    func noteDraft(_ inProgress: Bool) { userDraftInProgress = inProgress }
+
+    /// Lets the queue go again after a typed message went or came back.
+    func resumeQueue() { flushPendingMessages() }
 
     func info() -> SessionInfo {
         SessionInfo(
             id: id.uuidString, label: label, kind: kind.rawValue, state: isAsleep ? "asleep" : state.key,
             stateDetail: state.detail, summary: agentStatus ?? summary, title: title.isEmpty ? nil : title,
-            cwd: abbreviateHome(spec.cwd), command: spec.command, ports: ports, unread: unread,
+            // Where its files are: for an agent in a worktree of its own, not the main checkout.
+            cwd: abbreviateHome(spec.workPath), command: spec.command, ports: ports, unread: unread,
             agentSessionId: spec.agentSessionId, labelSource: (spec.labelSource ?? .user).rawValue,
             activity: activity, project: git?.project, branch: git?.branch,
             sumi: isSumi ? true : nil, conflicts: conflictsByLabel, asleep: isAsleep ? true : nil,
@@ -967,6 +1186,10 @@ extension TerminalSession: TerminalSurfaceEvents {
     }
 
     func surfaceUserSubmitted() {
+        // Typed while Sumi works, a prompt may join its turn without a hook reporting it.
+        if isSumi, userDraftInProgress { store?.userTypedToSumi() }
+        userEdits += 1
+        userSubmittedPending()
         userDraftInProgress = false
         // Typed by the user, so the last prompt Tako sent doesn't describe this turn.
         lastPrompt = nil
@@ -974,6 +1197,7 @@ extension TerminalSession: TerminalSurfaceEvents {
     }
 
     func surfaceUserEdited(clearsDraft: Bool) {
+        userEdits += 1
         userDraftInProgress = !clearsDraft
     }
 
@@ -995,7 +1219,11 @@ enum TerminalSessionFactory {
     /// Set at launch; browsers offer the store's running servers on their start page.
     static weak var store: SessionStore?
 
+    /// Tests script what is on screen and see what is typed.
+    static var surfaceOverride: ((LaunchSpec) -> (any SessionSurface)?)?
+
     static func makeSurface(spec: LaunchSpec) -> any SessionSurface {
+        if let surface = surfaceOverride?(spec) { return surface }
         if spec.kind == .browser, let store {
             // `ht new browser @docs -- <address>` passes the address as the command.
             let url = spec.url.flatMap(URL.init(string:)) ?? spec.command.flatMap(resolveAddress)
@@ -1191,6 +1419,11 @@ enum PromptScreen {
         return SessionKind.agentAdapters.contains { $0.trustMarkers.contains(where: lower.contains) }
     }
 
+    /// Claude's "This session belongs to another account" question.
+    static func hasAccountDialog(_ screen: String) -> Bool {
+        screen.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ").contains("belongs to another account")
+    }
+
     /// The CLI's signed-out screen.
     static func hasSignIn(_ screen: String, kind: SessionKind) -> Bool {
         let lower = screen.lowercased()
@@ -1236,6 +1469,8 @@ enum PromptScreen {
 
     /// Keys that choose `answer` in the dialog on screen, or nil when there is no dialog.
     static func keys(for answer: PromptAnswer, screen: String, kind: SessionKind) -> [String]? {
+        // Its options are exit, sign in or continue in a copy: neither "allow" nor "deny" names one.
+        if kind == .claude, hasAccountDialog(screen) { return nil }
         // Only the block under the cursor: a "1. …" line in the agent's reply above the dialog must
         // never be what "deny" presses. Codex menus drawn without a cursor fall back to every line.
         let underCursor = menu(screen, kind: kind)

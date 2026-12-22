@@ -72,7 +72,10 @@ struct SettingsView: View {
             Hairline()
             switch pane {
             case .general: GeneralSettings()
-            case .accounts: AccountsView(accounts: AccountStore.shared, signIn: signIn)
+            case .accounts:
+                if let store = TerminalSessionFactory.store {
+                    AccountsView(accounts: AccountStore.shared, usages: store.accountUsages, signIn: signIn)
+                }
             case .integrations: IntegrationSettings()
             case .link:
                 if let link = TerminalSessionFactory.store?.link { LinkSettings(link: link) }
@@ -145,7 +148,7 @@ private struct GeneralSettings: View {
                 Toggle("Quick Ask with ⌃⌥Space", isOn: $quickAsk).labelsHidden()
                     .onChange(of: quickAsk) { AppSettings.quickAskEnabled = quickAsk }
             }
-            setting("Checkpoint every turn", detail: "Hidden Git snapshots power per-turn diffs and reverting files. Your index, branches and stash are never touched.") {
+            setting("Checkpoint every turn", detail: "Hidden Git snapshots power per-turn diffs and reverting files. Your index, branches and stash are never touched. Files over 5 MB that Git doesn't track aren't saved, and a closed agent's snapshots go after 7 days.") {
                 Toggle("Checkpoint every turn", isOn: $checkpoints).labelsHidden()
                     .onChange(of: checkpoints) { AppSettings.checkpointsEnabled = checkpoints }
             }
@@ -153,6 +156,7 @@ private struct GeneralSettings: View {
                 Toggle("Put idle agents to sleep", isOn: $autoSleep).labelsHidden()
                     .onChange(of: autoSleep) { AppSettings.autoSleepEnabled = autoSleep }
             }
+            Text(BuildInfo.current.summary).font(Typeface.caption).foregroundStyle(Tone.faint).textSelection(.enabled)
         }
         .toggleStyle(.inkSwitch)
         .padding(Space.xl)

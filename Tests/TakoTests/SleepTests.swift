@@ -99,6 +99,15 @@ final class SleepTests: XCTestCase {
         XCTAssertEqual(session.pendingMessages.count, 1, "nothing is typed into the bare shell")
     }
 
+    func testAnAgentDoesntFallAsleepOnAMessageAboutToBeSubmitted() async throws {
+        let f = MessagingFixture([("api", .idle)])
+        _ = f["api"].post("rebase please", from: nil)
+        f["api"].fallAsleep()
+        XCTAssertFalse(f["api"].isAsleep)
+        try await eventually("submitted") { f.surface("api").returns == 1 }
+        XCTAssertEqual(f.surface("api").typed, ["rebase please"], "no /exit typed after it")
+    }
+
     func testFreshClaudeGetsItsSessionIdUpFront() {
         let session = agent("api")
         XCTAssertNotNil(session.spec.agentSessionId.flatMap(UUID.init(uuidString:)))

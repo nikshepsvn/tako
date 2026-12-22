@@ -29,13 +29,21 @@ final class SessionStore: ObservableObject {
     var onDetach: ((TerminalSession) -> Void)?
     var onReattach: ((TerminalSession) -> Void)?
     /// Terminals Sumi waits on, each with the note it left for when that one finishes.
-    var sumiWatches: [UUID: String] = [:]
-    var sumiDigest = SumiDigest()
+    var sumiWatches: [UUID: String] = [:] { didSet { if sumiWatches != oldValue { deskChanged() } } }
+    var sumiDigest = SumiDigest() { didSet { if sumiDigest != oldValue { deskChanged() } } }
+    /// The closing message Sumi last heard from each agent, so the same one isn't told twice.
+    var sumiHeard: [UUID: (reply: String, count: Int)] = [:]
+    /// Reads the diff a finish report carries. Blocking; called off the main thread.
+    var readFinishDiff: @Sendable (LaunchSpec) -> DiffStat? = { WorkspaceStats.shared.reading(.init($0), fresh: true).diff }
+    var sumiConsent = SumiConsent()
     /// Folder trust for Sumi's agents, asked once per folder (SessionStore+Startup).
     let startupGate = StartupGate()
     /// Sumi's plan, memory and learned approvals (SumiBrain), on disk beside the sessions.
     lazy var sumiBrain = SumiBrain(directory: persists ? ControlPaths.supportDirectory : nil)
     var sumiDigestRetryScheduled = false
+    var deskSaveScheduled = false
+    /// Phone Mode is on because it was when Tako quit; the sidebar says so until it is turned off.
+    @Published var phoneModeCameBack = false
     /// Tako Link: friends' Takos on this network, whose Sumis talk to this one (SessionStore+Link).
     lazy var link = TakoLink(directory: persists ? ControlPaths.supportDirectory : nil)
     /// What Sumi opened in the last few seconds (see showOpenedBySumi).
@@ -78,7 +86,26 @@ final class SessionStore: ObservableObject {
     /// Shown once by the window, then cleared once it has been shown.
     @Published var lastError: UserFacingError?
     /// Agents closed recently, newest first, so a closed conversation is one click from coming back.
-    @Published var recentlyClosed: [LaunchSpec] = SessionStore.loadRecentlyClosed()
+    @Published var recentlyClosed: [LaunchSpec] = []
+    /// Entries of closed.json this build can't read, written back with every save.
+    var unreadableClosed: [Data] = []
+    /// Closed sessions being reopened right now.
+    var reopening: Set<UUID> = []
+    /// Conversations being resumed by id right now, so two asks never open one twice.
+    var resuming: Set<String> = []
+    /// The last run's sessions on their way back (SessionStore+Restore).
+    var restoration = Restoration()
+    /// Agents whose turn the last quit cut off and nobody has continued since; the sidebar offers to.
+    @Published var interrupted: Set<UUID> = []
+    /// Marks as last handed to disk, so an unchanged set isn't written again.
+    var savedMarks = RestartState()
+    var marksWork: DispatchWorkItem?
+    /// Called when an agent begins starting, so its screen is watched closely until it is ready.
+    var onAgentStarting: (() -> Void)?
+    /// Runs one step of every `awaitStartup` under way, by the wait's id.
+    var startupWaits: [UUID: () -> Void] = [:]
+    /// `ht quit`: quits Tako the way the menu does, without asking again.
+    var onQuit: (() -> Void)?
     /// Serializes checkpoint captures within a repository, so turns stay ordered, while separate
     /// repositories snapshot in parallel.
     var checkpointQueues: [String: DispatchQueue] = [:]
@@ -94,32 +121,39 @@ final class SessionStore: ObservableObject {
     /// Usage windows per account ("claude/work", "codex/default"), so the Accounts window can
     /// show which account still has room.
     @Published var accountLimits: [String: RateLimits] = [:]
+    /// Whose readings those are, and from when each account's logs count.
+    var usageOwners = UsageOwners()
+    /// Who an account is signed in as. Previews and tests look at no real sign-in.
+    var whoIsSignedIn: @Sendable (AgentAccount) -> String? = { AccountStore.signedInEmail($0) }
+    var ownerWatch: AnyCancellable?
+    /// Every account with its usage, for an accounts screen.
+    lazy var accountUsages = AccountUsages(store: self)
     /// Set while Phone Mode is on (SessionStore+PhoneMode). Never persisted: quitting turns it off.
-    @Published var phoneModeSince: Date?
+    @Published var phoneModeSince: Date? { didSet { if phoneModeSince != oldValue { deskChanged() } } }
     /// Labels of closed user-named terminals, kept from agents for an hour so messages meant for
     /// them can't be captured by a rename.
     private var reservedLabels: [String: Date] = [:]
-    private var launchLabels = SessionLabelReservations()
+    var launchLabels = SessionLabelReservations()
     var approvals: [UUID: PendingApproval] = [:]
     /// Permission requests that arrived while another was held (parallel tools, subagents): each
     /// is held in turn once the one before it is answered.
     var queuedApprovals: [UUID: [(approval: PendingApproval, json: [String: Any])]] = [:]
     /// Codex sessions' own app-servers, which Tako follows as a second client.
     var codexServers: [UUID: CodexAppServer] = [:]
-    /// The app-server request behind each session's held approval, so the terminal answering
-    /// it clears Tako's.
-    var codexHeldRequests: [UUID: (request: CodexAppServer.RequestID, approval: UUID)] = [:]
+    /// The app-server request behind each approval a session holds or has in line, so the
+    /// terminal answering it clears Tako's.
+    var codexHeldRequests: [UUID: [(request: CodexAppServer.RequestID, approval: UUID)]] = [:]
     /// Channel delivery (opt-in): each Claude session's MCP server long-polls for messages
     /// (SessionStore+Channel). Touched on the main actor only.
     var channelWaiters: [UUID: ControlServer.Reply] = [:]
-    var channelInbox: [UUID: [ChannelMessage]] = [:]
+    var channelInbox: [UUID: [AgentMessage]] = [:]
     var channelLastSeen: [UUID: Date] = [:]
     /// Identifies the waiter a timeout belongs to, so an old timer can't end a newer long-poll.
     var channelWaiterTokens: [UUID: UUID] = [:]
     /// Sessions whose poller acknowledges what it wrote to Claude (an `ht` new enough to).
     var channelConfirming: Set<UUID> = []
     /// Handed to a confirming poller and not yet acknowledged, by message id.
-    var channelUnconfirmed: [String: (session: UUID, message: ChannelMessage)] = [:]
+    var channelUnconfirmed: [String: (session: UUID, message: AgentMessage)] = [:]
 
     nonisolated static var channelsEnabled: Bool {
         get { channelsEnabledOverride ?? UserDefaults.standard.bool(forKey: "channels") }
@@ -139,10 +173,20 @@ final class SessionStore: ObservableObject {
     var messageReceipts = MessageReceipts()
     /// Each agent's sent messages and what became of them, for its Activity tab.
     let sentMessages = SentMessageLog()
+    /// Which terminal each agent means by a label, and how fast it writes (SessionStore+Messaging).
+    var addressBook = AddressBook()
+    /// While the last run's messages are put back, and once this one is quitting, nothing is written.
+    var messagesFrozen = false
+    /// Messages for sessions that aren't back yet, kept until they are.
+    var messagesHeld: [SavedMessages.Item] = []
+    /// Told of every turn whose result stands (TurnTracking).
+    var onTurnSettled: [(TerminalSession, TurnResult) -> Void] = []
     /// Previews and tests post no banners.
     private(set) var notifiesUser = true
     /// Previews and tests write nothing to disk: the test host shares the app's support folder.
     private(set) var persists = true
+    /// Where sessions.json, closed.json and restart-state.json live.
+    private(set) var stateDirectory = ControlPaths.supportDirectory
 
     init() {}
 
@@ -153,10 +197,20 @@ final class SessionStore: ObservableObject {
         layout = previewLayout
         notifiesUser = false
         persists = false
+        whoIsSignedIn = { _ in nil }
         tileOrder = []
         selectedID = previewSessions.first?.id
         recent = previewSessions.map(\.id)
         lastOutline = previewSessions.map(SessionOutline.init)
+    }
+
+    /// A store that loads and saves in `directory`, for tests of restoring.
+    init(savedIn directory: URL) {
+        layout = .grid
+        notifiesUser = false
+        stateDirectory = directory
+        whoIsSignedIn = { _ in nil }
+        tileOrder = []
     }
     #endif
 
@@ -165,6 +219,9 @@ final class SessionStore: ObservableObject {
     /// Sessions on screen for the current layout, in a stable (creation) order so tiles don't
     /// jump around as states change.
     var visibleIDs: [UUID] {
+        // While the last run's sessions come back, only the first one shows. Laid out half full,
+        // split and grid would drop the missing tiles from the saved arrangement for good.
+        if restoration.isUnderWay { return selectedID.map { [$0] } ?? [] }
         switch layout {
         case .focus:
             // A detached session shows in its own window; the canvas falls back to one it holds.
@@ -200,7 +257,7 @@ final class SessionStore: ObservableObject {
     /// Records a drag: `visible` is the new on-screen order.
     func setTileOrder(_ visible: [UUID]) {
         let placed = Set(visible)
-        let alive = Set(sessions.map(\.id))
+        let alive = Set(knownSpecs.map(\.id))
         tileOrder = (visible + tileOrder.filter { !placed.contains($0) }).filter(alive.contains)
         UserDefaults.standard.set(tileOrder.map(\.uuidString), forKey: "tileOrder")
         onArrangementChange?()
@@ -316,6 +373,7 @@ final class SessionStore: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.childChangeQueued = false
+                self.persistMarks()
                 let outline = self.sessions.map(SessionOutline.init)
                 guard outline != self.lastOutline else { return }
                 self.lastOutline = outline
@@ -326,20 +384,21 @@ final class SessionStore: ObservableObject {
 
     // MARK: - Lifecycle
 
+    /// Shells, servers and browsers, which need nothing looked up first. An agent goes through
+    /// `launch`: its workspace and project settings take Git, which never runs on the main thread.
     @discardableResult
-    func create(_ spec: LaunchSpec, resume: Bool = false, select: Bool = true, worktree: Bool = false, task: String? = nil) -> TerminalSession {
-        let spec = labeled(spec)
-        let prepared = SessionLaunchPreparation.synchronous(spec, resume: resume, worktree: worktree)
-        return finishLaunch(prepared, resume: resume, select: select, task: task)
+    func create(_ spec: LaunchSpec, select: Bool = true) -> TerminalSession {
+        assert(!spec.kind.isAgent, "agents start through launch")
+        return finishLaunch(PreparedSessionLaunch(spec: labeled(spec), config: nil, error: nil), resume: false, select: select, task: nil)
     }
 
-    /// UI and IPC launches suspend while Git and workspace setup run on one background queue.
+    /// Agents suspend while Git and workspace setup run on one background queue.
     /// Reserve addresses before suspending so a simultaneous launch or rename cannot take them.
     @discardableResult
     func launch(_ spec: LaunchSpec, resume: Bool = false, select: Bool = true, worktree: Bool = false,
                 isolateIfPossible: Bool = false, task: String? = nil) async -> TerminalSession {
-        var spec = labeled(spec)
-        spec.label = launchLabels.reserve(spec.label, for: spec.id, occupied: Set(sessions.map(\.label)))
+        var spec = labeled(spec, resume: resume)
+        spec.label = launchLabels.reserve(spec.label, for: spec.id, occupied: labelsInUse(excluding: spec.id, formerToo: !resume))
         launchingCount += 1
         defer {
             launchLabels.release(spec.id)
@@ -350,8 +409,24 @@ final class SessionStore: ObservableObject {
         return finishLaunch(prepared, resume: resume, select: select, task: task)
     }
 
-    private func labeled(_ original: LaunchSpec) -> LaunchSpec {
+    /// `launch` for one of several agents on the same task: nothing starts without a folder of its own.
+    func launchRacer(_ spec: LaunchSpec, select: Bool, task: String) async -> Result<TerminalSession, RaceRefusal> {
+        var spec = labeled(spec)
+        spec.label = launchLabels.reserve(spec.label, for: spec.id, occupied: labelsInUse(excluding: spec.id, formerToo: true))
+        launchingCount += 1
+        defer {
+            launchLabels.release(spec.id)
+            launchingCount -= 1
+        }
+        let prepared = await SessionLaunchPreparation.prepare(spec, worktree: true)
+        guard prepared.spec.hasOwnWorktree else { return .failure(RaceRefusal(why: prepared.isolationFailure ?? "no worktree was made")) }
+        return .success(finishLaunch(prepared, resume: false, select: select, task: task))
+    }
+
+    private func labeled(_ original: LaunchSpec, resume: Bool = false) -> LaunchSpec {
         var spec = original
+        // The user decides who is called what, also over a name another terminal had before.
+        if !resume, spec.labelSource == .user { releaseFormerLabel(spec.label, except: spec.id) }
         // Unnamed agents, shells and browsers get a short name (alpha, bravo…) that stays put, so
         // it's quick to refer to; the task shows as the summary instead.
         if spec.label.isEmpty, spec.kind != .server {
@@ -359,8 +434,17 @@ final class SessionStore: ObservableObject {
             spec.labelSource = .user
             return spec
         }
-        spec.label = uniqueLabel(spec.label.isEmpty ? defaultLabel(for: spec) : spec.label, excluding: spec.id)
+        spec.label = uniqueLabel(spec.label.isEmpty ? defaultLabel(for: spec) : spec.label, excluding: spec.id, formerToo: !resume)
         return spec
+    }
+
+    /// Recreates one session of the last run, in its old place in the list.
+    func createRestored(_ prepared: PreparedSessionLaunch) -> TerminalSession {
+        // Only around this one: a cloud agent the user starts meanwhile may start its box.
+        CloudSessions.restoring = true
+        defer { CloudSessions.restoring = false }
+        launchLabels.release(prepared.spec.id)
+        return finishLaunch(prepared, resume: true, select: false, task: nil)
     }
 
     private func finishLaunch(_ prepared: PreparedSessionLaunch, resume: Bool, select: Bool, task: String?) -> TerminalSession {
@@ -368,29 +452,31 @@ final class SessionStore: ObservableObject {
         if let error = prepared.error { lastError = error }
         // Port reservation stays on the main actor, beside session insertion: overlapping
         // preparations can never assign the same workspace port.
-        // New agents start on the account picked for new agents; resumed ones keep theirs.
-        if spec.kind.isAgent, spec.account == nil, !resume {
-            let preferred = AccountStore.shared.preferredID(for: spec.kind)
-            if preferred != AgentAccount.defaultID { spec.account = preferred }
+        // Settled once and saved, "default" included; resumed agents keep theirs.
+        if spec.kind.isAgent, !resume {
+            spec.account = AccountStore.shared.startingID(chosen: spec.account, project: prepared.projectAccount, kind: spec.kind)
         }
-        if spec.kind.isAgent, spec.worktreeBranch != nil || spec.worktreeName != nil {
-            spec.portSlot = PortSlots.assign(current: spec.portSlot, taken: Set(sessions.compactMap(\.spec.portSlot)))
+        // Sessions still to be restored keep their ports: they count as taken already.
+        let others = knownSpecs.filter { $0.id != spec.id }
+        if spec.kind.isAgent, spec.isWorktree {
+            spec.portSlot = PortSlots.assign(current: spec.portSlot, taken: Set(others.compactMap(\.portSlot)))
         }
         if spec.kind.isAgent, spec.port == nil, let config = prepared.config {
             // Other agents' port ranges are theirs, so a dev server port never lands in one.
-            let ranges = sessions.compactMap(\.spec.portSlot).flatMap(PortSlots.range)
-            spec.port = Ports.allocate(config: config, taken: Set(sessions.compactMap(\.spec.port) + ranges))
+            let ranges = others.compactMap(\.portSlot).flatMap(PortSlots.range)
+            spec.port = Ports.allocate(config: config, taken: Set(others.compactMap(\.port) + ranges))
         }
         // The first task is what the session was for; a resumed one keeps it.
         if let task, !task.isEmpty, spec.memory?.task == nil {
             spec.memory = spec.memory ?? SessionMemory()
-            spec.memory?.task = sanitizeMessage(task)
+            spec.memory?.task = String(sanitizeMessage(task).prefix(MessageLimit.characters))
         }
         recordWorktree(spec)
-        let session = TerminalSession(spec: spec, resume: resume, task: task.map(sanitizeMessage))
+        let session = TerminalSession(spec: spec, resume: resume, task: task.map { typedTask(sanitizeMessage($0), for: spec.id) })
         if let task, !task.isEmpty { session.record(.prompt, task) }
         session.store = self
-        sessions.append(session)
+        if let task, !task.isEmpty { oweTurn(session, for: TurnTracker.launchTask) }
+        sessions.insert(session, at: restoration.position(of: session.id, among: sessions.map(\.id)))
         if session.kind.isAgent, !session.isSumi { FirstRun.noteAgentStarted() }
         childCancellables[session.id] = session.objectWillChange.sink { [weak self] _ in
             self?.childWillChange()
@@ -398,10 +484,12 @@ final class SessionStore: ObservableObject {
         onSurfaceChange?(session)
         if select { self.select(session) }
         persist()
+        if session.kind.isAgent, session.state == .starting { onAgentStarting?() }
         if !resume { startDevServerIfConfigured(for: session, config: prepared.config) } else { loadTurns(session) }
+        if resume { returnToDesk(session) }
         if !resume { recordAgentStart(session, restarted: false) }
         // Claude copies `.worktreeinclude` files into its own worktrees.
-        if !resume, spec.kind != .claude, spec.worktreeBranch != nil { warmWorktree(session) }
+        if !resume, spec.kind != .claude, spec.isWorktree { warmWorktree(session) }
         // Without a prompt hook (Codex), an agent started with a task never rests before its
         // first turn, so that turn's start is recorded here.
         if spec.kind.adapter?.reportsPrompts == false, !resume, let task, !task.isEmpty {
@@ -414,7 +502,7 @@ final class SessionStore: ObservableObject {
     /// A project's `.tako.json` "dev" command runs next to each new agent workspace, on the
     /// agent's own port.
     private func startDevServerIfConfigured(for agent: TerminalSession, config: ProjectConfig?) {
-        guard agent.kind.isAgent, agent.spec.worktreeBranch != nil || agent.spec.worktreeName != nil,
+        guard agent.kind.isAgent, agent.spec.isWorktree,
               let port = agent.spec.port else { return }
         let path = agent.spec.workPath
         Workspaces.whenReady(path) { [weak self] in
@@ -440,6 +528,7 @@ final class SessionStore: ObservableObject {
         // Its workspace's dev server goes too: restored without it, it would hold the port forever.
         if session.kind.isAgent { (browsers(ownedBy: session) + servers(ownedBy: session)).forEach(close) }
         dropAllApprovals(for: session)
+        delegatedChildGone(session, .closed)
         messagesDropped(from: session, reason: "@\(session.label) was closed")
         rememberClosed(session)
         if session.spec.labelSource == .user || session.spec.labelSource == nil {
@@ -455,16 +544,20 @@ final class SessionStore: ObservableObject {
             if sumiHears { addToSumiDigest(SumiEvent(label: session.label, kind: .stoppedHandling("it was closed"))) }
         }
         session.terminate()
+        // A sign-in terminal, done with.
+        if session.spec.accountKind != nil { checkOwners() }
         CloudSessions.active?.sessionClosed(session.spec)
         collectWorktree(afterClosing: session.spec)
         codexServers.removeValue(forKey: session.id)?.close()
         codexHeldRequests[session.id] = nil
-        dropChannel(for: session)
         sessions.removeAll { $0.id == session.id }
         forgetOverlaps(with: session)
         agentToolsSessionClosed(session)
         startupHealth.forget(session.id)
+        sumiHeard[session.id] = nil
+        interrupted.remove(session.id)
         childCancellables[session.id] = nil
+        addressBook.forget(session.id)
         recent.removeAll { $0 == session.id }
         onRemove?(session)
         // Next in view, so closing a tile never brings back one the shelf or a window holds.
@@ -500,12 +593,15 @@ final class SessionStore: ObservableObject {
         // set: its window becoming key reports back as a choice of what is already chosen.
         if let session, session.isDetached { onShowDetached?(session) }
         onArrangementChange?()
+        persistMarks()
     }
 
     @discardableResult
     func rename(_ session: TerminalSession, to raw: String, source: LabelSource = .user) -> String? {
         let base = normalizeLabel(raw)
         guard !base.isEmpty else { return nil }
+        // The user decides who is called what, also over a name another terminal had before.
+        if source == .user { releaseFormerLabel(base, except: session.id) }
         let label = uniqueLabel(base, excluding: session.id)
         if label != session.label {
             var previous = session.spec.previousLabels ?? []
@@ -563,10 +659,8 @@ final class SessionStore: ObservableObject {
     // MARK: - Navigation
 
     func selectNextNeedingAttention() {
-        let waiting = sessions
-            .filter { $0.state.needsAttention || $0.unread }
-            .sorted { $0.stateChangedAt < $1.stateChangedAt }
-        if let next = waiting.first(where: { $0.id != selectedID }) ?? waiting.first { select(next) }
+        let next = AttentionOrder.next(sessions.map(AttentionOrder.Item.init), after: selectedID)
+        if let next, let session = sessions.first(where: { $0.id == next }) { select(session) }
     }
 
     /// Sidebar order: agents by project, then servers and shells.
@@ -590,6 +684,7 @@ final class SessionStore: ObservableObject {
     // MARK: - Session callbacks
 
     func sessionStateChanged(_ session: TerminalSession, from previous: AgentState) {
+        turnStateChanged(session)
         notifier.updateBadge(count: attentionCount)
         if previous == .working { markFinished(session) }
         onStatusChange?()
@@ -599,12 +694,15 @@ final class SessionStore: ObservableObject {
         delegationStateChanged(session, from: previous)
         watchOverlaps(session, from: previous)
         agentToolsStateChanged(session)
+        startupStateChanged(session)
         let isVisible = userIsLooking(at: session)
         switch session.state {
         case .needsInput(let reason):
             // Handed to Sumi: it hears instead, and the user only if it doesn't answer.
             if sumiTakesWait(session, reason: reason) { break }
             if !isVisible { session.unread = true }
+            // A held request posts its own banner, with the request and its buttons.
+            if session.hasHookApproval { break }
             notifier.post(session: session, title: "@\(session.label) needs you", body: reason, foreground: !isVisible, kind: .needsYou)
         case .idle where previous == .working && session.kind.isAgent && raceFinished(session):
             // Every agent on this task is done: one notification for the race, not one each.
@@ -679,22 +777,28 @@ final class SessionStore: ObservableObject {
 
     // MARK: - Persistence
 
-    private var stateFile: URL { Self.stateFileURL }
-    private static var stateFileURL: URL { ControlPaths.supportDirectory.appendingPathComponent("sessions.json") }
+    private static let stateFileName = "sessions.json"
+    var stateFile: URL { stateDirectory.appendingPathComponent(Self.stateFileName) }
 
     /// True when an earlier run left session state: an upgrade rather than a fresh install.
-    static var hasSavedState: Bool { FileManager.default.fileExists(atPath: stateFileURL.path) }
+    static var hasSavedState: Bool {
+        FileManager.default.fileExists(atPath: ControlPaths.supportDirectory.appendingPathComponent(stateFileName).path)
+    }
 
     /// Writes run one at a time, so a quit's flush can't be overwritten by an older write.
     /// Every file the store writes goes through this one queue, so `flushPersist` waits for all of them.
     static let persistQueue = DispatchQueue(label: "dev.tako.persist", qos: .utility)
 
+    /// Nothing is written until the last run's list was read (`loadSavedState`): a save before
+    /// that would replace it with whatever this run has started so far.
+    var mayPersist: Bool { persists && restoration.isLoaded && !restoration.savingHeld }
+
     func persist() {
-        guard persists else { return }
+        guard mayPersist else { return }
         persistWork?.cancel()
-        let specs = sessions.map(\.spec)
+        let specs = knownSpecs, unreadable = restoration.unreadable
         let url = stateFile
-        let work = DispatchWorkItem { Self.write(specs, to: url) }
+        let work = DispatchWorkItem { Self.write(specs, unreadable: unreadable, to: url) }
         persistWork = work
         Self.persistQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
@@ -702,46 +806,29 @@ final class SessionStore: ObservableObject {
     /// Quitting: writes the sessions now instead of after persist's debounce, once any write
     /// already under way has landed.
     func flushPersist() {
-        guard persists else { return }
+        guard mayPersist else { return }
         persistWork?.cancel()
         persistWork = nil
-        let specs = sessions.map(\.spec)
-        let url = stateFile
-        Self.persistQueue.sync { Self.write(specs, to: url) }
+        marksWork?.cancel()
+        marksWork = nil
+        // On screen until this moment.
+        if NSApp.isActive { selected?.lastViewedAt = Date() }
+        let specs = knownSpecs, unreadable = restoration.unreadable, marks = currentMarks()
+        let url = stateFile, marksURL = marksFile
+        Self.persistQueue.sync {
+            Self.write(specs, unreadable: unreadable, to: url)
+            marks.write(to: marksURL)
+        }
+        saveDesk(waiting: true)
+        flushMessages()
     }
 
-    nonisolated private static func write(_ specs: [LaunchSpec], to url: URL) {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(specs) else { return }
-        try? data.write(to: url, options: .atomic)
-    }
-
-    func restore() -> Bool {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? Data(contentsOf: stateFile),
-              let specs = try? decoder.decode([LaunchSpec].self, from: data), !specs.isEmpty else { return false }
-        CloudSessions.restoring = true
-        defer { CloudSessions.restoring = false }
-        // Drop summaries derived from the old title-only heuristic.
-        Self.ownedDevServers(specs).map { spec -> LaunchSpec in
-            var spec = spec
-            if spec.summary == spec.label { spec.summary = nil }
-            // Sumi from before it had its own folder starts fresh there; its notes file
-            // carries what it knew.
-            if spec.sumi == true, spec.cwd != Self.sumiFolder {
-                spec.cwd = Self.sumiFolder
-                spec.agentSessionId = nil
-            }
-            // Sumi resumes its conversation on the model it's set to now, not the one it last ran on.
-            if spec.sumi == true { spec.options?.model = Self.sumiModel(for: spec.kind) }
-            return spec
-        }.forEach { create($0, resume: true, select: false) }
-        // Never Sumi: selecting it opens its panel instead.
-        select(sessions.first { !$0.isSumi })
-        return true
+    nonisolated private static func write(_ specs: [LaunchSpec], unreadable: [Data], to url: URL) {
+        do {
+            try SavedListFile.encode(specs, unreadable: unreadable, pretty: true).write(to: url, options: .atomic)
+        } catch {
+            EventLog.record("error", "couldn't save \(url.lastPathComponent): \(error)")
+        }
     }
 
     /// Dev servers saved before they had an owner are given back to the agent whose workspace
@@ -774,15 +861,15 @@ final class SessionStore: ObservableObject {
 
     /// The first free name in alpha…zulu; after all 26, alpha-2 and so on.
     func nextPhoneticLabel(excluding id: UUID? = nil) -> String {
-        let taken = Set(sessions.filter { $0.id != id }.map(\.label))
+        let taken = labelsInUse(excluding: id)
             .union(launchLabels.occupied(excluding: id ?? UUID()))
         if let free = phoneticLabels.first(where: { !taken.contains($0) }) { return free }
         return SessionLabelReservations.available(phoneticLabels[0], taken: taken)
     }
 
     /// Labels are addresses, so they must be unique: api, api-2, api-3.
-    private func uniqueLabel(_ base: String, excluding id: UUID) -> String {
-        let taken = Set(sessions.filter { $0.id != id }.map(\.label)).union(launchLabels.occupied(excluding: id))
+    private func uniqueLabel(_ base: String, excluding id: UUID, formerToo: Bool = true) -> String {
+        let taken = labelsInUse(excluding: id, formerToo: formerToo).union(launchLabels.occupied(excluding: id))
         return SessionLabelReservations.available(base, taken: taken)
     }
 }
@@ -798,6 +885,8 @@ struct SessionLabelReservations {
     }
 
     mutating func release(_ id: UUID) { labels[id] = nil }
+
+    func label(for id: UUID) -> String? { labels[id] }
 
     func contains(_ label: String) -> Bool { labels.values.contains(label) }
 
@@ -817,6 +906,10 @@ struct PreparedSessionLaunch {
     let spec: LaunchSpec
     let config: ProjectConfig?
     let error: UserFacingError?
+    /// Why the agent has no worktree though one was asked for.
+    var isolationFailure: String? = nil
+    /// The account its project's agents use, when the user set one.
+    var projectAccount: String? = nil
 }
 
 /// Git worktree operations must be serialized, and none of this preparation touches UI state.
@@ -834,7 +927,7 @@ enum SessionLaunchPreparation {
         }
     }
 
-    /// Existing immediate callers (browser/utility creation and restoration) keep their API.
+    /// `prepare` for tests of what it settles. Blocks on Git, so the app never calls it.
     static func synchronous(_ spec: LaunchSpec, resume: Bool, worktree: Bool) -> PreparedSessionLaunch {
         guard spec.kind.isAgent else { return PreparedSessionLaunch(spec: spec, config: nil, error: nil) }
         return queue.sync { resolve(spec, resume: resume, worktree: worktree, isolateIfPossible: false) }
@@ -842,16 +935,26 @@ enum SessionLaunchPreparation {
 
     static func configuration(for path: String, fallback: ProjectConfig?) async -> ProjectConfig? {
         await withCheckedContinuation { continuation in
-            queue.async { continuation.resume(returning: ProjectConfig.load(for: path) ?? fallback) }
+            queue.async { continuation.resume(returning: loadConfig(path) ?? fallback) }
         }
     }
+
+    /// Reads a project's settings, which takes Git. Replaced in tests, which check the thread.
+    nonisolated(unsafe) static var loadConfig: (String) -> ProjectConfig? = { ProjectConfig.load(for: $0) }
 
     private static func resolve(_ original: LaunchSpec, resume: Bool, worktree: Bool,
                                 isolateIfPossible: Bool) -> PreparedSessionLaunch {
         var spec = original
         var errorMessage: UserFacingError?
+        var isolationFailure: String?
+        // Cloud or this Mac is settled here, once, and saved: restoring and reattaching follow it
+        // even when the project's setting changes later. Before the worktree, since a cloud
+        // agent's is made on its box and never on this Mac.
+        if !resume, spec.cloud == nil, spec.sumi != true, CloudSettings.anyCloud {
+            spec.cloud = CloudSettings.isCloud(folder: spec.cwd)
+        }
         if !resume, worktree || isolateIfPossible {
-            switch Workspaces.prepare(spec: spec) {
+            switch spec.isCloud ? CloudTransport.workspace(for: spec) : Workspaces.prepare(spec: spec) {
             case .success(let prepared):
                 spec = prepared
             case .failure(let error):
@@ -860,19 +963,16 @@ enum SessionLaunchPreparation {
                 let optionalNonRepository: Bool
                 if case .notARepo = error { optionalNonRepository = isolateIfPossible && !worktree }
                 else { optionalNonRepository = false }
+                isolationFailure = error.description
                 if !optionalNonRepository {
                     errorMessage = UserFacingError(headline: "Worktree not created.",
                                                    detail: "\(error.description.capitalizedFirst). Started in \(abbreviateHome(spec.cwd)) instead.")
                 }
             }
         }
-        // Cloud or this Mac is settled here, once, and saved: restoring and reattaching follow it
-        // even when the project's setting changes later.
-        if !resume, spec.cloud == nil, spec.sumi != true, CloudSettings.anyCloud {
-            spec.cloud = CloudSettings.isCloud(folder: original.cwd) || CloudSettings.isCloud(folder: spec.cwd)
-        }
-        let config = !resume || spec.port == nil ? ProjectConfig.load(for: expandTilde(spec.cwd)) : nil
-        return PreparedSessionLaunch(spec: spec, config: config, error: errorMessage)
+        let config = !resume || spec.port == nil ? loadConfig(expandTilde(spec.cwd)) : nil
+        let account = !resume && spec.account == nil ? ProjectAccounts.account(folder: original.cwd, kind: spec.kind) : nil
+        return PreparedSessionLaunch(spec: spec, config: config, error: errorMessage, isolationFailure: isolationFailure, projectAccount: account)
     }
 }
 

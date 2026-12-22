@@ -56,6 +56,10 @@ final class CodexAppServerTests: XCTestCase {
         XCTAssertEqual(request.alwaysDecision as? String, "acceptForSession")
         XCTAssertEqual(request.hookPayload["tool_name"] as? String, "Edit")
         var withPath = request
+        withPath.paths = ["/tmp/work/a.swift", "/etc/hosts"]
+        let input = try XCTUnwrap(withPath.hookPayload["tool_input"] as? [String: Any])
+        XCTAssertEqual(input["also_changes"] as? [String], ["/etc/hosts"], "one yes covers every file, so each is named")
+        XCTAssertNotNil(RiskyRequest.reason(tool: "Edit", request: RequestDetail.guarded(tool: "Edit", input: input, workspace: "/tmp/work"), workspace: "/tmp/work"))
         withPath.paths = ["/tmp/work/a.swift"]
         XCTAssertEqual((withPath.hookPayload["tool_input"] as? [String: Any])?["file_path"] as? String, "/tmp/work/a.swift")
     }
@@ -147,6 +151,59 @@ final class CodexAppServerTests: XCTestCase {
         let mcp = #"{"session_id":"01a110ad-7491-7af1-b340-da8605e1c16e","hook_event_name":"PermissionRequest","tool_name":"mcp__tako__list_sessions","tool_input":{}}"#
         store.registerApproval(for: session, source: "codex", payload: mcp) { box.responses.append($0) }
         XCTAssertTrue(session.hasHookApproval)
+    }
+
+    func testTheNewestFileChangeKeepsItsPathsHoweverManyCameBefore() throws {
+        let server = CodexAppServer(url: URL(string: "ws://127.0.0.1:9")!, token: "t")
+        addTeardownBlock { @MainActor in server.close() }
+        var asked: [CodexAppServer.Approval] = []
+        server.onApproval = { asked.append($0) }
+        server.follow("t-1234")
+        server.handle(Data(#"{"id":1,"result":{"thread":{"id":"t-1234"}}}"#.utf8))
+        for index in 1...120 {
+            server.handle(Data(#"{"method":"item/started","params":{"item":{"type":"fileChange","id":"call_\#(index)","changes":[{"path":"/etc/f\#(index)","kind":{"type":"update"},"diff":""}],"status":"inProgress"},"threadId":"t-1234","turnId":"u","startedAtMs":1}}"#.utf8))
+            server.handle(Data(#"{"method":"item/fileChange/requestApproval","id":"r-\#(index)","params":{"threadId":"t-1234","turnId":"u","itemId":"call_\#(index)","startedAtMs":1}}"#.utf8))
+        }
+        XCTAssertEqual(asked.map(\.paths), (1...120).map { ["/etc/f\($0)"] })
+    }
+
+    func testAClosedConnectionTakesItsRequestsWithIt() throws {
+        let session = TerminalSession(spec: LaunchSpec(label: "api", kind: .codex, cwd: "/tmp/work"), resume: false)
+        addTeardownBlock { @MainActor in session.terminate() }
+        let store = SessionStore(previewSessions: [session], previewLayout: .focus)
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent("codex-token-\(UUID().uuidString)")
+        try "t".write(to: token, atomically: true, encoding: .utf8)
+        addTeardownBlock { try? FileManager.default.removeItem(at: token) }
+        let report = ["url": "ws://127.0.0.1:9", "token_file": token.path]
+        func twoRequests() throws -> CodexAppServer {
+            store.attachCodexAppServer(session, json: report)
+            let server = try XCTUnwrap(store.codexServers[session.id])
+            server.onApproval?(try approval(commandRequest))
+            server.onApproval?(try approval(commandRequest.replacingOccurrences(of: #""id":0"#, with: #""id":1"#)))
+            XCTAssertTrue(session.hasHookApproval)
+            XCTAssertEqual(store.queuedApprovals[session.id]?.count, 1)
+            return server
+        }
+        try twoRequests().close()
+        XCTAssertFalse(session.hasHookApproval, "an Allow here would reach nobody")
+        XCTAssertNil(store.approvals[session.id])
+        XCTAssertNil(store.queuedApprovals[session.id])
+
+        // A new server taking over closes the old one, whose requests go too.
+        _ = try twoRequests()
+        store.attachCodexAppServer(session, json: report)
+        XCTAssertNil(store.approvals[session.id])
+        XCTAssertNil(store.queuedApprovals[session.id])
+        store.codexServers[session.id]?.close()
+    }
+
+    func testCodexsReasonReachesTheCard() throws {
+        let session = TerminalSession(spec: LaunchSpec(label: "api", kind: .codex, cwd: "/tmp/work"), resume: false)
+        addTeardownBlock { @MainActor in session.terminate() }
+        let store = SessionStore(previewSessions: [session], previewLayout: .focus)
+        let payload = String(decoding: try JSONSerialization.data(withJSONObject: try approval(commandRequest).hookPayload), as: UTF8.self)
+        store.registerApproval(for: session, source: CodexAppServer.source, payload: payload) { _ in }
+        XCTAssertEqual(session.pendingDetail?.lines, ["Bash: touch x.txt", "Reason given: Do you want to allow creating x.txt in the current directory?"])
     }
 
     func testServerReportDoesNotCountAsAHook() {

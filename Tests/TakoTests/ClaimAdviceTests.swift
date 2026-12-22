@@ -76,24 +76,30 @@ final class ClaimAdviceTests: XCTestCase {
         XCTAssertNotNil(store.adviseEditHook(sessionID: late.id.uuidString, payload: edit("Edit", "/workspace/atlas/src/a.ts")))
     }
 
-    /// Codex's hooks go through `ht hook`, which prints the reply's text.
+    /// Codex's hooks go through `ht hook`, which prints what the socket answers. The answer used to
+    /// be empty whatever the handler said, so Codex never heard. Called on the main thread, so it
+    /// also shows that the answer doesn't wait for it.
     func testCodexApplyPatchGetsTheHeadsUpThroughTheControlSocket() throws {
         let (store, me, api) = fixture()
         claim(store, api, ["src/auth"])
+        let path = "/tmp/tako-\(UUID().uuidString.prefix(8)).sock", caller = me.id.uuidString
+        let server = ControlServer(path: path, identify: { _ in .session(caller) },
+                                   advisor: { store.adviseEditHook(sessionID: $0, payload: $1) }) { _, _, _, _ in }
+        try server.start()
+        defer { server.stop() }
         let patch = "*** Begin Patch\n*** Update File: src/auth/login.ts\n@@\n-a\n+b\n*** End Patch"
         let json: [String: Any] = ["hook_event_name": "PreToolUse", "tool_name": "apply_patch", "cwd": "/workspace/atlas",
                                    "tool_input": ["command": patch]]
         var request = ControlRequest(cmd: .hook)
         request.source = "codex"
         request.payload = String(decoding: try JSONSerialization.data(withJSONObject: json), as: UTF8.self)
-        let text = try XCTUnwrap(response(store, me, request).text)
+        let text = try XCTUnwrap(sendControlRequest(request, socketPath: path, timeout: 5).text)
         let output = try decode(Data(text.utf8))["hookSpecificOutput"] as? [String: Any]
+        XCTAssertEqual(output?["hookEventName"] as? String, "PreToolUse")
         XCTAssertTrue((output?["additionalContext"] as? String)?.contains("src/auth/login.ts is in @api's claim src/auth") == true)
 
-        var other = ControlRequest(cmd: .hook)
-        other.source = "codex"
-        other.payload = #"{"hook_event_name":"Stop"}"#
-        XCTAssertNil(response(store, me, other).text, "other events print nothing, as before")
+        request.payload = #"{"hook_event_name":"Stop"}"#
+        XCTAssertNil(try sendControlRequest(request, socketPath: path, timeout: 5).text, "other events print nothing, as before")
     }
 
     func testEditPathsFromEachTool() {

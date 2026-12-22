@@ -16,17 +16,13 @@ enum WorktreeLedger {
     static var url: URL { ControlPaths.supportDirectory.appendingPathComponent("worktree-ledger.json") }
 
     static func load(from url: URL = url) -> [WorktreeRecord] {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        return (try? decoder.decode([WorktreeRecord].self, from: data)) ?? []
+        SavedListFile.read(url, as: WorktreeRecord.self).entries
     }
 
     static func save(_ records: [WorktreeRecord], to url: URL = url) {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(records) { try? data.write(to: url, options: .atomic) }
+        do { try SavedListFile.rewrite(records, at: url, pretty: true) } catch {
+            EventLog.record("error", "couldn't save \(url.lastPathComponent): \(error)")
+        }
     }
 
     /// Adds `record` unless its path is already there.

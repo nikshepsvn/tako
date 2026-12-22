@@ -12,6 +12,8 @@ struct AgentAccount: Codable, Identifiable, Hashable, Sendable {
 
     static let defaultID = "default"
     var isDefault: Bool { id == Self.defaultID }
+    /// "claude/work": its name in saved readings and settings.
+    var key: String { "\(kind.rawValue)/\(id)" }
 
     /// The config root it runs with; nil for the default account.
     var directory: URL? {
@@ -39,6 +41,8 @@ final class AccountStore: ObservableObject {
 
     /// Extra accounts (defaults are implicit).
     @Published private(set) var custom: [AgentAccount] = []
+    /// When each account's sign-in ends, by account key, where its CLI says (`SignInCheck`).
+    @Published var signInEnds: [String: Date] = [:]
 
     private init() {
         if let data = try? Data(contentsOf: Self.registry),
@@ -54,6 +58,24 @@ final class AccountStore: ObservableObject {
 
     func account(_ id: String?, kind: SessionKind) -> AgentAccount? {
         accounts(for: kind).first { $0.id == (id ?? AgentAccount.defaultID) }
+    }
+
+    /// The account an agent was given, even one since removed from Tako: its folder is still on
+    /// disk, and running it on another account instead would bill and sign it in elsewhere.
+    func given(_ id: String?, kind: SessionKind) -> AgentAccount {
+        if let account = account(id, kind: kind) { return account }
+        let id = id ?? AgentAccount.defaultID
+        // Ids become folder names, so only ones shaped like those Tako makes.
+        guard normalizeLabel(id) == id else { return AgentAccount(id: AgentAccount.defaultID, kind: kind, name: "Default") }
+        return AgentAccount(id: id, kind: kind, name: id)
+    }
+
+    /// The account a new agent starts on: the one chosen or inherited, else its project's, else
+    /// the one picked for new agents. Always a real id, so "Default" is never read as "not chosen".
+    func startingID(chosen: String?, project: String?, kind: SessionKind) -> String {
+        if let chosen { return chosen }
+        if let project, account(project, kind: kind) != nil { return project }
+        return preferredID(for: kind)
     }
 
     /// Which account new agents of this kind start on.
@@ -90,6 +112,7 @@ final class AccountStore: ObservableObject {
         if preferredID(for: account.kind) == account.id {
             UserDefaults.standard.removeObject(forKey: "preferredAccount.\(account.kind.rawValue)")
         }
+        ProjectAccounts.forget(account)
         save()
     }
 
@@ -100,8 +123,8 @@ final class AccountStore: ObservableObject {
         try? encoder.encode(custom).write(to: Self.registry, options: .atomic)
     }
 
-    /// A new account starts with your settings, skills, and MCP servers, never your sign-in:
-    /// shared pieces are linked to the default root, and identity files are left out.
+    /// A new account starts with your settings and skills, never your sign-in: shared pieces are
+    /// linked to the default root, and identity files are left out.
     private static func seed(_ account: AgentAccount) {
         guard let directory = account.directory else { return }
         let home = AgentAccount(id: AgentAccount.defaultID, kind: account.kind, name: "Default").homeDirectory
@@ -111,7 +134,25 @@ final class AccountStore: ObservableObject {
     nonisolated static func link(_ name: String, from source: URL, into directory: URL) {
         let target = source.appendingPathComponent(name)
         guard FileManager.default.fileExists(atPath: target.path) else { return }
-        try? FileManager.default.createSymbolicLink(at: directory.appendingPathComponent(name), withDestinationURL: target)
+        let place = directory.appendingPathComponent(name)
+        // Whatever the account has under that name is its own, a link of the user's included.
+        guard (try? FileManager.default.attributesOfItem(atPath: place.path)) == nil else { return }
+        try? FileManager.default.createSymbolicLink(at: place, withDestinationURL: target)
+    }
+
+    /// What an agent on `id` runs with: its config root, freshly linked to the shared settings.
+    func launchEnvironment(_ id: String, kind: SessionKind) -> [String: String] {
+        let account = given(id, kind: kind)
+        guard !account.isDefault, let directory = account.directory else { return [:] }
+        var environment = account.environment
+        // Linked again at each launch: a skill folder or rules made since the account was added
+        // would otherwise never reach it.
+        if FileManager.default.fileExists(atPath: directory.path) {
+            let home = AgentAccount(id: AgentAccount.defaultID, kind: kind, name: "Default").homeDirectory
+            for item in kind.adapter?.sharedItems ?? [] { Self.link(item, from: home, into: directory) }
+        }
+        if kind == .claude, AccountSharing.isOn(.mcpServers, for: account) { environment["HT_MCP_SHARED"] = "1" }
+        return environment
     }
 
     // MARK: - Identity
@@ -129,36 +170,5 @@ final class AccountStore: ObservableObject {
         guard let data = Data(base64Encoded: payload),
               let claims = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return claims["email"] as? String
-    }
-
-    // MARK: - Moving a conversation
-
-    /// Copies one conversation from one account's history into another's, so an agent can move
-    /// to a different account (say, after a rate limit) and resume where it was.
-    nonisolated static func copyConversation(_ sessionID: String, from source: AgentAccount, to destination: AgentAccount) -> Bool {
-        let history = source.kind.adapter?.historyFolder ?? "projects"
-        return copyConversation(sessionID, from: source.homeDirectory.appendingPathComponent(history),
-                                to: destination.homeDirectory.appendingPathComponent(history))
-    }
-
-    /// Copies every transcript naming `sessionID` under `sourceRoot` to the same relative path
-    /// under `destinationRoot`.
-    nonisolated static func copyConversation(_ sessionID: String, from sourceRoot: URL, to destinationRoot: URL) -> Bool {
-        let fm = FileManager.default
-        // The walker yields resolved paths (/private/var, a symlinked ~/.claude), so the root must
-        // be resolved too before cutting it off.
-        let root = sourceRoot.resolvingSymlinksInPath().path
-        guard let walker = fm.enumerator(at: sourceRoot, includingPropertiesForKeys: nil) else { return false }
-        var copied = false
-        for case let file as URL in walker where file.pathExtension == "jsonl" && file.lastPathComponent.contains(sessionID) {
-            let path = file.resolvingSymlinksInPath().path
-            guard path.hasPrefix(root) else { continue }
-            let relative = String(path.dropFirst(root.count))
-            let target = URL(fileURLWithPath: destinationRoot.path + relative)
-            try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? fm.removeItem(at: target)
-            if (try? fm.copyItem(at: file, to: target)) != nil { copied = true }
-        }
-        return copied
     }
 }

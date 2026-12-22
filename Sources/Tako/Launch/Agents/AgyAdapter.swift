@@ -138,7 +138,7 @@ struct AgyAdapter: AgentAdapter {
     func arguments(for options: AgentOptions) -> [String] {
         var args: [String] = []
         if let model = options.model.flatMap(AgentOptions.validModel) { args += ["--model", model] }
-        if let effort = options.effort { args += ["--effort", effort.rawValue] }
+        if let effort = options.effort?.argument { args += ["--effort", effort] }
         switch options.mode {
         case .acceptEdits?: args += ["--mode", "accept-edits"]
         case .plan?: args += ["--mode", "plan"]
@@ -172,7 +172,7 @@ struct AgyAdapter: AgentAdapter {
     /// The account's quota from `agy usage --json`. The transcript counts tokens but not the
     /// model's window, so context use isn't known.
     func usage(id: String, root: URL) -> CodexUsage.Reading? {
-        AgyCLI.usageLimits().map { CodexUsage.Reading(contextPercent: nil, limits: $0, limitReached: false) }
+        AgyCLI.usageLimits().map { CodexUsage.Reading(contextPercent: nil, limits: $0, limitReached: false, at: Date()) }
     }
 
     /// agy fires SessionStart only with the first prompt, so its prompt on screen says it is up.

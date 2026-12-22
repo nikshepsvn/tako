@@ -68,11 +68,10 @@ struct ControlHandler {
         }
         var page: URL?
         if let raw = request.url {
-            guard let url = resolveAddress(raw), BrowserTarget.isAllowed(url) else {
-                reply(.failure("can't open \(raw): give an http(s) address or a path to a local file"))
-                return
+            switch openable(raw) {
+            case .success(let url): page = url
+            case .failure(let error): return reply(.failure(error.message))
             }
-            page = url
             store.select(target)
         }
         if let tool = request.text, tool != "mark", let agent = callerAgent {
@@ -95,7 +94,14 @@ struct ControlHandler {
         }
         AgentBrowser.waitUntilReady({ store.isBrowserReady(target) }) { ready in
             guard ready else { reply(.failure("browser unavailable: Chromium didn't come up")); return }
-            if let page, let surface = target.surface as? BrowserSurfaceView { surface.model.load(page) }
+            if let page, let surface = target.surface as? BrowserSurfaceView {
+                surface.open(page) { load in
+                    var response = load.report(in: target.label)
+                    response.endpoint = AgentBrowser.endpoint
+                    reply(response)
+                }
+                return
+            }
             if request.text == "mark" { store.markBrowsers() } else { (target.surface as? BrowserSurfaceView)?.mark() }
             // Tags land asynchronously in each page's renderer.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
@@ -127,19 +133,17 @@ struct ControlHandler {
         // The same allow-list as `browser`: no javascript:, data: or custom schemes.
         if let raw = request.command, !raw.isEmpty {
             // A local file (relative to the agent's folder), about:blank, or a web address.
-            let address = BrowserTarget.fileURL(raw, cwd: agent.spec.workPath)
-                ?? (raw.lowercased().hasPrefix("about:") ? URL(string: raw) : nil)
-                ?? resolveAddress(raw)
-            guard let url = address, BrowserTarget.isAllowed(url) else {
-                reply(.failure("can't open \(raw): give an http(s) address or a path to a local file"))
-                return
+            switch openable(raw) {
+            case .success(let url): spec.url = url.absoluteString
+            case .failure(let error): return reply(.failure(error.message))
             }
-            spec.url = url.absoluteString
         }
+        var note: String?
         // Each tab is a Chromium renderer: past the cap, the oldest extra tab the agent opened goes.
         let extras = store.browsers(ownedBy: agent).filter { $0.id != primary.id }
         if extras.count >= Self.agentTabCap - 1, let oldest = extras.min(by: { $0.createdAt < $1.createdAt }) {
             store.close(oldest)
+            note = "Closed your oldest tab @\(oldest.label): an agent keeps at most \(Self.agentTabCap) browsers."
             agent.record(.note, "Closed browser @\(oldest.label) (tab limit \(Self.agentTabCap))")
         }
         let tab = store.create(spec, select: false)
@@ -151,10 +155,28 @@ struct ControlHandler {
             (tab.surface as? BrowserSurfaceView)?.mark()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 var response = ControlResponse.success(text: tab.label)
+                response.note = note
                 response.endpoint = AgentBrowser.endpoint
                 reply(response)
             }
         }
+    }
+
+    /// The page behind what was asked for. An agent gets that page or an error; only the user's own
+    /// `ht browser` may fall back to a search, as the address bar does.
+    private func openable(_ raw: String) -> Result<URL, MCPToolError> {
+        var address = raw
+        if let agent = callerAgent {
+            switch BrowserTarget.resolve(raw, cwd: agent.spec.workPath) {
+            case .success(let found): address = found
+            case .failure(let error): return .failure(error)
+            }
+        }
+        let url = address.lowercased().hasPrefix("about:") ? URL(string: address) : resolveAddress(address)
+        guard let url, BrowserTarget.isAllowed(url) else {
+            return .failure(MCPToolError(message: "can't open \(raw): pass an http(s) address or a path to a file"))
+        }
+        return .success(url)
     }
 
     func handle(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
@@ -170,6 +192,10 @@ struct ControlHandler {
             startAgentForSumi(request, reply: reply)
         case .close where callerSumi != nil:
             closeForSumi(request, reply: reply)
+        case .close where callerAgent != nil && request.kind == SessionKind.server.rawValue:
+            reply(stopServerForAgent(request))
+        case .restart where callerAgent != nil:
+            restartServerForAgent(request, reply: reply)
         case .new where callerAgent != nil && request.kind == SessionKind.server.rawValue:
             startServerForAgent(request, reply: reply)
         case .new where callerAgent != nil && Self.isAgentKind(request.kind):
@@ -185,15 +211,26 @@ struct ControlHandler {
         case .sumi:
             guard callerSumi != nil else { reply(.failure("only Sumi keeps the board and its memory")); return }
             handleSumi(request, reply: reply)
+        case .history where request.text == "reopen" || request.text == "resume":
+            guard callerSumi != nil else { reply(.failure("only Sumi reopens past sessions")); return }
+            Task { @MainActor in reply(request.text == "reopen" ? await reopenClosed(request) : await resumeConversation(request)) }
         case .history where request.text == "list" && request.pattern?.isEmpty == false:
             guard callerSumi != nil else { reply(.failure("only Sumi reopens past sessions")); return }
             searchHistory(request, reply: reply)
+        case .send where callerAgent != nil:
+            sendFromAgent(request, reply: reply)
         case .orphans:
             orphans(request, reply: reply)
         case .wait:
             waitFor(request, reply: reply)
         case .changes:
             changes(request, reply: reply)
+        case .quit:
+            // The user's own `ht quit` and the installer; an agent quitting Tako would end every other one.
+            guard isUser else { reply(.failure("only the user quits Tako")); return }
+            quit(now: request.submit == true, reply: reply)
+        case .logs:
+            logs(request, reply: reply)
         case .doctor:
             // Read-only, but it names every agent and reads Claude's config: the user's and Sumi's.
             guard isUser || callerSumi != nil else { reply(.failure("ht doctor is for the user or Sumi")); return }
@@ -208,15 +245,14 @@ struct ControlHandler {
         case .list:
             var response = ControlResponse.success()
             response.sessions = store.orderedSessions.map(listedInfo)
+            if let agent = callerAgent, !agent.spec.isCloud { response.text = Self.machineLine(Steward.shared) }
             return response
         case .hook:
             // Hook events only count when the kernel traces them to the session they describe.
             guard let session = callerSession else { return .success() }
-            let payload = request.payload ?? "{}"
-            store.handleHook(source: request.source ?? "", session: session, payload: payload, sentAt: request.sentAt)
-            // `ht hook` prints this for the CLI: Codex's hooks, and Claude's without the listener.
-            let advice = store.adviseEditHook(sessionID: session.id.uuidString, payload: Data(payload.utf8))
-            return .success(text: advice.map { String(decoding: $0, as: UTF8.self) })
+            store.handleHook(source: request.source ?? "", session: session, payload: request.payload ?? "{}", sentAt: request.sentAt)
+            // The socket already answered `ht hook`, with any advice for the edit (ControlServer).
+            return .success()
         case .statusline:
             guard let session = callerSession else { return .success() }
             store.handleStatusLine(session: session, payload: request.payload ?? "{}")
@@ -238,8 +274,10 @@ struct ControlHandler {
             let target = callerAgent ?? (isUser ? resolve(request.target) : nil)
             guard let me = target else { return .failure("set_status works from inside an agent terminal") }
             let text = sanitizeMessage(request.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            me.agentStatus = text.isEmpty ? nil : String(text.prefix(140))
-            return .success(text: "status set on @\(me.label)")
+            let kept = String(text.prefix(140))
+            me.agentStatus = text.isEmpty ? nil : kept
+            if text.isEmpty { return .success(text: "status cleared on @\(me.label)") }
+            return .success(text: kept == text ? "status set on @\(me.label)" : "status set on @\(me.label), cut to 140 characters: \(kept)")
         case .approve where callerSumi != nil:
             return answerForSumi(request)
         case .approve:
@@ -302,8 +340,8 @@ struct ControlHandler {
             return notifyUser(request)
         case .board:
             return board(request)
-        case .logs:
-            return logs(request)
+        case .result:
+            return taskResult(request)
         case .notify:
             guard let target = callerSession ?? (isUser ? resolve(request.target) : nil) else { return notFound(request.target) }
             store.sessionWantsAttention(target, title: "@\(target.label)", body: sanitizeMessage(request.text ?? ""))
@@ -311,7 +349,7 @@ struct ControlHandler {
         case .link:
             guard isUser else { return .failure("only the user controls Tako Link") }
             return link(request)
-        case .permission, .subscribe, .browser, .heavy, .act, .sumi, .wait, .changes, .orphans, .doctor:
+        case .permission, .subscribe, .browser, .heavy, .act, .sumi, .wait, .changes, .logs, .orphans, .doctor, .quit:
             return .success()
         }
     }
@@ -332,13 +370,15 @@ struct ControlHandler {
         guard let target, !target.trimmingCharacters(in: .whitespaces).isEmpty else {
             return .failure("say which terminal: pass terminal, e.g. \"@api\". \(listed)")
         }
-        return .failure("no terminal named \(target). \(listed)")
+        let returning = store.restoration.waiting.count
+        let late = returning == 0 ? "" : ". \(returning) more \(returning == 1 ? "is" : "are") still coming back after Tako's restart; try again in a moment"
+        return .failure("no terminal named \(target). \(listed)\(late)")
     }
 
     // MARK: - Commands
 
-    /// `ht new`. A worktree is made off the main thread (`git worktree add` can take seconds), so
-    /// the window stays responsive; everything else starts at once as before.
+    /// `ht new`. Git (the project's settings, `git worktree add`) runs off the main thread, so
+    /// the window stays responsive.
     private func create(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         guard let kind = SessionKind(rawValue: request.kind ?? "shell") else {
             return reply(.failure("kind must be one of: claude, codex, agy, shell, server, browser"))
@@ -356,61 +396,27 @@ struct ControlHandler {
             guard AccountStore.shared.account(account, kind: kind) != nil else {
                 return reply(.failure("no \(kind.displayName) account named \(account); add it in Accounts"))
             }
-            if account != AgentAccount.defaultID { spec.account = account }
+            spec.account = account
         } else if let parent = callerAgent, parent.kind == kind {
             // An agent's helpers bill the same subscription it does.
-            spec.account = parent.spec.account
+            spec.account = parent.spec.account ?? AgentAccount.defaultID
         }
         func respond(_ session: TerminalSession) {
             var response = ControlResponse.success(text: "@\(session.label)")
             response.session = session.info()
             reply(response)
         }
-        if request.worktree == true, kind.isAgent {
-            let (store, select) = (self.store, isUser)
+        let (store, select) = (self.store, isUser)
+        withModel(request, for: spec, reply: reply) { spec, _ in
             Task { @MainActor in
-                respond(await store.launch(spec, select: select, worktree: true, task: request.text))
+                respond(await store.launch(spec, select: select, worktree: request.worktree ?? false, task: request.text))
             }
-            return
-        }
-        respond(store.create(spec, select: isUser, worktree: request.worktree ?? false, task: request.text))
-    }
-
-    /// A command an agent wants run as a server runs outside its own permission checks, so the
-    /// user confirms it in the app first.
-    private func startServerForAgent(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
-        guard let agent = callerAgent, let command = request.command, !command.isEmpty else {
-            reply(.failure("a server needs a command"))
-            return
-        }
-        // An agent CLI run as a server gets none of Tako's hooks: no state, no messages, no sleep.
-        let program = (command.split(separator: " ").first.map(String.init) ?? "") as NSString
-        if SessionKind.agentAdapters.contains(where: { $0.command == program.lastPathComponent }) {
-            reply(.failure("that's an agent, not a server: resume a conversation with reopen_session (conversation, folder), or start one with start_agent"))
-            return
-        }
-        let label = normalizeLabel(request.label ?? "")
-        let cwd = request.cwd ?? agent.spec.cwd
-        store.confirmUnlessPhoneMode(
-            "@\(agent.label) wants to start a server",
-            "\(label.isEmpty ? "" : "@\(label) · ")\(abbreviateHome(cwd))\n\n\(command)"
-        ) { approved in
-            guard approved else {
-                reply(.failure("the user declined to start that server"))
-                return
-            }
-            var spec = LaunchSpec(label: label, kind: .server, cwd: cwd, command: command)
-            if spec.labelSource == .user { spec.labelSource = .agent }
-            let session = store.create(spec, select: false)
-            var response = ControlResponse.success(text: "started @\(session.label)")
-            response.session = session.info()
-            reply(response)
         }
     }
 
     /// An agent delegating a subtask. Each new agent costs usage and works outside its parent's
     /// view, so the user confirms it. The child inherits the parent's account and permission
-    /// choices (never more), gets its own worktree by default, and is asked to report back.
+    /// choices (never more), gets its own worktree by default, and its result goes back by itself.
     private func startAgentForAgent(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         guard let parent = callerAgent, let kind = SessionKind(rawValue: request.kind ?? ""), kind.isAgent else {
             reply(.failure("kind must be claude, codex or agy"))
@@ -425,32 +431,69 @@ struct ControlHandler {
             reply(.failure("a new agent needs a task"))
             return
         }
+        if let refusal = MessageLimit.refusal(task, what: "task") { return reply(.failure(refusal)) }
         let cwd = request.cwd ?? parent.spec.workPath
         let worktree = request.worktree ?? true
-        store.confirmUnlessPhoneMode(
-            "@\(parent.label) wants to start a \(kind.displayName) agent",
-            "\(abbreviateHome(cwd))\(worktree ? " · own worktree" : "")\n\n\(task)"
-        ) { [store] approved in
-            guard approved else {
-                reply(.failure("the user declined to start that agent"))
+        var spec = LaunchSpec(label: request.label ?? "", kind: kind, cwd: cwd)
+        if spec.labelSource == .user { spec.labelSource = .agent }
+        if parent.kind == kind {
+            spec.account = parent.spec.account ?? AgentAccount.defaultID
+            spec.options = parent.spec.options
+        }
+        spec.delegatedBy = Delegator(session: parent.id, label: parent.label)
+        withModel(request, for: spec, reply: reply) { [store] spec, model in
+            let place = abbreviateHome(cwd) + (worktree ? " · own worktree" : "") + (model.map { " · " + $0 } ?? "")
+            store.askToStartAgent("@\(parent.label) wants to start a \(kind.displayName) agent",
+                                  place: place, task: task, folder: cwd,
+                                  key: ["agent", parent.id.uuidString, kind.rawValue, cwd, place, request.label ?? "", task].joined(separator: "|"),
+                                  call: request.call, reply: reply) { permit, respond in
+                var spec = spec
+                permit.apply(to: &spec)
+                launchForAgent(spec, task: Self.delegatedBrief(task, parent: parent.label), worktree: worktree, parent: parent, reply: respond)
+            }
+        }
+    }
+
+    /// The child's last reply goes back by itself (SessionStore+DelegatedResult), so it is told to
+    /// write that well instead of being asked to remember a message.
+    private static func delegatedBrief(_ task: String, parent: String) -> String {
+        task + "\n\n(Delegated by @\(parent) through Tako. When you finish, Tako sends @\(parent) your final reply with your branch and "
+            + "changed files, so end with what you did, where, and what is left. Use send_message to @\(parent) only for a question or news it needs before that.)"
+    }
+
+    /// Whether start_agent was already answered, with "queued".
+    @MainActor private final class LaunchAnswer { var sent = false }
+
+    /// Through the steward, like Sumi's launches: the agent cap and the memory check hold however
+    /// an agent is started, and in Phone Mode, where nobody confirms it, too.
+    private func launchForAgent(_ spec: LaunchSpec, task: String, worktree: Bool, parent: TerminalSession,
+                                reply: @escaping (ControlResponse) -> Void) {
+        let store = self.store
+        let answer = LaunchAnswer()
+        Steward.shared.enqueueLaunch { Task { @MainActor in
+            // Held back for a while, it may start after the agent that wanted it is gone.
+            guard store.sessions.contains(where: { $0 === parent }) else {
+                if !answer.sent { reply(.failure("@\(parent.label) closed before the agent could start")) }
                 return
             }
-            var spec = LaunchSpec(label: request.label ?? "", kind: kind, cwd: cwd)
-            if spec.labelSource == .user { spec.labelSource = .agent }
-            if parent.kind == kind {
-                spec.account = parent.spec.account
-                spec.options = parent.spec.options
+            let briefed = await store.withTeamBoard(task, folder: spec.cwd)
+            let child = await store.launch(spec, select: false, worktree: worktree, task: briefed)
+            child.record(.note, "Started by @\(parent.label)")
+            parent.record(.note, "Delegated to @\(child.label)")
+            store.addressBook.known[parent.id, default: [:]][child.label] = child.id
+            guard !answer.sent else {
+                parent.postLater(takoNotePrefix + "the agent you asked for has started as @\(child.label).", from: nil)
+                return
             }
-            let brief = task + "\n\n(Delegated by @\(parent.label) through Tako. When you finish, use send_message to tell @\(parent.label) what you did and where.)"
-            Task { @MainActor [spec] in
-                let briefed = await store.withTeamBoard(brief, folder: cwd)
-                let child = await store.launch(spec, select: false, worktree: worktree, task: briefed)
-                child.record(.note, "Started by @\(parent.label)")
-                parent.record(.note, "Delegated to @\(child.label)")
-                var response = ControlResponse.success(text: "started @\(child.label); it will message you when done")
-                response.session = child.info()
-                reply(response)
-            }
+            var response = ControlResponse.success(text: "started @\(child.label); its result comes to you by itself when it's done (or wait_for it)")
+            response.session = child.info()
+            reply(response)
+        } }
+        // The launch runs after this returns, so `sent` is set before it can read it.
+        if Steward.shared.queuedLaunches > 0 {
+            answer.sent = true
+            let why = Steward.shared.launchBlocker() ?? "memory is short"
+            reply(.success(text: "queued: \(why), so it starts when there's room. You'll be told its label then, and get its result when it's done"))
         }
     }
 
@@ -472,6 +515,7 @@ struct ControlHandler {
             reply(.failure("a new agent needs a task"))
             return
         }
+        if let refusal = MessageLimit.refusal(task, what: "task") { return reply(.failure(refusal)) }
         guard let folder = request.cwd, !folder.isEmpty else {
             reply(.failure("say which project folder the agent works in"))
             return
@@ -487,41 +531,63 @@ struct ControlHandler {
             return
         }
         let path = expandTilde(folder)
+        var spec = LaunchSpec(label: "", kind: kind, cwd: path)
+        spec.options = AppSettings.defaultMode.map { AgentOptions(mode: $0) }
+        withModel(request, for: spec, reply: reply) { spec, _ in
+            startForSumi(request, options: spec.options, kind: kind, task: task, path: path, count: count, reply: reply)
+        }
+    }
+
+    private func startForSumi(_ request: ControlRequest, options: AgentOptions?, kind: SessionKind, task: String, path: String,
+                              count: Int, reply: @escaping ControlServer.Reply) {
+        let store = self.store
         let launch = { [self] (autoTrust: Bool) in
-            launchForSumi(request, kind: kind, task: task, folder: path, count: count, autoTrust: autoTrust, reply: reply)
+            store.permitSumiStart(in: path, userApproved: request.userApproved == true, call: request.call) { answer in
+                switch answer {
+                case .success(let permit):
+                    launchForSumi(request, options: options, kind: kind, task: task, folder: path, count: count,
+                                  autoTrust: autoTrust, permit: permit, reply: reply)
+                case .failure(let refusal): reply(.failure(refusal.description))
+                }
+            }
         }
         // A folder the CLI doesn't trust stops every agent at its trust prompt before any hook
         // runs: ask the user once for the folder, however many start calls name it, then let
         // Tako answer each agent's prompt.
-        let trusted = FolderTrust.isTrusted(path, kind: kind, account: AccountStore.shared.preferredID(for: kind)) ?? true
+        let account = AccountStore.shared.startingID(chosen: nil, project: ProjectAccounts.account(folder: path, kind: kind), kind: kind)
+        let trusted = FolderTrust.isTrusted(path, kind: kind, account: account) ?? true
         if trusted { return launch(false) }
         if store.startupGate.isApproved(path) { return launch(true) }
         let place = abbreviateHome(path)
-        if request.userApproved == true {
-            if let refusal = store.userRequestRefusal(true) { return reply(.failure(refusal.description)) }
+        // On the Mac the user answers a sheet themselves; the flag is for a yes given on the phone.
+        if request.userApproved == true || store.isPhoneModeOn {
+            let ask = SessionStore.trustAsk(folder: path, for: "Sumi's \(kind.displayName) agents",
+                                            then: "start_agent again with user_approved true")
+            guard let refusal = store.consentRefusal(ask, userApproved: request.userApproved == true) else {
+                store.startupGate.approve(path)
+                return launch(true)
+            }
+            if store.isPhoneModeOn {
+                return reply(.failure("\(kind.displayName) hasn't been told to trust \(place) yet, so the agent would stop at its "
+                    + "trust prompt. " + refusal.description))
+            }
+        }
+        store.askUserForEach("Trust \(place) for Sumi's agents?",
+                             "Sumi is starting \(kind.displayName) agents in \(place), a folder \(kind.displayName) hasn't been told to trust. "
+                                 + "Trusting lets them read, edit and run files there; Tako answers each agent's trust prompt for you.",
+                             key: SessionStore.trustKey(path), call: request.call,
+                             declined: "the user didn't trust \(place), so nothing was started") { refusal in
+            if let refusal { return reply(.failure(refusal.description)) }
             store.startupGate.approve(path)
-            return launch(true)
-        }
-        if store.isPhoneModeOn {
-            return reply(.failure("\(kind.displayName) hasn't been told to trust \(place) yet, so the agent would stop at its "
-                + "trust prompt. Ask the user whether to trust it; if they say yes, call start_agent again with user_approved true"))
-        }
-        let store = self.store
-        store.startupGate.whenAnswered(path, ask: { done in
-            store.confirm("Trust \(place) for Sumi's agents?",
-                          "Sumi is starting \(kind.displayName) agents in \(place), a folder \(kind.displayName) hasn't been told to trust. "
-                          + "Trusting lets them read, edit and run files there; Tako answers each agent's trust prompt for you.",
-                          completion: done)
-        }) { approved in
-            approved ? launch(true) : reply(.failure("the user didn't trust \(place), so nothing was started"))
+            launch(true)
         }
     }
 
     /// Starts the agents, then waits (bounded, `request.wait` seconds) until each reaches its
     /// prompt, stops on a screen, or exits, so Sumi hears "exited" now instead of finding the
     /// terminal gone later.
-    private func launchForSumi(_ request: ControlRequest, kind: SessionKind, task: String, folder: String, count: Int,
-                               autoTrust: Bool, reply: @escaping ControlServer.Reply) {
+    private func launchForSumi(_ request: ControlRequest, options: AgentOptions?, kind: SessionKind, task: String, folder: String, count: Int,
+                               autoTrust: Bool, permit: StartPermit, reply: @escaping ControlServer.Reply) {
         let base = normalizeLabel(request.label ?? "")
         let isolate = request.worktree ?? true
         let store = self.store
@@ -533,8 +599,9 @@ struct ControlHandler {
             Steward.shared.enqueueLaunch { Task { @MainActor in
                 var spec = LaunchSpec(label: base.isEmpty || count == 1 ? base : "\(base)-\(index)",
                                       kind: kind, cwd: folder)
+                permit.apply(to: &spec)
                 if spec.labelSource == .user { spec.labelSource = .agent }
-                spec.options = AppSettings.defaultMode.map { AgentOptions(mode: $0) }
+                spec.options = options
                 let briefed = await store.withTeamBoard(task, folder: folder)
                 let child = await store.launch(spec, select: false, isolateIfPossible: isolate, task: briefed)
                 if autoTrust { store.startupGate.trustOnStart(child.id) }
@@ -575,6 +642,20 @@ struct ControlHandler {
         var replied = false
     }
 
+    /// Quits Tako through its own path: the list is saved, then every agent and server is
+    /// stopped. Without `now` it refuses while an agent is in the middle of something.
+    private func quit(now: Bool, reply: @escaping ControlServer.Reply) {
+        let busy = store.sessions.filter { $0.kind.isAgent && ($0.state == .working || $0.state.needsAttention) && !$0.isAsleep }
+        guard now || busy.isEmpty else {
+            let names = busy.map { "@" + $0.label }.joined(separator: ", ")
+            return reply(.failure("\(names) \(busy.count == 1 ? "is" : "are") in the middle of something, so Tako stays open. ht quit --now quits anyway"))
+        }
+        guard let quit = store.onQuit else { return reply(.failure("Tako is still starting; try again in a moment")) }
+        reply(.success(text: "quitting"))
+        // After the reply has gone out: quitting closes the socket.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { quit() }
+    }
+
     /// Closed agents: list them, or reopen some and show them, resuming each conversation.
     private func history(_ request: ControlRequest) -> ControlResponse {
         switch request.text {
@@ -586,48 +667,50 @@ struct ControlHandler {
             }
             let shown = Array(closed.prefix(max(request.lines ?? 15, 1)))
             return .success(text: "Recently closed, newest first:\n" + SessionStore.describeHistory(shown))
-        case "reopen":
-            let names = request.targets ?? request.target.map { [$0] } ?? []
-            guard !names.isEmpty else { return .failure("say which session to reopen") }
-            // An unknown name reopens nothing, so a retry doesn't open the rest twice.
-            var specs: [LaunchSpec] = []
-            for name in names {
-                guard let spec = store.closedSession(named: name) else {
-                    let known = store.closedSessions().map { "@" + $0.label }.joined(separator: ", ")
-                    return .failure("no closed session named \(name). Closed: \(known.isEmpty ? "none" : known)")
-                }
-                if !specs.contains(where: { $0.id == spec.id }) { specs.append(spec) }
-            }
-            var reopened: [TerminalSession] = []
-            var lines: [String] = []
-            for spec in specs {
-                let (opened, note) = store.reopenExplained(spec)
-                guard let session = opened else {
-                    // The detail names the agent and why; the headline would only repeat it.
-                    lines.append(store.lastError?.detail ?? "@\(spec.label) couldn't be reopened")
-                    continue
-                }
-                reopened.append(session)
-                let renamed = session.label == spec.label ? "" : " (was @\(spec.label))"
-                lines.append("@\(session.label)\(renamed) " + (session.spec.agentSessionId == nil ? "started fresh" : "resumed its conversation")
-                             + (note.map { ". " + $0 } ?? ""))
-            }
-            store.showOpenedBySumi(reopened)
-            let text = lines.joined(separator: "\n")
-            guard !reopened.isEmpty else { return .failure(text) }
-            var response = ControlResponse.success(text: text)
-            response.session = reopened.first?.info()
-            return response
-        case "resume":
-            return resumeConversation(request)
         default:
             return .failure("history takes list, reopen or resume")
         }
     }
 
+    private func reopenClosed(_ request: ControlRequest) async -> ControlResponse {
+        let names = request.targets ?? request.target.map { [$0] } ?? []
+        guard !names.isEmpty else { return .failure("say which session to reopen") }
+        // An unknown name reopens nothing, so a retry doesn't open the rest twice.
+        var specs: [LaunchSpec] = []
+        for name in names {
+            guard let spec = store.closedSession(named: name) else {
+                let known = store.closedSessions().map { "@" + $0.label }.joined(separator: ", ")
+                return .failure("no closed session named \(name). Closed: \(known.isEmpty ? "none" : known)")
+            }
+            if !specs.contains(where: { $0.id == spec.id }) { specs.append(spec) }
+        }
+        var reopened: [TerminalSession] = []
+        var lines: [String] = []
+        for spec in specs {
+            if spec.isCloud { CloudSessions.startsNoBox(spec.id) }
+            let (opened, note) = await store.reopenExplained(spec)
+            guard let session = opened else {
+                // The detail names the agent and why; the headline would only repeat it.
+                lines.append(note ?? store.lastError?.detail ?? "@\(spec.label) couldn't be reopened")
+                continue
+            }
+            reopened.append(session)
+            let renamed = session.label == spec.label ? "" : " (was @\(spec.label))"
+            lines.append("@\(session.label)\(renamed) " + (session.spec.agentSessionId == nil ? "started fresh" : "resumed its conversation")
+                         + (note.map { ". " + $0 } ?? ""))
+            if session.spec.isCloud { lines.append("It runs on a cloud box; if that is stopped, it waits for the user to press Return in its pane") }
+        }
+        store.showOpenedBySumi(reopened)
+        let text = lines.joined(separator: "\n")
+        guard !reopened.isEmpty else { return .failure(text) }
+        var response = ControlResponse.success(text: text)
+        response.session = reopened.first?.info()
+        return response
+    }
+
     /// A Claude, Codex or agy conversation Tako never ran (say from the CLI on its own), resumed as
     /// a proper agent: hooks, state, sleep and messages all work, unlike a bare process.
-    private func resumeConversation(_ request: ControlRequest) -> ControlResponse {
+    private func resumeConversation(_ request: ControlRequest) async -> ControlResponse {
         guard let kind = SessionKind(rawValue: request.kind ?? "claude"), kind.isAgent else {
             return .failure("kind must be claude, codex or agy")
         }
@@ -635,6 +718,9 @@ struct ControlHandler {
         if let open = store.sessions.first(where: { $0.spec.agentSessionId == id }) {
             store.select(open)
             return .success(text: "@\(open.label) already has that conversation open; it's on screen")
+        }
+        if let returning = store.restoration.waiting.values.first(where: { $0.agentSessionId == id }) {
+            return .failure("@\(returning.label) has that conversation and is still coming back after Tako's restart; try again in a moment")
         }
         guard let folder = request.cwd.map(expandTilde), !folder.isEmpty else {
             return .failure("say which folder the conversation ran in")
@@ -647,7 +733,9 @@ struct ControlHandler {
         if spec.labelSource == .user { spec.labelSource = .agent }
         spec.agentSessionId = id
         spec.options = AppSettings.defaultMode.map { AgentOptions(mode: $0) }
-        let session = store.create(spec, resume: true, select: false)
+        guard store.resuming.insert(id).inserted else { return .failure("that conversation is already being resumed") }
+        defer { store.resuming.remove(id) }
+        let session = await store.launch(spec, resume: true, select: false)
         session.record(.note, "Resumed by Sumi")
         store.showOpenedBySumi([session])
         var response = ControlResponse.success(text: "resumed @\(session.label) in \(abbreviateHome(folder))")
@@ -714,6 +802,7 @@ struct ControlHandler {
             let high = status.takoBytes >= TakoFootprint.warnBytes ? " · high: restart Tako when nothing is mid-task" : ""
             lines.append("Tako itself · \(gb(status.takoBytes))\(high)")
         }
+        if let disk = status.diskWarning { lines.append("Disk · " + disk) }
         return lines.joined(separator: "\n")
     }
 
@@ -750,7 +839,8 @@ struct ControlHandler {
         store.sumiWatches[target.id] = String(note.prefix(1000))
         let repeats = request.label == "repeat"
         store.sumiBrain.repeatWatches[target.id] = repeats ? String(note.prefix(1000)) : nil
-        return .success(text: "you'll get a message when @\(target.label) finishes " + (repeats ? "each turn, until it closes" : "its turn"))
+        return .success(text: "you'll get a message when @\(target.label) finishes " + (repeats ? "each turn, until it closes" : "its turn")
+            + store.watchCaveat(target))
     }
 
     /// The user handed a session's waits to Sumi: take them over, stop, or list.
@@ -816,6 +906,7 @@ struct ControlHandler {
             return .failure("answer must be approve, always, or deny")
         }
         let reason = request.label.map(sanitizeMessage).flatMap { $0.isEmpty ? nil : $0 }
+        if let mismatch = store.requestMismatch(target, request.requestID) { return .failure(mismatch.description) }
         switch store.answerForSumi(target, answer, reason: reason, userApproved: request.userApproved == true) {
         case .success(let text): return .success(text: text)
         case .failure(let error): return .failure(error.description)
@@ -870,8 +961,9 @@ struct ControlHandler {
     }
 
     /// Closing ends a process and whatever it hadn't saved. The user confirms each close in Tako,
-    /// unless they asked Sumi for it directly (`userRequested`). Either way, work that exists
-    /// nowhere else keeps the terminal open, unless the user also said to close it anyway (`force`).
+    /// unless they asked Sumi for it directly (`userRequested`). Either way, an agent that is still
+    /// busy, or whose work isn't known to be safe, stays open until the user, told exactly that,
+    /// says to close it anyway (`force`). Phone Mode changes none of this.
     private func closeForSumi(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         if request.targets?.isEmpty == false { closeMany(request, reply: reply); return }
         guard let target = resolve(request.target) else { reply(notFound(request.target)); return }
@@ -888,22 +980,42 @@ struct ControlHandler {
         guard !target.isSumi else { return completion(.failure(DelegationError("Sumi can't close itself"))) }
         let userRequested = request.userRequested == true
         if let refusal = store.userRequestRefusal(userRequested) { return completion(.failure(refusal)) }
-        let force = userRequested && request.force == true
         let spec = target.spec
-        let close = { [self] in
-            if userRequested { closeNow(target, completion: completion) } else { confirmClose(target, completion: completion) }
-        }
-        guard spec.isWorktree else { return close() }
+        guard spec.kind.isAgent else { return close(target, request, completion: completion) }
         DispatchQueue.global(qos: .userInitiated).async {
-            let risk = WorkAtRisk.evaluate(at: spec.workPath, base: spec.baseBranch)
+            let work = CloseRisk.Work.check(spec)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let risk, !risk.isEmpty, !force else { return close() }
-                    completion(.failure(DelegationError("@\(target.label) left open: \(risk.headline(base: spec.baseBranch)). "
-                        + "Tell the user; if they say to close it anyway, call again with user_requested and force true")))
+                    let risk = CloseRisk.of(target, work: work)
+                    if !risk.isEmpty, let refusal = closeRefusal(target, risk, force: userRequested && request.force == true) {
+                        return completion(.failure(refusal))
+                    }
+                    close(target, request, completion: completion)
                 }
             }
         }
+    }
+
+    /// Nil when the user, knowing these risks, said to close it anyway.
+    private func closeRefusal(_ target: TerminalSession, _ risk: CloseRisk, force: Bool) -> DelegationError? {
+        // A yes covers the kinds of risk it was told of: one that appears since is asked about again.
+        let keys = risk.kinds.map { "\(target.id)|close|\($0.rawValue)" }
+        let ask = SumiAsk(key: keys[0], alsoNeeds: Array(keys.dropFirst()),
+                          what: "closing it anyway (\(risk.text))",
+                          question: "Close @\(target.label) anyway? \(risk.text.prefix(1).uppercased() + risk.text.dropFirst()).",
+                          then: "close_terminal again with user_requested and force true")
+        return store.consentRefusal(ask, userApproved: force, session: target)
+            .map { DelegationError("@\(target.label) left open: \(risk.text). \($0.description)") }
+    }
+
+    private func close(_ target: TerminalSession, _ request: ControlRequest, completion: @escaping (Result<String, DelegationError>) -> Void) {
+        if request.userRequested == true { return closeNow(target, completion: completion) }
+        // Nobody is at the Mac to answer the sheet, and Phone Mode is no yes to a close.
+        guard !store.isPhoneModeOn else {
+            return completion(.failure(DelegationError("@\(target.label) left open: closing is the user's call. "
+                + "Ask them; if they say yes, call close_terminal again with user_requested true")))
+        }
+        confirmClose(target, call: request.call, completion: completion)
     }
 
     private func closeNow(_ target: TerminalSession, completion: @escaping (Result<String, DelegationError>) -> Void) {
@@ -915,9 +1027,11 @@ struct ControlHandler {
         completion(.success("closed @\(target.label)"))
     }
 
-    private func confirmClose(_ target: TerminalSession, completion: @escaping (Result<String, DelegationError>) -> Void) {
-        store.confirmUnlessPhoneMode("Sumi wants to close @\(target.label)", abbreviateHome(target.spec.workPath)) { [store] approved in
-            guard approved else { return completion(.failure(DelegationError("the user kept @\(target.label) open"))) }
+    private func confirmClose(_ target: TerminalSession, call: String?, completion: @escaping (Result<String, DelegationError>) -> Void) {
+        store.askUserForEach("Sumi wants to close @\(target.label)", abbreviateHome(target.spec.workPath),
+                             key: "close|\(target.id)", call: call, declined: "the user kept @\(target.label) open",
+                             unanswered: "@\(target.label) stays open") { [store] refusal in
+            if let refusal { return completion(.failure(refusal)) }
             // It may have been closed while the sheet was up.
             guard store.sessions.contains(where: { $0.id == target.id }) else {
                 return completion(.success("@\(target.label) was already closed"))
@@ -994,30 +1108,65 @@ struct ControlHandler {
         guard let target = resolve(request.target) else { return notFound(request.target) }
         let text = sanitizeMessage(request.text ?? "")
         guard !text.isEmpty else { return .failure("message is empty") }
-        if let sender = callerAgent {
-            if sender.id == target.id { return .failure("that's this terminal") }
-            guard target.kind.isAgent else {
-                return .failure("@\(target.label) is a \(target.kind.displayName.lowercased()); agents can read it or restart it, not type into it")
-            }
-            let framed = agentMessagePrefix + "\(sender.label) (\(sender.kind.displayName), via Tako): \(singleLine(text))"
-            let result = target.deliver(framed, from: sender.label)
-            store.noteSent(result, text: framed, preview: text, from: sender, to: target)
-            // Sumi hears the reply to what it sent, without having to ask for a watch.
-            if sender.isSumi, !target.isSumi, store.sumiWatches[target.id] == nil {
-                store.sumiWatches[target.id] = ""
-            }
-            // Queued behind a dialog, the message waits on whoever answers it: say so, with the
-            // choices, so Sumi answers the dialog instead of assuming the message went through.
-            if sender.isSumi, result.lowercased().hasPrefix("queued"), target.dialogOnScreen {
-                let menu = PromptScreen.menu(target.surface.readViewport(), kind: target.kind)
-                let choices = menu.isEmpty ? "" : " Its choices: " + menu.map { "\($0.number). \($0.text)" }.joined(separator: "; ") + "."
-                return .success(text: result + ". @\(target.label) is showing a dialog, so the message waits until it's answered."
-                    + choices + " Answer it with choose_option or press_keys, or read_terminal to see it.")
-            }
-            return .success(text: result)
-        }
         guard isUser else { return .failure("not allowed from a detached process") }
-        return .success(text: target.deliver(text, submit: request.submit ?? true, from: nil))
+        let delivery = target.post(text, submit: request.submit ?? true, from: nil)
+        return delivery.accepted ? .success(text: delivery.reply) : .failure(delivery.reply)
+    }
+
+    /// send_message. The answer waits for Return to be pressed (a moment), so "delivered" is true
+    /// when it is said.
+    private func sendFromAgent(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
+        guard let sender = callerAgent else { return reply(.failure("not allowed from a detached process")) }
+        guard let target = resolve(request.target) else { return reply(notFound(request.target)) }
+        let text = sanitizeMessage(request.text ?? "")
+        if let refusal = sendRefusal(text, label: request.target, from: sender, to: target) { return reply(.failure(refusal)) }
+        let framed = agentMessagePrefix + "\(sender.label) (\(sender.kind.displayName), via Tako): \(singleLine(text))"
+        let midTurn = target.state == .working
+        let delivery = target.post(framed, from: MessageSender(sender))
+        guard delivery.accepted else { return reply(.failure(delivery.reply)) }
+        // An answer goes to whoever wrote, also if another terminal takes the label meanwhile.
+        store.addressBook.known[target.id, default: [:]][sender.label] = sender.id
+        if sender.spec.delegatedBy?.session == target.id { sender.delegatedReport.messagedParent(delivery.id) }
+        // Sumi hears the reply to what it sent, without having to ask for a watch.
+        if sender.isSumi, !target.isSumi, store.sumiWatches[target.id] == nil {
+            store.sumiWatches[target.id] = ""
+        }
+        if sender.isSumi, midTurn { store.sumiBrain.sentMidTurn.insert(target.id) }
+        guard delivery.outcome == .delivered else {
+            return reply(.success(text: delivery.reply + (sender.isSumi && delivery.outcome == .queued ? dialogHint(target) : "")))
+        }
+        target.whenReturned(delivery.id) { held in
+            reply(.success(text: held.map { "Queued (message \(delivery.id)): NOT delivered yet; \($0). You'll be told when it lands, or if it can't." }
+                ?? delivery.reply))
+        }
+    }
+
+    /// Why this message doesn't go out at all, or nil.
+    private func sendRefusal(_ text: String, label: String?, from sender: TerminalSession, to target: TerminalSession) -> String? {
+        if text.isEmpty { return "message is empty" }
+        if sender.id == target.id { return "that's this terminal" }
+        guard target.kind.isAgent else {
+            return "@\(target.label) is a \(target.kind.displayName.lowercased()); agents can read it or restart it, not type into it"
+        }
+        if let refusal = MessageLimit.refusal(text) { return refusal }
+        if let label, UUID(uuidString: label) == nil,
+           let refusal = store.reusedLabelRefusal(label, from: sender, to: target) { return refusal }
+        // Sumi writes for the user.
+        if !sender.isSumi, let wait = store.addressBook.secondsToWait(from: sender.id, to: target.id) {
+            return "not sent: that's over \(AddressBook.perMinute) messages to @\(target.label) in a minute. "
+                + "Wait \(wait) s, and put what's left in one message"
+        }
+        return nil
+    }
+
+    /// Queued behind a dialog, the message waits on whoever answers it: say so, with the choices,
+    /// so Sumi answers the dialog instead of assuming the message went through.
+    private func dialogHint(_ target: TerminalSession) -> String {
+        guard target.dialogOnScreen else { return "" }
+        let menu = PromptScreen.menu(target.surface.readViewport(), kind: target.kind)
+        let choices = menu.isEmpty ? "" : " Its choices: " + menu.map { "\($0.number). \($0.text)" }.joined(separator: "; ") + "."
+        return ". @\(target.label) is showing a dialog, so the message waits until it's answered."
+            + choices + " Answer it with choose_option or press_keys, or read_terminal to see it."
     }
 
     /// Agents can read agents and servers. Shell scrollback can hold secrets, so only the user
@@ -1027,6 +1176,8 @@ struct ControlHandler {
         if !isUser && target.kind == .shell && target.id != callerSession?.id {
             return .failure("@\(target.label) is a shell; agents can't read shells")
         }
+        if callerSumi != nil { store.sumiSaw(store.consentKeys(target)) }
+        if !isUser { return readForAgent(target, request) }
         let lines = max(1, min(request.lines ?? 60, 2000))
         // Asleep, the terminal holds a bare shell; the agent's last screen is what was asked for.
         if let kept = target.asleepScreen {
@@ -1039,14 +1190,17 @@ struct ControlHandler {
     /// Fullscreen agents hold one screenful; a read asking for more gets the conversation's
     /// tail from the transcript above the screen.
     private func withConversation(of target: TerminalSession, screen: String, lines: Int) -> String {
+        AgentTranscript.compose(conversation: conversation(of: target, screen: screen, lines: lines), screen: screen, lines: lines)
+    }
+
+    /// The end of an agent's conversation, when `screen` leaves room for it; empty otherwise.
+    func conversation(of target: TerminalSession, screen: String, lines: Int) -> [String] {
         let shown = screen.split(separator: "\n", omittingEmptySubsequences: false).count
         guard !target.spec.isCloud, lines > shown + 1, target.kind.adapter != nil,
-              let id = target.spec.agentSessionId else { return screen }
-        let root = (AccountStore.shared.account(target.spec.account, kind: target.kind)
-            ?? AgentAccount(id: AgentAccount.defaultID, kind: target.kind, name: "Default")).homeDirectory
-        let conversation = AgentTranscript.conversation(
+              let id = target.spec.agentSessionId else { return [] }
+        let root = AccountStore.shared.given(target.spec.account, kind: target.kind).homeDirectory
+        return AgentTranscript.conversation(
             kind: target.kind, id: id, cwds: [target.spec.workPath, expandTilde(target.spec.cwd)], root: root)
-        return AgentTranscript.compose(conversation: conversation, screen: screen, lines: lines)
     }
 
     /// Agents rename only themselves, never over a name the user chose, and never onto a label
@@ -1076,9 +1230,7 @@ struct ControlHandler {
 
     private func restart(_ request: ControlRequest) -> ControlResponse {
         guard let target = resolve(request.target) else { return notFound(request.target) }
-        if !isUser {
-            guard callerAgent != nil, target.kind == .server else { return .failure("agents can only restart servers") }
-        }
+        guard isUser else { return .failure("agents can only restart servers") }
         target.restart()
         return .success(text: "restarted @\(target.label)")
     }
@@ -1095,14 +1247,16 @@ struct ControlHandler {
         store.registerApproval(for: agent, source: request.source ?? "claude", payload: request.payload ?? "{}", reply: reply)
     }
 
-    /// Newlines would submit early in most TUIs; flatten so one message is one prompt.
-    private func singleLine(_ text: String) -> String {
-        text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " ⏎ ")
-    }
+}
+
+/// Newlines would submit early in most TUIs; flatten so one message is one prompt.
+func singleLine(_ text: String) -> String {
+    text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " ⏎ ")
 }
 
 /// Strips control characters (ESC, bracketed-paste markers, C0/C1) and bidi overrides from text
-/// that will be typed into a terminal or shown in the UI. Newlines and tabs survive.
+/// that will be typed into a terminal or shown in the UI. Newlines and tabs survive. Never shortens
+/// it: where there is a limit, the caller refuses what is over it (`MessageLimit`).
 func sanitizeMessage(_ text: String) -> String {
     let bidi: ClosedRange<UInt32> = 0x202A...0x202E
     let isolates: ClosedRange<UInt32> = 0x2066...0x2069
@@ -1112,11 +1266,13 @@ func sanitizeMessage(_ text: String) -> String {
         if value < 0x20 || (0x7F...0x9F).contains(value) { return false }
         return !bidi.contains(value) && !isolates.contains(value)
     }
-    return String(String.UnicodeScalarView(scalars)).prefix(8000).description
+    return String(String.UnicodeScalarView(scalars))
 }
 
 /// How Tako starts a message it types into an agent on another agent's behalf.
 let agentMessagePrefix = "Message from @"
+/// How Tako starts a note of its own to an agent (a receipt, a digest).
+let takoNotePrefix = "Tako: "
 
 func isAgentMessage(_ prompt: String) -> Bool {
     prompt.hasPrefix(agentMessagePrefix)

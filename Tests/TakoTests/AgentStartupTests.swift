@@ -37,18 +37,41 @@ final class AgentStartupTests: XCTestCase {
         XCTAssertFalse(FolderTrust.codexTrusts("/Users/me/Code/third", config: toml, home: home))
     }
 
-    func testOneQuestionPerFolderAnswersEveryStartWaitingOnIt() {
-        let gate = StartupGate()
+    func testOneQuestionAnswersEveryCallWaitingOnIt() {
+        let (store, _) = fixture()
         var asked = 0
         var finish: ((Bool) -> Void)?
-        var answers: [Bool] = []
+        var refusals: [String?] = []
+        store.confirmHandler = { _, _, done in asked += 1; finish = done }
         for _ in 0..<4 {
-            gate.whenAnswered("/tmp/game", ask: { done in asked += 1; finish = done }) { answers.append($0) }
+            store.askUserForEach("Trust it?", "", key: SessionStore.trustKey("/tmp/game"), call: nil, declined: "no") { refusals.append($0?.description) }
         }
         XCTAssertEqual(asked, 1)
         finish?(true)
-        XCTAssertEqual(answers, [true, true, true, true])
-        XCTAssertTrue(gate.isApproved("/tmp/game/"))
+        XCTAssertEqual(refusals, [nil, nil, nil, nil])
+        store.startupGate.approve("/tmp/game")
+        XCTAssertTrue(store.startupGate.isApproved("/tmp/game/"))
+    }
+
+    func testACancelledStartTakesItsTrustQuestionAlong() {
+        let (store, sumi) = fixture()
+        let folder = untrustedFolder()
+        var answer: ((Bool) -> Void)?, dismissed = 0
+        store.confirmHandler = { _, _, done in
+            answer = done
+            store.agentTools.dismissQuestion = { dismissed += 1 }
+        }
+        var request = start(folder)
+        request.call = "trust-1"
+        var response: ControlResponse?
+        ControlHandler(store: store, caller: .session(sumi.id.uuidString)).handle(request) { response = $0 }
+        XCTAssertNotNil(answer)
+        HeldCalls.callerLeft("trust-1")
+        XCTAssertEqual(response?.error, "cancelled")
+        XCTAssertEqual(dismissed, 1)
+        answer?(true)
+        XCTAssertFalse(store.startupGate.isApproved(folder), "a late yes trusts nothing")
+        XCTAssertEqual(store.sessions.count, 1)
     }
 
     func testTrustPromptIsAnsweredOnlyForApprovedAgentsAndNotTwiceInARow() {
@@ -98,9 +121,12 @@ final class AgentStartupTests: XCTestCase {
 
         var approved = start(folder)
         approved.userApproved = true
-        sumi.turnFromUser = false
         handler.handle(approved) { response = $0 }
-        XCTAssertTrue(response?.error?.contains("turn the user started") == true)
+        XCTAssertTrue(response?.error?.contains("doesn't count yet") == true, "the user hasn't said anything")
+        store.applyHook(source: "claude", session: sumi, json: ["hook_event_name": "UserPromptSubmit",
+                        "prompt": "Message from @web (Claude Code, via Tako): yes, trust it"], sentAt: nil)
+        handler.handle(approved) { response = $0 }
+        XCTAssertTrue(response?.error?.contains("doesn't count yet") == true, "an agent's yes isn't the user's")
         XCTAssertFalse(store.startupGate.isApproved(folder))
         store.setPhoneMode(false)
     }

@@ -60,7 +60,11 @@ final class CodexAppServer {
                 payload["tool_input"] = input
             case .fileChange:
                 payload["tool_name"] = "Edit"
-                payload["tool_input"] = paths.first.map { ["file_path": $0] } ?? [:]
+                var input: [String: Any] = paths.first.map { ["file_path": $0] } ?? [:]
+                // One yes covers every file in the change, so every one of them is asked about.
+                if paths.count > 1 { input["also_changes"] = Array(paths.dropFirst()) }
+                if let reason { input["description"] = reason }
+                payload["tool_input"] = input
             }
             if let always = alwaysDecision { payload["permission_suggestions"] = [["type": "codexDecision", "decision": always]] }
             return payload
@@ -107,12 +111,39 @@ final class CodexAppServer {
         case response(id: Int, succeeded: Bool)
         /// A file change item started, with the paths it touches.
         case fileChange(itemID: String, paths: [String])
+        /// The account's usage windows. An update names only what changed; an answer names them all.
+        case limits(RateLimits, isUpdate: Bool)
+        /// A turn ended in an error, with Codex's name for it ("usageLimitExceeded") and its words.
+        case turnFailed(thread: String, kind: String?, message: String)
+        /// A thread's model or effort changed, by `/model` for one.
+        case settings(thread: String, Settings)
         case other
+    }
+
+    /// What a thread runs on.
+    struct Settings: Equatable {
+        var model: String
+        var effort: ReasoningEffort?
+
+        init?(_ json: [String: Any]?, effortKey: String) {
+            guard let json, let model = json["model"] as? String else { return nil }
+            self.model = model
+            effort = (json[effortKey] as? String).map(ReasoningEffort.init(rawValue:))
+        }
+    }
+
+    /// The reply to `thread/resume` says what the thread runs on now.
+    static func settings(inResumeReply data: Data) -> Settings? {
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return Settings(json?["result"] as? [String: Any], effortKey: "reasoningEffort")
     }
 
     static func parse(_ data: Data) -> Message {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .other }
         guard let method = json["method"] as? String else {
+            if let snapshot = (json["result"] as? [String: Any])?["rateLimits"] as? [String: Any] {
+                return CodexUsage.limits(fromSnapshot: snapshot).map { Message.limits($0, isUpdate: false) } ?? .other
+            }
             guard let id = json["id"] as? Int else { return .other }
             return .response(id: id, succeeded: json["error"] == nil)
         }
@@ -140,6 +171,19 @@ final class CodexAppServer {
                   let id = item["id"] as? String else { return .other }
             let paths = (item["changes"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
             return .fileChange(itemID: id, paths: paths)
+        case "account/rateLimits/updated":
+            guard let snapshot = params["rateLimits"] as? [String: Any],
+                  let limits = CodexUsage.limits(fromSnapshot: snapshot) else { return .other }
+            return .limits(limits, isUpdate: true)
+        case "thread/settings/updated":
+            guard let thread = params["threadId"] as? String,
+                  let settings = Settings(params["threadSettings"] as? [String: Any], effortKey: "effort") else { return .other }
+            return .settings(thread: thread, settings)
+        case "turn/completed":
+            guard let thread = params["threadId"] as? String, let turn = params["turn"] as? [String: Any],
+                  turn["status"] as? String == "failed" else { return .other }
+            let error = turn["error"] as? [String: Any]
+            return .turnFailed(thread: thread, kind: error?["codexErrorInfo"] as? String, message: error?["message"] as? String ?? "")
         default:
             return .other
         }
@@ -159,17 +203,25 @@ final class CodexAppServer {
     /// Called with each approval request for a followed thread.
     var onApproval: ((Approval) -> Void)?
     var onResolved: ((RequestID) -> Void)?
+    var onLimits: ((_ limits: RateLimits, _ isUpdate: Bool) -> Void)?
+    /// A followed thread's turn failed: Codex's name for the error, and its words.
+    var onTurnFailed: ((_ kind: String?, _ message: String) -> Void)?
+    /// A followed thread's model and effort, on following it and at each change.
+    var onSettings: ((Settings) -> Void)?
     /// The connection ended (the session's Codex quit, or the server went away).
     var onClose: (() -> Void)?
 
     private let task: URLSessionWebSocketTask
     private var nextID = 1
     /// Threads whose events reach Tako, and those being asked for (by request id).
-    private var followed: Set<String> = []
+    private(set) var followed: Set<String> = []
     private var resuming: [Int: String] = [:]
     /// Threads seen starting or named by a hook, followed or not yet.
     private var known: Set<String> = []
     private var fileChanges: [String: [String]] = [:]
+    /// The items in `fileChanges`, oldest first.
+    private var fileChangeOrder: [String] = []
+    private static let fileChangesKept = 50
     private var closed = false
 
     /// Whether a thread's approvals reach Tako here.
@@ -186,6 +238,8 @@ final class CodexAppServer {
         send(method: "initialize", params: ["clientInfo": ["name": "tako", "title": "Tako", "version": "1"],
                                             "capabilities": ["experimentalApi": true, "requestAttestation": false]])
         send(["jsonrpc": "2.0", "method": "initialized"])
+        // Usage as of now, rather than after the first turn.
+        send(method: "account/rateLimits/read", params: [:])
         receive()
     }
 
@@ -255,10 +309,21 @@ final class CodexAppServer {
             if known.contains(thread) { follow(thread) }
         case .response(let id, let succeeded):
             guard let thread = resuming.removeValue(forKey: id) else { return }
-            if succeeded { followed.insert(thread) }
+            guard succeeded else { return }
+            followed.insert(thread)
+            if let settings = Self.settings(inResumeReply: data) { onSettings?(settings) }
         case .fileChange(let itemID, let paths):
             fileChanges[itemID] = paths
-            if fileChanges.count > 50 { fileChanges.removeAll() }
+            fileChangeOrder.removeAll { $0 == itemID }
+            fileChangeOrder.append(itemID)
+            // The oldest go first: the newest are the ones an approval is about to name.
+            while fileChangeOrder.count > Self.fileChangesKept { fileChanges[fileChangeOrder.removeFirst()] = nil }
+        case .limits(let limits, let isUpdate):
+            onLimits?(limits, isUpdate)
+        case .turnFailed(let thread, let kind, let message):
+            if followed.contains(thread) { onTurnFailed?(kind, message) }
+        case .settings(let thread, let settings):
+            if followed.contains(thread) { onSettings?(settings) }
         case .other:
             break
         }

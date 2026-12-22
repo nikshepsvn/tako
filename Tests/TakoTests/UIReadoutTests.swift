@@ -33,6 +33,14 @@ final class UIReadoutTests: XCTestCase {
         XCTAssertNil(rows[4].blocker)
     }
 
+    func testACloudAgentsRowShowsNoDiffOfThisMacsCopy() {
+        var spec = LaunchSpec(label: "far", kind: .claude, cwd: "/workspace/atlas")
+        spec.cloud = true
+        let far = TerminalSession(spec: spec, resume: false)
+        far.diffStat = DiffStat(added: 3, removed: 1, files: 2)
+        XCTAssertNil(SessionStore(previewSessions: [far], previewLayout: .focus).standupRows()[0].diff)
+    }
+
     func testCrashLoopingCountsAsFailed() {
         let looping = agent("looping", state: .starting)
         let store = SessionStore(previewSessions: [looping], previewLayout: .focus)
@@ -54,47 +62,37 @@ final class UIReadoutTests: XCTestCase {
 
     // MARK: - Sent messages
 
-    func testSentMessagesFollowTheirOutcomeAndStaySettled() {
+    func testSentMessagesFollowTheirOutcomeAndStaySettled() async throws {
         let api = agent("api", state: .needsInput("Allow Bash?")), web = agent("web", state: .working)
         let store = SessionStore(previewSessions: [api, web], previewLayout: .grid)
         api.store = store
-        let framed = "Message from @web: rebase please"
-        let reply = api.deliver(framed, from: "web")
-        store.noteSent(reply, text: framed, preview: "rebase please", from: web, to: api)
-        let id = api.queue.first?.id
-        XCTAssertEqual(store.sentMessages.entries(for: "web").first?.outcome, .queued)
-        XCTAssertEqual(store.sentMessages.entries(for: "web").first?.messageID, id)
+        let id = api.post("Message from @web (Claude Code, via Tako): rebase please", from: MessageSender(web)).id
+        XCTAssertEqual(store.sentMessages.entries(for: web.id).first?.outcome, .queued)
+        XCTAssertEqual(store.sentMessages.entries(for: web.id).first?.messageID, id)
+        XCTAssertEqual(store.sentMessages.entries(for: web.id).first?.preview, "rebase please")
 
         api.apply(.processStarted, source: "test", force: .idle)
         api.sendQueuedNow(at: 0)
-        XCTAssertEqual(store.sentMessages.entries(for: "web").first?.outcome, .delivered)
+        XCTAssertEqual(store.sentMessages.entries(for: web.id).first?.outcome, .queued, "typed, but Return isn't pressed yet")
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(store.sentMessages.entries(for: web.id).first?.outcome, .delivered)
         // A late "still waiting" doesn't undo a delivery.
-        store.sentMessages.update(id ?? "", .stillWaiting)
-        XCTAssertEqual(store.sentMessages.entries(for: "web").first?.outcome, .delivered)
-    }
-
-    func testSentMessagesReadEveryReplyShape() {
-        let api = agent("api", state: .idle), web = agent("web", state: .working)
-        let store = SessionStore(previewSessions: [api, web], previewLayout: .grid)
-        store.noteSent("delivered to @api", text: "x", preview: "x", from: web, to: api)
-        store.noteSent("not delivered: @api has exited; restart it first", text: "y", preview: "y", from: web, to: api)
-        store.noteSent("sent to @api (channel)", text: "z", preview: "z", from: web, to: api)
-        let outcomes = store.sentMessages.entries(for: "web").map(\.outcome)
-        XCTAssertEqual(outcomes, [.delivered, .dropped("@api has exited; restart it first"), .channelUnconfirmed])
+        store.sentMessages.update(id, .stillWaiting)
+        XCTAssertEqual(store.sentMessages.entries(for: web.id).first?.outcome, .delivered)
     }
 
     func testSentMessageLogIsBounded() {
-        let log = SentMessageLog()
+        let log = SentMessageLog(), web = UUID()
         for index in 0..<(SentMessageLog.perSender + 5) {
-            log.record(.init(messageID: "m\(index)", target: "api", preview: "", sentAt: Date(), outcome: .queued, updatedAt: Date()), from: "web")
+            log.record(.init(messageID: "m\(index)", target: "api", preview: "", sentAt: Date(), outcome: .queued, updatedAt: Date()), from: web)
         }
-        XCTAssertEqual(log.entries(for: "web").count, SentMessageLog.perSender)
-        XCTAssertEqual(log.entries(for: "web").first?.messageID, "m5")
+        XCTAssertEqual(log.entries(for: web).count, SentMessageLog.perSender)
+        XCTAssertEqual(log.entries(for: web).first?.messageID, "m5")
         // An evicted message's outcome finds nothing to change.
         log.update("m0", .delivered)
-        XCTAssertFalse(log.entries(for: "web").contains { $0.messageID == "m0" })
-        for sender in 0..<(SentMessageLog.senders + 3) {
-            log.record(.init(messageID: nil, target: "api", preview: "", sentAt: Date(), outcome: .delivered, updatedAt: Date()), from: "s\(sender)")
+        XCTAssertFalse(log.entries(for: web).contains { $0.messageID == "m0" })
+        for _ in 0..<(SentMessageLog.senders + 3) {
+            log.record(.init(messageID: nil, target: "api", preview: "", sentAt: Date(), outcome: .delivered, updatedAt: Date()), from: UUID())
         }
         XCTAssertLessThanOrEqual(log.bySender.count, SentMessageLog.senders)
     }

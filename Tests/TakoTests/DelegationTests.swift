@@ -31,6 +31,15 @@ final class DelegationTests: XCTestCase {
         XCTAssertEqual(store.sumiDigest.events.last?.line, "stopped handling @api: it finished its task")
     }
 
+    func testTurnScopeLastsWhileTheAgentWaitsOnItsOwnJob() {
+        let (store, api, _) = fixture()
+        _ = store.delegate(api, scope: .turn, note: nil)
+        set(api, .working, store)
+        api.backgroundJobs["b1"] = BackgroundJob(what: "npm test", startedAt: Date())
+        set(api, .idle, store)
+        XCTAssertNotNil(api.delegation, "it goes on when the job ends")
+    }
+
     func testUntilScopeEndsAtItsTime() {
         let (store, api, _) = fixture()
         let now = Date()
@@ -164,6 +173,16 @@ final class DelegationTests: XCTestCase {
         XCTAssertEqual(text, "pnpm build\ngit push origin main")
         XCTAssertNotNil(RiskyRequest.reason(tool: "Bash", request: text, workspace: nil))
         XCTAssertEqual(RiskyRequest.text(tool: "Write", input: ["file_path": "/a/b.ts", "content": "x"]), "/a/b.ts")
+    }
+
+    func testSumiHearsTheWholeRequestOnOneLine() {
+        let (store, api, _) = fixture()
+        let call = PendingToolCall(tool: "Bash", input: ["command": "make\n" + String(repeating: "x", count: 600)], cwd: nil, workspace: nil)
+        api.pendingRequest = call.summary
+        api.pendingCall = call
+        let heard = store.waitDescription(api, reason: call.summary)
+        XCTAssertTrue(heard.contains("Bash: make ⏎ " + String(repeating: "x", count: 600)))
+        XCTAssertFalse(heard.contains("\n"), "a typed newline would submit it early")
     }
 
     // MARK: - Helpers

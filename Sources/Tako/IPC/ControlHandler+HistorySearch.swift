@@ -10,8 +10,7 @@ extension ControlHandler {
         let closed = store.closedSessions(in: request.cwd)
         let skip = Set(store.sessions.compactMap(\.spec.agentSessionId) + closed.compactMap(\.agentSessionId))
         let candidates = closed.map { spec -> HistorySearch.Candidate in
-            let root = (AccountStore.shared.account(spec.account, kind: spec.kind)
-                ?? AgentAccount(id: AgentAccount.defaultID, kind: spec.kind, name: "Default")).homeDirectory
+            let root = AccountStore.shared.given(spec.account, kind: spec.kind).homeDirectory
             let kind = spec.kind
             let cwds = [spec.workPath, expandTilde(spec.cwd)]
             return HistorySearch.Candidate(spec: spec, kind: kind) {

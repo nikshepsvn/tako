@@ -46,13 +46,11 @@ extension SessionStore {
         return notes
     }
 
-    /// What the briefing reads from memory: turns finished since `since`, waits, queues and
+    /// What the briefing reads from memory: waits, queues and
     /// open steward warnings.
-    func briefingLive(since: Date) -> Briefing.Live {
+    func briefingLive() -> Briefing.Live {
         var live = Briefing.Live()
         for session in orderedSessions where session.kind.isAgent && !session.isSumi {
-            let done = session.timeline.filter { $0.kind == .done && $0.date >= since }
-            if !done.isEmpty { live.finished.append((session.label, done.count, done.last?.text)) }
             if session.state.needsAttention { live.waitingOnUser.append(session.label) }
             if !session.queue.isEmpty { live.queued.append((session.label, session.queue.count)) }
         }

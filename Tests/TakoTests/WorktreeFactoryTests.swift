@@ -82,6 +82,16 @@ final class WorktreeFactoryTests: XCTestCase {
 
     // MARK: - Conflict watch
 
+    /// Too large for a snapshot, so the merge can't see them.
+    func testOverlapsStillFindLargeFilesThatDiffer() throws {
+        let alpha = addWorktree("alpha"), bravo = addWorktree("bravo")
+        for (index, path) in [alpha, bravo].enumerated() {
+            try Data(repeating: UInt8(index), count: 6 << 20).write(to: URL(fileURLWithPath: path + "/differs.bin"))
+            try Data(repeating: 7, count: 6 << 20).write(to: URL(fileURLWithPath: path + "/same.bin"))
+        }
+        XCTAssertEqual(Overlaps.scan([alpha, bravo], focus: [alpha]), [Overlaps.Pair(a: alpha, b: bravo, files: ["differs.bin"])])
+    }
+
     func testOverlapsFindUncommittedConflictsBetweenWorktrees() throws {
         let alpha = addWorktree("alpha")
         let bravo = addWorktree("bravo")
@@ -136,6 +146,7 @@ final class WorktreeFactoryTests: XCTestCase {
         // One note for the workspace pair, naming the agent that finished; not repeated.
         XCTAssertTrue(one.pendingMessages.isEmpty)
         XCTAssertEqual(two.pendingMessages.count, 1)
+        XCTAssertNil(two.queue.first?.from, "Tako's own note: nobody waits for a receipt")
         XCTAssertTrue(two.pendingMessages.first?.hasPrefix("@worker just finished changes to shared.txt") == true, two.pendingMessages.first ?? "")
         XCTAssertTrue(worker.pendingMessages.isEmpty)
     }

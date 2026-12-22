@@ -247,7 +247,7 @@ struct SentMessagesSection: View {
             }
             Text(entry.preview).font(Typeface.caption).foregroundStyle(Tone.muted).lineLimit(1).truncationMode(.tail)
                 .padding(.leading, Space.l + Space.xs)
-            if case .dropped(let why) = entry.outcome {
+            if let why = entry.outcome.failure {
                 Text("Not delivered: " + why).font(Typeface.caption).foregroundStyle(Palette.failed).lineLimit(2)
                     .padding(.leading, Space.l + Space.xs)
             }
@@ -259,10 +259,10 @@ struct SentMessagesSection: View {
 
     static func tint(_ outcome: SentMessageLog.Outcome) -> Color {
         switch outcome {
-        case .delivered: return Palette.running
+        case .delivered, .seen: return Palette.running
         case .queued, .channelUnconfirmed: return Tone.muted
-        case .stillWaiting, .typedInstead: return Palette.attention
-        case .dropped: return Palette.failed
+        case .stillWaiting: return Palette.attention
+        case .refused, .expired, .targetGone, .dropped: return Palette.failed
         }
     }
 
@@ -270,11 +270,11 @@ struct SentMessagesSection: View {
         let what: String
         switch entry.outcome {
         case .delivered: what = "Reached @\(entry.target)."
+        case .seen: what = "@\(entry.target) read it."
         case .queued: what = "Waiting in @\(entry.target)'s queue; it lands when @\(entry.target) is free."
         case .channelUnconfirmed: what = "Handed to @\(entry.target)'s channel; Tako types it if Claude doesn't confirm it."
         case .stillWaiting: what = "Still queued after a long while; it lands when @\(entry.target) is free."
-        case .typedInstead: what = "The channel never confirmed it, so Tako typed it into @\(entry.target) instead."
-        case .dropped(let why): what = "Not delivered: \(why)."
+        case .refused(let why), .expired(let why), .targetGone(let why), .dropped(let why): what = "Not delivered: \(why)."
         }
         let changed = entry.updatedAt > entry.sentAt ? " Updated \(elapsed(since: entry.updatedAt)) ago." : ""
         return "Sent \(entry.sentAt.formatted(date: .omitted, time: .shortened)). " + what + changed

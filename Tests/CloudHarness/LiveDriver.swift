@@ -47,9 +47,12 @@ MainActor.assumeIsolated {
             if fm.fileExists(atPath: ctl.appendingPathComponent("stop").path) {
                 try? fm.removeItem(at: ctl.appendingPathComponent("stop"))
                 Task { @MainActor in
-                    let stopped = await CloudSessions.shared.boxes.heartbeat(active: [])
-                    if stopped.contains(plan.project.key) { CloudSessions.shared.detachStopped(id) }
-                    print("STOPPED \(stopped.sorted())"); fflush(stdout)
+                    do {
+                        try await CloudSessions.shared.boxes.stop(plan.project)
+                        CloudSessions.shared.detachStopped(id, .itself)
+                        print("STOPPED \(plan.project.key)")
+                    } catch { print("NOT STOPPED \(error)") }
+                    fflush(stdout)
                 }
             }
             if fm.fileExists(atPath: ctl.appendingPathComponent("delete").path) {

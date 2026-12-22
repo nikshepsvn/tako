@@ -13,6 +13,12 @@ struct AgentToolsState {
     var lastNotified: [UUID: Date] = [:]
     /// Claim holders already asked to make room, so a retry doesn't message them again.
     var askedHolders: [String: Date] = [:]
+    /// Questions to the user that agents' calls are held on, by what they ask for.
+    var questions: [String: HeldQuestion] = [:]
+    /// Takes the question last put on screen down again; set by the window that shows it.
+    var dismissQuestion: (() -> Void)?
+    /// Where each server_logs cursor stopped reading.
+    var logMarks = LogMarks()
     /// Tests stand in for a terminal's output here.
     var outputReader: ((TerminalSession, Int) -> String)?
 }
@@ -27,16 +33,19 @@ struct AgentWait {
     let caller: UUID?
     let goal: Goal
     let regex: NSRegularExpression?
-    /// Output waits: how far the target's output has been checked.
-    var cursor: String
+    /// Output waits: the target's output when it was last checked.
+    var seen: [String]
     /// Set for one target of a wait on several (SessionStore+WaitGroup), which counts once.
-    var group: UUID? = nil
+    var group: WaitGroup? = nil
     let reply: ControlServer.Reply
 }
 
 extension SessionStore {
     static let waitCapPerCaller = 8
     static let outputPollInterval: TimeInterval = 1
+    /// Time one check of an output wait may spend matching: it runs on the main thread, beside the
+    /// session state that ends the wait, so a slow pattern ends the wait instead.
+    static let outputMatchBudget: TimeInterval = 0.05
     static let notifyInterval: TimeInterval = 30
     /// How much of a terminal an output wait looks back over on each tick.
     static let outputWindow = 400
@@ -47,7 +56,7 @@ extension SessionStore {
     /// several agents in turn never blocks on one that finished first.
     func startWait(on target: TerminalSession, caller: UUID?, goal: AgentWait.Goal, regex: NSRegularExpression?,
                    timeout: TimeInterval, reply: @escaping ControlServer.Reply) {
-        if goal != .output, let outcome = waitOutcome(target, goal: goal) {
+        if goal != .output, let outcome = waitOutcome(target, goal: goal, caller: caller) {
             reply(.success(text: outcome))
             return
         }
@@ -69,31 +78,34 @@ extension SessionStore {
     /// The refusal for a caller already holding the most waits; a wait on several counts once.
     func waitCapRefusal(_ caller: UUID?) -> ControlResponse? {
         guard let caller else { return nil }
-        let open = Set(agentTools.waits.filter { $0.value.caller == caller }.map { $0.value.group ?? $0.key })
+        let open = Set(agentTools.waits.filter { $0.value.caller == caller }.map { $0.value.group?.id ?? $0.key })
         guard open.count >= Self.waitCapPerCaller else { return nil }
         return .failure("you already have \(Self.waitCapPerCaller) waits open; let one finish first")
     }
 
     /// Holds `reply` until the target's state or output answers it; the caller times it out.
     func registerWait(on target: TerminalSession, caller: UUID?, goal: AgentWait.Goal, regex: NSRegularExpression?,
-                      group: UUID?, reply: @escaping ControlServer.Reply) -> UUID {
+                      group: WaitGroup?, reply: @escaping ControlServer.Reply) -> UUID {
         let id = UUID()
-        let cursor = goal == .output ? LogTail.cursor(LogTail.lines(recentOutput(of: target, lines: Self.outputWindow))) : ""
-        agentTools.waits[id] = AgentWait(target: target.id, caller: caller, goal: goal, regex: regex, cursor: cursor, group: group, reply: reply)
+        let seen = goal == .output ? LogTail.lines(recentOutput(of: target, lines: Self.outputWindow)) : []
+        agentTools.waits[id] = AgentWait(target: target.id, caller: caller, goal: goal, regex: regex, seen: seen, group: group, reply: reply)
         if goal == .output { ensureOutputPoll() }
         return id
     }
 
-    /// Why a wait is over, or nil while it isn't. `done` is the turn ending: idle with no
-    /// subagent or queued message left, failed, exited, or blocked on the user (waiting longer
-    /// there helps nobody). Servers and shells are done when they exit.
-    func waitOutcome(_ session: TerminalSession, goal: AgentWait.Goal) -> String? {
+    /// Why a wait is over, or nil while it isn't. `done` is the turn ending: idle or failed with no
+    /// subagent or message left that it hasn't answered, exited, or blocked on the user (waiting
+    /// longer there helps nobody). Servers and shells are done when they exit. A parent waiting on
+    /// an agent it started gets that agent's whole result instead, a moment later.
+    func waitOutcome(_ session: TerminalSession, goal: AgentWait.Goal, caller: UUID? = nil) -> String? {
         let state = session.state
         switch goal {
         case .done:
             switch state {
-            case .idle where session.kind.isAgent && session.runningSubagents.isEmpty && session.pendingMessages.isEmpty,
-                 .failed, .exited, .needsInput:
+            case .idle where session.kind.isAgent && session.runningSubagents.isEmpty && isAnswered(session, for: caller),
+                 .failed where isAnswered(session, for: caller):
+                return describeResult(session)
+            case .exited, .needsInput:
                 return describeForWait(session)
             default:
                 return nil
@@ -106,6 +118,24 @@ extension SessionStore {
         case .output:
             return nil
         }
+    }
+
+    /// Nothing sent to the agent is still to be worked on, so what it says now answers all of it.
+    private func isAnswered(_ session: TerminalSession, for caller: UUID?) -> Bool {
+        session.pendingMessages.isEmpty && !session.submitInFlight && session.turnLog.isQuiet && !awaitsDelegatedReport(session, for: caller)
+    }
+
+    /// How its last turn ended, with its closing message when the summary holds only part of it.
+    private func describeResult(_ session: TerminalSession) -> String {
+        var text = describeForWait(session)
+        if let id = session.turnLog.neverStarted {
+            text += "\nIt never started on \(id == TurnTracker.launchTask ? "its task" : "message \(id)"); read_terminal shows its screen."
+        } else if let reply = session.lastReply, session.state == .idle, summarize(reply) != reply {
+            let number = session.turnLog.last?.number ?? 0
+            text += "\nIts final reply:\n" + Self.inlineOrFile(reply, name: "reply-\(session.id.uuidString.prefix(8).lowercased())-\(number)")
+        }
+        if session.state == .idle, let report = session.turnLog.taskReport { text += "\nIt says of its task: " + report.text }
+        return text
     }
 
     /// "@api is idle · Added /orders · 3 files changed, +40 −2", for whoever was waiting.
@@ -126,7 +156,7 @@ extension SessionStore {
                 checkOutputWait(id)
                 guard agentTools.waits[id] != nil, case .exited = session.state else { continue }
                 finishWait(id, "@\(session.label) exited (\(session.state.detail ?? "")) without printing a match")
-            } else if let outcome = waitOutcome(session, goal: wait.goal) {
+            } else if let outcome = waitOutcome(session, goal: wait.goal, caller: wait.caller) {
                 finishWait(id, outcome)
             }
         }
@@ -143,7 +173,12 @@ extension SessionStore {
         agentTools.lastNotified[session.id] = nil
     }
 
-    private func finishWait(_ id: UUID, _ text: String) {
+    /// The caller hung up: its waits no longer count toward its limit.
+    func dropWaits(_ ids: Set<UUID>) {
+        for id in ids { agentTools.waits[id] = nil }
+    }
+
+    func finishWait(_ id: UUID, _ text: String) {
         guard let wait = agentTools.waits.removeValue(forKey: id) else { return }
         wait.reply(.success(text: text))
     }
@@ -173,18 +208,22 @@ extension SessionStore {
         }
     }
 
-    /// Matches the lines printed since the wait last looked. A cursor that scrolled away means
-    /// more printed than the window holds: every line in it is new.
+    /// Matches the lines printed since the wait last looked. When none of those are left, more
+    /// printed than the window holds: every line in it is new.
     private func checkOutputWait(_ id: UUID) {
         guard let wait = agentTools.waits[id], let regex = wait.regex,
               let target = sessions.first(where: { $0.id == wait.target }) else { return }
         let lines = LogTail.lines(recentOutput(of: target, lines: Self.outputWindow))
-        let fresh = LogTail.after(wait.cursor, in: lines) ?? lines
-        if let hit = fresh.first(where: { LogTail.matches(regex, $0) }) {
-            finishWait(id, "@\(target.label) printed: \(hit.trimmingCharacters(in: .whitespaces))")
+        let fresh = Array(lines[(LogTail.firstNew(in: lines, after: wait.seen) ?? 0)...])
+        do {
+            if let hit = try LogTail.matching(regex, in: fresh, budget: Self.outputMatchBudget).first {
+                return finishWait(id, "@\(target.label) printed: \(hit.trimmingCharacters(in: .whitespaces))")
+            }
+        } catch {
+            agentTools.waits.removeValue(forKey: id)?.reply(.failure(PatternTooSlow.advice))
             return
         }
-        agentTools.waits[id]?.cursor = LogTail.cursor(lines)
+        agentTools.waits[id]?.seen = lines
     }
 
     // MARK: - Team board
@@ -209,10 +248,9 @@ extension SessionStore {
         var board = agentTools.boards[key] ?? TeamBoard()
         if !board.loaded {
             board.loaded = true
-            if persists, let file = Self.boardFile(key), let data = FileManager.default.contents(atPath: file) {
-                let decoder = JSONDecoder()
-                decoder.dateDecodingStrategy = .iso8601
-                board.notes = (try? decoder.decode([BoardNote].self, from: data)) ?? []
+            if persists, let file = Self.boardFile(key) {
+                board.notes = SavedListFile.read(URL(fileURLWithPath: file), as: BoardNote.self).entries
+                board.numberNotes()
             }
         }
         board.dropExpired()
@@ -232,42 +270,30 @@ extension SessionStore {
     func postNote(_ text: String, by session: TerminalSession) -> String {
         let key = projectKey(for: session)
         var board = board(key)
+        // A retry of a call whose reply got lost must not say it twice.
+        if let same = board.notes.last(where: { $0.author == session.label && $0.text == text }), Date().timeIntervalSince(same.date) < 120 {
+            return "already posted, as note \(same.id ?? 0) on the \(Self.projectName(key)) board"
+        }
         board.add(BoardNote(author: session.label, text: text, date: Date()))
         agentTools.boards[key] = board
         session.record(.note, "Posted to the team board")
         if persists, let file = Self.boardFile(key) {
             let notes = board.notes
             Self.persistQueue.async {
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                try? encoder.encode(notes).write(to: URL(fileURLWithPath: file), options: .atomic)
+                do { try SavedListFile.rewrite(notes, at: URL(fileURLWithPath: file)) } catch {
+                    EventLog.record("error", "couldn't save the team board: \(error)")
+                }
             }
         }
-        return "posted note \(board.notes.count) to the \(Self.projectName(key)) board"
+        return "posted note \(board.lastID) to the \(Self.projectName(key)) board"
     }
 
-    /// Notes after the first `since`, then who holds which files.
-    func readBoard(for session: TerminalSession, since: Int) -> String {
-        let key = projectKey(for: session)
-        let board = board(key)
-        var lines: [String] = []
-        let shown = board.notes.enumerated().dropFirst(max(0, since)).suffix(50)
-        if board.notes.isEmpty {
-            lines.append("No notes on the \(Self.projectName(key)) board yet.")
-        } else if let first = shown.first {
-            lines.append("Notes \(first.offset + 1)–\(board.notes.count) on the \(Self.projectName(key)) board:")
-            for (index, note) in shown {
-                lines.append("\(index + 1). @\(note.author), \(note.date.formatted(date: .abbreviated, time: .shortened)): \(note.text)")
-            }
-        } else {
-            lines.append("No notes after \(since) (there are \(board.notes.count)).")
-        }
-        let byOwner = Dictionary(grouping: board.claims, by: \.ownerLabel)
-        lines.append(byOwner.isEmpty ? "No files claimed." : "Claims:")
-        for (owner, claims) in byOwner.sorted(by: { $0.key < $1.key }) {
-            lines.append("  @\(owner)\(owner == session.label ? " (you)" : ""): " + claims.map(\.path).joined(separator: ", "))
-        }
-        return lines.joined(separator: "\n")
+    /// The board for an agent about to work: claims and recent notes, shortened. With `since`,
+    /// every note after that number in full.
+    func readBoard(for session: TerminalSession, since: Int?, limit: Int = TeamBoard.readLimit) -> String {
+        let key = projectKey(for: session), board = board(key), project = Self.projectName(key)
+        guard let since else { return board.overview(project: project, reader: session.label) }
+        return board.newNotes(after: since, project: project, limit: limit)
     }
 
     func claimFiles(_ paths: [String], by session: TerminalSession, minutes: Int) -> String {
@@ -306,7 +332,7 @@ extension SessionStore {
         agentTools.askedHolders[key] = now
         let message = agentMessagePrefix + "\(claimant.label) (via Tako's team board): I'd like to edit \(path), which you claimed as \(claim.path). "
             + "If you're done with it, release it (team_board release)."
-        _ = holder.send(message, now: false)
+        holder.postLater(message, from: MessageSender(claimant))
     }
 
     func releaseFiles(_ paths: [String]?, by session: TerminalSession) -> String {
@@ -363,8 +389,9 @@ extension SessionStore {
         agentTools.lastNotified[session.id] = now
         session.record(.note, "Notified the user: \(text)")
         if !userIsLooking(at: session) { session.unread = true }
-        if notifiesUser { notifier.post(session: session, title: "@\(session.label)", body: text, foreground: true, kind: .note) }
+        let banner = notifiesUser
+            ? notifier.post(session: session, title: "@\(session.label)", body: text, foreground: true, kind: .note, now: now) : .cardOnly
         onStatusChange?()
-        return .success("the user was notified")
+        return .success(banner.report)
     }
 }

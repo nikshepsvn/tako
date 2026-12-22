@@ -46,6 +46,12 @@ public final class CefWebViewModel {
     /// Whether the browser is currently loading.
     public private(set) var isLoading: Bool = false
 
+    /// Tako patch: how the latest load ended, for callers that report it. Not observed, so views
+    /// aren't redrawn for it.
+    @ObservationIgnored public private(set) var lastLoad: CefFinishedLoad?
+    /// The load under way failed; what finishes next is only Chromium's error page for it.
+    @ObservationIgnored private var showsErrorPage = false
+
     /// An estimate of the current load's progress, from 0.0 to 1.0.
     public private(set) var estimatedProgress: Double = 0
 
@@ -194,9 +200,26 @@ extension CefWebViewModel: CefBrowserDelegate {
         self.isLoading = isLoading
         self.canGoBack = canGoBack
         self.canGoForward = canGoForward
-        if !isLoading {
+        if isLoading {
+            showsErrorPage = false
+        } else {
             estimatedProgress = 1
         }
+    }
+
+    public func browser(_ b: CefBrowser, didFailLoad code: Int, errorText: String, failedURL: String) {
+        // An aborted load gives way to another one and has no error page of its own.
+        if code != CefFinishedLoad.aborted { showsErrorPage = true }
+        record(url: failedURL, httpStatus: nil, errorCode: code, error: errorText.isEmpty ? "error \(code)" : errorText)
+    }
+
+    public func browser(_ b: CefBrowser, didFinishLoad url: String, httpStatus: Int) {
+        guard !showsErrorPage else { return }
+        record(url: url, httpStatus: httpStatus > 0 ? httpStatus : nil, errorCode: nil, error: nil)
+    }
+
+    private func record(url: String, httpStatus: Int?, errorCode: Int?, error: String?) {
+        lastLoad = CefFinishedLoad(number: (lastLoad?.number ?? 0) + 1, url: url, httpStatus: httpStatus, errorCode: errorCode, error: error)
     }
 
     public func browser(_ b: CefBrowser, didChangeProgress progress: Double) {
@@ -259,4 +282,19 @@ extension CefWebViewModel: CefBrowserDelegate {
     public func browser(_ b: CefBrowser, contextMenuCommand commandID: Int, params: CefContextMenuParams) -> Bool {
         onContextMenuCommand?(commandID, params) ?? false
     }
+}
+
+/// Tako patch: one finished or failed load of the main frame.
+public struct CefFinishedLoad: Equatable, Sendable {
+    /// Chromium's ERR_ABORTED: stopped, replaced by another load, or turned into a download.
+    public static let aborted = -3
+
+    /// Counts a view's loads, so a caller can tell a new one from the one before.
+    public let number: Int
+    public let url: String
+    /// Nil for pages without one, such as files.
+    public let httpStatus: Int?
+    public let errorCode: Int?
+    /// Chromium's name for the failure, e.g. "ERR_CONNECTION_REFUSED".
+    public let error: String?
 }

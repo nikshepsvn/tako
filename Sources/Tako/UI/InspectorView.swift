@@ -164,6 +164,8 @@ private struct ChangesView: View {
     @State private var parsed: [String: [PatchLine]] = [:]
     @State private var selected: String?
     @State private var loading = false
+    /// Why the changes couldn't be read, so that doesn't look like having none.
+    @State private var loadProblem: String?
     /// Kept on the session so drafts survive switching tabs or agents.
     private var comments: [ReviewComment] {
         get { session.reviewComments }
@@ -182,7 +184,7 @@ private struct ChangesView: View {
     private var path: String { session.spec.workPath }
     /// Reverting while the agent writes would race it.
     private var agentBusy: Bool { session.state == .working || session.state == .starting || session.state.needsAttention }
-    private var isWorktree: Bool { session.spec.worktreeBranch != nil || session.git?.isWorktree == true }
+    private var isWorktree: Bool { session.spec.isWorktree || session.git?.isWorktree == true }
     private var totals: DiffStat {
         DiffStat(added: files.reduce(0) { $0 + $1.added }, removed: files.reduce(0) { $0 + $1.removed }, files: files.count)
     }
@@ -197,9 +199,9 @@ private struct ChangesView: View {
             toolbar
             Hairline()
             if files.isEmpty {
-                EmptyMessage(symbol: loading ? "hourglass" : "checkmark.circle",
-                             title: loading ? "Reading changes…" : emptyTitle,
-                             detail: loading ? "" : "Changes \(session.label) makes appear here. Double-click a line to leave a comment for it.")
+                EmptyMessage(symbol: loading ? "hourglass" : loadProblem == nil ? "checkmark.circle" : "exclamationmark.triangle",
+                             title: loading ? "Reading changes…" : loadProblem == nil ? emptyTitle : "Changes unavailable",
+                             detail: loading ? "" : loadProblem ?? "Changes \(session.label) makes appear here. Double-click a line, or press C on it, to leave a comment.")
             } else {
                 fileList
                 Hairline()
@@ -209,7 +211,10 @@ private struct ChangesView: View {
             footer
         }
         .task(id: LoadKey(stat: session.diffStat, scope: scope, whitespace: ignoreWhitespace, turns: session.turns)) { await load() }
-        .onAppear { session.readyForReview = false }
+        .onAppear {
+            session.readyForReview = false
+            session.hasUnreviewedWork = false
+        }
         .onReceive(store.$reviewTurn) { turn in
             guard let turn else { return }
             scope = .turn(turn)
@@ -289,6 +294,7 @@ private struct ChangesView: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .help("View options")
+            .accessibilityLabel("View options")
         }
         .padding(.horizontal, Space.m)
         .frame(height: Size.barHeight + Space.xs)
@@ -409,7 +415,8 @@ private struct ChangesView: View {
                 } else {
                     Button("Commit…") { committing = true }
                         .buttonStyle(.secondaryAction)
-                        .disabled(files.isEmpty)
+                        .disabled(files.isEmpty || agentBusy)
+                        .help(agentBusy ? "Wait for \(session.label) to finish its turn" : "Commit everything in \(session.label)'s folder")
                 }
                 Menu("More") {
                     Button("Push") { let directory = path; run { Review.push(at: directory) } }
@@ -417,7 +424,8 @@ private struct ChangesView: View {
                     if let base = session.spec.baseBranch, let branch = session.git?.branch, isWorktree {
                         Button("Merge into \(base)") {
                             let root = session.git.map(GitInfo.mainRoot) ?? path
-                            run { Review.merge(branch: branch, into: base, mainRoot: root) }
+                            let directory = path
+                            run { Review.merge(branch: branch, into: base, mainRoot: root, worktree: directory) }
                         }
                     }
                     Divider()
@@ -443,7 +451,8 @@ private struct ChangesView: View {
                     .font(Typeface.caption)
                     .foregroundStyle(Tone.muted)
                     .textSelection(.enabled)
-                    .lineLimit(3)
+                    .lineLimit(6)
+                    .help(result)
             }
         }
         .font(Typeface.callout)
@@ -477,12 +486,16 @@ private struct ChangesView: View {
             }
             reviewScope = .turn(from: turn.start, to: turn.end)
         }
-        let (loaded, lines) = await Task.detached {
-            let diffs = Review.fileDiffs(at: path, base: base, scope: reviewScope, ignoreWhitespace: whitespace)
-            return (diffs, Dictionary(diffs.map { ($0.path, PatchLine.parse($0.patch)) }, uniquingKeysWith: { first, _ in first }))
+        let (loaded, lines, problem) = await Task.detached { () -> ([Review.FileDiff], [String: [PatchLine]], String?) in
+            switch Review.changes(at: path, base: base, scope: reviewScope, ignoreWhitespace: whitespace) {
+            case .success(let diffs):
+                return (diffs, Dictionary(diffs.map { ($0.path, PatchLine.parse($0.patch)) }, uniquingKeysWith: { first, _ in first }), nil)
+            case .failure(let error): return ([], [:], error.description)
+            }
         }.value
         // A refresh triggered while Git was reading may finish first. Keep the latest load.
         guard loadRequest == request else { return }
+        loadProblem = problem
         files = loaded
         parsed = lines
         if selected == nil || !loaded.contains(where: { $0.path == selected }) { selected = loaded.first?.path }
@@ -507,7 +520,13 @@ private struct ChangesView: View {
         }
         let message = "Review comments on your changes:\n" + body.map { "- " + $0 }.joined(separator: "\n") + "\nPlease address them."
         failure = nil
-        result = session.send(message, now: false) == "queued" ? "Queued for when \(session.label) finishes this turn" : "Sent to \(session.label)"
+        // Not taken, the comments stay here to send again.
+        guard let delivery = session.sendFollowUp(message, now: false), delivery.accepted else {
+            result = nil
+            failure = ("The comments weren't sent: @\(session.label) has exited. Restart it, then try again.", sendComments)
+            return
+        }
+        result = delivery.outcome == .queued ? "Queued for when \(session.label) is free" : "Sent to \(session.label)"
         session.record(.message, "Sent \(comments.count) review comments")
         comments = []
     }
@@ -518,7 +537,10 @@ private struct ChangesView: View {
         store.restoreCheckpoint(session, to: commit, label: label, fromTurn: fromTurn) { outcome in
             working = false
             switch outcome {
-            case .success: result = "Files restored to \(label). Undo it from More."
+            case .success(let restored):
+                // The first few by name; the Activity tab's note names them all.
+                result = (["Files restored to \(label). Undo it from More."] + [Checkpoints.describe(restored.left, limit: 3)].compactMap { $0 })
+                    .joined(separator: " ")
             case .failure(let error):
                 result = nil
                 failure = ("Couldn't restore the files: " + error.description, { revert(to: commit, label: label, fromTurn: fromTurn) })
@@ -536,14 +558,25 @@ private struct ChangesView: View {
         failure = nil
         result = "Writing the pull request…"
         Task {
+            let (nothing, uncommitted) = await Task.detached {
+                (Review.nothingToPropose(at: directory, base: base), Review.uncommittedFiles(at: directory) ?? 0)
+            }.value
+            if let nothing {
+                working = false
+                result = nil
+                failure = (nothing, { openPullRequest() })
+                return
+            }
+            // Described from what is committed: that is all the pull request will hold.
             let request = await Task.detached { () -> CommitWriter.PullRequest? in
-                CommitWriter.pullRequest(diff: Review.patchText(at: directory, base: base, scope: .branch), context: context, at: directory)
+                CommitWriter.pullRequest(diff: Review.committedPatch(at: directory, base: base), context: context, at: directory)
             }.value
             working = false
             let title = request?.title ?? String((context ?? "Changes from \(session.label)").prefix(72))
             let alert = NSAlert()
             alert.messageText = "Open a pull request"
             alert.informativeText = "Pushes the branch and opens the pull request with gh."
+                + (uncommitted > 0 ? " \(uncommitted) uncommitted file\(uncommitted == 1 ? "" : "s") won't be in it." : "")
             let field = NSTextField(string: title)
             field.frame = NSRect(x: 0, y: 0, width: 360, height: 24)
             alert.accessoryView = field
@@ -581,11 +614,13 @@ private struct ChangesView: View {
 
 /// Writes the message (with the agent's help), then commits.
 private struct CommitSheet: View {
-    let session: TerminalSession
+    @ObservedObject var session: TerminalSession
     let scope: Review.Scope
     let finish: (String?) -> Void
-    @State private var message = ""
+    @State private var draft = CommitDraft()
     @State private var writing = false
+
+    private var agentBusy: Bool { session.state == .working || session.state == .starting || session.state.needsAttention }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
@@ -593,18 +628,30 @@ private struct CommitSheet: View {
             Text("Commits everything in \(shortPath(session.spec.workPath)).")
                 .font(Typeface.callout)
                 .foregroundStyle(Tone.muted)
-            TextEditor(text: $message)
+            TextEditor(text: $draft.message)
                 .font(Typeface.code)
                 .scrollContentBackground(.hidden)
                 .padding(Space.s)
                 .frame(minHeight: 120)
                 .background(Tone.surface, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
                 .overlay(alignment: .topLeading) {
-                    if message.isEmpty && !writing {
+                    if draft.message.isEmpty && !writing {
                         Text("Message").font(Typeface.code).foregroundStyle(Tone.faint).padding(Space.s + Space.xs)
                             .allowsHitTesting(false)
                     }
                 }
+                .accessibilityLabel("Commit message")
+            if draft.offered != nil {
+                HStack(spacing: Space.s) {
+                    Text("A draft is ready. What you typed is kept.").font(Typeface.caption).foregroundStyle(Tone.muted)
+                    Button("Use Draft") { draft.useOffered() }.buttonStyle(.secondaryAction).controlSize(.small)
+                }
+            }
+            if agentBusy {
+                Text("\(session.label) is still working. Commit once its turn ends, so half an edit doesn't go in.")
+                    .font(Typeface.caption)
+                    .foregroundStyle(Palette.attention)
+            }
             HStack(spacing: Space.s) {
                 Button {
                     write()
@@ -618,17 +665,19 @@ private struct CommitSheet: View {
                 Button("Cancel") { finish(nil) }
                     .buttonStyle(.secondaryAction)
                     .keyboardShortcut(.cancelAction)
-                Button("Commit") { finish(message.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                // ⌘Return, since Return is a new line in the message.
+                Button("Commit") { finish(draft.trimmed) }
                     .buttonStyle(.primaryAction)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(draft.trimmed.isEmpty || agentBusy)
+                    .help(agentBusy ? "Wait for \(session.label) to finish its turn" : "Commit (⌘Return)")
             }
         }
         .padding(Space.l)
         .frame(width: 480)
         .background(Tone.deep)
         .onAppear {
-            if message.isEmpty { write() }
+            if draft.message.isEmpty { write() }
         }
     }
 
@@ -641,8 +690,8 @@ private struct CommitSheet: View {
                 CommitWriter.commitMessage(diff: Review.patchText(at: path, base: base, scope: scope), context: context, at: path)
             }.value
             writing = false
-            if let text { message = text } else if message.isEmpty {
-                message = String((context ?? "Changes from \(session.label)").trimmingCharacters(in: CharacterSet(charactersIn: "› ")).prefix(72))
+            if let text { draft.receive(text) } else if draft.message.isEmpty {
+                draft.receive(String((context ?? "Changes from \(session.label)").trimmingCharacters(in: CharacterSet(charactersIn: "› ")).prefix(72)))
             }
         }
     }
@@ -780,7 +829,7 @@ private struct ActivityView: View {
     @ObservedObject var sent: SentMessageLog
 
     var body: some View {
-        let sentByThis = sent.entries(for: session.label)
+        let sentByThis = sent.entries(for: session.id)
         VStack(spacing: 0) {
             if session.timeline.isEmpty && session.turns.isEmpty && sentByThis.isEmpty {
                 EmptyMessage(symbol: "clock", title: "No activity yet",
@@ -849,6 +898,14 @@ private struct TurnRow: View {
     let session: TerminalSession
     let store: SessionStore
     @State private var hovering = false
+    @FocusState private var focused: Bool
+
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: Radius.row, style: .continuous) }
+
+    private func showChanges() {
+        store.reviewTurn = turn.index
+        store.inspectorTab = .changes
+    }
 
     var body: some View {
         HStack(spacing: Space.s) {
@@ -864,19 +921,28 @@ private struct TurnRow: View {
                     .foregroundStyle(turn.end == nil ? Palette.working : Tone.faint)
             }
             Spacer(minLength: Space.xs)
-            if hovering {
-                Button("Changes") {
-                    store.reviewTurn = turn.index
-                    store.inspectorTab = .changes
-                }
-                .buttonStyle(.secondaryAction)
-                .controlSize(.small)
+            if hovering || focused {
+                Button("Changes", action: showChanges)
+                    .buttonStyle(.secondaryAction)
+                    .controlSize(.small)
+                    .accessibilityHidden(true)
             }
         }
         .padding(Space.xs)
-        .background(hovering ? Tone.surface : .clear, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
+        .background(hovering || focused ? Tone.surface : .clear, in: shape)
+        .contentShape(shape)
         .onHover { hovering = $0 }
+        .focusable(interactions: .activate)
+        .focused($focused)
+        .focusEffectDisabled()
+        .overlay(shape.strokeBorder(focused ? Tone.focus : .clear))
+        .onKeyPress(keys: [.return, .space], phases: .down) { _ in
+            showChanges()
+            return .handled
+        }
         .help(turn.prompt)
+        .accessibilityElement(children: .combine)
+        .accessibilityAction(named: "Changes", showChanges)
     }
 }
 
@@ -924,6 +990,7 @@ private struct FollowUp: View {
                 .fixedSize()
                 .disabled(text.isEmpty)
                 .help(busy ? "Queue for after this turn (Return). More: send now." : "Send (Return)")
+                .accessibilityLabel(busy ? "Queue message" : "Send message")
             }
             .padding(Space.s)
             .background(Tone.surface, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
@@ -936,8 +1003,11 @@ private struct FollowUp: View {
     private func send(now: Bool) {
         let message = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else { return }
-        let outcome = session.send(message, now: now)
-        status = outcome == "queued" ? "Queued; goes out when this turn ends." : nil
+        guard let delivery = session.sendFollowUp(message, now: now), delivery.accepted else {
+            status = "Not sent: \(session.label) has exited. Restart it and send again."
+            return
+        }
+        status = delivery.outcome == .queued ? "Queued; goes out when \(session.label) is free." : nil
         text = ""
     }
 }
@@ -1036,7 +1106,7 @@ private struct InfoView: View {
                 }
                 if session.kind.isAgent {
                     section("Usage") {
-                        if let model = session.usage.model { row("Model", model) }
+                        if let model = session.modelInUse { row("Model", model) }
                         if let cost = session.usage.costUSD { row("Cost", String(format: "$%.2f", cost)) }
                         ResourceRow(steward: .shared, sessionID: session.id)
                         if let context = session.usage.contextPercent {

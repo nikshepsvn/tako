@@ -23,8 +23,21 @@ struct CloudSessionPlan: Codable, Equatable {
     /// HT_LABEL and HT_CHANNELS for the agent's environment on the box.
     var label: String?
     var channels: Bool?
+    /// The agent hasn't run on the box yet; false once it has. A plan from before this was kept
+    /// has none, and counts as new at worst: one more look at this Mac's git state.
+    var firstStart: Bool?
 
     var project: CloudProject { CloudProject(root: projectRoot, name: projectName) }
+
+    /// The plan for setting the session up again. Codex and agy name their conversation only once
+    /// they run, so a command written before the first start would begin a new one; `spec` is the
+    /// session as it is now.
+    func again(for spec: LaunchSpec?) -> CloudSessionPlan {
+        guard firstStart == false, let spec else { return self }
+        var plan = self
+        plan.command = RemoteAgentCommand.line(for: spec, resume: true, task: nil)
+        return plan
+    }
 }
 
 /// Builds the pane's side of a cloud session: the ssh config and the mosh/ssh lines that
@@ -110,8 +123,10 @@ enum CloudTransport {
     /// an unexpected exit says so on one line and asks again with backoff: tmux keeps the agent
     /// alive meanwhile. After a clean exit (the agent ended, or tmux was detached) it waits for
     /// Return. Only the first request of a launch and Return ask for a stopped box to be started;
-    /// every other attempt says "attach". `<id>.attached` exists only while mosh or ssh runs:
-    /// Tako types into the pane only then.
+    /// every other attempt says "attach". When the box is gone for good Tako answers
+    /// `<id>.lost.<nonce>`: Return then asks for a new, empty one ("replace"), and nothing else
+    /// does. Meanwhile Tako may drop lines to show as `<id>.note.<nonce>.<n>`. `<id>.attached`
+    /// exists only while mosh or ssh runs: Tako types into the pane only then.
     static let attachScript = #"""
     #!/bin/sh
     # Tako cloud pane, written by Tako on every launch: do not edit.
@@ -131,7 +146,17 @@ enum CloudTransport {
       while read -r -t 1 _ 2>/dev/null; do :; done
       say "$1"
       read -r _ || exit 1
-      may=start
+      may="${2:-start}"
+    }
+    # Notes from Tako, each shown once.
+    noted=0
+    notes() {
+      for f in "$st/$id.note.$nonce".*; do
+        [ -f "$f" ] || continue
+        say "$(cat "$f")"
+        rm -f "$f"
+        noted=$(date +%s)
+      done
     }
     attach() {
       printf '%s' "$$" > "$st/$id.attached"
@@ -147,27 +172,42 @@ enum CloudTransport {
     while :; do
       n=$((n + 1))
       nonce="$$-$n"
-      rm -f "$st/$id".ready.* "$st/$id".error.* "$st/$id.stopped"
+      rm -f "$st/$id".ready.* "$st/$id".error.* "$st/$id".lost.* "$st/$id".note.* "$st/$id.stopped"
+      noted=0
       printf '%s %s %s\n' "$nonce" "$use_ssh" "$may" > "$req/$id.tmp" && mv "$req/$id.tmp" "$req/$id"
-      if [ "$n" -gt 1 ]; then say "Reattaching..."; elif [ "$may" = start ]; then say "Starting this project's cloud box..."; else say "Connecting to this project's cloud box..."; fi
+      if [ "$may" = replace ]; then say "Starting a new cloud box for this project..."; elif [ "$n" -gt 1 ]; then say "Reattaching..."; elif [ "$may" = start ]; then say "Starting this project's cloud box..."; else say "Connecting to this project's cloud box..."; fi
       may=attach
+      # Tako takes the request away when it starts on it, and gives up by itself after an hour.
       i=0
-      while [ ! -f "$st/$id.ready.$nonce" ] && [ ! -f "$st/$id.error.$nonce" ] && [ "$i" -lt 1200 ]; do
+      while [ ! -f "$st/$id.ready.$nonce" ] && [ ! -f "$st/$id.error.$nonce" ] && [ ! -f "$st/$id.lost.$nonce" ]; do
+        [ "$i" -ge 120 ] && [ -f "$req/$id" ] && break
+        [ "$i" -ge 7800 ] && break
+        [ "$i" -eq 120 ] && [ ! -f "$req/$id" ] && say "Still setting the box up..."
+        notes
         sleep 0.5
         i=$((i + 1))
       done
+      notes
+      if [ -f "$st/$id.lost.$nonce" ]; then
+        say "$(cat "$st/$id.lost.$nonce")"
+        pause "Press Return to start a new, empty box, or close this terminal to leave it." replace
+        continue
+      fi
       if [ -f "$st/$id.error.$nonce" ]; then
         say "$(cat "$st/$id.error.$nonce")"
         pause "Press Return to try again."
         continue
       fi
       if [ ! -f "$st/$id.ready.$nonce" ]; then
-        pause "Tako didn't answer in 10 minutes. Press Return to try again."
+        rm -f "$req/$id"
+        pause "Tako didn't answer. Press Return to try again."
         continue
       fi
       TAKO_MOSH=""
       TAKO_SSH=""
       . "$st/$id.ready.$nonce"
+      # The agent's screen is about to cover the notes.
+      [ "$noted" -gt 0 ] && [ $(($(date +%s) - noted)) -lt 4 ] && sleep 3
       started=$(date +%s)
       if [ "$use_ssh" -eq 0 ] && [ -n "$TAKO_MOSH" ]; then
         attach "$TAKO_MOSH"
@@ -207,7 +247,7 @@ enum CloudTransport {
 
     /// Decides where a session runs on the box. Fails with a message the pane shows.
     static func plan(for spec: LaunchSpec, resume: Bool, task: String?) -> Result<CloudSessionPlan, BoxError> {
-        guard let info = GitInspector.query(spec.workPath) ?? GitInspector.query(expandTilde(spec.cwd)) else {
+        guard let info = GitInspector.query(expandTilde(spec.cwd)) else {
             return .failure(.command("Cloud runs git projects only: \(abbreviateHome(spec.cwd)) isn't a git repository"))
         }
         guard spec.forkOf == nil else { return .failure(.command("a conversation on a box can't be forked yet")) }
@@ -221,17 +261,18 @@ enum CloudTransport {
                                     projectRoot: root, projectName: name, repoURL: origin, remoteDir: "",
                                     command: RemoteAgentCommand.line(for: spec, resume: resume, task: nil))
         if let task, !task.isEmpty { plan.firstCommand = RemoteAgentCommand.line(for: spec, resume: resume, task: task) }
+        if resume { plan.firstStart = false }
         plan.label = spec.label
         plan.channels = spec.kind == .claude && SessionStore.channelsEnabled
-        let tako = ControlPaths.supportDirectory.appendingPathComponent("worktrees").path + "/"
-        if spec.worktreeName == nil, let branch = spec.worktreeBranch, expandTilde(spec.cwd).hasPrefix(tako) {
-            let folder = (expandTilde(spec.cwd) as NSString).lastPathComponent
+        let cwd = expandTilde(spec.cwd)
+        if spec.worktreeName == nil, let branch = spec.worktreeBranch {
+            let folder = ((isTakoWorktree(cwd) ? cwd : branch) as NSString).lastPathComponent
             guard isSafePathPart(folder), isSafeRef(branch) else { return .failure(.command("Can't mirror worktree \(folder) on the box")) }
             plan.worktreePath = ".tako/worktrees/\(folder)"
             plan.worktreeBranch = branch
             plan.worktreeBase = spec.baseBranch.flatMap { isSafeRef($0) ? $0 : nil }
             plan.remoteDir = ".tako/worktrees/\(folder)"
-        } else if spec.worktreeName == nil, case let work = realPath(spec.workPath), work.hasPrefix(root + "/") {
+        } else if spec.worktreeName == nil, case let work = realPath(cwd), work.hasPrefix(root + "/") {
             let relative = String(work.dropFirst(root.count + 1))
             if relative.split(separator: "/").allSatisfy({ isSafePathPart(String($0)) }) { plan.remoteDir = relative }
         }

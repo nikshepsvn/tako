@@ -8,9 +8,10 @@ import Foundation
 /// whole protocol with the pane's attach loop, so a pane keeps working across Tako restarts.
 ///
 /// A cloud agent's state comes from its hooks only (through the bridge); whether it still runs
-/// comes from a light `tmux list-panes` poll over the link. Working is what keeps a box up: the
-/// box's TTL stays at the idle minutes and is extended while agents work, and when the Mac goes
-/// to sleep with an agent working it is raised to the ceiling (2 h) so the agent can finish.
+/// and does anything comes from a light poll over the link (`BoxSnapshot`). Working is what keeps
+/// a box up, and it takes more than saying so: see `AgentPulse`. The box's TTL stays at the idle
+/// minutes and is extended while agents work, and when the Mac goes to sleep with an agent
+/// working it is raised to the ceiling (2 h) so the agent can finish. `BoxManager` holds the limits.
 @MainActor
 final class CloudSessions {
     /// Made when the first cloud agent is launched.
@@ -24,6 +25,10 @@ final class CloudSessions {
     private(set) static var active: CloudSessions?
     /// Tako is bringing back the sessions of the last run: nobody asked for a box to start.
     static var restoring = false
+    /// Agents about to be launched for someone other than the user, who hasn't agreed to a paid
+    /// box: they join a running one, or wait in their pane for Return.
+    private static var joining: Set<UUID> = []
+    static func startsNoBox(_ id: UUID) { joining.insert(id) }
     /// Replaced before first use by drivers that run the coordinator outside the app.
     nonisolated(unsafe) static var makeProvider: () -> BoxProvider = { BoatProvider() }
 
@@ -48,13 +53,23 @@ final class CloudSessions {
     private var links: [String: ControlLink] = [:]
     /// Live tmux sessions per box, from the last poll.
     private var panes: [String: (sessions: Set<String>, at: Date)] = [:]
+    private var pulses: [UUID: AgentPulse] = [:]
+    /// Polls per box: every 20th (5 min) also counts the work only the box has.
+    private var polls: [String: Int] = [:]
+    /// Panes being set up, by project: a long clone is not an idle box.
+    private var preparing: [String: Int] = [:]
+    private static var lookedForLeftovers = false
+    private var notesWritten = 0
+    /// The sessions behind the panes, as of the last tick.
+    private var known: [UUID: Weak] = [:]
+    private struct Weak { weak var session: TerminalSession? }
     /// Sessions whose tmux session a poll has seen: only these can be found gone.
     private var seenOnBox: Set<UUID> = []
     private var pollTimer: Timer?
     private var observingSleep = false
     /// Links an earlier Tako left running (it crashed) are ended before the first new one.
     private lazy var leftoversEnded = Task.detached { ControlLink.leftoverSockets().forEach(ControlLink.endMaster) }
-    /// Projects with an agent working, as of the last process poll.
+    /// Projects with an agent at work, as of the last process poll.
     private(set) var workingProjects: Set<String> = []
 
     init(provider: BoxProvider) {
@@ -68,6 +83,8 @@ final class CloudSessions {
     /// the launch can't be planned, the line shows why and waits.
     func launchLine(for spec: LaunchSpec, resume: Bool, task: String?) -> String {
         forgetAttach(spec.id)
+        // For this launch only: the next one may be the user's.
+        let mayStart = Self.joining.remove(spec.id) == nil && !Self.restoring
         let plan: CloudSessionPlan
         switch CloudTransport.plan(for: spec, resume: resume, task: task) {
         case .success(let made): plan = made
@@ -83,8 +100,9 @@ final class CloudSessions {
         cloudIDs.insert(spec.id)
         CloudRegistry.add(spec.id, project: plan.project.key)
         plans[spec.id] = plan
+        pulses[spec.id] = nil
         startWatching()
-        return CloudTransport.launchLine(scriptPath: scriptPath, sessionID: plan.sessionID, mayStart: !Self.restoring)
+        return CloudTransport.launchLine(scriptPath: scriptPath, sessionID: plan.sessionID, mayStart: mayStart)
     }
 
     private func refuse(_ spec: LaunchSpec, _ reason: String) -> String {
@@ -102,6 +120,7 @@ final class CloudSessions {
 
     private func install() throws {
         let fm = FileManager.default
+        try CloudSettings.makePrivateFolder(Self.directory)
         for dir in [sessionsDir, requestsDir, sshDir] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
         try CloudTransport.attachScript.write(toFile: scriptPath, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath)
@@ -139,17 +158,19 @@ final class CloudSessions {
             let request = Self.attachRequest(line)
             let nonce = request.nonce
             guard nonce.range(of: "^[0-9]+-[0-9]+$", options: .regularExpression) != nil else { continue }
-            handle(sessionID: name, nonce: nonce, mayStart: request.mayStart)
+            handle(sessionID: name, nonce: nonce, request.ask)
         }
     }
 
-    /// "<nonce> <use ssh> <start|attach>": only an explicit "start" may start a stopped box.
-    nonisolated static func attachRequest(_ line: String) -> (nonce: String, mayStart: Bool) {
+    /// "<nonce> <use ssh> <attach|start|replace>": only an explicit "start" may start a stopped
+    /// box, and only "replace" a new one in place of one that is gone.
+    nonisolated static func attachRequest(_ line: String) -> (nonce: String, ask: BoxManager.Ask) {
         let fields = line.split(whereSeparator: \.isWhitespace)
-        return (fields.first.map(String.init) ?? "", fields.count == 3 && fields[2] == "start")
+        let asks: [Substring: BoxManager.Ask] = ["start": .start, "replace": .replace]
+        return (fields.first.map(String.init) ?? "", fields.count == 3 ? asks[fields[2]] ?? .attach : .attach)
     }
 
-    private func handle(sessionID: String, nonce: String, mayStart: Bool) {
+    private func handle(sessionID: String, nonce: String, _ ask: BoxManager.Ask) {
         guard !handling.contains(sessionID + nonce) else { return }
         handling.insert(sessionID + nonce)
         let sessionsDir = sessionsDir
@@ -157,10 +178,12 @@ final class CloudSessions {
             guard let self else { return }
             let answer: (name: String, text: String)
             do {
-                let ready = try await self.prepare(sessionID: sessionID, mayStart: mayStart)
+                let ready = try await self.prepare(sessionID: sessionID, nonce: nonce, ask)
                 answer = ("\(sessionID).ready.\(nonce)", ready)
+            } catch BoxError.lost(let message) {
+                answer = ("\(sessionID).lost.\(nonce)", BoxText.printable(message))
             } catch {
-                answer = ("\(sessionID).error.\(nonce)", "Cloud: \(error)")
+                answer = ("\(sessionID).error.\(nonce)", BoxText.printable("Cloud: \(error)"))
                 NSLog("Tako cloud: attach for \(sessionID) failed: \(error)")
             }
             try? answer.text.write(to: sessionsDir.appendingPathComponent(answer.name), atomically: true, encoding: .utf8)
@@ -168,40 +191,70 @@ final class CloudSessions {
         }
     }
 
-    /// Box up, bootstrap and the agent's tmux session in one command, then the ready file.
-    private func prepare(sessionID: String, mayStart: Bool) async throws -> String {
+    /// Box up, bootstrap and the agent's tmux session in one command, then the ready file. What
+    /// doesn't need the box (tokens, this Mac's git state) is read while it starts.
+    private func prepare(sessionID: String, nonce: String, _ ask: BoxManager.Ask) async throws -> String {
         let planURL = sessionsDir.appendingPathComponent("\(sessionID).json")
         guard let data = try? Data(contentsOf: planURL), var plan = try? JSONDecoder().decode(CloudSessionPlan.self, from: data) else {
             throw BoxError.command("no session plan for \(sessionID)")
         }
-        let endpoint = try await boxes.ensureRunning(plan.project, mayStart: mayStart)
+        plan = plan.again(for: UUID(uuidString: sessionID).flatMap { known[$0]?.session?.spec })
+        let project = plan.project
+        preparing[project.key, default: 0] += 1
+        defer { preparing[project.key] = preparing[project.key].flatMap { $0 > 1 ? $0 - 1 : nil } }
+
+        // Off the main thread: the first token reads the Keychain, and `gh` is a process.
+        let credentials = Task.detached { [id = plan.sessionID] in (token: HookServer.remoteToken(for: id), secrets: Self.secrets()) }
+        let starts = plan.firstStart != false
+        let localState = starts ? noteLocalState(plan, nonce: nonce) : nil
+        let endpoint = try await boxes.ensureRunning(project, ask)
         // The link first, so it is up by the time the agent's first hooks fire.
         let configURL = sshDir.appendingPathComponent("\(endpoint.boxID).config")
         try CloudTransport.sshConfig(for: endpoint).write(to: configURL, atomically: true, encoding: .utf8)
-        boxIDs[plan.project.key] = endpoint.boxID
-        // Off the main thread: the first token reads the Keychain, and `gh` is a process.
-        let sessionID = plan.sessionID
-        let (token, secrets) = await Task.detached { (HookServer.remoteToken(for: sessionID), Self.secrets()) }.value
+        boxIDs[project.key] = endpoint.boxID
+        let (token, secrets) = await credentials.value
         await leftoversEnded.value
-        startLink(endpoint, configPath: configURL.path, project: plan.project)
+        startLink(endpoint, configPath: configURL.path, project: project)
+
+        let record = await boxes.record(for: project)
         let home = "/home/\(endpoint.user)"
         let config = RemoteAgentConfig(port: ControlLink.boxPort, home: home)
         let bridge = BoxBootstrap.bridgeEnvironment(for: plan, token: token, port: ControlLink.boxPort)
-        let result = try await provider.run(endpoint.boxID, command: BoxBootstrap.script(files: config.files()),
-                                            env: BoxBootstrap.environment(for: plan, secrets: secrets, bridge: bridge, home: home),
-                                            stdin: BoxBootstrap.launcher(for: plan), timeoutSeconds: 600)
-        guard result.succeeded else {
-            let reason = (result.stderr + result.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw BoxError.command("preparing the box failed" + (result.timedOut ? " (timed out)" : "") + ": " + String(reason.suffix(300)))
-        }
-        await boxes.markBootstrapped(plan.project, version: BoxBootstrap.version)
-        // The task was for the first start only; a later recreate resumes instead.
-        if result.stdout.contains("created"), plan.firstCommand != nil {
+        let setup = BoxSetup(provider: provider, boxID: endpoint.boxID)
+        let result = try await setup.run(BoxBootstrap.script(files: config.files()),
+                                         env: BoxBootstrap.environment(for: plan, secrets: secrets, bridge: bridge, home: home, ended: record?.ended ?? []),
+                                         stdin: BoxBootstrap.launcher(for: plan), isSetUp: record?.bootstrapVersion == BoxBootstrap.version)
+        await boxes.markBootstrapped(project, version: BoxBootstrap.version)
+        if let ended = record?.ended { await boxes.ended(ended, project: project) }
+        for text in BoxBootstrap.notes(in: result.stdout) { note(text, sessionID: sessionID, nonce: nonce) }
+        // The task was for the first start only, and the agent now runs with it, whether this
+        // command started it or one whose answer was lost; a later recreate resumes instead.
+        if starts || plan.firstCommand != nil {
             plan.firstCommand = nil
+            plan.firstStart = false
             if let data = try? JSONEncoder().encode(plan) { try? data.write(to: planURL, options: .atomic) }
         }
+        await localState?.value
         return CloudTransport.readyFile(endpoint: endpoint, session: plan.tmuxSession, configPath: configURL.path,
-                                        forceSSH: CloudSettings.sshOnly)
+                                        forceSSH: CloudSettings.sshOnly || BoxBootstrap.said("no-mosh", in: result.stdout))
+    }
+
+    /// Tells a new agent's pane what of this Mac's checkout the box doesn't have.
+    private func noteLocalState(_ plan: CloudSessionPlan, nonce: String) -> Task<Void, Never> {
+        Task { [weak self] in
+            let state = await Task.detached { LocalState.read(plan.projectRoot) }.value
+            let text = state.map { $0.note(base: plan.worktreeBase) }
+                ?? "Tako couldn't read this Mac's git state. The box has only what is on GitHub."
+            if let text { self?.note(text, sessionID: plan.sessionID, nonce: nonce) }
+        }
+    }
+
+    /// Shown in the pane while the box starts, and kept on the agent's timeline.
+    private func note(_ text: String, sessionID: String, nonce: String) {
+        let text = BoxText.printable(text)
+        notesWritten += 1
+        try? text.write(to: sessionsDir.appendingPathComponent("\(sessionID).note.\(nonce).\(notesWritten)"), atomically: true, encoding: .utf8)
+        UUID(uuidString: sessionID).flatMap { known[$0]?.session }?.record(.note, text)
     }
 
     nonisolated static func secrets(claude: () -> String? = Vault.claudeOAuthToken, github: () -> String? = Vault.githubToken) -> [String: String] {
@@ -238,15 +291,29 @@ final class CloudSessions {
         guard let id = boxIDs[key] else { return }
         links.removeValue(forKey: id)?.stop()
         panes[id] = nil
+        polls[id] = nil
     }
 
     private func pollPanes() {
         for (id, link) in links where link.connected {
+            let count = polls[id, default: 0]
+            polls[id] = count + 1
             Task { [weak self] in
-                guard let live = await link.poll() else { return }
-                self?.panes[id] = (live, Date())
+                guard let snapshot = await link.poll(work: count % 20 == 0) else { return }
+                self?.note(snapshot, box: id)
             }
         }
+    }
+
+    private func note(_ snapshot: BoxSnapshot, box: String) {
+        let now = Date()
+        panes[box] = (Set(snapshot.panes.filter(\.value.alive).keys), now)
+        for id in cloudIDs {
+            guard let plan = plan(id), boxIDs[plan.project.key] == box, let pane = snapshot.panes[plan.tmuxSession] else { continue }
+            pulses[id, default: AgentPulse()].note(pane, boxNow: snapshot.now, at: now)
+        }
+        guard let unpushed = snapshot.unpushed, let changed = snapshot.changed, let key = boxIDs.first(where: { $0.value == box })?.key else { return }
+        Task { await boxes.note(BoxWork(unpushed: unpushed, changed: changed, checkedAt: now), project: key) }
     }
 
     // MARK: - Process tracking
@@ -292,43 +359,96 @@ final class CloudSessions {
 
     // MARK: - Activity
 
-    /// Projects with a cloud agent working, by hook-driven state (UserPromptSubmit and tool
-    /// hooks set working; Stop sets idle). Waiting on the user is not work.
-    nonisolated static func workingProjects(_ states: [(project: String, state: AgentState)]) -> Set<String> {
-        Set(states.filter { $0.state == .working }.map(\.project))
+    /// Every process poll. Also when no cloud agent was launched yet: a box the last Tako left
+    /// running is still paid for, so somebody has to be there to stop it.
+    ///
+    /// `coming`: saved sessions still to be brought back, which hold their box like an open pane.
+    /// `settled`: the last run's leftovers are swept and its sessions restored; see `heartbeat`.
+    static func tickIfNeeded(_ sessions: [TerminalSession], coming: [UUID], settled: Bool) {
+        if !lookedForLeftovers {
+            lookedForLeftovers = true
+            if active == nil, BoxManager.hasOpenRuns(in: directory) { _ = shared }
+        }
+        active?.tick(sessions, coming: coming, settled: settled)
     }
 
-    /// From every process poll: notes which projects are working, shows agy's approval card as
-    /// needs-input (agy says so only with OSC 9, which tmux doesn't pass on; the pane is the
-    /// box's screen), and about once a minute keeps working boxes up and stops idle ones.
-    func tick(_ sessions: [TerminalSession]) {
-        guard !cloudIDs.isEmpty else { return }
-        var byProject: [String: [UUID]] = [:]
-        var states: [(project: String, state: AgentState)] = []
+    /// Notes which projects are working, shows agy's approval card as needs-input (agy says so
+    /// only with OSC 9, which tmux doesn't pass on; the pane is the box's screen), and about once
+    /// a minute keeps working boxes up and stops the others.
+    func tick(_ sessions: [TerminalSession], coming: [UUID] = [], settled: Bool = true) {
+        let now = Date()
+        var byProject: [String: [TerminalSession]] = [:]
+        var activity: [String: BoxActivity] = [:]
         for session in sessions where cloudIDs.contains(session.id) {
             guard let plan = plan(session.id) else { continue }
-            byProject[plan.project.key, default: []].append(session.id)
-            states.append((plan.project.key, session.state))
-            if session.kind == .agy, session.state == .working,
-               PromptScreen.hasDialog(session.surface.readViewport(), kind: .agy) {
-                session.apply(.terminalNotification(title: "Antigravity CLI", body: "Antigravity CLI needs tool confirmation"),
-                              source: "cloud screen")
-            }
+            known[session.id] = Weak(session: session)
+            let key = plan.project.key
+            byProject[key, default: []].append(session)
+            settle(session, now: now)
+            let one = BoxActivity(state: session.state, lastHook: session.lastHookAt, stateChanged: session.stateChangedAt,
+                                  pulse: pulses[session.id], now: now)
+            activity[key] = activity[key]?.merged(with: one) ?? one
         }
-        workingProjects = Self.workingProjects(states)
-        guard !tickInFlight, Date().timeIntervalSince(lastTick) >= 60 else { return }
-        lastTick = Date()
+        for id in coming {
+            guard let key = plan(id)?.project.key else { continue }
+            let held = BoxActivity(hasPanes: true, working: false, lastSign: now)
+            activity[key] = activity[key]?.merged(with: held) ?? held
+        }
+        for key in preparing.keys { activity[key] = BoxActivity(hasPanes: true, working: true, lastSign: now) }
+        workingProjects = Set(activity.filter(\.value.working).keys)
+        guard !tickInFlight, now.timeIntervalSince(lastTick) >= 60 else { return }
+        lastTick = now
         tickInFlight = true
-        let active = workingProjects
         Task { [weak self] in
             guard let self else { return }
-            let stopped = await self.boxes.heartbeat(active: active)
+            let report = await self.boxes.heartbeat(activity, settled: settled)
             self.tickInFlight = false
-            for key in stopped {
-                self.stopLink(project: key)
-                (byProject[key] ?? []).forEach(self.detachStopped)
-            }
+            for (key, warning) in report.warnings { self.warn(byProject[key] ?? [], warning) }
+            for (key, reason) in report.stopped { self.boxStopped(key, reason, panes: byProject[key] ?? []) }
         }
+    }
+
+    /// Corrects a state its hooks can't: an approval card, and a turn that ended without a word.
+    private func settle(_ session: TerminalSession, now: Date) {
+        guard session.state == .working else { return }
+        if session.kind == .agy, PromptScreen.hasDialog(session.surface.readViewport(), kind: .agy) {
+            session.apply(.terminalNotification(title: "Antigravity CLI", body: "Antigravity CLI needs tool confirmation"),
+                          source: "cloud screen")
+            return
+        }
+        // Esc sends no hook, nor does a Return that starts no turn. An agent in a turn redraws its
+        // screen all the time, so one that hasn't for two minutes is at its prompt.
+        guard session.pendingQuestion == nil,
+              pulses[session.id]?.isStill(since: max(session.lastHookAt, session.stateChangedAt), at: now) == true else { return }
+        session.apply(.processStarted, source: "cloud screen", force: .idle)
+    }
+
+    /// Before a stop: on every agent's timeline, and as a notification when something can still be
+    /// done about it. An idle box whose agents have all finished stops quietly.
+    private func warn(_ sessions: [TerminalSession], _ warning: BoxWarning) {
+        let text = warning.reason.warning(minutesLeft: warning.minutesLeft)
+        sessions.forEach { $0.record(.note, text) }
+        let waiting = sessions.first { $0.state.needsAttention }
+        if case .idle = warning.reason, waiting == nil { return }
+        notify(waiting ?? sessions.first, text)
+    }
+
+    private func boxStopped(_ key: String, _ reason: BoxStop, panes sessions: [TerminalSession]) {
+        stopLink(project: key)
+        for session in sessions {
+            pulses[session.id] = nil
+            session.record(.note, reason.note)
+            detachStopped(session.id, reason)
+        }
+        switch reason {
+        case .dailyLimit, .silent: notify(sessions.first, reason.note)
+        case .idle, .noPanes, .itself: break
+        }
+    }
+
+    private func notify(_ session: TerminalSession?, _ text: String) {
+        guard let session else { return }
+        session.store?.notifier.post(session: session, title: "@\(session.label)", body: text, foreground: true, kind: .note)
     }
 
     // MARK: - Sleep
@@ -358,9 +478,8 @@ final class CloudSessions {
 
     /// The box under a pane stopped: mosh would sit on "last contact" forever, so the attach
     /// loop's link is ended and it asks before starting the box again.
-    func detachStopped(_ id: UUID) {
-        let note = "This project's box stopped after \(CloudSettings.idleMinutes) idle minutes."
-        try? note.write(to: sessionsDir.appendingPathComponent("\(id.uuidString).stopped"), atomically: true, encoding: .utf8)
+    func detachStopped(_ id: UUID, _ reason: BoxStop) {
+        try? reason.note.write(to: sessionsDir.appendingPathComponent("\(id.uuidString).stopped"), atomically: true, encoding: .utf8)
         let pidFile = sessionsDir.appendingPathComponent("\(id.uuidString).pid")
         guard let text = try? String(contentsOf: pidFile, encoding: .utf8),
               let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 else { return }
@@ -384,15 +503,21 @@ final class CloudSessions {
         let plan = self.plan(spec.id)
         plans[spec.id] = nil
         seenOnBox.remove(spec.id)
+        pulses[spec.id] = nil
+        known[spec.id] = nil
         if let key = plan?.project.key, !cloudIDs.contains(where: { self.plan($0)?.project.key == key }) { stopLink(project: key) }
         for suffix in [".json", ".stopped"] {
             try? FileManager.default.removeItem(at: sessionsDir.appendingPathComponent(spec.id.uuidString + suffix))
         }
         guard let plan else { return }
         Task { [provider, boxes] in
-            guard let id = await boxes.record(for: plan.project)?.boxID, await boxes.running.contains(plan.project.key) else { return }
-            _ = try? await provider.run(id, command: "tmux kill-session -t =\(plan.tmuxSession) 2>/dev/null; rm -f \"$HOME/.tako/sessions/\(plan.tmuxSession).sh\"",
-                                        env: [:], stdin: nil, timeoutSeconds: 20)
+            guard let id = await boxes.record(for: plan.project)?.boxID else { return }
+            // Written down first: a box that is stopped or out of reach ends it on its next setup.
+            await boxes.endLater(plan.tmuxSession, project: plan.project)
+            guard await boxes.running.contains(plan.project.key) else { return }
+            let command = "tmux kill-session -t =\(plan.tmuxSession) 2>/dev/null; rm -rf \"$HOME/.tako/sessions/\(plan.tmuxSession).sh\" \"/dev/shm/tako-hooks/\(plan.sessionID)\""
+            let ran = try? await provider.run(id, command: command, env: [:], stdin: nil, timeoutSeconds: 20)
+            if ran?.succeeded == true { await boxes.ended([plan.tmuxSession], project: plan.project) }
         }
     }
 

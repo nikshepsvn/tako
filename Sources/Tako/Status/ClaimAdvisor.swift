@@ -36,7 +36,7 @@ enum EditHook {
 
     /// The hook reply that adds `text` to the agent's context. It carries no permission
     /// decision, so the CLI's own prompt rules still apply. Claude Code and Codex (0.160) read
-    /// the same shape.
+    /// the same shape (checked against Codex 0.178's hook parser).
     static func reply(_ text: String) -> Data {
         let output = ["hookSpecificOutput": ["hookEventName": "PreToolUse", "additionalContext": text]]
         return (try? JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])) ?? Data()
@@ -70,6 +70,8 @@ final class ClaimIndex: @unchecked Sendable {
 
     /// An editor hears about a claim, and its holder about the editor, once in this long.
     static let repeatInterval: TimeInterval = 600
+    /// The longest an edit hook waits for the index.
+    static let longestWait: TimeInterval = 0.25
 
     private let lock = NSLock()
     private var claims: [String: [FileClaim]] = [:]
@@ -105,28 +107,36 @@ final class ClaimIndex: @unchecked Sendable {
     /// Other agents' live claims covering `paths`, each claim reported to an editor once per
     /// `repeatInterval`. Paths outside the editor's workspace are skipped.
     func hits(editor: UUID, paths: [String], cwd: String?, now: Date = Date()) -> [Hit] {
-        lock.withLock {
-            guard let workspace = workspaces[editor], let held = claims[workspace.project] else { return [] }
-            warned = warned.filter { now.timeIntervalSince($0.value) < Self.repeatInterval }
-            var hits: [Hit] = []
-            for raw in paths {
-                let absolute = raw.hasPrefix("/") ? raw : ((cwd ?? workspace.root) as NSString).appendingPathComponent(raw)
-                guard let path = ClaimPath.normalize(absolute, root: workspace.root) else { continue }
-                for claim in held where claim.owner != editor && claim.expires > now && ClaimPath.overlaps(claim.path, path) {
-                    let key = "\(editor)|\(claim.owner)|\(claim.path)"
-                    guard warned[key] == nil else { continue }
-                    warned[key] = now
-                    hits.append(Hit(claim: claim, path: path))
-                }
-            }
-            return hits
+        // The agent's edit waits on this: past the limit it goes ahead without the heads-up.
+        guard lock.lock(before: Date().addingTimeInterval(Self.longestWait)) else {
+            EventLog.record("hook", "an edit went unchecked against claims: the claim index was busy")
+            return []
         }
+        defer { lock.unlock() }
+        return hitsLocked(editor: editor, paths: paths, cwd: cwd, now: now)
+    }
+
+    private func hitsLocked(editor: UUID, paths: [String], cwd: String?, now: Date) -> [Hit] {
+        guard let workspace = workspaces[editor], let held = claims[workspace.project] else { return [] }
+        warned = warned.filter { now.timeIntervalSince($0.value) < Self.repeatInterval }
+        var hits: [Hit] = []
+        for raw in paths {
+            let absolute = raw.hasPrefix("/") ? raw : ((cwd ?? workspace.root) as NSString).appendingPathComponent(raw)
+            guard let path = ClaimPath.normalize(absolute, root: workspace.root) else { continue }
+            for claim in held where claim.owner != editor && claim.expires > now && ClaimPath.overlaps(claim.path, path) {
+                let key = "\(editor)|\(claim.owner)|\(claim.path)"
+                guard warned[key] == nil else { continue }
+                warned[key] = now
+                hits.append(Hit(claim: claim, path: path))
+            }
+        }
+        return hits
     }
 
     /// The heads-up for one hook payload, or nil when it edits nothing someone else claimed.
     /// Cheap when unused: no claims means no parse.
     func advise(editor: UUID, payload: Data, now: Date = Date()) -> (reply: Data, hits: [Hit])? {
-        guard !isEmpty, payload.range(of: Data("PreToolUse".utf8)) != nil,
+        guard payload.range(of: Data("PreToolUse".utf8)) != nil, !isEmpty,
               let json = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] else { return nil }
         let paths = EditHook.paths(json)
         guard !paths.isEmpty else { return nil }

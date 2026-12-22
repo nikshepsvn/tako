@@ -17,7 +17,10 @@ struct SwitcherItem: Identifiable {
 /// ⌘P: jump to a terminal, run an action, or "@label message" to message a terminal.
 @MainActor
 enum SwitcherModel {
-    static func items(query raw: String, store: SessionStore, quickCreate: @escaping (SessionKind) -> Void) -> [SwitcherItem] {
+    /// Runs on every keystroke, so it only reads memory: `projectActions` (the selected
+    /// terminal's) take git and files to find, and are looked up once per opening.
+    static func items(query raw: String, store: SessionStore, projectActions: [ProjectAction],
+                      quickCreate: @escaping (SessionKind) -> Void) -> [SwitcherItem] {
         let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let message = messageItem(query, store: store) { return [message] }
         let commandOnly = query.hasPrefix(">")
@@ -37,7 +40,7 @@ enum SwitcherModel {
                                 symbol: session.kind.symbol, tint: session.kind.tint, kind: .session(session), group: "Terminals",
                                 mark: session.kind)
         }
-        return sessions + (query.hasPrefix("@") ? [] : actions(search, store: store, quickCreate: quickCreate))
+        return sessions + (query.hasPrefix("@") ? [] : actions(search, store: store, projectActions: projectActions, quickCreate: quickCreate))
     }
 
     private static func messageItem(_ query: String, store: SessionStore) -> SwitcherItem? {
@@ -49,7 +52,8 @@ enum SwitcherModel {
                             tint: Palette.accent, kind: .message(target, text), group: "Message")
     }
 
-    private static func actions(_ query: String, store: SessionStore, quickCreate: @escaping (SessionKind) -> Void) -> [SwitcherItem] {
+    private static func actions(_ query: String, store: SessionStore, projectActions: [ProjectAction],
+                                quickCreate: @escaping (SessionKind) -> Void) -> [SwitcherItem] {
         func send(_ selector: Selector) -> () -> Void { { NSApp.sendAction(selector, to: nil, from: nil) } }
         var all: [SwitcherItem] = []
         if let session = store.selected {
@@ -66,7 +70,7 @@ enum SwitcherModel {
                                         symbol: "chevron.left.forwardslash.chevron.right", tint: Tone.muted,
                                         kind: .action { Editors.open(session.spec.workPath) }))
             }
-            all += store.projectActions(for: session).map { action in
+            all += projectActions.map { action in
                 SwitcherItem(id: "run-" + action.id, title: "Run \(action.name)", subtitle: action.command, symbol: action.symbol,
                              tint: Tone.muted, kind: .action { store.run(action, for: session) }, group: "Project")
             }
@@ -143,10 +147,12 @@ struct QuickSwitcherView: View {
     let dismiss: () -> Void
     @State private var query = ""
     @State private var selection = 0
+    /// Found once per opening, off the main thread; the other rows don't wait for them.
+    @State private var projectActions: [ProjectAction] = []
     @FocusState private var focused: Bool
 
     var body: some View {
-        let results = SwitcherModel.items(query: query, store: store, quickCreate: quickCreate)
+        let results = items
         VStack(spacing: 0) {
             HStack(spacing: Space.m) {
                 Image(systemName: "magnifyingglass")
@@ -208,11 +214,28 @@ struct QuickSwitcherView: View {
         .floatingSurface(fallback: Tone.deep)
         .clipShape(RoundedRectangle(cornerRadius: Radius.pane, style: .continuous))
         .onAppear { focused = true }
+        .task(id: store.selected?.id) { await loadProjectActions() }
         .onChange(of: query) { selection = 0 }
         .onChange(of: results.map(\.id)) { selection = min(selection, max(results.count - 1, 0)) }
         .onKeyPress(.downArrow) { selection = min(selection + 1, max(results.count - 1, 0)); return .handled }
         .onKeyPress(.upArrow) { selection = max(selection - 1, 0); return .handled }
         .onKeyPress(.escape) { dismiss(); return .handled }
+    }
+
+    private var items: [SwitcherItem] {
+        SwitcherModel.items(query: query, store: store, projectActions: projectActions, quickCreate: quickCreate)
+    }
+
+    private func loadProjectActions() async {
+        let place = store.projectActionsPlace(for: store.selected)
+        let found = await Task.detached(priority: .userInitiated) { place.map { SessionStore.projectActions(at: $0.path, root: $0.root) } ?? [] }.value
+        guard !Task.isCancelled else { return }
+        // The new rows land among the others: keep the highlight on the item it was on, so Return
+        // still runs what it would have.
+        let current = items
+        let highlighted = current.indices.contains(selection) ? current[selection].id : nil
+        projectActions = found
+        if selection > 0, let index = items.firstIndex(where: { $0.id == highlighted }) { selection = index }
     }
 
     private func row(_ item: SwitcherItem, selected: Bool) -> some View {
@@ -243,7 +266,11 @@ struct QuickSwitcherView: View {
         dismiss()
         switch current[index].kind {
         case .session(let session): store.select(session)
-        case .message(let session, let text): _ = session.send(text, now: false)
+        case .message(let session, let text):
+            if let delivery = session.sendFollowUp(text, now: false), !delivery.accepted {
+                store.lastError = UserFacingError(headline: "Message not sent",
+                                                  detail: "@\(session.label) has exited. Restart it, then send this again:\n\n\(text)")
+            }
         case .action(let action): action()
         }
     }

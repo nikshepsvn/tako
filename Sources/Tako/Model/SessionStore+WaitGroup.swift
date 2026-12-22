@@ -27,6 +27,8 @@ final class WaitGroup {
     }
 
     var isSatisfied: Bool { mode == .any ? !outcomes.isEmpty : outcomes.count == order.count }
+    /// The next target to be done answers the caller.
+    var isOneShort: Bool { mode == .any || outcomes.count + 1 == order.count }
 }
 
 extension SessionStore {
@@ -35,13 +37,13 @@ extension SessionStore {
         let group = WaitGroup(order: targets.map(\.id), mode: mode, reply: reply)
         // Targets already there answer at once, as a single wait would.
         for target in targets {
-            if let outcome = immediateOutcome(target, goal: goal) { group.outcomes[target.id] = outcome }
+            if let outcome = immediateOutcome(target, goal: goal, caller: caller) { group.outcomes[target.id] = outcome }
         }
         if group.isSatisfied { return finishGroup(group, timedOut: nil) }
         if let refusal = waitCapRefusal(caller) { return reply(refusal) }
         for target in targets where group.outcomes[target.id] == nil {
             let targetID = target.id
-            group.members[targetID] = registerWait(on: target, caller: caller, goal: goal, regex: regex, group: group.id) { [weak self] response in
+            group.members[targetID] = registerWait(on: target, caller: caller, goal: goal, regex: regex, group: group) { [weak self] response in
                 MainActor.assumeIsolated { self?.groupMemberDone(group, targetID, response.text ?? response.error ?? "") }
             }
         }
@@ -51,8 +53,8 @@ extension SessionStore {
     }
 
     /// Why a wait on `session` is already over, or nil.
-    private func immediateOutcome(_ session: TerminalSession, goal: AgentWait.Goal) -> String? {
-        guard goal == .output else { return waitOutcome(session, goal: goal) }
+    private func immediateOutcome(_ session: TerminalSession, goal: AgentWait.Goal, caller: UUID?) -> String? {
+        guard goal == .output else { return waitOutcome(session, goal: goal, caller: caller) }
         guard case .exited = session.state else { return nil }
         return "@\(session.label) has exited (\(session.state.detail ?? "")); nothing more will print"
     }

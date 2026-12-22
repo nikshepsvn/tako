@@ -95,6 +95,7 @@ final class InterfaceSnapshotTests: XCTestCase {
         try capture(WorktreeCleanupView(repoRoots: [], inUse: [], preview: worktreePreview(), onDone: {}),
                     size: NSSize(width: 760, height: 480), name: "worktree-cleanup", output: output)
         try captureStartup(output)
+        try captureApprovals(output)
         try captureWorkspace(store: store, output: output)
         try captureWorkspace(store: SessionStore(previewSessions: []), output: output,
                              name: "workspace-empty", showInspector: false, captureNarrow: false)
@@ -125,16 +126,16 @@ final class InterfaceSnapshotTests: XCTestCase {
         store.sumiBrain.approvals.learn(project: "/workspace/atlas", key: "Bash(pnpm test)", answer: .always)
         store.sumiBrain.approvals.learn(project: "/workspace/atlas", key: "Bash(git status)", answer: .approve)
         let framed = "Rebase on main before running the suite"
-        let reply = waiting.deliver(framed, from: builder.label)
-        store.noteSent(reply, text: framed, preview: framed, from: builder, to: waiting)
+        waiting.store = store
+        waiting.post(framed, from: MessageSender(builder))
         let navigation = sessions[2], now = Date()
         store.sentMessages.record(.init(messageID: "c3", target: navigation.label, preview: "Navigation tokens moved to Space.s; pull before editing",
                                         sentAt: now.addingTimeInterval(-540), outcome: .delivered, updatedAt: now.addingTimeInterval(-530)),
-                                  from: builder.label)
+                                  from: builder.id)
         store.sentMessages.record(.init(messageID: "m2", target: "release-notes", preview: "Hold the notes until the API lands",
                                         sentAt: now.addingTimeInterval(-1500), outcome: .dropped("@release-notes was closed"),
                                         updatedAt: now.addingTimeInterval(-1200)),
-                                  from: builder.label)
+                                  from: builder.id)
     }
 
     /// Agents in their first moments: starting, waiting on folder trust, exited before their
@@ -156,6 +157,31 @@ final class InterfaceSnapshotTests: XCTestCase {
                                       sevenDayPercent: 12, sevenDayResets: now.addingTimeInterval(86400 * 3))
         try capture(SidebarView(store: store, actions: inertActions), size: NSSize(width: 280, height: 720),
                     name: "sidebar-startup", output: output)
+    }
+
+    /// Requests too long for the card: closed, opened, and the first of two in line.
+    private func captureApprovals(_ output: URL) throws {
+        let long = sample("release-build", kind: .claude, branch: "feat/release", state: .working)
+        let first = sample("two-waiting", kind: .claude, branch: "feat/search", state: .working)
+        let sessions = [long, first]
+        defer { sessions.forEach { $0.terminate() } }
+        let store = SessionStore(previewSessions: sessions)
+        sessions.forEach { $0.store = store }
+        let command = "cd /workspace/atlas\npnpm install --frozen-lockfile\npnpm build\npnpm test\ntar -czf build.tgz dist\n"
+            + "ls -la dist\necho packed\npnpm lint\nrm -rf dist node_modules\ngit status --short\necho done"
+        store.registerApproval(for: long, source: "claude", payload: try permission(command)) { _ in }
+        store.registerApproval(for: first, source: "claude", payload: try permission("pnpm test --filter search")) { _ in }
+        store.registerApproval(for: first, source: "claude", payload: try permission("pnpm lint")) { _ in }
+        try capture(SidebarView(store: store, actions: inertActions), size: NSSize(width: 336, height: 620),
+                    name: "sidebar-approvals", output: output)
+        let request = try XCTUnwrap(long.pendingDetail)
+        try capture(RequestText(request: request, open: .constant(true)).padding(Space.m).background(Tone.raised),
+                    size: NSSize(width: 300, height: 260), name: "approval-opened", output: output)
+    }
+
+    private func permission(_ command: String) throws -> String {
+        let payload: [String: Any] = ["hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": ["command": command]]
+        return String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
     }
 
     private func machinePreview() -> (readout: MachineReadout, trend: MachineReadout.Trend?, orphans: [OrphanProcess]?) {
@@ -234,7 +260,9 @@ final class InterfaceSnapshotTests: XCTestCase {
 
         let waiting = sample("api-contracts", kind: .codex, branch: "feat/api", state: .needsInput("Run the API test suite?"))
         waiting.agentStatus = "Ready to verify the API changes"
-        waiting.pendingRequest = "pnpm test --filter api"
+        let call = PendingToolCall(tool: "Bash", input: ["command": "pnpm test --filter api"], cwd: nil, workspace: nil)
+        waiting.pendingRequest = call.summary
+        waiting.pendingCall = call
         // Handed to Sumi, so its card shows the Sumi tag.
         waiting.delegation = Delegation(scope: .turn, note: "prefer pnpm")
         terminalPixels(waiting, lines: [

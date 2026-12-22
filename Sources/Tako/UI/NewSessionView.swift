@@ -43,6 +43,9 @@ struct NewSessionView: View {
     @ObservedObject private var cloud = CloudAvailability.shared
     /// The folder's project is set to Cloud.
     @State private var projectInCloud = false
+    /// The accounts set for the folder's project.
+    @State private var projectAccounts: [SessionKind: String] = [:]
+    @StateObject private var models = ModelPicker()
     @FocusState private var focus: Field?
 
     private enum Field { case label, command }
@@ -53,7 +56,11 @@ struct NewSessionView: View {
 
     /// The account the agent will start on: the one picked, else the one new agents use.
     private var account: AgentAccount? {
-        AccountStore.shared.account(draft.account ?? AccountStore.shared.preferredID(for: draft.kind), kind: draft.kind)
+        AccountStore.shared.account(accountID, kind: draft.kind)
+    }
+
+    private var accountID: String {
+        AccountStore.shared.startingID(chosen: draft.account, project: projectAccounts[draft.kind], kind: draft.kind)
     }
 
     private var launchBlock: LaunchBlock? {
@@ -128,7 +135,7 @@ struct NewSessionView: View {
                 Button("Cancel", role: .cancel, action: onCancel)
                     .keyboardShortcut(.cancelAction)
                     .buttonStyle(.secondaryAction)
-                Button("Create") { onCreate(draft) }
+                Button("Create", action: create)
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.primaryAction)
                     .disabled(!canCreate)
@@ -144,18 +151,35 @@ struct NewSessionView: View {
             if installedKinds == nil { installed.refresh() }
         }
         .task { await cloud.refresh() }
+        .task(id: modelPlace) { await models.load(modelPlace) }
         .task(id: draft.cwd) {
             let folder = draft.cwd
             let set = await Task.detached { CloudSettings.isCloud(folder: folder) }.value
-            if !Task.isCancelled { projectInCloud = set }
+            let accounts = await Task.detached { ProjectAccounts.accounts(folder: folder) }.value
+            if !Task.isCancelled { projectInCloud = set; projectAccounts = accounts }
         }
+    }
+
+    private var modelPlace: ModelPicker.Place {
+        ModelPicker.Place(folder: draft.cwd, kinds: [draft.kind], accounts: draft.account.map { [draft.kind: $0] } ?? [:], cloud: draft.cloud)
+    }
+
+    /// Each CLI keeps its own choice, so a model picked for one never reaches another.
+    private func create() {
+        var draft = draft
+        if draft.kind.isAgent {
+            let choice = models.choice(draft.kind)
+            (draft.options.model, draft.options.effort) = (choice.model, choice.effort)
+            models.used(for: [draft.kind], in: draft.cwd)
+        }
+        onCreate(draft)
     }
 
     @ViewBuilder private var agentFields: some View {
         if AccountStore.shared.accounts(for: draft.kind).count > 1 {
             FieldRow(title: "Account") {
                 Picker("Account", selection: Binding(
-                    get: { draft.account ?? AccountStore.shared.preferredID(for: draft.kind) },
+                    get: { accountID },
                     set: { draft.account = $0 })) {
                     ForEach(AccountStore.shared.accounts(for: draft.kind)) { account in
                         Text(account.name + (AccountStore.signedInEmail(account).map { " · \($0)" } ?? " · not signed in"))
@@ -164,6 +188,7 @@ struct NewSessionView: View {
                 }
                 .labelsHidden()
                 .frame(width: Size.picker, alignment: .leading)
+                .help(draft.account == nil && projectAccounts[draft.kind] == accountID ? "This project's account" : "The account this agent runs on")
                 .accessibilityLabel("Account")
             }
         }
@@ -193,37 +218,8 @@ struct NewSessionView: View {
             .accessibilityLabel("Permissions")
         }
         FieldRow(title: "Model") {
-            HStack(spacing: Space.s) {
-                TextField("", text: Binding(get: { draft.options.model ?? "" },
-                                            set: { draft.options.model = $0.isEmpty ? nil : $0 }),
-                          prompt: Text("Default"))
-                    .textFieldStyle(.roundedBorder)
-                    .font(Typeface.code)
-                    .accessibilityLabel("Model")
-                if draft.kind == .claude {
-                    Menu {
-                        ForEach(AgentOptions.claudeModels, id: \.self) { model in
-                            Button(model.capitalized) { draft.options.model = model }
-                        }
-                        Divider()
-                        Button("Default") { draft.options.model = nil }
-                    } label: {
-                        Image(systemName: "chevron.down")
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                }
-                if draft.kind == .codex || draft.kind == .agy {
-                    Picker("Reasoning effort", selection: $draft.options.effort) {
-                        Text("Default Effort").tag(ReasoningEffort?.none)
-                        ForEach(ReasoningEffort.allCases) { Text("\($0.title) Effort").tag(ReasoningEffort?.some($0)) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    .accessibilityLabel("Reasoning effort")
-                }
-            }
+            ModelField(picker: models, kind: draft.kind)
+                .frame(width: Size.picker, alignment: .leading)
         }
         FieldRow(title: "") {
             Toggle("Work in its own worktree, on its own branch", isOn: $draft.worktree)

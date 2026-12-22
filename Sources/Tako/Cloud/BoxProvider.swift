@@ -18,13 +18,22 @@ protocol BoxProvider: Sendable {
     func authorizeSSH(_ id: String, publicKey: String) async throws -> BoxAccess
     /// Runs one command as the box user. `env` and `stdin` are not kept in the box's history.
     func run(_ id: String, command: String, env: [String: String], stdin: String?, timeoutSeconds: Int) async throws -> BoxCommandResult
+    /// Starts one command that may take longer than a request can wait, and returns its id.
+    func start(_ id: String, command: String, env: [String: String], stdin: String?) async throws -> Int
+    /// A started command's result, or nil while it still runs.
+    func result(_ id: String, process: Int) async throws -> BoxCommandResult?
+    /// Stops a started command.
+    func cancel(_ id: String, process: Int) async throws
 }
 
-struct BoxCreateRequest: Equatable {
+/// Saved until its outcome is known: sending the same request again, key and all, returns the
+/// box the first one made instead of billing a second.
+struct BoxCreateRequest: Codable, Equatable {
     var name: String
     var ttlSeconds: Int
     var labels: [String: String]
     var env: [String: String] = [:]
+    var idempotencyKey = UUID().uuidString
 }
 
 enum BoxState: String, Equatable {
@@ -50,6 +59,20 @@ struct BoxInfo: Equatable {
     var sshEndpoint: String?
     var ttlSeconds: Int?
     var archiveAfter: Date?
+    var labels: [String: String] = [:]
+    /// Set once the stopped box's disk is gone: it can never be resumed.
+    var dataExpiredAt: Date?
+    /// How the machine's size multiplies the hourly price.
+    var billingMultiplier: Double?
+    /// Why the box is in the `error` state.
+    var failure: String?
+    /// Set while the box is stopped, by whatever stopped it.
+    var stoppedAt: Date?
+
+    /// Stopped as boat documents it: archived, removed for good, or not up and saying since when.
+    var hasStopped: Bool {
+        state == .archived || state == .cancelled || (stoppedAt != nil && !state.isUp && !state.isStarting)
+    }
 }
 
 struct BoxAccess: Equatable {
@@ -78,6 +101,8 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
     case limit(code: String, message: String, retryAfter: Int?)
     case notFound(String)
     case conflict(code: String, message: String)
+    /// boat says to ask again shortly (`BoxRetry` does).
+    case temporary(code: String, message: String, retryAfter: Int?)
     case http(status: Int, code: String, message: String)
     case transport(String)
     case badResponse(String)
@@ -85,6 +110,10 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
     case command(String)
     /// The project has no running box, and nobody asked to start one.
     case stopped
+    /// Tako's own daily limit leaves no room to start or keep a box.
+    case dailyLimit(spent: Double, limit: Double)
+    /// The project's box is gone with what was on it. A new, empty one needs the user's yes.
+    case lost(String)
 
     var description: String {
         switch self {
@@ -95,12 +124,35 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
             return "boat limit reached (\(code)): \(message)" + (retry.map { " Retry in \($0) s." } ?? "")
         case .notFound(let id): return "Box \(id) no longer exists"
         case .conflict(let code, let message): return "boat: \(message) (\(code))"
+        case .temporary(let code, let message, _): return "boat is still not ready: \(message) (\(code)). Try again in a minute"
         case .http(let status, let code, let message): return "boat answered \(status) \(code): \(message)"
         case .transport(let message): return "Couldn't reach boat: \(message)"
         case .badResponse(let message): return "Unexpected answer from boat: \(message)"
         case .timedOut(let what): return "Timed out waiting for \(what)"
         case .command(let message): return message
         case .stopped: return "this project's box is stopped"
+        case .dailyLimit(let spent, let limit):
+            return "today's limit for cloud boxes is reached (\(CloudSettings.dollars(spent)) of \(CloudSettings.dollars(limit))). "
+                + "It starts again at midnight. " + CloudSettings.raiseLimitHint
+        case .lost(let message): return message
+        }
+    }
+
+    /// Asking again later can work, without the user doing anything.
+    var isTemporary: Bool {
+        switch self {
+        case .temporary: return true
+        case .conflict(let code, _): return code == "sandbox_resuming"
+        default: return false
+        }
+    }
+
+    /// The request's outcome is unknown: it may have reached boat.
+    var isUncertain: Bool {
+        switch self {
+        case .transport, .timedOut, .temporary, .badResponse: return true
+        case .http(let status, _, _): return status >= 500
+        default: return false
         }
     }
 

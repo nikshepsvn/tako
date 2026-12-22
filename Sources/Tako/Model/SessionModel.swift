@@ -141,9 +141,13 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     /// Browser: the agent it belongs to. Its tools act on this browser by default.
     /// Server: the agent whose workspace dev server it is; it closes with that agent.
     var owner: UUID?
+    /// Server: the agent that asked for it with start_server, which may stop it. Unlike `owner`,
+    /// it outlives that agent.
+    var startedBy: UUID?
     /// Parked on the shelf instead of taking a tile in split and grid.
     var minimized: Bool?
-    /// Agents: which Claude/Codex account it runs on (nil: the default account).
+    /// Agents: which Claude/Codex account it runs on, "default" included. Nil before launch means
+    /// not chosen yet; in specs saved by older versions it means the default account.
     var account: String?
     /// A shell opened to sign an account in: which kind of account `account` names.
     var accountKind: SessionKind?
@@ -163,27 +167,38 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     /// created and kept from then on. Nil: not decided yet, or saved before the choice existed,
     /// which is this Mac.
     var cloud: Bool?
+    /// Agents another agent started: whom the result goes back to (SessionStore+DelegatedResult).
+    var delegatedBy: Delegator?
+
+    /// Agents: when to tell it to carry on after a usage limit, as the user asked.
+    var resumeAt: Date?
 
     /// `sumi` keeps its old saved name, so sessions.json from before the rename still loads.
     enum CodingKeys: String, CodingKey {
         case id, label, labelSource, previousLabels, kind, cwd, command, agentSessionId, summary
-        case worktreeBranch, worktreeName, baseBranch, port, portSlot, url, owner, minimized
-        case account, accountKind, options, forkOf, race, memory, asleep, cloud, createdAt
+        case worktreeBranch, worktreeName, baseBranch, port, portSlot, url, owner, startedBy, minimized
+        case account, accountKind, options, forkOf, race, memory, asleep, cloud, delegatedBy, resumeAt, createdAt
         case sumi = "organizer"
     }
 
     /// Runs on a cloud box. Never Sumi, which drives the user's own sessions.
     var isCloud: Bool { kind.isAgent && sumi != true && cloud == true }
 
-    /// Where the agent's files actually live.
+    /// Where the agent's files actually live. A cloud agent's own worktree exists only on its
+    /// box: the path is the same under the project, and on this Mac names nothing.
     var workPath: String {
+        if isCloud, let folder = CloudTransport.worktreeFolder(for: self) {
+            return (expandTilde(cwd) as NSString).appendingPathComponent(folder)
+        }
         if let worktreeName { return (expandTilde(cwd) as NSString).appendingPathComponent(".claude/worktrees/\(worktreeName)") }
         return expandTilde(cwd)
     }
     var createdAt: Date
 
-    /// Tako or Claude made a dedicated worktree for this session.
-    var isWorktree: Bool { worktreeBranch != nil || worktreeName != nil }
+    /// The session has a worktree of its own, on this Mac or on its box.
+    var hasOwnWorktree: Bool { worktreeBranch != nil || worktreeName != nil }
+    /// Tako or Claude made a dedicated worktree for this session, on this Mac.
+    var isWorktree: Bool { !isCloud && hasOwnWorktree }
 
     var agentMayRename: Bool { (labelSource ?? .user) != .user }
 

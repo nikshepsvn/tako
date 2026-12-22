@@ -69,6 +69,41 @@ final class WorkAtRiskTests: XCTestCase {
         XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main")?.unmerged, 1)
     }
 
+    /// Merging the branch again would change nothing here either, but main still has the file.
+    func testWorkUndoneAfterASquashMergeIsAtRisk() {
+        commitInTree("debug.txt")
+        landInMain()
+        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main")?.unmerged, 0)
+        git(tree, "rm", "-q", "debug.txt")
+        commit(tree, "remove debug")
+        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main")?.unmerged, 1)
+        landInMain(removing: "debug.txt")
+        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main")?.unmerged, 0, "main removed it too")
+    }
+
+    /// The same inside a file that keeps its other changes, after several commits, with main moved on.
+    func testPartOfAFileUndoneAfterASquashMergeIsAtRisk() {
+        func lines(_ changes: [Int: String]) -> String { (1...30).map { (changes[$0] ?? "\($0)") + "\n" }.joined() }
+        write(root, "long.txt", lines([:]))
+        git(root, "add", "-A")
+        commit(root, "long")
+        git(tree, "merge", "-q", "--ff-only", "main")
+        for changes in [[2: "two"], [2: "TWO", 28: "late"]] {
+            write(tree, "long.txt", lines(changes))
+            git(tree, "add", "-A")
+            commit(tree, "edit")
+        }
+        landInMain()
+        write(root, "long.txt", lines([2: "TWO", 15: "main's own", 28: "late"]))
+        git(root, "add", "-A")
+        commit(root, "main moves on")
+        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main")?.unmerged, 0, "all of it landed")
+        write(tree, "long.txt", lines([2: "TWO"]))
+        git(tree, "add", "-A")
+        commit(tree, "undo one part")
+        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main")?.unmerged, 1)
+    }
+
     func testMissingFolderCantBeChecked() {
         XCTAssertNil(WorkAtRisk.evaluate(at: tree + "-gone", base: "main"))
     }
@@ -135,7 +170,20 @@ final class WorkAtRiskTests: XCTestCase {
         XCTAssertEqual(risk?.isEmpty, false)
     }
 
+    /// A detached worktree has no branch to ask about; its commits still count.
+    func testDetachedWorkIsAtRisk() {
+        git(tree, "checkout", "-q", "--detach")
+        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main"), WorkAtRisk(uncommitted: 0, unmerged: 0))
+        commitInTree("b.txt")
+        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main")?.unmerged, 1)
+    }
+
     // MARK: - helpers
+
+    private func landInMain(removing removed: String? = nil) {
+        if let removed { git(root, "rm", "-q", removed) } else { git(root, "merge", "-q", "--squash", "tako/agent") }
+        commit(root, "squashed")
+    }
 
     private func commitInTree(_ name: String) {
         write(tree, name, name + "\n")

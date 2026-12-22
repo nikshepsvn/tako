@@ -59,18 +59,53 @@ enum ParentWatch {
         current <= 1 || current != original
     }
 
-    /// Checks every `interval` seconds and calls `onOrphaned` once, on a background queue. Keep
-    /// the returned timer alive for as long as the watch should run.
-    static func start(interval: TimeInterval = 2, onOrphaned: @escaping @Sendable () -> Void) -> DispatchSourceTimer {
+    /// Calls `onOrphaned` once, on a background queue, when the parent exits; at once when it is
+    /// already gone. The kernel tells, so a helper with nothing to do never wakes: every agent
+    /// runs several. The slow check behind it is for a parent the kernel won't report on (one
+    /// running as another user). Keep the returned watch for as long as it should run.
+    static func start(fallback interval: TimeInterval = 60, onOrphaned: @escaping @Sendable () -> Void) -> Watch {
         let original = getppid()
-        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(500))
-        timer.setEventHandler { [weak timer] in
-            guard isOrphaned(original: original, current: getppid()) else { return }
-            timer?.cancel()
-            onOrphaned()
+        let watch = Watch(parent: original, interval: interval, onOrphaned: onOrphaned)
+        watch.begin { isOrphaned(original: original, current: getppid()) }
+        return watch
+    }
+
+    final class Watch: @unchecked Sendable {
+        private let lock = NSLock()
+        private let exit: DispatchSourceProcess
+        private let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        private let interval: TimeInterval
+        private var onOrphaned: (@Sendable () -> Void)?
+
+        fileprivate init(parent: pid_t, interval: TimeInterval, onOrphaned: @escaping @Sendable () -> Void) {
+            exit = DispatchSource.makeProcessSource(identifier: max(parent, 1), eventMask: .exit, queue: .global(qos: .utility))
+            self.interval = interval
+            self.onOrphaned = onOrphaned
         }
-        timer.resume()
-        return timer
+
+        fileprivate func begin(isOrphaned: @escaping @Sendable () -> Bool) {
+            exit.setEventHandler { [weak self] in self?.fire() }
+            // Once the kernel is watching: a parent that went before that sends no event.
+            exit.setRegistrationHandler { [weak self] in if isOrphaned() { self?.fire() } }
+            timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(Int(interval * 200)))
+            timer.setEventHandler { [weak self] in if isOrphaned() { self?.fire() } }
+            exit.resume()
+            timer.resume()
+            if isOrphaned() { DispatchQueue.global(qos: .utility).async { self.fire() } }
+        }
+
+        private func fire() { take()?() }
+
+        /// The handler, for whoever comes first.
+        private func take() -> (@Sendable () -> Void)? {
+            lock.lock()
+            defer { lock.unlock() }
+            defer { onOrphaned = nil }
+            exit.cancel()
+            timer.cancel()
+            return onOrphaned
+        }
+
+        func cancel() { _ = take() }
     }
 }

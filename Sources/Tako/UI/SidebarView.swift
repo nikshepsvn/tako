@@ -16,9 +16,18 @@ struct SidebarView: View {
                 .padding(.horizontal, Space.m)
                 .padding(.bottom, Space.m)
             Hairline()
+            if store.phoneModeCameBack, let since = store.phoneModeSince {
+                PhoneModeReturnedRow(since: since) { store.setPhoneMode(false) }
+                    .padding([.horizontal, .top], Space.s)
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Space.xxs) {
+                        if !store.interruptedSessions.isEmpty {
+                            InterruptedRow(labels: store.interruptedSessions.map(\.label),
+                                           resume: { store.continueInterrupted() }, dismiss: { store.dismissInterrupted() })
+                                .padding(.top, Space.m)
+                        }
                         ForEach(store.projects, id: \.name) { project in
                             header(project.name, count: project.agents.count)
                             ForEach(project.agents) { session in
@@ -38,7 +47,7 @@ struct SidebarView: View {
                             ForEach(store.utilities) { UtilityRow(session: $0, store: store, actions: actions).id($0.id) }
                         }
                         if !store.recentlyClosed.isEmpty { recentlyClosed }
-                        if store.sessions.isEmpty && store.recentlyClosed.isEmpty {
+                        if store.sessions.isEmpty && store.recentlyClosed.isEmpty && !store.restoration.isUnderWay {
                             Text("Agents you start appear here, grouped by project.")
                                 .font(Typeface.callout)
                                 .foregroundStyle(Tone.muted)
@@ -118,6 +127,7 @@ private struct RowChrome: ViewModifier {
     var waiting = false
     let action: () -> Void
     @State private var hovering = false
+    @FocusState private var focused: Bool
 
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: Radius.row, style: .continuous) }
     private var rowFill: Color { selected || waiting ? Tone.raised : hovering ? Tone.surface : .clear }
@@ -137,6 +147,16 @@ private struct RowChrome: ViewModifier {
             .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
             .onHover { hovering = $0 }
             .onTapGesture(perform: action)
+            // Reached with Tab like a button, when macOS has keyboard navigation on. A click never
+            // takes the focus, which belongs to the terminal.
+            .focusable(interactions: .activate)
+            .focused($focused)
+            .focusEffectDisabled()
+            .overlay(shape.strokeBorder(focused ? Tone.focus : .clear))
+            .onKeyPress(keys: [.return, .space], phases: .down) { _ in
+                action()
+                return .handled
+            }
             .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction(.default, action)
     }
@@ -146,6 +166,7 @@ struct AgentRow: View {
     @ObservedObject var session: TerminalSession
     let store: SessionStore
     let actions: SessionActions
+    @State private var answerError: String?
 
     private var selected: Bool { store.selectedID == session.id }
 
@@ -168,6 +189,13 @@ struct AgentRow: View {
                         .accessibilityLabel("Has work that isn't merged")
                 }
                 Spacer(minLength: Space.xs)
+                if let model = session.modelInUse {
+                    // The name and state matter more: without room for all of it, it goes.
+                    ViewThatFits(in: .horizontal) {
+                        Text(model).font(Typeface.micro).foregroundStyle(Tone.faint).lineLimit(1).fixedSize()
+                        Color.clear.frame(width: 0, height: 0)
+                    }
+                }
                 if session.unread {
                     Circle().fill(Palette.accent).frame(width: 6, height: 6).accessibilityLabel("Unread")
                 }
@@ -183,7 +211,7 @@ struct AgentRow: View {
                     if let expired = session.expiredRequest {
                         ExpiredRequestNote(expired: expired, compact: true) { store.select(session) }
                     }
-                    ApprovalStrip(session: session, store: store, actions: actions)
+                    ApprovalStrip(session: session, store: store, actions: actions, error: answerError, answer: answer)
                 } else if let line = detailLine {
                     Text(line.text)
                         .font(line.mono ? Typeface.codeSmall : Typeface.callout)
@@ -191,11 +219,7 @@ struct AgentRow: View {
                         .lineLimit(2)
                         .truncationMode(.tail)
                 }
-                if let reset = store.rateLimitReset(for: session), session.resumeAt == nil {
-                    Button("Continue at \(reset.formatted(date: .omitted, time: .shortened))") { store.continueAtReset(session) }
-                        .buttonStyle(.secondaryAction)
-                        .help("Tell the agent to carry on once the usage limit resets")
-                }
+                if session.limitStop != nil || session.signInNeeded { LimitActions(session: session, store: store) }
                 badges
             }
             .padding(.leading, Size.avatar + Space.s)
@@ -206,7 +230,29 @@ struct AgentRow: View {
         .opacity(session.isMinimized ? 0.6 : 1)
         .help(tooltip)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(session.label), \(session.statusWord)")
+        .accessibilityLabel(session.spokenReadout)
+        .accessibilityActions {
+            if asksPermission {
+                Button(session.pendingPlan != nil ? "Approve Plan" : session.asksTrust ? "Trust Folder" : "Allow") { answer(.approve) }
+                Button(session.pendingPlan != nil ? "Keep Planning" : "Deny") { answer(.deny) }
+                Button("Show") { store.select(session) }
+            }
+        }
+    }
+
+    /// The row shows Allow and Deny: waiting, and not on a question or a dead start.
+    private var asksPermission: Bool {
+        session.state.needsAttention && startupExit == nil && (session.pendingQuestion == nil || session.pendingPlan != nil || session.asksTrust)
+    }
+
+    private func answer(_ choice: PromptAnswer) {
+        let reason = choice == .deny && session.pendingPlan != nil ? "Keep planning; the user wants to refine the plan before you start." : nil
+        switch store.pressAnswer(session, choice, reason: reason) {
+        case .success: answerError = nil
+        case .failure(let failure):
+            answerError = failure.description
+            store.select(session)
+        }
     }
 
     private var isExited: Bool {
@@ -225,6 +271,7 @@ struct AgentRow: View {
     private var startupScreen: String? {
         guard inStartup, case .needsInput(let reason) = session.state, TerminalSession.isUsersOwn(reason) else { return nil }
         if reason == TerminalSession.trustReason { return "folder trust" }
+        if reason == TerminalSession.accountReason { return "the account question" }
         if reason.hasPrefix("Sign in to ") { return "sign-in to " + reason.dropFirst("Sign in to ".count) }
         return "a startup screen"
     }
@@ -238,7 +285,9 @@ struct AgentRow: View {
     /// The one line under the name: what it's doing now, else what it last said.
     private var detailLine: (text: String, mono: Bool, color: Color)? {
         switch session.state {
-        case .failed(let reason): return (reason, false, Palette.failed)
+        case .failed(let reason):
+            if let resume = session.resumeAt { return (LimitActions.waiting(until: resume), false, Tone.muted) }
+            return (session.limitStop?.text() ?? reason, false, Palette.failed)
         case .exited(let code):
             return (code == 0 ? "Agent exited · shell open" : "Agent exited (code \(code)) · shell open", false, Tone.faint)
         case .starting: return (session.isWaking ? "Waking…" : "Starting…", false, Tone.faint)
@@ -247,8 +296,9 @@ struct AgentRow: View {
         default: break
         }
         if let resume = session.resumeAt {
-            return ("Continues at \(resume.formatted(date: .omitted, time: .shortened))", false, Tone.muted)
+            return (LimitActions.waiting(until: resume), false, Tone.muted)
         }
+        if let stop = session.limitStop { return (stop.text(), false, Palette.failed) }
         if let text = session.agentStatus ?? session.summary { return (text, false, Tone.muted) }
         guard session.state == .idle else { return nil }
         return ("Ready for a task", false, Tone.faint)
@@ -304,6 +354,7 @@ struct AgentRow: View {
 
     private var tooltip: String {
         var lines = [session.kind.displayName + (session.spec.options?.summary.map { " · " + $0 } ?? "")]
+        if let model = session.modelInUse { lines.append("Now on: " + model) }
         if let branch = session.git?.branch { lines.append("Branch: " + branch) }
         let tasks = session.tasks
         if tasks.total > 0 { lines.append("Tasks: \(tasks.done)/\(tasks.total)" + (tasks.current.map { " · " + $0 } ?? "")) }
@@ -471,16 +522,26 @@ private struct ApprovalStrip: View {
     @ObservedObject var session: TerminalSession
     let store: SessionStore
     let actions: SessionActions
-    @State private var error: String?
+    let error: String?
+    let answer: (PromptAnswer) -> Void
 
-    private var asksTrust: Bool { session.state == .needsInput(TerminalSession.trustReason) }
+    private var asksTrust: Bool { session.asksTrust }
 
     var body: some View {
-        // A question shows what was asked; only permission requests get Allow / Deny.
-        if let question = session.pendingQuestion, session.pendingPlan == nil, !asksTrust {
-            QuestionCard(session: session, store: store, question: question)
-        } else {
-            permissionCard
+        VStack(alignment: .leading, spacing: Space.xs) {
+            if let place = session.approvalPlace?.text {
+                Text(place)
+                    .font(Typeface.micro.monospacedDigit())
+                    .foregroundStyle(Palette.attention)
+                    .help("This agent has more than one request waiting. The next appears when you answer this one.")
+            }
+            // A question shows what was asked; only permission requests get Allow / Deny.
+            if let question = session.pendingQuestion, session.pendingPlan == nil, !asksTrust {
+                QuestionCard(session: session, store: store, question: question)
+            } else {
+                // The row speaks the request and carries these buttons as its own named actions.
+                permissionCard.accessibilityHidden(true)
+            }
         }
     }
 
@@ -491,15 +552,20 @@ private struct ApprovalStrip: View {
                     .font(Typeface.callout)
                     .foregroundStyle(Tone.text)
                     .lineLimit(2)
-            } else if let request = session.pendingRequest {
-                Text(request)
-                    .font(Typeface.codeSmall)
-                    .foregroundStyle(Tone.text)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                    .help(request)
+                ShowMoreButton(title: "Read the plan (\(lineCount(plan)))") { actions.showPlan(session) }
+            } else if let request = session.pendingDetail {
+                RequestText(request: request, open: Binding(
+                    get: { session.openedRequest?.id == request.id },
+                    set: { session.openedRequest = $0 ? OpenedRequest(id: request.id) : nil }))
             } else {
-                Text(session.state.detail ?? "Waiting for you").font(Typeface.callout).foregroundStyle(Tone.muted)
+                Text(session.pendingRequest ?? session.state.detail ?? "Waiting for you")
+                    .font(Typeface.callout)
+                    .foregroundStyle(Tone.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                // Read off the agent's screen or its notice, which can say less than it is asking.
+                if !TerminalSession.isUsersOwn(session.state.detail ?? "") {
+                    ShowMoreButton(title: "Only the terminal shows the whole request") { store.select(session) }
+                }
             }
             HStack(spacing: Space.xs) {
                 Button(session.pendingPlan != nil ? "Approve Plan" : asksTrust ? "Trust Folder" : "Allow") { answer(.approve) }
@@ -524,6 +590,10 @@ private struct ApprovalStrip: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .help("More")
+                .accessibilityLabel("More answers")
+            }
+            if let opened = session.openedRequest, opened.byAllow != nil, opened.id == session.pendingDetail?.id {
+                Text(SessionStore.readFirst).font(Typeface.caption).foregroundStyle(Palette.attention)
             }
             if let error {
                 Text(error).font(Typeface.caption).foregroundStyle(Tone.muted)
@@ -537,14 +607,9 @@ private struct ApprovalStrip: View {
         return "Plan ready: " + title
     }
 
-    private func answer(_ choice: PromptAnswer) {
-        let reason = choice == .deny && session.pendingPlan != nil ? "Keep planning; the user wants to refine the plan before you start." : nil
-        switch store.answer(session, choice, reason: reason) {
-        case .success: error = nil
-        case .failure(let failure):
-            error = failure.description
-            store.select(session)
-        }
+    private func lineCount(_ text: String) -> String {
+        let count = text.split(separator: "\n", omittingEmptySubsequences: false).count
+        return "\(count) line\(count == 1 ? "" : "s")"
     }
 }
 
@@ -770,9 +835,9 @@ private struct Composer: View {
     @ObservedObject var store: SessionStore
     let actions: SessionActions
     @State private var text = ""
-    @State private var claude = 1
-    @State private var codex = 0
+    @State private var agents = ComposerAgents()
     @State private var mode: PermissionMode? = AppSettings.defaultMode
+    @StateObject private var models = ModelPicker()
     @State private var folder: String?
     @FocusState private var focused: Bool
 
@@ -785,21 +850,9 @@ private struct Composer: View {
         return Array(NSOrderedSet(array: roots).array as? [String] ?? [])
     }
 
-    private var kinds: [SessionKind] {
-        Array(repeating: SessionKind.claude, count: claude) + Array(repeating: SessionKind.codex, count: codex)
-    }
+    private var kinds: [SessionKind] { agents.kinds }
 
     private var canSend: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !kinds.isEmpty }
-
-    private var agentTitle: String {
-        switch (claude, codex) {
-        case (1, 0): return "Claude"
-        case (0, 1): return "Codex"
-        case (_, 0): return "\(claude) × Claude"
-        case (0, _): return "\(codex) × Codex"
-        default: return "Claude + Codex"
-        }
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s) {
@@ -812,18 +865,16 @@ private struct Composer: View {
                 .accessibilityLabel("Task for a new agent")
             HStack(spacing: Space.xs) {
                 Menu {
-                    Button("Claude Code") { claude = 1; codex = 0 }
-                    Button("Codex") { claude = 0; codex = 1 }
-                    Button("Claude and Codex, Side by Side") { claude = 1; codex = 1 }
+                    Button("Claude Code") { agents = ComposerAgents() }
+                    Button("Codex") { agents = ComposerAgents(claude: 0, codex: 1) }
+                    Button("Antigravity") { agents = ComposerAgents(claude: 0, agy: 1) }
+                    Button("Claude and Codex, Side by Side") { agents = ComposerAgents(codex: 1) }
                     Divider()
-                    Picker("Claude Agents", selection: $claude) {
-                        ForEach(0...4, id: \.self) { Text($0 == 0 ? "None" : "\($0)").tag($0) }
-                    }
-                    Picker("Codex Agents", selection: $codex) {
-                        ForEach(0...4, id: \.self) { Text($0 == 0 ? "None" : "\($0)").tag($0) }
-                    }
+                    countPicker("Claude Agents", $agents.claude)
+                    countPicker("Codex Agents", $agents.codex)
+                    countPicker("Antigravity Agents", $agents.agy)
                 } label: {
-                    Text(agentTitle).foregroundStyle(kinds.count == 1 ? kinds[0].tint : Tone.text)
+                    Text(agents.title).foregroundStyle(kinds.count == 1 ? kinds[0].tint : Tone.text)
                 }
                 .tint(kinds.count == 1 ? kinds[0].tint : Tone.text)
                 .fixedSize()
@@ -841,6 +892,8 @@ private struct Composer: View {
                 .tint(mode == nil ? Tone.faint : Tone.text)
                 .fixedSize()
                 .help(mode.map { "\($0.title): \($0.detail)" } ?? "Permissions: as configured in the agent")
+                .accessibilityLabel("Permissions: " + (mode?.title ?? "as configured"))
+                if !kinds.isEmpty { ModelMenu(picker: models, kinds: modelKinds) }
                 Menu {
                     ForEach(folders, id: \.self) { dir in Button(abbreviateHome(dir)) { folder = dir } }
                     if !folders.isEmpty { Divider() }
@@ -878,13 +931,31 @@ private struct Composer: View {
             .strokeBorder(focused ? Tone.focus : Color.clear))
         .acceptsAttachments($text)
         .help("Drop files or images to attach them")
+        .task(id: ModelPicker.Place(folder: targetFolder, kinds: modelKinds)) {
+            await models.load(ModelPicker.Place(folder: targetFolder, kinds: modelKinds))
+        }
     }
+
+    /// Each CLI once, however many agents of it take the task.
+    private var modelKinds: [SessionKind] { SessionKind.allCases.filter(kinds.contains) }
 
     private func submit() {
         let task = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty, !kinds.isEmpty else { return }
-        actions.dispatch(task, kinds, targetFolder, mode.map { AgentOptions(mode: $0) })
+        let sent = text
         text = ""
+        let chosen = Dictionary(uniqueKeysWithValues: modelKinds.map { ($0, models.choice($0)) })
+        models.used(for: modelKinds, in: targetFolder)
+        actions.dispatch(task, kinds, targetFolder, mode.map { AgentOptions(mode: $0) }, chosen) { started in
+            // Nothing took the task, so it goes back, in front of anything typed since.
+            if !started { text = text.isEmpty ? sent : sent + "\n" + text }
+        }
+    }
+
+    private func countPicker(_ title: String, _ count: Binding<Int>) -> some View {
+        Picker(title, selection: count) {
+            ForEach(0...4, id: \.self) { Text($0 == 0 ? "None" : "\($0)").tag($0) }
+        }
     }
 
     private func chooseFolder() {
@@ -912,8 +983,7 @@ private struct SidebarFooter: View {
             // button sits at the row's end, where there's room at any sidebar width.
             HStack(alignment: .center, spacing: Space.s) {
                 VStack(alignment: .leading, spacing: Space.s) {
-                    let meters = [("Claude", store.rateLimits), ("Codex", store.codexRateLimits), ("Antigravity", store.agyRateLimits)]
-                        .compactMap { name, limits in limits.map { (name: name, limits: $0) } }
+                    let meters = store.usageMeters
                     ForEach(meters, id: \.name) { meter in
                         UsageMeter(limits: meter.limits, label: meters.count > 1 || meter.name != "Claude" ? meter.name : nil)
                     }
@@ -1111,7 +1181,8 @@ struct CanvasBandControls: View {
     }
 }
 
-/// Account usage windows shared by every agent: the thing that actually caps parallelism.
+/// Account usage windows shared by every agent: the thing that actually caps parallelism. Always
+/// with the reading's age, since it only moves when an agent on that account takes a turn.
 struct UsageMeter: View {
     let limits: RateLimits
     var label: String?
@@ -1121,37 +1192,60 @@ struct UsageMeter: View {
     private static let percentWidth: CGFloat = 32
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.xxs) {
-            if let label {
-                Text(label).font(Typeface.micro.weight(.medium)).foregroundStyle(Tone.muted).lineLimit(1)
+        TimelineView(.everyMinute) { time in
+            // The timeline's date is the start of the minute, which a reading may be newer than.
+            let now = max(time.date, limits.readAt ?? time.date)
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                HStack(spacing: Space.xs) {
+                    if let label { Text(label).fontWeight(.medium).foregroundStyle(Tone.muted) }
+                    Text(limits.age(now: now)).foregroundStyle(Tone.faint)
+                }
+                .font(Typeface.micro)
+                .lineLimit(1)
+                Group {
+                    gauge("5h", limits.fiveHourPercent, limits.fiveHourResets, now: now)
+                    gauge("Week", limits.sevenDayPercent, limits.sevenDayResets, now: now)
+                }
+                .opacity(limits.isStale(now: now) ? 0.6 : 1)
             }
-            gauge("5h", limits.fiveHourPercent, limits.fiveHourResets)
-            gauge("Week", limits.sevenDayPercent, limits.sevenDayResets)
         }
     }
 
-    @ViewBuilder private func gauge(_ title: String, _ percent: Double?, _ reset: Date?) -> some View {
+    @ViewBuilder private func gauge(_ title: String, _ percent: Double?, _ reset: Date?, now: Date) -> some View {
         if let percent {
-            let high = percent > 80
-            let fraction = max(0, min(percent, 100)) / 100
+            // Reset since it was read: what has been used after that isn't known, so not "0%".
+            let isReset = reset.map { $0 <= now } ?? false
+            let high = percent > 80 && !isReset
+            let fraction = isReset ? 0 : max(0, min(percent, 100)) / 100
             HStack(spacing: Space.s) {
                 Text(title).foregroundStyle(Tone.faint)
                     .frame(width: Self.titleWidth, alignment: .leading)
-                Capsule().fill(Tone.raised)
-                    .frame(height: 3)
-                    .overlay(alignment: .leading) {
-                        GeometryReader { bar in
-                            Capsule().fill(high ? Palette.attention : Tone.muted)
-                                .frame(width: bar.size.width * fraction)
-                        }
-                    }
-                Text("\(Int(percent))%").monospacedDigit().foregroundStyle(high ? Palette.attention : Tone.faint)
+                UsageBar(fraction: fraction, high: high)
+                Text(isReset ? "reset" : "\(Int(percent))%").monospacedDigit().foregroundStyle(high ? Palette.attention : Tone.faint)
                     .frame(width: Self.percentWidth, alignment: .trailing)
             }
             .font(Typeface.micro)
             .lineLimit(1)
-            .help("\(title == "5h" ? "5-hour" : "Weekly") usage" + (reset.map { " · resets \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""))
+            .help("\(title == "5h" ? "5-hour" : "Weekly") usage"
+                  + (reset.map { " · \(isReset ? "reset" : "resets") \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""))
         }
+    }
+}
+
+/// The thin bar of a usage window.
+struct UsageBar: View {
+    let fraction: Double
+    let high: Bool
+
+    var body: some View {
+        Capsule().fill(Tone.raised)
+            .frame(height: 3)
+            .overlay(alignment: .leading) {
+                GeometryReader { bar in
+                    Capsule().fill(high ? Palette.attention : Tone.muted)
+                        .frame(width: bar.size.width * fraction)
+                }
+            }
     }
 }
 
@@ -1200,6 +1294,12 @@ struct SessionMenu: View {
                 Button("Fork Conversation") { _ = session.store?.fork(session) }
                     .disabled(session.spec.agentSessionId == nil)
             }
+            Button("Change Model…") {
+                session.store?.select(session)
+                if !session.openModelPicker() { NSSound.beep() }
+            }
+            .disabled(!session.atRest)
+            .help("Opens the agent's own model picker, when its prompt is empty")
             if session.store?.rateLimitReset(for: session) != nil {
                 Button("Continue When the Limit Resets") { session.store?.continueAtReset(session) }
             }
@@ -1229,13 +1329,13 @@ struct SessionMenu: View {
                 .disabled(session.store?.canSleep(session) != true)
                 .help("Quit the agent to free its memory; its next message resumes the conversation")
         }
-        if session.kind.isAgent, AccountStore.shared.accounts(for: session.kind).count > 1 {
+        if session.kind.isAgent, !session.spec.isCloud, AccountStore.shared.accounts(for: session.kind).count > 1 {
             Menu("Move to Account") {
                 ForEach(AccountStore.shared.accounts(for: session.kind)) { account in
                     let current = (session.spec.account ?? AgentAccount.defaultID) == account.id
                     let email = AccountStore.signedInEmail(account)
                     Button((current ? "✓ " : "") + account.name + (email.map { " · \($0)" } ?? " · not signed in")) {
-                        session.store?.move(session, to: account)
+                        session.store?.requestMove(session, to: account)
                     }
                     .disabled(current || email == nil)
                 }
@@ -1270,8 +1370,10 @@ struct SessionActions {
     var showPlan: (TerminalSession) -> Void = { _ in }
     /// Keeps one racing agent's work and closes the others, after confirming.
     var pickWinner: (TerminalSession) -> Void = { _ in }
-    /// Starts agents on a task from the sidebar composer: (task, kinds, folder, options).
-    var dispatch: (String, [SessionKind], String, AgentOptions?) -> Void = { _, _, _, _ in }
+    /// Starts agents on a task from the sidebar composer: (task, kinds, folder, options,
+    /// each CLI's model, whether any started).
+    var dispatch: (String, [SessionKind], String, AgentOptions?, [SessionKind: ModelChoice],
+                   @escaping @MainActor (Bool) -> Void) -> Void = { _, _, _, _, _, _ in }
     /// The sidebar footer's and top bar's window controls.
     var toggleSidebar: () -> Void = {}
     var toggleInspector: () -> Void = {}

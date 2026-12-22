@@ -43,6 +43,8 @@ final class FinalReplyTests: XCTestCase {
         let message = SumiDigest.message(events)
         XCTAssertLessThan(message.count, FinalReply.digestBudget + 10 * 60)
         XCTAssertEqual(FinalReply.share(of: 2), FinalReply.limit)
+        let cut = SumiEvent(label: "a", kind: .finished(long), facts: ["+3 −1 · 1 file"]).trimmed(to: 100).line
+        XCTAssertTrue(cut.hasSuffix("[+3 −1 · 1 file]"), "the facts outlive the cut: \(cut)")
         XCTAssertEqual(FinalReply.share(of: 30), FinalReply.floor)
     }
 

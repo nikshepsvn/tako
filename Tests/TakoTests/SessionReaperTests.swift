@@ -214,6 +214,23 @@ final class SessionReaperTests: XCTestCase {
         XCTAssertTrue(pids.allSatisfy { SessionReaper.facts($0) == nil })
     }
 
+    func testWhenGoneWaitsForTheLastOne() throws {
+        let pids = try spawnOrphans()
+        defer { pids.forEach { kill($0, SIGKILL) } }
+        let early = expectation(description: "still running")
+        early.isInverted = true
+        SessionReaper.whenGone(tracked(pids), limit: 0.2) { early.fulfill() }
+        wait(for: [early], timeout: 0.6)
+        let gone = expectation(description: "gone")
+        let processes = tracked(pids)
+        SessionReaper.whenGone(processes) {
+            XCTAssertFalse(processes.contains(where: SessionReaper.isRunning))
+            gone.fulfill()
+        }
+        pids.forEach { kill($0, SIGKILL) }
+        wait(for: [gone], timeout: 5)
+    }
+
     func testStopAndWaitKillsWhatIgnoresTermAfterTheGrace() throws {
         let pids = try spawnOrphans()
         defer { pids.forEach { kill($0, SIGKILL) } }
@@ -247,7 +264,7 @@ final class SessionReaperTests: XCTestCase {
 
         var logged: [String] = []
         let done = expectation(description: "restored")
-        SessionReaper.sweepLeftovers(ledger: url, grace: 0.3, log: { line, _ in logged.append(line) }) {
+        SessionReaper.sweepLeftovers(ledger: url, grace: 0.3, log: { line, _ in logged.append(line) }) { _ in
             XCTAssertTrue(pids.allSatisfy { SessionReaper.facts($0) == nil }, "a leftover still runs as sessions restore")
             done.fulfill()
         }
@@ -258,7 +275,133 @@ final class SessionReaperTests: XCTestCase {
 
     func testSweepWithNothingLeftCompletesAtOnce() {
         var completed = false
-        SessionReaper.sweepLeftovers(ledger: URL(fileURLWithPath: "/nonexistent/ledger.json"), log: { _, _ in }) { completed = true }
+        SessionReaper.sweepLeftovers(ledger: URL(fileURLWithPath: "/nonexistent/ledger.json"), log: { _, _ in }) { _ in completed = true }
         XCTAssertTrue(completed)
+    }
+
+    /// A Tako that is still quitting: its agents aren't orphans yet, and restoring beside them
+    /// would run two of each.
+    func testSweepWaitsForAnEarlierTakoToQuit() throws {
+        let owner = Process()
+        owner.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        owner.arguments = ["2"]
+        try owner.run()
+        defer { owner.terminate() }
+        let start = try XCTUnwrap(SessionReaper.facts(owner.processIdentifier)?.start)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ledger-\(UUID().uuidString).json")
+        try JSONEncoder().encode(ProcessLedger(ownerPID: owner.processIdentifier, ownerStart: start, processes: [])).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let refused = expectation(description: "still running")
+        SessionReaper.sweepLeftovers(ledger: url, ownerGrace: 0.2, log: { _, _ in }) { outcome in
+            if case .ownerRunning(let ledger) = outcome { XCTAssertEqual(ledger.ownerPID, owner.processIdentifier) } else { XCTFail("restored beside it") }
+            refused.fulfill()
+        }
+        wait(for: [refused], timeout: 3)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "kept for the next try")
+
+        let done = expectation(description: "it quit")
+        SessionReaper.sweepLeftovers(ledger: url, ownerGrace: 10, log: { _, _ in }) { outcome in
+            if case .done(let copies) = outcome { XCTAssertTrue(copies.processes.isEmpty) } else { XCTFail("it had quit") }
+            XCTAssertNil(SessionReaper.facts(owner.processIdentifier))
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 8)
+    }
+
+    // MARK: - Old copies across launches
+
+    private func sleeper() throws -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["60"]
+        try process.run()
+        return process
+    }
+
+    /// A pid that ran and ended: the Tako that wrote a ledger and died.
+    private func deadOwner() throws -> pid_t {
+        let gone = Process()
+        gone.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try gone.run()
+        gone.waitUntilExit()
+        return gone.processIdentifier
+    }
+
+    private func read(_ url: URL) throws -> ProcessLedger { try JSONDecoder().decode(ProcessLedger.self, from: Data(contentsOf: url)) }
+
+    /// One launch: the sweep, then a poll, which is when this run writes its own ledger.
+    private func launch(_ inspector: ProcessInspector, ledger url: URL) -> OldCopies {
+        var found = OldCopies()
+        let swept = expectation(description: "swept"), polled = expectation(description: "polled")
+        SessionReaper.sweepLeftovers(ledger: url, grace: 0.3, carry: { inspector.carry($0) }, log: { _, _ in }) { outcome in
+            if case .done(let copies) = outcome { found = copies } else { XCTFail("its Tako is gone") }
+            swept.fulfill()
+        }
+        wait(for: [swept], timeout: 5)
+        inspector.look { _ in polled.fulfill() }
+        wait(for: [polled], timeout: 5)
+        return found
+    }
+
+    /// An agent under a `login` that outlived Tako's crash isn't an orphan, so no sweep stops it.
+    /// Every launch has to hold its session until it is gone, not only the first.
+    func testAnOldCopyIsStillKnownAtTheSecondLaunch() throws {
+        let old = try sleeper()
+        defer { old.terminate() }
+        let session = UUID(), start = try XCTUnwrap(SessionReaper.facts(old.processIdentifier)?.start)
+        let copy = TrackedProcess(pid: old.processIdentifier, start: start, session: session.uuidString)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ledger-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try JSONEncoder().encode(ProcessLedger(ownerPID: deadOwner(), ownerStart: 1, processes: [copy])).write(to: url)
+
+        let first = ProcessInspector(ledger: url)
+        XCTAssertEqual(launch(first, ledger: url).blocking(session), [copy])
+        let written = try read(url)
+        XCTAssertEqual(written.ownerPID, getpid(), "this run's own ledger")
+        XCTAssertTrue(written.processes.contains(copy))
+
+        // Closing or quitting stops what this run started, and that isn't.
+        let closed = expectation(description: "closed"), quit = expectation(description: "quit")
+        first.takeProcesses(ofSession: session.uuidString) { XCTAssertFalse($0.contains { $0.pid == copy.pid }); closed.fulfill() }
+        first.takeUnclaimedProcesses { XCTAssertFalse($0.contains { $0.pid == copy.pid }); quit.fulfill() }
+        wait(for: [closed, quit], timeout: 8)
+
+        // This run is over too.
+        try JSONEncoder().encode(ProcessLedger(ownerPID: deadOwner(), ownerStart: 1, processes: written.processes)).write(to: url)
+        let second = ProcessInspector(ledger: url)
+        XCTAssertEqual(launch(second, ledger: url).blocking(session), [copy])
+
+        old.terminate()
+        old.waitUntilExit()
+        let polled = expectation(description: "polled")
+        second.look { _ in polled.fulfill() }
+        wait(for: [polled], timeout: 5)
+        XCTAssertFalse(try read(url).processes.contains(copy), "off the ledger once it has gone")
+    }
+
+    /// Tako can die while the sweep waits: what it was stopping must still be on the ledger.
+    func testTheLedgerOutlivesTheSweepsGrace() throws {
+        // They ignore everything but SIGKILL, so the grace runs its course.
+        let pids = try spawnOrphans(script: "trap '' TERM HUP; sleep 300 & a=$!; sleep 301 & echo $a $! > \"$0\"")
+        defer { pids.forEach { kill($0, SIGKILL) } }
+        let processes = tracked(pids)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ledger-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try JSONEncoder().encode(ProcessLedger(ownerPID: deadOwner(), ownerStart: 1, processes: processes)).write(to: url)
+
+        let done = expectation(description: "swept")
+        let inspector = ProcessInspector(ledger: url)
+        SessionReaper.sweepLeftovers(ledger: url, grace: 2, carry: { inspector.carry($0) }, log: { _, _ in }) { _ in done.fulfill() }
+        usleep(300_000)
+        XCTAssertEqual(Set(try read(url).processes), Set(processes), "nothing has confirmed they're gone")
+        // A terminal opened meanwhile has this run write its own ledger over it.
+        let polled = expectation(description: "polled")
+        inspector.look { _ in polled.fulfill() }
+        wait(for: [polled], timeout: 5)
+        let alive = processes.filter(SessionReaper.isRunning)
+        XCTAssertTrue(Set(try read(url).processes).isSuperset(of: alive))
+        wait(for: [done], timeout: 5)
+        XCTAssertTrue(pids.allSatisfy { SessionReaper.facts($0) == nil })
     }
 }

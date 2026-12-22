@@ -78,6 +78,76 @@ final class BoatProviderTests: XCTestCase {
         XCTAssertNil(seen.body?["env"], "no env unless asked")
     }
 
+    /// A box gets none of the boat account's variables, secret files or sign-ins.
+    func testNoBoxEverGetsTheAccountsEnvironment() async throws {
+        BoatStubProtocol.handler = { _ in (200, Self.sandboxJSON) }
+        _ = try await provider.create(BoxCreateRequest(name: "x", ttlSeconds: 600, labels: [:]))
+        try await provider.resume("bx_abcd2345", ttlSeconds: 600)
+        _ = try await provider.fork("bx_abcd2345")
+        XCTAssertEqual(BoatStubProtocol.seen.count, 3)
+        for seen in BoatStubProtocol.seen { XCTAssertEqual(seen.body?["noEnv"] as? Bool, true, seen.url.path) }
+    }
+
+    func testTheSameRequestKeepsItsKey() async throws {
+        BoatStubProtocol.handler = { _ in (200, Self.sandboxJSON) }
+        let request = BoxCreateRequest(name: "x", ttlSeconds: 600, labels: [:])
+        _ = try await provider.create(request)
+        _ = try await provider.create(request)
+        _ = try await provider.create(BoxCreateRequest(name: "x", ttlSeconds: 600, labels: [:]))
+        let keys = BoatStubProtocol.seen.map { $0.headers["Idempotency-Key"] }
+        XCTAssertEqual(keys[0], keys[1])
+        XCTAssertNotEqual(keys[0], keys[2])
+    }
+
+    /// Every code boat documents as "ask again shortly", with the wait it names.
+    func testTemporaryAnswersAreToldApart() async {
+        let codes = [(409, "sandbox_restoring"), (409, "sandbox_starting"), (409, "sandbox_securing"), (409, "sandbox_stopping"),
+                     (409, "idempotency_in_progress"), (503, "ssh_host_key_unavailable"), (503, "no_ready_machine"), (503, "service_unavailable")]
+        for (status, code) in codes {
+            BoatStubProtocol.handler = { _ in (status, #"{"ok":false,"code":"\#(code)","message":"soon","retryAfterSeconds":120}"#) }
+            do {
+                _ = try await provider.info("bx_abcd2345")
+                XCTFail(code)
+            } catch { XCTAssertEqual(error as? BoxError, .temporary(code: code, message: "soon", retryAfter: 120)) }
+        }
+        for (retryable, temporary) in [(true, true), (false, false)] {
+            BoatStubProtocol.handler = { _ in (502, #"{"ok":false,"error":{"code":"sandbox_unresponsive","message":"m","details":{"retryable":\#(retryable)}}}"#) }
+            do {
+                _ = try await provider.info("bx_abcd2345")
+                XCTFail("expected an error")
+            } catch { XCTAssertEqual((error as? BoxError)?.isTemporary, temporary) }
+        }
+    }
+
+    func testAStartedCommandIsPolledToItsEnd() async throws {
+        BoatStubProtocol.handler = { _ in (202, #"{"ok":true,"processId":4021}"#) }
+        let process = try await provider.start("bx_abcd2345", command: "sh -s", env: ["A": "b"], stdin: "x")
+        XCTAssertEqual(process, 4021)
+        XCTAssertEqual(BoatStubProtocol.seen.first?.body?["detached"] as? Bool, true)
+        BoatStubProtocol.handler = { _ in (200, #"{"ok":true,"status":"running","running":true,"exitCode":null,"stdout":"","stderr":""}"#) }
+        let running = try await provider.result("bx_abcd2345", process: process)
+        XCTAssertNil(running)
+        BoatStubProtocol.handler = { _ in (200, #"{"ok":true,"status":"exited","running":false,"exitCode":3,"stdout":"a","stderr":"b"}"#) }
+        let ended = try await provider.result("bx_abcd2345", process: process)
+        XCTAssertEqual(ended, BoxCommandResult(exitCode: 3, stdout: "a", stderr: "b", timedOut: false))
+        XCTAssertEqual(BoatStubProtocol.seen.last?.url.path, "/api/v1/sandboxes/bx_abcd2345/commands/4021")
+    }
+
+    func testOnlyADocumentedStopIsAStop() throws {
+        func box(_ fields: [String: Any]) throws -> BoxInfo {
+            try BoatProvider.parseSandbox((["id": "bx_abcd2345"] as [String: Any]).merging(fields) { $1 })
+        }
+        for state in ["archived", "cancelled"] { XCTAssertTrue(try box(["state": state]).hasStopped, state) }
+        for state in ["ready", "archiving", "error", "hibernating"] { XCTAssertFalse(try box(["state": state]).hasStopped, state) }
+        XCTAssertEqual(try box(["state": "hibernating"]).state, .unknown)
+        XCTAssertTrue(try box(["state": "error", "stoppedAt": "2026-12-01T10:00:00Z"]).hasStopped)
+        XCTAssertFalse(try box(["state": "ready", "stoppedAt": "2026-12-01T10:00:00Z"]).hasStopped)
+    }
+
+    func testABoxIdThatIsNotOneIsRefused() {
+        XCTAssertThrowsError(try BoatProvider.parseSandbox(["id": "../../x", "state": "ready"]))
+    }
+
     func testInfoParsesTheSandbox() async throws {
         BoatStubProtocol.handler = { _ in (200, Self.sandboxJSON) }
         let box = try await provider.info("bx_abcd2345")
@@ -113,7 +183,7 @@ final class BoatProviderTests: XCTestCase {
         XCTAssertEqual(boxes.map(\.id), ["bx_23456789"])
         XCTAssertEqual(boxes.first?.state.isStopped, true)
         let query = URLComponents(url: try XCTUnwrap(BoatStubProtocol.seen.first?.url), resolvingAgainstBaseURL: false)?.queryItems
-        XCTAssertEqual(query, [URLQueryItem(name: "label", value: "tako-project=abc")])
+        XCTAssertEqual(query, [URLQueryItem(name: "label", value: "tako-project=abc"), URLQueryItem(name: "limit", value: "200")])
     }
 
     func testAuthorizeSSHReturnsTheHostKeyToPin() async throws {

@@ -2,6 +2,8 @@ import Darwin
 import Foundation
 
 struct ProcessSnapshot: Equatable {
+    /// When this look at the processes began: what had ended by then isn't in it.
+    var takenAt = Date.distantPast
     var ports: [Int] = []
     var foreground: String?
     /// Program names (process name and argv[0]) of every process in the session's tree.
@@ -47,7 +49,15 @@ final class ProcessInspector: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private let lock = NSLock()
     private var rootCache: [pid_t: String] = [:]
-    private var argvCache: [ArgvKey: [String]] = [:]
+    private var argvCache: [ProcessKey: [String]] = [:]
+    /// Which agent CLIs a process is; working it out can take a system call per adapter. This
+    /// and the next three are only touched on `queue`.
+    private var cliCache: [ProcessKey: Set<String>] = [:]
+    private var portScan = PortScan()
+    /// Agent CLIs being watched for their exit, which is then seen at once, not at the next poll.
+    private var exitWatches: [pid_t: DispatchSourceProcess] = [:]
+    private var pollQueued = false
+    private var onUpdate: (@Sendable ([String: ProcessSnapshot]) -> Void)?
     /// Parsed registry files keyed by pid, reused while the file's modification date is unchanged.
     private var registryCache: [pid_t: (modified: Date, entry: RegistryEntry?)] = [:]
     /// Every process each session started that is still running, including jobs that have left
@@ -57,36 +67,55 @@ final class ProcessInspector: @unchecked Sendable {
     /// the terminal, and built-in programs like /bin/sleep hide their environment, so this is
     /// how such orphans are still found. Only touched on `queue`.
     private var sessionTTYs: [String: Set<dev_t>] = [:]
-    private var ledgerWritten: Set<TrackedProcess> = []
+    private var ledger = LedgerThrottle()
+    private var ledgerFailed = false
+    private let ledgerURL: URL
+    /// What an earlier run started that still runs. Written to this run's ledger too, so the next
+    /// launch knows of it, but kept out of `recorded`: closing a terminal or quitting stops only
+    /// what this run started. Only touched on `queue`.
+    private var carried: Set<TrackedProcess> = []
     private let shells: Set<String> = ["login", "zsh", "bash", "sh", "fish", "-zsh", "-bash", "-sh", "-fish", "nu"]
     private let responsibleFor: (@convention(c) (pid_t) -> pid_t)? = {
         guard let symbol = dlsym(dlopen(nil, RTLD_NOW), "responsibility_get_pid_responsible_for_pid") else { return nil }
         return unsafeBitCast(symbol, to: (@convention(c) (pid_t) -> pid_t).self)
     }()
 
-    private struct ArgvKey: Hashable {
-        let pid: pid_t
-        let start: Int
+    init(ledger url: URL = ProcessLedger.url) { ledgerURL = url }
+
+    /// Keeps an earlier run's processes on the ledger until each has gone. Call before `start`:
+    /// the first ledger this run writes replaces the one that names them.
+    func carry(_ processes: [TrackedProcess]) {
+        queue.async { self.carried.formUnion(processes) }
     }
 
     func start(interval: TimeInterval = 2.5, onUpdate: @escaping @Sendable ([String: ProcessSnapshot]) -> Void) {
         self.timer?.cancel()
+        queue.async { self.onUpdate = onUpdate }
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 1, repeating: interval, leeway: .milliseconds(500))
-        timer.setEventHandler { [weak self] in
-            // An unreadable process table is no news: nobody's agent exited, so this poll is skipped.
-            guard let self, let snapshots = self.snapshot() else { return }
-            onUpdate(snapshots)
-        }
+        timer.setEventHandler { [weak self] in self?.poll() }
         timer.resume()
         self.timer = timer
     }
 
+    /// Runs on `queue`.
+    private func poll() {
+        // An unreadable process table is no news: nobody's agent exited, so this poll is skipped.
+        guard let snapshots = snapshot() else { return }
+        onUpdate?(snapshots)
+    }
+
     deinit { timer?.cancel() }
 
-    /// Reschedules polling; the first poll at the new rate runs right away.
-    func setInterval(_ interval: TimeInterval) {
-        timer?.schedule(deadline: .now(), repeating: interval, leeway: .milliseconds(Int(interval * 200)))
+    /// Reschedules polling; the first poll at the new rate runs right away unless told otherwise.
+    func setInterval(_ interval: TimeInterval, pollNow: Bool = true) {
+        timer?.schedule(deadline: pollNow ? .now() : .now() + interval, repeating: interval, leeway: .milliseconds(Int(interval * 200)))
+    }
+
+    /// One look at the processes now, between polls. `reply` runs on the inspector's queue; an
+    /// unreadable process table is an empty answer.
+    func look(_ reply: @escaping @Sendable ([String: ProcessSnapshot]) -> Void) {
+        queue.async { [weak self] in reply(self?.snapshot() ?? [:]) }
     }
 
     // MARK: - Caller identity
@@ -137,27 +166,32 @@ final class ProcessInspector: @unchecked Sendable {
 
     /// Nil when the process table couldn't be read.
     func snapshot() -> [String: ProcessSnapshot]? {
+        let began = Date()
         guard let processes = listProcesses() else { return nil }
         let children = Dictionary(grouping: processes, by: \.ppid)
         let trees = sessionTrees(children: children)
-        pruneArgvCache(alive: Set(processes.map { ArgvKey(pid: $0.pid, start: $0.startSeconds) }))
+        pruneCaches(alive: Set(processes.map(\.key)))
         let registry = claudeRegistry(pids: Set(trees.values.joined().map(\.pid)))
         record(trees, processes: processes, children: children)
 
+        let now = Date()
+        var clis: Set<pid_t> = []
         var result: [String: ProcessSnapshot] = [:]
         for (sessionID, tree) in trees where !sessionID.hasPrefix(Self.unclaimedPrefix) {
             var pids: Set<pid_t> = []
             var ports: Set<Int> = []
-            var snapshot = ProcessSnapshot()
+            var snapshot = ProcessSnapshot(takenAt: began)
             // Claude's binary is named after its version (…/claude/versions/2.1.287), so the
             // process name alone isn't enough; include argv[0].
             for entry in tree {
                 pids.insert(entry.pid)
-                ports.formUnion(listeningPorts(pid: entry.pid))
+                ports.formUnion(portScan.ports(of: entry.key, now: now) { listeningPorts(pid: entry.pid) })
                 snapshot.programs.insert(entry.name.lowercased())
                 let argv = arguments(of: entry)
                 if let program = argv?.first { snapshot.programs.insert(program.lowercased()) }
-                snapshot.agentCLIs.formUnion(Self.agentCLIs(entry: entry, argv: argv))
+                let agents = agentCLIs(of: entry, argv: argv)
+                if !agents.isEmpty { clis.insert(entry.pid) }
+                snapshot.agentCLIs.formUnion(agents)
             }
             snapshot.ports = ports.sorted()
             snapshot.pids = pids
@@ -171,7 +205,48 @@ final class ProcessInspector: @unchecked Sendable {
             }
             result[sessionID] = snapshot
         }
+        watchExits(of: clis)
         return result
+    }
+
+    private func agentCLIs(of entry: ProcessEntry, argv: [String]?) -> Set<String> {
+        // It has exited, and only waits for its parent to notice.
+        if entry.isZombie { return [] }
+        if let known = cliCache[entry.key] { return known }
+        let found = Self.agentCLIs(entry: entry, argv: argv)
+        // Without its arguments (just forked, or another user's) the answer may still change.
+        if argv != nil { cliCache[entry.key] = found }
+        return found
+    }
+
+    private func watchExits(of pids: Set<pid_t>) {
+        // Only while polling: a single `snapshot()` has nobody to tell.
+        guard onUpdate != nil else { return }
+        for (pid, watch) in exitWatches where !pids.contains(pid) {
+            watch.cancel()
+            exitWatches[pid] = nil
+        }
+        for pid in pids where exitWatches[pid] == nil {
+            let watch = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
+            watch.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.exitWatches.removeValue(forKey: pid)?.cancel()
+                self.pollSoon()
+            }
+            watch.resume()
+            exitWatches[pid] = watch
+        }
+    }
+
+    /// One poll for exits that come together, late enough that a CLI replacing itself (an update)
+    /// isn't taken for one that quit.
+    private func pollSoon() {
+        guard !pollQueued else { return }
+        pollQueued = true
+        queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.pollQueued = false
+            self?.poll()
+        }
     }
 
     // MARK: - Process table
@@ -185,6 +260,10 @@ final class ProcessInspector: @unchecked Sendable {
         let start: UInt64
         /// The controlling terminal, or -1 (NODEV) for none.
         var tty: dev_t = -1
+        /// Exited, and not yet collected by its parent.
+        var isZombie = false
+
+        var key: ProcessKey { ProcessKey(pid: pid, start: start, name: name) }
     }
 
     /// The whole process table, or nil when it couldn't be read. Processes started between
@@ -215,7 +294,7 @@ final class ProcessInspector: @unchecked Sendable {
             return ProcessEntry(pid: proc.kp_proc.p_pid, ppid: proc.kp_eproc.e_ppid, name: name,
                                 startSeconds: Int(start.tv_sec),
                                 start: UInt64(start.tv_sec) * 1_000_000 + UInt64(start.tv_usec),
-                                tty: proc.kp_eproc.e_tdev)
+                                tty: proc.kp_eproc.e_tdev, isZombie: Int32(proc.kp_proc.p_stat) == SZOMB)
         }
     }
 
@@ -459,7 +538,7 @@ final class ProcessInspector: @unchecked Sendable {
     }
 
     /// Keeps each session's processes, including ones that left its tree, and rewrites the
-    /// ledger only when they changed. Runs on `queue`.
+    /// ledger when `LedgerThrottle` says so. Runs on `queue`.
     private func record(_ trees: [String: [ProcessEntry]], processes: [ProcessEntry], children: [pid_t: [ProcessEntry]]) {
         let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         let mine = getpid()
@@ -476,19 +555,32 @@ final class ProcessInspector: @unchecked Sendable {
             if !tree.isEmpty { next[session] = tree }
         }
         recorded = next
-        let all = Set(next.values.joined())
-        guard all != ledgerWritten, let owner = SessionReaper.facts(mine) else { return }
-        ledgerWritten = all
-        let ledger = ProcessLedger(ownerPID: mine, ownerStart: owner.start, processes: Array(all))
-        guard let data = try? JSONEncoder().encode(ledger) else { return }
-        try? data.write(to: ProcessLedger.url, options: .atomic)
+        let stillCarried = carried.filter(SessionReaper.isRunning)
+        // Its session comes back now under the same id, which alone wouldn't make a write due.
+        let carriedEnded = stillCarried.count != carried.count
+        carried = stillCarried
+        let all = Set(next.values.joined()).union(carried)
+        let now = Date()
+        guard carriedEnded || ledgerFailed || ledger.isDue(all, now: now), let owner = SessionReaper.facts(mine) else { return }
+        do {
+            let data = try JSONEncoder().encode(ProcessLedger(ownerPID: mine, ownerStart: owner.start, processes: Array(all)))
+            try data.write(to: ledgerURL, options: .atomic)
+            ledger.wrote(all, now: now)
+            ledgerFailed = false
+        } catch {
+            // Tried again at the next poll; said once.
+            if !ledgerFailed {
+                EventLog.record("gc", session: nil, "couldn't save the list of running processes, so a crash now would leave them behind: \(error.localizedDescription)")
+            }
+            ledgerFailed = true
+        }
     }
 
     // MARK: - KERN_PROCARGS2
 
-    /// argv rarely changes after exec, so it's cached per (pid, start time).
+    /// argv rarely changes after exec, so it's cached per process and program.
     private func arguments(of entry: ProcessEntry) -> [String]? {
-        let key = ArgvKey(pid: entry.pid, start: entry.startSeconds)
+        let key = entry.key
         lock.lock()
         let cached = argvCache[key]
         lock.unlock()
@@ -505,7 +597,9 @@ final class ProcessInspector: @unchecked Sendable {
         rawArguments(pid, includeEnvironment: false)?.argv
     }
 
-    private func pruneArgvCache(alive: Set<ArgvKey>) {
+    private func pruneCaches(alive: Set<ProcessKey>) {
+        cliCache = cliCache.filter { alive.contains($0.key) }
+        portScan.forget(except: alive)
         lock.lock()
         argvCache = argvCache.filter { alive.contains($0.key) }
         lock.unlock()
@@ -663,16 +757,6 @@ func runProcess(_ path: String, _ arguments: [String], timeout: TimeInterval = 5
     process.executableURL = URL(fileURLWithPath: path)
     process.arguments = arguments
     if let environment { process.environment = environment }
-    let out = Pipe()
-    process.standardOutput = out
-    process.standardError = FileHandle.nullDevice
-    process.standardInput = FileHandle.nullDevice
-    do { try process.run() } catch { return nil }
-    let killer = DispatchWorkItem { if process.isRunning { process.terminate() } }
-    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
-    let data = out.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    killer.cancel()
-    guard process.terminationReason == .exit, process.terminationStatus == 0 else { return nil }
-    return String(decoding: data, as: UTF8.self)
+    guard let result = try? ChildProcess.run(process, timeout: timeout), result.succeeded else { return nil }
+    return String(decoding: result.output, as: UTF8.self)
 }

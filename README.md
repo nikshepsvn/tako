@@ -99,7 +99,7 @@ When an agent asks to run something, the **exact command** appears on its card w
 <td valign="top">
 
 ### Agents that work as a team
-Every agent gets a name (`@api`, `@landing`) and tools to `send_message` to another agent, read a dev server's logs, start servers, and **delegate subtasks** to new agents in their own worktrees. Messages wait for an empty prompt, so they never land on top of something you're typing.
+Every agent gets a name (`@api`, `@landing`) and tools to `send_message` to another agent, read a dev server's logs, start servers, and **delegate subtasks** to new agents in their own worktrees. Messages wait for an empty prompt, so they never land on top of something you're typing. If a permission prompt opens or you start typing while one goes in, Tako doesn't press Return: the message waits and its sender is told. Messages still waiting are kept through a restart (`~/.tako/messages.json`), and a delegated task's result comes back to the agent that gave it by itself.
 
 </td>
 <td valign="top">
@@ -161,23 +161,23 @@ Embedded **Chromium**, right next to the terminal. Each agent gets its own (`@ap
 
 There are three kinds of tools for running agents in parallel. Tako takes the best of each:
 
-| | **Tako** | tmux managers<br><sub>Claude Squad, dmux</sub> | Workspace apps<br><sub>Conductor, Emdash, Superset</sub> | Agent terminals<br><sub>cmux</sub> |
+| | **Tako** | tmux managers<br><sub>Claude Squad, dmux</sub> | Workspace apps<br><sub>Conductor, Emdash, Paradev</sub> | Agent terminals<br><sub>cmux</sub> |
 |---|:-:|:-:|:-:|:-:|
 | Real agent CLI in a real terminal (your config, skills, MCP) | ✅ | ✅ | ◐ often a chat UI | ✅ |
 | Native app, GPU terminal | ✅ Swift + libghostty | — terminal UI | ◐ mostly Electron | ✅ |
-| Live state from the agents' own hooks | ✅ | ◐ | ✅ | ◐ notifications |
-| Approve the exact command from a card, notification or CLI | ✅ | ✗ | ◐ | ✗ |
+| Live state from the agents' own hooks | ✅ | ◐ | ✅ | ✅ |
+| Approve the exact command from a card, notification or CLI | ✅ | ✗ | ◐ | ✅ |
 | A git worktree per agent | ✅ | ✅ | ✅ | ✗ |
 | Agents message each other by name and delegate subtasks | ✅ | ✗ | ◐ | ◐ |
 | A real browser per agent that you can watch and take over | ✅ | ✗ | ◐ | ✅ |
-| Diff review, line comments, PR, merge | ✅ | ◐ | ✅ | ✗ |
-| Per-turn checkpoints with revert | ✅ | ✗ | ◐ | ✗ |
-| Several Claude and Codex accounts, move an agent across | ✅ | ✗ | ✗ | ✗ |
+| Diff review, line comments, PR, merge | ✅ | ◐ | ✅ | ◐ diff and comments |
+| Per-turn checkpoints with revert | ✅ | ✗ | ◐ | ◐ conversation only |
+| Several Claude and Codex accounts, move an agent across | ✅ | ✗ | ◐ Paradev | ◐ hosted router |
 | Open source | ✅ MIT | ✅ | ◐ varies | ✅ GPL |
 
-<sub>✅ yes · ◐ partly, or only some tools in the group · ✗ not offered or not documented. Each tool's own README and site, as of October 2026. Something out of date? Open an issue and we'll fix it.</sub>
+<sub>✅ yes · ◐ partly, or only some tools in the group · ✗ not offered or not documented. Each tool's own README and site, as of December 2026. Something out of date? Open an issue and we'll fix it.</sub>
 
-**When something else fits better.** On Linux or Windows, or living entirely in tmux over SSH: Claude Squad or Emdash. If you mostly use agents other than Claude Code and Codex (Gemini, Amp, OpenCode), the workspace apps cover more of them today. If you want every agent sealed in a container, look at Sculptor. Tako is for the person on a Mac running Claude Code and Codex hard, who wants one fast, native place to steer all of it.
+**When something else fits better.** On Linux or Windows, or living entirely in tmux over SSH: Claude Squad or Emdash. If you mostly use agents other than Claude Code, Codex and Antigravity (Gemini, Amp, OpenCode), the workspace apps cover more of them today. If you want agents in containers, look at Sculptor. Tako is for the person on a Mac running Claude Code and Codex hard, who wants one fast, native place to steer all of it.
 
 ## Install
 
@@ -202,6 +202,7 @@ You also need [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and/
 ```sh
 ht new claude --worktree --task "fix the flaky auth test"
 ht new codex @api --account work
+ht new claude --model opus --effort high --task "plan the migration"
 ht send @api "users.name is now display_name"
 ht approve @api
 ht ls
@@ -228,7 +229,7 @@ ht ls
 #### Start agents the way you want
 - **Quick Ask from anywhere.** ⌃⌥Space in any app opens a floating task field; Return starts an agent on it in its own worktree without leaving what you were doing. Drop files or images on any message field to attach them.
 - **Several agents on one task.** The sidebar composer can hand a task to Claude, Codex, or several of each at once. Each gets its own worktree and a *Racing* tag; compare their results side by side in the grid, then right-click the best one → *Pick This One* to commit and merge its branch and close the others (their branches stay).
-- **Permissions, model and effort per agent.** *Ask First*, *Accept Edits*, *Plan* or *Full Access*, translated to each CLI's own flags (`--permission-mode` for Claude; approval and sandbox flags for Codex). Pick a model (Claude's `opus`/`sonnet`/`haiku` aliases, or any name) and, for Codex, reasoning effort. Leave them alone and the agent's own config applies.
+- **Permissions, model and effort per agent.** *Ask First*, *Accept Edits*, *Plan* or *Full Access*, translated to each CLI's own flags (`--permission-mode` for Claude; approval and sandbox flags for Codex). Pick a model from the CLI's own list (or type a name) and, for Claude and Codex, one of the effort levels it takes; the choice is remembered per project. Leave them on *Default* and the agent's own config applies. The card shows the model an agent is on now, and right-click ▸ *Change Model…* opens the CLI's own picker.
 - **Plans you approve.** An agent in plan mode shows *Plan ready* on its card with *Approve Plan* and *Keep Planning*; the inspector's Plan tab shows the whole plan.
 - **Fork a conversation.** Right-click a Claude agent → *Fork Conversation* starts a new agent that continues from this point (`--resume --fork-session`); the original carries on unchanged.
 - **Or ask Sumi.** The Tako mark in the window's corner (⌃⌘O) opens Sumi: tell it what to start, arrange or watch ([below](#sumi)).
@@ -239,7 +240,7 @@ One agent behind the round Tako mark in the window's bottom-left corner. Click i
 - **Start agents anywhere.** `start_agent` starts Claude or Codex in any folder, each in its own worktree, up to five on the same task at once. What it starts shows on screen together: one fills the view, two or three sit side by side, more go in rows of three.
 - **Arrange the window.** Focus, split or grid, or an exact shape (*"@api big on the left, @web over @fix on the right"*). Save an arrangement by name and bring it back later (*"show me the review layout"*), or pop terminals into their own windows to put one on another screen.
 - **See the desk.** `standup` reports every terminal in one compact call: state and for how long, current action, todo progress, diff against its base and uncommitted files (read fresh from git), the last test run, cost and context, the last turn's summary, blockers (waiting on you, failed, idle with uncommitted work), files it shares with another agent, the plan, steward warnings and account limits.
-- **Chain work.** `watch_terminal` leaves a note on an agent (`repeat` for every turn); when it finishes (or fails, or exits), Tako messages Sumi with the agent's summary, its diffstat and any failing tests, and your note, and Sumi acts on it. Agents Sumi follows also report a server crash or a wait on you that runs past 5 minutes. Steward warnings repeat only when they get a gigabyte worse or after half an hour. Events that land together arrive as one message, so it wakes once.
+- **Chain work.** `watch_terminal` leaves a note on an agent (`repeat` for every turn); when it finishes (or fails, or exits), Tako messages Sumi with the agent's summary, its diffstat and any failing tests, and your note, and Sumi acts on it. Agents Sumi follows also report a server crash or a wait on you that runs past 5 minutes. An agent waiting on a job it started in the background isn't reported as finished. Questions, failures and steps Sumi waits for arrive at once; other news gathers for up to a minute, so Sumi wakes once for all of it. Steward warnings wake it only when memory is short or an agent runs away; standup lists the rest. Watches, handovers and Phone Mode survive a restart of Tako.
 - **Run a plan.** `plan` keeps a task board across restarts (`~/.tako/organizer-plan.json`): tasks with an owner or a folder, dependencies and a brief. When a task's dependencies are done, Tako sends the brief to its owner or starts an agent for it; when the owner finishes the turn the task ran in, the task is done and the next ones start. Sumi hears each step.
 - **Handle waits you hand it, only when you ask.** *"Handle @api's questions until it's done"*, *"answer @web's next 3 prompts"*, or *"watch @db for an hour"*, with a note like *"prefer pnpm"*. While it lasts, the card shows a **Sumi** tag and that agent's questions and permission prompts go to Sumi instead of you. It answers questions with a message or by picking an option, and permission prompts with approve or deny, never *Always*. Recursive deletes and chmods, piping a download into a shell, `sudo`, `git push`, `reset --hard` and `git clean`, deploys, publishing a package, dropping tables, anything touching secrets or credentials, force-kills, writes outside the agent's workspace, folder trust (unless you say yes) and sign-in are left for you. If it doesn't answer within 90 s, you're notified as usual. Every answer it gives is noted in the agent's timeline.
 - **Resume past work.** `session_history` lists closed sessions with what they did and how they ended; `reopen_session` resumes their own conversations, several at once in a grid. It can also resume a Claude or Codex conversation Tako never ran, by its session id.
@@ -270,10 +271,10 @@ Message a friend's Tako on the same Wi-Fi, Sumi to Sumi. Off by default: until y
 #### The steward
 Keeps the Mac responsive while agents run, without a model. On every inspector tick it measures each session's process tree: footprint (what Activity Monitor calls Memory) and CPU, shown as *Resources* in the inspector.
 - **Priority.** A session is *focused* (on screen, selected, pinned, or Sumi), *working*, *waiting* on you, or *idle*. Hidden waiting and idle sessions run at macOS background priority (`PRIO_DARWIN_BG`), and so do hidden working ones when the Mac's thermal state is serious or worse. Bring one on screen and its whole process tree is restored at once. Chromium's helpers are left alone so browser panes don't stutter.
-- **Admission.** When macOS reports memory pressure, a new agent from Sumi waits until there's room for a typical agent (the 75th percentile of the agents you're running, plus 20%), then starts in order. Sumi hears *"queued: memory is short"* right away. Ask Sumi to cap how many agents work at once.
+- **Admission.** When macOS reports memory pressure, a new agent from Sumi or another agent waits until there's room for a typical agent (the 75th percentile of the agents you're running, plus 20%), then starts in order. Whoever asked hears *"queued: memory is short"* right away. Ask Sumi to cap how many agents work at once.
 - **Sleep.** With *Put idle agents to sleep* on (Settings › General; on for new installs, off if you upgraded), an agent that has been idle for 10 minutes, with its own work quiet, quits its CLI to free its memory, even in a tile that's on screen. The tile keeps its last screen and the card shows a moon. The next message or keystroke, or *Wake* from its menu, resumes the same conversation in the same tile. Agents that are selected, pinned, mid-dialog, have text typed, queued messages, or subagents and background shells running stay awake. *Sleep* in an agent's menu does it by hand.
-- **Heavy jobs.** `ht heavy -- <command>` waits for one of a few slots, then runs the command: half your performance cores, halved again under memory pressure or heat, one when critical. A slot frees when the command exits. If Tako isn't reachable the command runs right away, so it's safe in scripts, Makefiles and your agents' instructions.
-- **Warnings.** Memory reaches Sumi only when it matters: a session over 3 GB while macOS reports memory pressure, one that grows to 1.5× its own usual size (and at least 2 GB), or one over 12 GB. An agent idle for 5 minutes while its child processes keep burning CPU is a runaway. Otherwise the numbers just update in the inspector. The steward never acts on a warning alone: it goes to Sumi, which checks the agent and tells you, and restarts or closes it only with your go-ahead. Tako watches its own footprint too, and logs it hourly.
+- **Heavy jobs.** `ht heavy -- <command>` waits for one of a few slots, then runs the command: half your performance cores, halved again under memory pressure or heat, one when critical. A slot frees when the command exits. While it waits it says every 20 s that the command hasn't started, how many are ahead and what is running, so run it in the background where a shell limits how long a command may take. If Tako isn't reachable the command runs right away, so it's safe in scripts, Makefiles and your agents' instructions.
+- **Warnings.** Memory reaches Sumi only when it matters: a session over 3 GB while macOS reports memory pressure, one that grows to 1.5× its own usual size (and at least 2 GB), or one over 12 GB. An agent idle for 5 minutes while its child processes keep burning CPU is a runaway. Otherwise the numbers just update in the inspector. A disk with under 10 GB free, and again under 3 GB, shows in the sidebar's footer with what Tako itself could free: worktrees with nothing left to lose and closed agents' checkpoints. The steward never acts on a warning alone: it goes to Sumi, which checks the agent and tells you, and restarts or closes it only with your go-ahead. Tako watches its own footprint too, and logs it hourly.
 - **Scrollback.** Each terminal keeps at most 10 MB of scrollback (Ghostty's own default), even if your Ghostty config asks for more; smaller settings apply as written.
 
 #### Answer approvals from anywhere
@@ -289,13 +290,13 @@ Keeps the Mac responsive while agents run, without a model. On every inspector t
 - **Open in your editor.** ⌥⌘O, the editor button in the sidebar footer, or any file's context menu opens the workspace in Cursor, VS Code, Zed, Xcode, JetBrains IDEs and others, whichever you have; the last one used becomes the default.
 
 #### Turns and checkpoints
-Every agent turn in a Git workspace is checkpointed: a snapshot when the prompt goes in and another when the turn ends. Snapshots are hidden commits under `refs/kuronami/<session>/`, built in a throwaway index, so your index, HEAD, branches and stash are never touched and ignored files are left out.
+Every agent turn in a Git workspace is checkpointed: a snapshot when the prompt goes in and another when the turn ends. Snapshots are hidden commits under `refs/kuronami/<session>/`, built in a throwaway index, so your index, HEAD, branches and stash are never touched and ignored files are left out. Files over 5 MB that Git doesn't track are left out too, so renders and models don't fill the repository; a turn's diff says when one changed. A closed agent's checkpoints go 7 days after it closed, or sooner if closed agents' together pass 2 GB in one repository.
 - **See one turn.** The Activity tab lists turns; *Changes* on any of them shows exactly what that turn did.
-- **Revert files to before a turn.** From that turn's diff, *Revert Files…* puts the files back. The conversation isn't changed; the agent is told so it re-reads before editing. Every revert snapshots first, so *Undo Last Revert* brings everything back.
+- **Revert files to before a turn.** From that turn's diff, *Revert Files…* puts the files back. The conversation isn't changed; the agent is told so it re-reads before editing. Every revert snapshots first, so *Undo Last Revert* brings everything back. A revert never deletes or overwrites a file Tako has no copy of: it leaves it and names it.
 
 #### Steer without switching terminals
 - **Follow-ups.** The Activity tab has a message box. While the agent works, messages wait in a queue and go out one per turn; *Send Now* steers the current turn instead. Queued messages show on the card and can be sent early or removed.
-- **Continue after a rate limit.** When an agent stops on a usage limit, its card offers *Continue at 3:40 PM*; at the reset it's told to carry on.
+- **Continue after a rate limit.** When an agent stops on a usage limit, its card names the limit and offers *Continue on* another of your accounts, or *Continue at 3:40 PM*, with the date when that isn't today. A scheduled continue survives restarting Tako, and is dropped if the agent has started working again.
 
 #### Project actions
 The play button in the sidebar footer (and ⌘P) runs your project's commands. Tako detects them from `package.json` scripts (with your package manager), `Cargo.toml`, `Package.swift`, `go.mod`, `pyproject.toml` or a `Makefile`, or you list them yourself:
@@ -332,27 +333,28 @@ Every agent started in Tako gets a `tako` MCP server (tools `mcp__tako__*`; answ
 | Tool | What it does |
 |---|---|
 | `list_terminals` | Who's doing what: state, summary, ports, branch |
-| `send_message` | Message another agent by `@label` |
+| `send_message` | Message another agent by `@label` (at most 8000 characters; send a file's path for more) |
 | `read_terminal` | Read an agent's or server's output, e.g. dev-server logs |
 | `set_status` | Post a one-line status to its card |
 | `rename_terminal` | Rename itself as the work changes (`@auth-refactor` → `@fix-login`); old names keep working |
-| `start_server` / `restart_server` | Run dev servers in their own labeled terminals. Starting one asks you first |
-| `start_agent` | Delegate a self-contained subtask to a new Claude or Codex agent in its own worktree. Asks you first; the new agent inherits the parent's account and permission choices and messages it back when done |
+| `start_server` / `restart_server` / `stop_server` | Run dev servers in their own labeled terminals, and hear whether they came up. Starting one asks you first; an agent stops only servers it started |
+| `start_agent` | Delegate a self-contained subtask to a new Claude or Codex agent in its own worktree. Asks you first; the new agent inherits the parent's account and permission choices, and its result (status, final reply, branch, changed files) goes back by itself |
 | `wait_for` | Block until another agent finishes its turn, waits on you or exits, or until a server prints a matching line, instead of polling |
 | `agent_changes` | Another agent's branch, commits since its base, changed files and optionally the patch, to review or build on its work |
 | `team_board` | A per-repository board shared across worktrees: signed notes for decisions and API contracts (kept in `.git/tako-board.json`), and file claims. A claim on a path someone else holds is refused and the holder is asked to release it; claims show in `list_terminals` and end when the agent exits |
 | `server_logs` | A server's output filtered by regex or to errors (with stack traces), and from a cursor so each read returns only new lines |
 | `notify_user` | A macOS notification mid-turn, for something you should see now (rate-limited per agent) |
+| `task_result` | How an agent's task ended (done, blocked, or a question), a summary and the tests it ran, when its brief asks for it. It goes back with the task's result |
 
-Sumi gets these plus its own: `standup`, `plan`, `remember` / `recall`, `arrange_view`, `save_layout` / `restore_layout`, `detach_terminals`, `watch_terminal`, `session_history`, `reopen_session`, `handle_waiting` / `stop_handling` / `answer_prompt`, `choose_option`, `trust_folder`, `sign_in`, `interrupt_agent`, `phone_mode`, `machine_status`, `set_policy`, and `close_terminal` (you confirm each close, outside Phone Mode).
+Sumi gets these plus its own: `standup`, `plan`, `remember` / `recall`, `arrange_view`, `save_layout` / `restore_layout`, `detach_terminals`, `watch_terminal`, `session_history`, `reopen_session`, `handle_waiting` / `stop_handling` / `answer_prompt`, `choose_option`, `trust_folder`, `sign_in`, `interrupt_agent`, `phone_mode`, `machine_status`, `set_policy`, and `close_terminal` (you confirm each close, and an agent that is busy or has unsaved work closes only on your word).
 
 Claude sessions are launched as `claude --name <label>`, so Claude's built-in cross-session messaging (`SendMessage`, `@mentions`) uses the same names. Messages wait until the receiving agent is at an empty prompt. They're never typed into a dialog or into something you're halfway through writing. Optional (App menu): deliver messages through Claude's **channels** API instead of typing.
 
 #### Usage
-The sidebar shows your 5-hour and weekly usage with reset times: Claude's from its statusLine (your own statusline still prints unchanged), Codex's from the session log Codex writes after every turn. Each card shows cost and the inspector shows context use. When an agent hits a rate limit, its card says when the limit resets, not just "failed", and offers to continue then or on another account.
+The sidebar shows your 5-hour and weekly usage with reset times: Claude's from its statusLine (your own statusline still prints unchanged), Codex's from the session log Codex writes after every turn. Each card shows cost and the inspector shows context use. Every reading shows its age, and an account that hasn't reported yet shows none rather than another's. When an agent hits a usage limit, its card says which one and when it resets, not just "failed", and offers to continue then or on another account.
 
 #### Several Claude and Codex accounts
-**Settings ▸ Accounts** (⌘,) adds more Claude Code or Codex sign-ins. Each extra account runs from its own folder (`CLAUDE_CONFIG_DIR` / `CODEX_HOME` under `~/.tako/accounts`), the way both CLIs separate accounts themselves. It gets its own login and history, and starts with your settings, skills, and instructions. Pick which account new agents use, or choose one per agent in New Session or with `ht new claude --account work`. Agents an agent starts inherit its account. Each account shows its own usage, so you can see which one has room. When an agent hits a limit, right-click it and choose **Move to Account**: its conversation is copied over and it resumes there. Your default account (`~/.claude`, `~/.codex`) is never touched.
+**Settings ▸ Accounts** (⌘,) adds more Claude Code or Codex sign-ins. Each extra account runs from its own folder (`CLAUDE_CONFIG_DIR` / `CODEX_HOME` under `~/.tako/accounts`), the way both CLIs separate accounts themselves. It gets its own login and history, and starts with your settings, skills, and instructions. Pick which account new agents use, or choose one per agent in New Session or with `ht new claude --account work`. Agents an agent starts inherit its account. Every Claude Code, Codex and Antigravity account shows what is used and left of each limit, when it resets and when that was read, and *Refresh Usage* asks each CLI for its own report without using a turn (Claude Code 2.1.273 or later). What a CLI doesn't say is shown as unknown, with the reason. When an agent hits a limit, click **Continue on** your other account on its card (or right-click ▸ **Move to Account** any time): the agent ends, its whole conversation is copied over (subagents, tool results, rewind snapshots and tasks included), and it carries on there. You make every switch; Tako never changes accounts by itself. Claude Code may ask once more before it continues a conversation from another account, and a folder new to that account asks for trust; both show on the card. Project memory and your MCP servers stay behind unless you turn them on for that account. To give a repository its own account, select one of its agents and use *Move to Account ▸ Use … for New Agents in …*. Tako tells you when a Claude sign-in has under three days left. Add only accounts that are yours.
 
 </details>
 
@@ -478,7 +480,7 @@ Tests/TakoTests       state machine, layout tree, checkpoints (real Git), agent 
 
 ### Status
 
-Tako is young and moves fast. On macOS 26 with Claude Code 2.1, it builds from source and passes its 662 tests (pure logic, the status state machine, the layout tree, checkpoints against real Git, Codex log parsing, accounts, process lifecycle, the Link protocol, real libghostty teardown), and `scripts/smoke.sh` passes all 54 of its end-to-end checks. These paths are verified live:
+Tako is young and moves fast. On macOS 26 with Claude Code 2.1, it builds from source and passes its 1,241 tests (pure logic, the status state machine, the layout tree, checkpoints against real Git, Codex log parsing, accounts, process lifecycle, the Link protocol, real libghostty teardown), and `scripts/smoke.sh` passes all 54 of its end-to-end checks. These paths are verified live:
 - labels and messaging
 - hook status
 - approvals from cards, notifications and `ht` (Allow / Always / Deny with reason)

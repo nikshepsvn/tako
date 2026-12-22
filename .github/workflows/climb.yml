@@ -1,0 +1,103 @@
+name: climb
+
+# Is this branch faster or lighter than main? Builds the merge base with main and the branch's
+# head (Release), then measures them in alternation on one machine: scripts/climb/measure.sh.
+# The comparison is in the run's summary; both metrics.json files are in the "climb" artifact.
+# A branch named climb/aa… measures its head against itself, which shows the harness's own noise.
+on:
+  push:
+    branches: ["climb/**"]
+    paths:
+      - "Sources/**"
+      - "Packages/**"
+      - "Resources/**"
+      - "project.yml"
+      - "scripts/embed-cef.sh"
+      - "scripts/climb/**"
+      - ".github/workflows/climb.yml"
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Commit or branch to compare with (default: the merge base with main)"
+        default: ""
+
+concurrency:
+  group: climb-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ${{ vars.MACOS_26_RUNNER || 'macos-26' }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain || true
+
+      - name: Tools
+        run: brew install xcodegen
+
+      # macos.yml builds libghostty on main; a miss here means its cache expired: run it again.
+      - name: Restore libghostty
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            GhosttyKit.xcframework
+            Resources/ghostty
+            Resources/terminfo
+          key: ghosttykit-${{ hashFiles('scripts/build-ghosttykit.sh') }}
+          fail-on-cache-miss: true
+
+      - name: Restore Chromium
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/Tako/cef
+          key: cef-${{ hashFiles('scripts/embed-cef.sh') }}
+
+      - name: Build both sides
+        env:
+          BASE: ${{ inputs.base }}
+        run: scripts/climb/build-sides.sh "$RUNNER_TEMP/climb"
+
+      - name: Settle the machine
+        run: |
+          # Tako's shell integration, which most users have, needs zsh as the login shell.
+          sudo chsh -s /bin/zsh "$USER"
+          sudo mdutil -a -i off >/dev/null 2>&1 || true
+          caffeinate -dimsu -t 3600 &
+          sleep 20
+
+      - name: Measure
+        run: |
+          source "$RUNNER_TEMP/climb/commits.env"
+          export CLIMB_BASE_COMMIT CLIMB_HEAD_COMMIT
+          # An A/A run also takes the slower look at idling long after launch.
+          EXTRA=(); if grep -q "A/A" "$RUNNER_TEMP/climb/sides.txt"; then EXTRA=(-l); fi
+          scripts/climb/measure.sh -o out ${EXTRA[@]+"${EXTRA[@]}"} "$RUNNER_TEMP/climb/base/Tako.app" "$RUNNER_TEMP/climb/head/Tako.app"
+
+      - name: Compare
+        if: always()
+        run: |
+          python3 scripts/climb/compare.py out/base/metrics.json out/head/metrics.json --noise scripts/climb/noise.json | tee out/comparison.txt
+          { cat "$RUNNER_TEMP/climb/sides.txt"; echo; python3 scripts/climb/compare.py out/base/metrics.json out/head/metrics.json --noise scripts/climb/noise.json --markdown; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: climb
+          path: |
+            out
+            !out/window-watch
+            ${{ runner.temp }}/climb/*.log
+            ${{ runner.temp }}/climb/sides.txt
+          if-no-files-found: warn

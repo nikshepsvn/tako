@@ -13,6 +13,7 @@ enum Checked<Value> {
 extension ControlHandler {
     static let defaultClaimMinutes = 120
     static let maxClaimPaths = 20
+    static let maxNote = 1000
 
     /// list_terminals rows, with the files each agent claimed.
     func listedInfo(_ session: TerminalSession) -> SessionInfo {
@@ -29,6 +30,57 @@ extension ControlHandler {
         }
         if target.kind == .browser { return .failure(.failure("@\(target.label) is a browser; use the browser tools")) }
         return .success(target)
+    }
+
+    // MARK: - read_terminal
+
+    /// More than this is rarely read and always paid for.
+    static let readLimit = 12_000
+
+    /// Another terminal for an agent: its state first, then what it shows, without the lines that
+    /// would only repeat.
+    func readForAgent(_ target: TerminalSession, _ request: ControlRequest) -> ControlResponse {
+        let state = store.describeForWait(target)
+        if request.flag == true {
+            switch lastAnswer(of: target) {
+            case .success(let answer): return .success(text: state + "\n\n" + Self.tail(answer, more: "read_terminal without last_reply shows its screen"))
+            case .failure(let refusal): return refusal
+            }
+        }
+        // A question it's blocked on has to be read whole.
+        let asked = max(1, min(request.lines ?? 40, 2000)), lines = target.state.needsAttention ? max(asked, 80) : asked
+        let raw = target.asleepScreen.map { $0.split(separator: "\n", omittingEmptySubsequences: false).suffix(lines).joined(separator: "\n") }
+            ?? target.surface.readText(lastLines: lines)
+        let screen = LogTail.lines(raw).map(Self.shortRule).joined(separator: "\n")
+        let earlier = AgentTranscript.beyondScreen(conversation(of: target, screen: raw, lines: lines), screen: screen)
+        let text = AgentTranscript.compose(conversation: earlier, screen: screen, lines: lines)
+        guard !text.isEmpty else { return .success(text: state + "\n(nothing on screen)") }
+        return .success(text: state + "\n" + Self.tail(text, more: "last_reply gives only an agent's answer, server_logs filters a server's output"))
+    }
+
+    private func lastAnswer(of target: TerminalSession) -> Checked<String> {
+        guard target.kind.isAgent else {
+            return .failure(.failure("@\(target.label) is a \(target.kind.displayName.lowercased()); only agents have a last reply. Leave out last_reply"))
+        }
+        if let answer = target.lastReply, !answer.isEmpty { return .success(answer) }
+        let working = target.state.key == AgentState.working.key
+        return .failure(.failure("@\(target.label) has no finished answer" + (working ? " yet: it is still working. wait_for it" : " that Tako saw")
+            + ", or read it without last_reply"))
+    }
+
+    /// The end of `text` when it is over the limit, from a line's start.
+    static func tail(_ text: String, limit: Int = readLimit, more: String) -> String {
+        guard text.count > limit else { return text }
+        let end = text.suffix(limit)
+        let whole = end.firstIndex(of: "\n").map { end[end.index(after: $0)...] } ?? end
+        return "(only the last \(limit) characters; \(more))\n" + whole
+    }
+
+    /// A line drawn across the screen says as much in four characters.
+    static func shortRule(_ line: String) -> String {
+        let text = line.trimmingCharacters(in: .whitespaces)
+        guard text.count > 8, let first = text.first, "─━═-=_".contains(first), text.allSatisfy({ $0 == first }) else { return line }
+        return String(repeating: first, count: 4)
     }
 
     // MARK: - wait_for
@@ -56,11 +108,24 @@ extension ControlHandler {
         case .success(let parsed): goal = parsed
         case .failure(let response): return reply(response)
         }
-        if targets.count == 1 {
-            return store.startWait(on: targets[0], caller: callerSession?.id, goal: goal.0, regex: goal.1, timeout: timeout, reply: reply)
-        }
         guard let mode = WaitGroup.Mode(rawValue: request.mode ?? "all") else { return reply(.failure("mode must be all or any")) }
-        store.startGroupWait(on: targets, caller: callerSession?.id, goal: goal.0, regex: goal.1, mode: mode, timeout: timeout, reply: reply)
+        let call = request.call, before = Set(store.agentTools.waits.keys)
+        let answer: ControlServer.Reply = { response in
+            DispatchQueue.main.async { MainActor.assumeIsolated { HeldCalls.finished(call) } }
+            reply(response)
+        }
+        if targets.count == 1 {
+            store.startWait(on: targets[0], caller: callerSession?.id, goal: goal.0, regex: goal.1, timeout: timeout, reply: answer)
+        } else {
+            store.startGroupWait(on: targets, caller: callerSession?.id, goal: goal.0, regex: goal.1, mode: mode, timeout: timeout, reply: answer)
+        }
+        let opened = Set(store.agentTools.waits.keys).subtracting(before)
+        guard !opened.isEmpty else { return }
+        // A cancelled wait must not go on counting toward the caller's limit.
+        HeldCalls.ifCallerLeaves(call) { [store] in
+            store.dropWaits(opened)
+            reply(.failure("cancelled"))
+        }
     }
 
     /// What the wait is for: a pattern in the output, or `until` (done by default).
@@ -96,14 +161,30 @@ extension ControlHandler {
             reply(.failure("@\(target.label) is a \(target.kind.displayName.lowercased()), not an agent with a workspace"))
             return
         }
+        guard !target.spec.isCloud else {
+            return reply(.failure("@\(target.label) runs in a cloud box, so its files aren't on this Mac. Ask it with send_message, or read what it reported with read_terminal"))
+        }
+        guard ["branch", "uncommitted"].contains(request.text ?? "branch") else { return reply(.failure("scope must be branch or uncommitted")) }
         let root = store.workspaceRoot(of: target)
         let paths = (request.paths ?? []).compactMap { ClaimPath.normalize($0, root: root) }
         let (path, base, label) = (target.spec.workPath, target.spec.baseBranch, target.label)
         let uncommitted = request.text == "uncommitted", patch = request.flag == true
+        let shared = sharedFolderNote(target)
         DispatchQueue.global(qos: .userInitiated).async {
             let report = AgentChanges.report(at: path, base: base, uncommitted: uncommitted, patch: patch, paths: paths)
-            reply(.success(text: "@\(label): " + report))
+            reply(.success(text: "@\(label): " + shared + report))
         }
+    }
+
+    /// Git knows folders, not authors: in one several agents work in, these aren't all `target`'s.
+    private func sharedFolderNote(_ target: TerminalSession) -> String {
+        let others = store.sessions.filter {
+            $0 !== target && $0.kind.isAgent && !$0.isSumi && !$0.spec.isCloud && $0.spec.workPath == target.spec.workPath
+        }
+        if !others.isEmpty {
+            return "shares its folder with \(others.map { "@" + $0.label }.joined(separator: ", ")), so some of these changes may be theirs.\n"
+        }
+        return target.spec.isWorktree ? "" : "works in the main checkout, not a worktree of its own, so some of these changes may be the user's.\n"
     }
 
     // MARK: - team_board
@@ -111,16 +192,19 @@ extension ControlHandler {
     func board(_ request: ControlRequest) -> ControlResponse {
         let action = request.text ?? "read"
         if action == "read", isUser, let target = resolve(request.target) {
-            return .success(text: store.readBoard(for: target, since: Int(request.since ?? "") ?? 0))
+            return .success(text: store.readBoard(for: target, since: request.since.flatMap { Int($0) }, limit: .max))
         }
         guard let agent = callerAgent else { return .failure("the team board works from inside an agent terminal") }
         switch action {
         case "read":
-            return .success(text: store.readBoard(for: agent, since: Int(request.since ?? "") ?? 0))
+            return .success(text: store.readBoard(for: agent, since: request.since.flatMap { Int($0) }))
         case "note":
             let text = sanitizeMessage(request.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return .failure("a note needs text") }
-            return .success(text: store.postNote(String(text.prefix(1000)), by: agent))
+            guard text.count <= Self.maxNote else {
+                return .failure("that note is \(text.count) characters; the most is \(Self.maxNote). Nothing was posted: put the details in a file and post its path")
+            }
+            return .success(text: store.postNote(text, by: agent))
         case "claim":
             switch claimPaths(request.paths, for: agent) {
             case .success(let paths):
@@ -158,38 +242,44 @@ extension ControlHandler {
 
     // MARK: - server_logs
 
-    func logs(_ request: ControlRequest) -> ControlResponse {
+    /// Lines Tako keeps and searches; a cursor stands for all of them.
+    static let logWindow = 2000
+    static let grepBudget: TimeInterval = 1
+
+    /// The agent's own pattern is searched for off the main thread, for a limited time, so no
+    /// pattern can hold up the app.
+    func logs(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         let target: TerminalSession
         switch readable(request.target) {
         case .success(let session): target = session
-        case .failure(let response): return response
+        case .failure(let response): return reply(response)
         }
-        let limit = max(1, min(request.lines ?? 100, 500))
-        let grep = request.pattern.flatMap { $0.isEmpty ? nil : $0 }
-        let errorsOnly = request.flag == true
-        let since = request.since.flatMap { $0.isEmpty ? nil : $0 }
-        // Filters look over the whole scrollback Tako keeps; a plain tail reads only what it shows.
-        let filtered = grep != nil || errorsOnly || since != nil
-        let all = LogTail.lines(store.recentOutput(of: target, lines: filtered ? 2000 : limit))
-        var lines = all
-        var notes: [String] = []
-        if let since {
-            if let after = LogTail.after(since, in: all) {
-                lines = after
+        let all = LogTail.lines(store.recentOutput(of: target, lines: Self.logWindow))
+        var found = LogLines(limit: max(1, min(request.lines ?? 100, 500)), lines: all)
+        if let since = request.since, !since.isEmpty {
+            found.isFiltered = true
+            if let newer = store.agentTools.logMarks.newer(than: since, in: all, of: target.id) {
+                found.lines = newer
             } else {
-                notes.append("(cursor not found: the output scrolled past it or was cleared; showing everything kept)")
+                found.notes.append("(cursor not found: the output was cleared or moved past it, or Tako restarted; showing everything kept)")
             }
         }
-        if errorsOnly { lines = LogTail.errors(lines) }
-        if let grep {
-            guard let regex = LogTail.regex(grep) else { return .failure("grep is empty") }
-            lines = lines.filter { LogTail.matches(regex, $0) }
+        if request.flag == true {
+            found.isFiltered = true
+            found.lines = LogTail.errors(found.lines)
         }
-        let shown = lines.suffix(limit)
-        if shown.count < lines.count { notes.append("(\(lines.count - shown.count) earlier matching lines left out)") }
-        let body = shown.isEmpty ? (filtered ? "(no matching lines)" : "(no output)") : shown.joined(separator: "\n")
         let state = "@\(target.label) is \(target.state.key)" + (target.state.detail.map { " (\($0))" } ?? "")
-        return .success(text: (notes + [body, "── \(state) · cursor \(LogTail.cursor(all)) (pass as since for newer lines) ──"]).joined(separator: "\n"))
+        found.footer = "── \(state) · cursor \(store.agentTools.logMarks.add(all, of: target.id)) (pass as since for newer lines) ──"
+        guard let grep = request.pattern, let regex = LogTail.regex(grep) else { return reply(.success(text: found.text)) }
+        found.isFiltered = true
+        if LogTail.isPlainText(grep) { found.notes.append("(grep isn't a valid regular expression, so it was searched for as plain text)") }
+        DispatchQueue.global(qos: .userInitiated).async { [found] in
+            var found = found
+            do { found.lines = try LogTail.matching(regex, in: found.lines, budget: Self.grepBudget) } catch {
+                return reply(.failure(PatternTooSlow.advice))
+            }
+            reply(.success(text: found.text))
+        }
     }
 
     // MARK: - notify_user
@@ -199,9 +289,37 @@ extension ControlHandler {
         let text = sanitizeMessage(request.text ?? "").split(whereSeparator: \.isNewline).joined(separator: " ")
             .trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return .failure("say what the user should know") }
-        switch store.notifyUser(String(text.prefix(200)), from: agent) {
-        case .success(let reply): return .success(text: reply)
+        let kept = String(text.prefix(200))
+        switch store.notifyUser(kept, from: agent) {
+        case .success(let reply): return .success(text: reply + (kept == text ? "" : ". It was cut to 200 characters: \(kept)"))
         case .failure(let error): return .failure(error.description)
         }
+    }
+
+    // MARK: - task_result
+
+    func taskResult(_ request: ControlRequest) -> ControlResponse {
+        guard let agent = callerAgent, !agent.isSumi else { return .failure("task_result works from inside an agent that was given a task") }
+        switch TaskReport.read(status: request.text, summary: request.label, tests: request.note) {
+        case .success(let report): return .success(text: store.recordTaskReport(report, by: agent))
+        case .failure(let error): return .failure(error.description)
+        }
+    }
+}
+
+/// A server_logs reply while it is put together.
+struct LogLines {
+    var limit: Int
+    var lines: [String]
+    var notes: [String] = []
+    var isFiltered = false
+    var footer = ""
+
+    var text: String {
+        let shown = lines.suffix(limit), left = lines.count - shown.count
+        // An unfiltered tail always has more above it; that needs no saying.
+        let cut = isFiltered && left > 0 ? ["(\(left) earlier matching lines left out)"] : []
+        let body = shown.isEmpty ? (isFiltered ? "(no matching lines)" : "(no output)") : shown.joined(separator: "\n")
+        return (notes + cut + [body, footer]).joined(separator: "\n")
     }
 }

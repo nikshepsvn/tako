@@ -1,0 +1,72 @@
+name: wave check
+
+# A quick check for work in progress on wave/** branches: compile, then run only the test files the
+# branch changed. The full suite (macos.yml) runs once the branches are merged together.
+on:
+  push:
+    branches: ["wave/**"]
+
+concurrency:
+  group: wave-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ${{ vars.MACOS_26_RUNNER || 'macos-26' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tools
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
+          xcodebuild -downloadComponent MetalToolchain || true
+          brew install xcodegen
+
+      - name: Restore libghostty
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            GhosttyKit.xcframework
+            Resources/ghostty
+            Resources/terminfo
+          key: ghosttykit-${{ hashFiles('scripts/build-ghosttykit.sh') }}
+          fail-on-cache-miss: true
+
+      - name: Restore Chromium
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/Tako/cef
+          key: cef-${{ hashFiles('scripts/embed-cef.sh') }}
+
+      - name: Design rules
+        run: scripts/lint-design.sh
+
+      - name: Build the app and tests
+        run: |
+          xcodegen generate
+          xcodebuild -project Tako.xcodeproj -scheme Tako -configuration Debug \
+            -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO build-for-testing > build.log 2>&1 || true
+          grep -E "error:|warning: .*Sources/|TEST BUILD (SUCCEEDED|FAILED)" build.log | sort -u || true
+          grep -q "TEST BUILD SUCCEEDED" build.log
+
+      - name: Run the changed tests
+        run: |
+          base=$(git merge-base HEAD origin/main)
+          only=()
+          while IFS= read -r file; do
+            [ -f "$file" ] || continue
+            while IFS= read -r name; do only+=("-only-testing:TakoTests/$name"); done \
+              < <(sed -nE 's/^.*class ([A-Za-z0-9_]+): *XCTestCase.*$/\1/p' "$file")
+          done < <(git diff --name-only "$base" HEAD -- Tests/TakoTests)
+          if [ ${#only[@]} -eq 0 ]; then echo "no test files changed"; exit 0; fi
+          printf '%s\n' "${only[@]}"
+          xcodebuild -project Tako.xcodeproj -scheme Tako -configuration Debug \
+            -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO "${only[@]}" test-without-building > test.log 2>&1 || true
+          grep -E "error:|Test Case .* failed|Executed|TEST EXECUTE (SUCCEEDED|FAILED)" test.log || true
+          grep -q "TEST EXECUTE SUCCEEDED" test.log

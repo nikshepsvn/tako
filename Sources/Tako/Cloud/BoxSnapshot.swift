@@ -1,0 +1,126 @@
+import Foundation
+
+/// One look at a box over the bridge link: which agents' tmux sessions run, and what they do.
+/// The box's own clock dates everything, so the two clocks never have to agree.
+struct BoxSnapshot: Equatable, Sendable {
+    struct Pane: Equatable, Sendable {
+        var alive: Bool
+        /// When its screen last changed, by the box's clock.
+        var activity: Int
+        /// CPU time its processes have used, ended children included, in 1/100 s.
+        var ticks: Int
+    }
+
+    var now: Int
+    /// By tmux session name.
+    var panes: [String: Pane] = [:]
+    /// Commits and files no remote has; only from a poll that asked for it.
+    var unpushed: Int?
+    var changed: Int?
+
+    /// Runs on the box. A process's CPU time counts for the agent whose pane started it; when a
+    /// child ends, Linux adds its time to the parent's, so the sum only grows while work is done.
+    /// `ht flush` sends on hooks that found no tunnel.
+    static func script(work: Bool) -> String {
+        #"""
+        h="$HOME/.tako/bin/ht"; [ -x "$h" ] && { "$h" flush </dev/null >/dev/null 2>&1 & }
+        echo "now $(date +%s)"
+        { tmux list-panes -a -F 'pane #{session_name} #{pane_dead} #{window_activity} #{pane_pid}' 2>/dev/null
+          cat "${TAKO_PROC_DIR:-/proc}"/[0-9]*/stat 2>/dev/null; } | awk '
+          $1 == "pane" { if (NF == 5) { n++; name[n] = $2; dead[n] = $3; seen[n] = $4; root[$5] = n }; next }
+          { pid = $1; sub(/^.*\) /, ""); up[pid] = $2; used[pid] = $12 + $13 + $14 + $15 }
+          END {
+            for (pid in used) { p = pid; for (i = 0; i < 64 && p > 1; i++) { if (p in root) { sum[root[p]] += used[pid]; break }; p = up[p] } }
+            for (i = 1; i <= n; i++) print "pane", name[i], dead[i], seen[i], sum[i] + 0
+          }'
+        """# + (work ? "\n" + workScript : "")
+    }
+
+    /// Counted over every branch and worktree of the project's clone, leaving out Tako's and
+    /// Claude's own worktree folders, which git would list as new files.
+    private static let workScript = #"""
+        for g in "$HOME"/work/*/.git; do
+          [ -d "$g" ] || continue
+          r="${g%/.git}"
+          u=$(git -C "$r" rev-list --count HEAD --branches --not --remotes 2>/dev/null) || continue
+          c=$(git -C "$r" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while IFS= read -r w; do
+            git --no-optional-locks -C "$w" status --porcelain -- . ':(exclude).tako' ':(exclude).claude/worktrees' 2>/dev/null
+          done | grep -c .)
+          echo "work $u $c"
+        done
+        """#
+
+    init?(_ output: String) {
+        var now: Int?
+        for line in output.split(separator: "\n") {
+            let fields = line.split(separator: " ").map(String.init)
+            switch fields.first {
+            case "now" where fields.count == 2: now = Int(fields[1])
+            case "pane" where fields.count == 5:
+                guard let activity = Int(fields[3]), let ticks = Int(fields[4]) else { continue }
+                let pane = Pane(alive: fields[2] == "0", activity: activity, ticks: ticks)
+                // A session with several panes runs while any does.
+                if panes[fields[1]]?.alive != true { panes[fields[1]] = pane }
+            case "work" where fields.count == 3:
+                guard let ahead = Int(fields[1]), let files = Int(fields[2]) else { continue }
+                unpushed = (unpushed ?? 0) + ahead
+                changed = (changed ?? 0) + files
+            default: continue
+            }
+        }
+        guard let now else { return nil }
+        self.now = now
+    }
+}
+
+/// Signs of life of one agent on a box, from one poll to the next. Hooks say what an agent means
+/// to do; this says whether anything happens, which is what a paid box is judged by.
+struct AgentPulse: Equatable {
+    /// A tenth of a core over a whole poll: a build or a test run, not an idle prompt.
+    static let busyTicksPerSecond = 10.0
+    /// How old a poll may be to say anything about now.
+    static let fresh: TimeInterval = 45
+    /// An agent that says it works redraws its screen every second or so.
+    static let stillAfter: TimeInterval = 120
+
+    private var last: (now: Int, ticks: Int)?
+    private(set) var seenAt: Date?
+    private(set) var lastCPU: Date?
+    private(set) var lastOutput: Date?
+
+    static func == (a: AgentPulse, b: AgentPulse) -> Bool {
+        a.last?.now == b.last?.now && a.last?.ticks == b.last?.ticks && a.seenAt == b.seenAt && a.lastCPU == b.lastCPU && a.lastOutput == b.lastOutput
+    }
+
+    mutating func note(_ pane: BoxSnapshot.Pane, boxNow: Int, at date: Date) {
+        if let last, boxNow > last.now, Double(pane.ticks - last.ticks) / Double(boxNow - last.now) >= Self.busyTicksPerSecond { lastCPU = date }
+        lastOutput = date.addingTimeInterval(-Double(max(0, boxNow - pane.activity)))
+        last = (boxNow, pane.ticks)
+        seenAt = date
+    }
+
+    func isBusy(at now: Date) -> Bool { lastCPU.map { now.timeIntervalSince($0) < Self.fresh } ?? false }
+
+    /// Tako can see the box, and since `date` nothing has moved on it for two minutes.
+    func isStill(since date: Date, at now: Date) -> Bool {
+        guard let seenAt, now.timeIntervalSince(seenAt) < Self.fresh else { return false }
+        let moved = [date, lastCPU, lastOutput].compactMap { $0 }.max() ?? date
+        return now.timeIntervalSince(moved) >= Self.stillAfter
+    }
+}
+
+extension BoxActivity {
+    /// What one agent says about its box. An agent that isn't in a turn counts only by the CPU
+    /// time it uses: its prompt may redraw all day.
+    init(state: AgentState, lastHook: Date, stateChanged: Date, pulse: AgentPulse?, now: Date) {
+        let inTurn = state == .working
+        self.init(hasPanes: true, working: inTurn || pulse?.isBusy(at: now) == true,
+                  lastSign: [lastHook, stateChanged, pulse?.lastCPU, inTurn ? pulse?.lastOutput : nil].compactMap { $0 }.max())
+    }
+
+    /// The project's agents together: one that works keeps the box for all.
+    func merged(with other: BoxActivity) -> BoxActivity {
+        BoxActivity(hasPanes: hasPanes || other.hasPanes, working: working || other.working,
+                    lastSign: [lastSign, other.lastSign].compactMap { $0 }.max())
+    }
+}

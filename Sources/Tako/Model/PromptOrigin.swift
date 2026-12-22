@@ -8,7 +8,7 @@ import Foundation
 enum PromptOrigin: Equatable {
     /// Typed (or pasted) by the user.
     case user
-    /// Typed by Tako on another agent's behalf ("Message from @…").
+    /// Typed by Tako: another agent's message ("Message from @…"), or its own note ("Tako: …").
     case agent
     /// A wrapper the agent's harness injected; the tag name, e.g. "task-notification".
     case harness(String)
@@ -25,7 +25,7 @@ enum PromptOrigin: Equatable {
 
     init(_ prompt: String) {
         let text = prompt.drop { $0.isWhitespace }
-        if text.hasPrefix(agentMessagePrefix) { self = .agent; return }
+        if text.hasPrefix(agentMessagePrefix) || text.hasPrefix(takoNotePrefix) { self = .agent; return }
         guard text.hasPrefix("<") else { self = .user; return }
         let name = text.dropFirst().prefix { $0.isLetter || $0 == "-" || $0 == "_" }
         let next = text.dropFirst(1 + name.count).first

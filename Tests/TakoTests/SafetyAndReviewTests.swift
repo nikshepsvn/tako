@@ -188,6 +188,8 @@ final class SafetyAndReviewTests: XCTestCase {
     func testSanitizeStripsEscapesAndBidi() {
         let hostile = "hi\u{1b}[201~\u{1b}]0;x\u{07}\u{202E}there\nnext"
         XCTAssertEqual(sanitizeMessage(hostile), "hi[201~]0;xthere\nnext")
+        let long = String(repeating: "a", count: 20_000)
+        XCTAssertEqual(sanitizeMessage(long).count, 20_000, "what is too long is refused by the caller, never cut here")
     }
 
     func testSafeIdentifiers() {
@@ -281,6 +283,10 @@ final class SafetyAndReviewTests: XCTestCase {
         try Data(repeating: 0x0A, count: 300 * 1024).write(to: dir.appendingPathComponent("big.txt"))
         try "one\n".write(to: dir.appendingPathComponent("small.txt"), atomically: true, encoding: .utf8)
         XCTAssertEqual(Review.diffStat(at: dir.path, base: nil), DiffStat(added: 1, removed: 0, files: 2))
+        // The whole checkout, also for an agent working in a folder of it.
+        let sub = dir.appendingPathComponent("sub")
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        XCTAssertEqual(Review.diffStat(at: sub.path, base: nil), DiffStat(added: 1, removed: 0, files: 2))
     }
 
     func testSplitPatchKeysEachFile() {

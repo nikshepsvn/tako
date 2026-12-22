@@ -31,7 +31,7 @@ enum MainMenu {
 
     private static func appMenu(_ target: AppDelegate) -> NSMenu {
         let menu = NSMenu(title: "Tako")
-        menu.addItem(item("About Tako", #selector(NSApplication.orderFrontStandardAboutPanel(_:))))
+        menu.addItem(item("About Tako", #selector(AppDelegate.showAbout(_:)), target: target))
         menu.addItem(.separator())
         menu.addItem(item("Settings…", #selector(AccountsController.showSettings(_:)), ",", target: AccountsController.shared))
         menu.addItem(item("Accounts…", #selector(AccountsController.showAccounts(_:)), target: AccountsController.shared))
@@ -82,8 +82,13 @@ enum MainMenu {
         return menu
     }
 
-    private static func editMenu(_ target: AppDelegate) -> NSMenu {
+    static func editMenu(_ target: AppDelegate) -> NSMenu {
         let menu = NSMenu(title: "Edit")
+        // Undo and Redo are answered by the text field or editor in focus; no class declares them.
+        menu.addItem(item("Undo", Selector(("undo:")), "z"))
+        menu.addItem(item("Redo", Selector(("redo:")), "z", [.command, .shift]))
+        menu.addItem(.separator())
+        menu.addItem(item("Cut", #selector(NSText.cut(_:)), "x"))
         menu.addItem(item("Copy", #selector(TerminalSurfaceView.copy(_:)), "c"))
         menu.addItem(item("Paste", #selector(TerminalSurfaceView.paste(_:)), "v"))
         menu.addItem(item("Select All", #selector(NSResponder.selectAll(_:)), "a"))
@@ -145,6 +150,7 @@ enum MainMenu {
     private static func goMenu(_ target: AppDelegate) -> NSMenu {
         let menu = NSMenu(title: "Go")
         menu.addItem(item("Go to…", #selector(AppDelegate.showSwitcher(_:)), "p", target: target))
+        menu.addItem(item("Continue Interrupted Agents", #selector(AppDelegate.continueInterrupted(_:)), target: target))
         menu.addItem(item("Next Waiting on You", #selector(AppDelegate.nextWaiting(_:)), "j", target: target))
         menu.addItem(item("Standup", #selector(AppDelegate.showStandup(_:)), "j", [.command, .option], target: target))
         menu.addItem(item("Allow Next Request", #selector(AppDelegate.allowNext(_:)), "y", [.command, .option], target: target))

@@ -25,7 +25,7 @@ enum ControlCommand: String, Codable {
     case layouts       // Sumi's named layouts: text = save | restore | list, label = name
     case watch         // Sumi hears when target finishes; text = its note for then
     case history       // Sumi's closed sessions: text = list | reopen, targets for reopen
-    case heavy         // heavy-job slot: text = acquire (replies when granted) | release, pid = holder
+    case heavy         // heavy-job slot: text = acquire (replies when granted; command names it) | place | release, pid = holder
     case detach        // Sumi pops tiles into their own windows: text = out | back, targets
     case machine       // Sumi and the steward: text = status | policy (count = agent cap, targets = pinned)
     case delegate      // Sumi handles target's waits: text = handle | stop | list (label = scope, count, note)
@@ -38,12 +38,14 @@ enum ControlCommand: String, Codable {
     case changes       // target's diff: text = branch | uncommitted, patch, paths
     case board         // the project's team board: text = read | note | claim | release
     case logs          // target's output filtered: pattern (grep), errors in submit, since, lines
+    case result        // how the caller's task ended: text = done | blocked | question, label = summary, note = tests
     // Sumi's on-demand cleanup:
     case orphans       // processes Tako started whose terminal is gone: text = list | kill, targets = pids
     case doctor        // Tako's health summary, for the user (`ht doctor`) or Sumi
     // Tako Link, the user's side (`ht link`): text = status | on | off | name | pair | confirm | cancel
     // | unpair | approve | deny; label = name, peer or approval id; payload = edited text
     case link
+    case quit          // quits Tako the way its menu does (`ht quit`); submit = even with agents mid-turn
 }
 
 struct ControlRequest: Codable {
@@ -70,6 +72,9 @@ struct ControlRequest: Codable {
     var worktree: Bool?
     /// For `new`: the Claude/Codex account an agent runs on.
     var account: String?
+    /// For `new`: the model and effort an agent runs on, by the CLI's own names. Nil is its default.
+    var model: String?
+    var effort: String?
     /// For `hook`: when the hook process started (continuous clock, ns), to order events.
     var sentAt: UInt64?
     /// For `arrange`: the grid's tiles, as a tree of splits whose leaves are labels.
@@ -84,6 +89,8 @@ struct ControlRequest: Codable {
     var note: String?
     /// For `approve` from Sumi in Phone Mode: the user said yes to this request on their phone.
     var userApproved: Bool?
+    /// For `approve` from Sumi: which of the agent's requests the answer is for.
+    var requestID: String?
     /// For Sumi's `act` and `close`: the user asked for this directly, in their own words, in the
     /// turn Sumi is acting in. Tako checks that the turn was the user's (`turnFromUser`).
     var userRequested: Bool?
@@ -113,6 +120,9 @@ struct ControlRequest: Codable {
     /// last poll. Sent, even empty, only by pollers that confirm; an older `ht` leaves it out
     /// and its hand-off counts as delivery, as before.
     var acks: [String]?
+    /// Names this call while it is open, so work held for it can end when its caller hangs up.
+    /// Set by ControlServer; whatever a client sends here is overwritten.
+    var call: String?
 }
 
 /// The most agents one start_agent call may start on the same task.
@@ -180,6 +190,8 @@ struct ControlResponse: Codable {
     var text: String?
     /// For `browser`: the DevTools endpoint the browser is actually listening on.
     var endpoint: String?
+    /// For `browser`: something the agent should be told besides the label in `text`.
+    var note: String?
 
     static func success(text: String? = nil) -> ControlResponse {
         ControlResponse(ok: true, text: text)

@@ -8,15 +8,36 @@ enum CodexUsage {
         var limits: RateLimits?
         /// Set when Codex says a limit was hit (e.g. "primary").
         var limitReached: Bool
+        /// When the CLI said so. A log's file date won't do: a copy keeps it, and any line moves it.
+        var at: Date?
+        /// The model and effort of the newest turn.
+        var model: String?
+        var effort: ReasoningEffort?
     }
 
     /// The newest reading in a session log's text, scanning from the end.
     static func latest(in text: Substring) -> Reading? {
-        for line in text.split(separator: "\n").reversed() where line.contains("\"token_count\"") {
+        let lines = text.split(separator: "\n")
+        for line in lines.reversed() where line.contains("\"token_count\"") {
             guard let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
                   let payload = json["payload"] as? [String: Any],
                   payload["type"] as? String == "token_count" else { continue }
-            return reading(from: payload)
+            var reading = reading(from: payload)
+            if let turn = turnContext(in: lines) { (reading.model, reading.effort) = (turn.model, turn.effort) }
+            reading.at = (json["timestamp"] as? String).flatMap(LimitStop.timestamp)
+            return reading
+        }
+        return nil
+    }
+
+    /// Codex writes a `turn_context` as each turn starts: the model and effort it runs with. Nil
+    /// when the newest turn is longer than the text.
+    private static func turnContext(in lines: [Substring]) -> (model: String, effort: ReasoningEffort?)? {
+        for line in lines.reversed() where line.contains("\"turn_context\"") {
+            guard let json = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  json["type"] as? String == "turn_context", let payload = json["payload"] as? [String: Any],
+                  let model = payload["model"] as? String else { continue }
+            return (model, (payload["effort"] as? String).map(ReasoningEffort.init(rawValue:)))
         }
         return nil
     }
@@ -29,24 +50,43 @@ enum CodexUsage {
             reading.contextPercent = min(100, used / window * 100)
         }
         if let limits = payload["rate_limits"] as? [String: Any] {
-            var parsed = RateLimits()
-            // Windows come as primary/secondary; which is which depends on the plan, so sort
-            // them by length: up to a day is the short window, longer is the weekly one.
-            for key in ["primary", "secondary"] {
-                guard let entry = limits[key] as? [String: Any], let percent = entry["used_percent"] as? Double else { continue }
-                let reset = (entry["resets_at"] as? Double).map { Date(timeIntervalSince1970: $0) }
-                if (entry["window_minutes"] as? Double ?? 0) <= 1440 {
-                    parsed.fiveHourPercent = percent
-                    parsed.fiveHourResets = reset
-                } else {
-                    parsed.sevenDayPercent = percent
-                    parsed.sevenDayResets = reset
-                }
-            }
-            if parsed != RateLimits() { reading.limits = parsed }
+            reading.limits = windows(limits, percent: "used_percent", resets: "resets_at", minutes: "window_minutes")
             reading.limitReached = limits["rate_limit_reached_type"] is String
         }
         return reading
+    }
+
+    /// A `RateLimitSnapshot` from the app-server: the same windows as the log's, in camelCase. Nil
+    /// for a separate limit of one model or feature, which isn't the account's.
+    static func limits(fromSnapshot snapshot: [String: Any]) -> RateLimits? {
+        guard (snapshot["limitId"] as? String ?? "codex") == "codex" else { return nil }
+        return windows(snapshot, percent: "usedPercent", resets: "resetsAt", minutes: "windowDurationMins")
+    }
+
+    /// The windows of a limit kept apart from the account's own.
+    static func scoped(_ snapshot: [String: Any], name: String) -> [ScopedLimit] {
+        guard let limits = windows(snapshot, percent: "usedPercent", resets: "resetsAt", minutes: "windowDurationMins") else { return [] }
+        return [limits.fiveHourPercent.map { ScopedLimit(name: name, isWeekly: false, percent: $0, resets: limits.fiveHourResets) },
+                limits.sevenDayPercent.map { ScopedLimit(name: name, isWeekly: true, percent: $0, resets: limits.sevenDayResets) }]
+            .compactMap { $0 }
+    }
+
+    /// Windows come as primary/secondary; which is which depends on the plan, so sort them by
+    /// length: up to a day is the short window, longer is the weekly one.
+    private static func windows(_ limits: [String: Any], percent: String, resets: String, minutes: String) -> RateLimits? {
+        var parsed = RateLimits()
+        for key in ["primary", "secondary"] {
+            guard let entry = limits[key] as? [String: Any], let used = entry[percent] as? Double else { continue }
+            let reset = (entry[resets] as? Double).map { Date(timeIntervalSince1970: $0) }
+            if (entry[minutes] as? Double ?? 0) <= 1440 {
+                parsed.fiveHourPercent = used
+                parsed.fiveHourResets = reset
+            } else {
+                parsed.sevenDayPercent = used
+                parsed.sevenDayResets = reset
+            }
+        }
+        return parsed == RateLimits() ? nil : parsed
     }
 
     /// The session log for a thread, under the account's `sessions/YYYY/MM/DD/`. Recent days are
@@ -88,6 +128,11 @@ enum CodexUsage {
             if newest != nil { break }
         }
         return newest?.url
+    }
+
+    /// The last reading in the newest log under an account's root.
+    static func newestReading(in root: URL) -> Reading? {
+        newestLog(in: root).flatMap { tail(of: $0) }.flatMap { latest(in: $0) }
     }
 
     /// The last 256 KB of a log: token_count events are written at the end of every turn.

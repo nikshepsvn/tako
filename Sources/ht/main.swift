@@ -9,7 +9,7 @@ usage: ht <command>
   ls [--json]                      list terminals with status, summary, ports
   send @label <text> [--no-enter]  type a message into a terminal and submit it
   read @label [-n lines]           print a terminal's recent output (default 60 lines)
-  new <claude|codex|agy|shell|server|browser> [@label] [--cwd dir] [--worktree] [--account name] [--task "…"] [-- command…]
+  new <claude|codex|agy|shell|server|browser> [@label] [--cwd dir] [--worktree] [--account name] [--model name] [--effort level] [--task "…"] [-- command…]
   approve|always|deny @label        answer the prompt an agent is waiting on
   status <text>                    set this agent's card status (inside an agent terminal)
   key @label <key>…                press keys, e.g. `ht key @api down enter` (enter, esc, tab,
@@ -28,6 +28,7 @@ usage: ht <command>
   heavy -- <command…>              wait for a heavy-job slot (builds, tests), then run the command
   doctor                           health checks: a day of hooks, messages and gc, memory, helpers, channels
   sumi                             start Sumi if it isn't running
+  quit [--now]                     quit Tako; refuses while an agent is mid-turn, unless --now
   link [status|on|off|name <n>|pair <peer>|confirm|cancel|unpair <peer>|approve <id> [text]|deny <id>
        |add <name> <fingerprint> <host:port>]
                                    Tako Link: friends' Takos on this network (status prints JSON)
@@ -54,6 +55,14 @@ func request(_ cmd: ControlCommand, configure: (inout ControlRequest) -> Void = 
 func requireOK(_ response: ControlResponse) -> ControlResponse {
     if !response.ok { fail("ht: \(response.error ?? "failed")") }
     return response
+}
+
+/// `name value`, taken out of `arguments`; nil when it isn't there.
+func takeOption(_ name: String, from arguments: inout [String]) -> String? {
+    guard let index = arguments.firstIndex(of: name) else { return nil }
+    guard index + 1 < arguments.count else { fail("\(name) needs a value") }
+    defer { arguments.removeSubrange(index...(index + 1)) }
+    return arguments[index + 1]
 }
 
 func formatTable(_ sessions: [SessionInfo]) -> String {
@@ -105,7 +114,7 @@ case "read":
     print(requireOK(request(.read) { $0.target = target; $0.lines = lines }).text ?? "")
 
 case "new":
-    guard let kind = args.first else { fail("usage: ht new <claude|codex|agy|shell|server|browser> [@label] [--cwd dir] [--account name] [-- command…]") }
+    guard let kind = args.first else { fail("usage: ht new <claude|codex|agy|shell|server|browser> [@label] [--cwd dir] [--account name] [--model name] [--effort level] [-- command…]") }
     var rest = Array(args.dropFirst())
     var commandParts: [String] = []
     if let dash = rest.firstIndex(of: "--") {
@@ -124,6 +133,7 @@ case "new":
         account = rest[index + 1]
         rest.removeSubrange(index...(index + 1))
     }
+    let model = takeOption("--model", from: &rest), effort = takeOption("--effort", from: &rest)
     let task = rest.firstIndex(of: "--task").flatMap { $0 + 1 < rest.count ? rest[$0 + 1] : nil }
     if let index = rest.firstIndex(of: "--task") { rest.removeSubrange(index...min(index + 1, rest.count - 1)) }
     let response = requireOK(request(.new) {
@@ -135,6 +145,8 @@ case "new":
         $0.from = callerSession
         $0.worktree = worktree
         $0.account = account
+        $0.model = model
+        $0.effort = effort
     })
     print(response.text ?? "created")
 
@@ -186,20 +198,24 @@ case "agy-launch":
     }
 
 case "hook" where args.first == "agy":
-    // agy's events, translated into the names Tako reads (AgyHooks); it always gets `{}` back.
-    if callerSession != nil {
+    // agy's events, translated into the names Tako reads (AgyHooks). It gets `{}` back, or Tako's
+    // heads-up about its last edit (AgyAdvice).
+    var output = AgyHooks.reply
+    if let session = callerSession {
         let payload = FileHandle.standardInput.readDataToEndOfFile()
-        if let json = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
-           let event = AgyHooks.translate(json),
+        let json = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] ?? [:]
+        let advice = AgyAdvice(session: session)
+        if json["hookEventName"] as? String == "PreInvocation", let kept = advice.take() { output = kept }
+        if let event = AgyHooks.translate(json),
            let data = try? JSONSerialization.data(withJSONObject: event) {
             var req = ControlRequest(cmd: .hook)
             req.source = "agy"
             req.payload = String(decoding: data, as: UTF8.self)
             req.sentAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-            _ = try? sendControlRequest(req, timeout: 5)
+            if let reply = (try? sendControlRequest(req, timeout: 5))?.text, !reply.isEmpty { advice.keep(reply: reply) }
         }
     }
-    print(AgyHooks.reply)
+    print(output)
     exit(0)
 
 case "hook":
@@ -272,6 +288,10 @@ case "browser":
 
 case "doctor":
     print(requireOK(request(.doctor) { $0.from = callerSession }).text ?? "")
+
+case "quit":
+    let now = args.contains("--now")
+    print(requireOK(request(.quit) { $0.from = callerSession; $0.submit = now }).text ?? "quitting")
 
 case "sumi":
     print(requireOK(request(.sumi) { $0.text = "start" }).text ?? "ok")

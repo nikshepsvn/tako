@@ -93,6 +93,13 @@ targets:
         Debug:
           PRODUCT_BUNDLE_IDENTIFIER: dev.hyperterm.app.dev
     postBuildScripts:
+      - name: Stamp build
+        script: |
+          "$SRCROOT/scripts/stamp-build.sh" "$TARGET_BUILD_DIR/$INFOPLIST_PATH" "$SRCROOT"
+        # Named as an input so it runs after Xcode has written the plist, and before signing.
+        inputFiles:
+          - $(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)
+        basedOnDependencyAnalysis: false
       - name: Embed ht CLI
         script: |
           set -e
