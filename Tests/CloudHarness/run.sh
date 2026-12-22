@@ -9,6 +9,8 @@
 #                                           <repo>: a public GitHub repo's https URL, or a checkout of one
 #     LIVE_COLD=1  instead: one agent on one box, stopped for 11 minutes, so that boat has let its memory go
 #     LIVE_TEN=1   instead: ten agents at once, on the three boxes Tako picks for them
+#     LIVE_LINK=1  instead: approvals, MCP calls, the Mac's sleep, mosh, a killed link, a taken port, a Tako
+#                  that crashes and starts again; one box
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 H="$ROOT/Tests/CloudHarness"
@@ -22,7 +24,7 @@ fi
 printf 'module GhosttyKit {\n  header "ghostty.h"\n  export *\n}\n' > "$W/Sources/GhosttyKit/module.modulemap"
 cp "$H/XCTestShim.swift" "$W/Sources/XCTest/XCTest.swift"
 cp "$H/FeaturesLive.swift" "$W/Sources/FeaturesLive/main.swift"
-cp "$H/FeaturesSupport.swift" "$W/Sources/FeaturesLive/FeaturesSupport.swift"
+cp "$H/FeaturesSupport.swift" "$H/FeaturesLink.swift" "$W/Sources/FeaturesLive/"
 rm -f "$W"/Sources/Runner/*Tests.swift
 for t in BoatProviderTests BoxManagerTests CloudTransportTests BoxBootstrapTests CloudBridgeTests CloudSafetyTests CloudFastTests CloudSetupTests BridgeTests BoxPortsTests SwarmTests BoxListTests BoxWorkTests ProjectBoxesTests BoxSignInTests CloudSignInsTests CarrySupport CarryEnvTests CarryWorkTests CarrySetupTests GitFixture ChromeHelperTests MessagingTestSupport; do
   ln -sfn "$ROOT/Tests/TakoTests/$t.swift" "$W/Sources/Runner/$t.swift"

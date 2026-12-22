@@ -5,6 +5,7 @@
 //        (env: HT_HOME, a new folder; XCTestConfigurationFilePath; TAKO_CLOUD_TRANSPORT=ssh)
 //        LIVE_COLD=1  only a box stopped for 11 minutes, when boat has let its memory go: 1 box, 18 minutes
 //        LIVE_TEN=1   only ten agents at once, on the boxes Tako picks for them: 3 boxes, 8 minutes
+//        LIVE_LINK=1  only the link between agent and Tako (FeaturesLink.swift): 1 box over mosh, 9 minutes
 // It works in a clone of its own and never in the checkout given. At most 2 boxes, $0.25 and 8
 // minutes unless said otherwise. HT_HOME/live/boxes-made lists the boxes it made, for whoever has to clean up after a kill.
 // Prints PASS or FAIL for each check, then RESULT OK or RESULT FAIL.
@@ -15,23 +16,21 @@ import Foundation
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
-let started = Date()
+/// Set when this program started itself again, for the check of a crash.
+let again = Again.read(ProcessInfo.processInfo.environment)
+let started = again?.started ?? Date()
 enum Mode: Sendable {
-    case all, cold, ten
+    case all, cold, ten, link
 
     /// At most so many boxes, each a request to boat that is let through.
-    var boxes: Int { self == .all ? 2 : self == .cold ? 1 : 3 }
+    var boxes: Int { self == .all ? 2 : self == .ten ? 3 : 1 }
     /// Seconds after which the scenario is cut off; ending it and deleting the boxes takes up to a minute more.
-    var longest: Double { self == .cold ? 960 : 400 }
+    var longest: Double { self == .cold ? 960 : self == .link ? 480 : 400 }
 
-    /// Nil when both are asked for.
+    /// Nil when more than one is asked for.
     static func chosen(_ environment: [String: String]) -> Mode? {
-        switch (environment["LIVE_COLD"] == "1", environment["LIVE_TEN"] == "1") {
-        case (false, false): return .all
-        case (true, false): return .cold
-        case (false, true): return .ten
-        case (true, true): return nil
-        }
+        let asked = [("LIVE_COLD", Mode.cold), ("LIVE_TEN", .ten), ("LIVE_LINK", .link)].filter { environment[$0.0] == "1" }
+        return asked.count > 1 ? nil : asked.first?.1 ?? .all
     }
 }
 /// boat keeps a stopped box's machine, with its memory, for about 10 minutes.
@@ -48,7 +47,13 @@ struct Stop: Error, CustomStringConvertible {
     init(_ why: String) { description = why }
 }
 
-extension Pty { func shows(_ text: String, since mark: Int = 0) -> Bool { self.text(since: mark).contains(text) } }
+extension Pty {
+    /// Without regard to spaces: mosh and tmux may move the cursor instead of writing one, and wrap a line.
+    func shows(_ text: String, since mark: Int = 0) -> Bool {
+        func bare(_ text: String) -> String { text.filter { !$0.isWhitespace } }
+        return bare(self.text(since: mark)).contains(bare(text))
+    }
+}
 
 /// A pane with a real shell in it, without libghostty.
 @MainActor
@@ -89,14 +94,15 @@ final class Scenario {
     var envValue = "takolive" + random()
     var oldValues: [String] = []
     /// A `claude setup-token` token saved by an older Tako, which must stay on this Mac.
-    let oldToken = "takolivetoken" + random()
+    var oldToken = "takolivetoken" + random()
+    var hookKey = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
     /// Everything that may be in no log, argument or file but its own.
     var secrets: [String] { oldValues + [envValue, oldToken] + agents.map { HookServer.remoteToken(for: $0.id) } }
 
     var project = CloudProject(root: "", name: "")
     var clone = URL(fileURLWithPath: "/")
     var agents: [Agent] = []
-    var hooks: [String: [(event: String, prompt: String?, at: Date)]] = [:]
+    var hooks: [String: [(event: String, prompt: String?, talk: String?, at: Date)]] = [:]
     /// How many of Tako's own times were printed.
     var timed = 0
     var envQuestions: [[String]] = []
@@ -154,7 +160,7 @@ final class Scenario {
         UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain)
         UserDefaults.standard.setVolatileDomain(settings, forName: UserDefaults.argumentDomain)
         guard CloudSettings.dailyDollars == 0.25, !CloudSettings.sharesGitHub, !CloudSettings.forced else { throw Stop("the run's own settings don't hold") }
-        HookServer.loadRemoteSecret = { SymmetricKey(size: .bits256) }
+        HookServer.loadRemoteSecret = { [hookKey] in SymmetricKey(data: hookKey) }
         try Vault.save(oldToken, service: Vault.claudeTokenService)
         Wire.shared.watch(secret: oldToken)
         Wire.shared.watch(secret: envValue)
@@ -184,8 +190,8 @@ final class Scenario {
         let bridge = BridgeRouter(store: store)
         let server = HookServer(advisor: { _, _ in nil }, router: { bridge.route($0, session: $1, connection: $2) }) { [store] source, sessionID, body, sentAt in
             let hook = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
-            let event = hook?["hook_event_name"] as? String ?? "?", prompt = hook?["prompt"] as? String
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.hooks[sessionID.uppercased(), default: []].append((event, prompt, Date())) } }
+            let event = hook?["hook_event_name"] as? String ?? "?", prompt = hook?["prompt"] as? String, talk = hook?["session_id"] as? String
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.hooks[sessionID.uppercased(), default: []].append((event, prompt, talk, Date())) } }
             store.receiveHook(source: source, sessionID: sessionID, payload: body, sentAt: sentAt)
         }
         try server.start()
@@ -413,6 +419,11 @@ final class Scenario {
     // MARK: - The scenario
 
     func run(_ source: String) async throws {
+        if let again {
+            try setUp()
+            try await part("after the crash") { try await self.afterCrash(again) }
+            return lastChecks()
+        }
         say("-- a clone with work of every kind")
         try makeClone(of: source)
         try setUp()
@@ -433,7 +444,13 @@ final class Scenario {
             try await part("box 1 stopped, and started again when its memory is gone") { try await self.stopAndStart(a) }
         case .ten:
             try await part("ten agents at once") { try await self.tenAtOnce() }
+        case .link:
+            try await link()
         }
+        lastChecks()
+    }
+
+    private func lastChecks() {
         let more = mode.boxes - 1
         check("only questions a user expects: the env files once, another box \(more == 0 ? "never" : more == 1 ? "once" : "at most \(more) times")",
               envQuestions.count == 1 && (mode == .ten ? questions.count <= more : questions.count == more), "env files \(envQuestions.count) times; \(questions)")
@@ -625,7 +642,7 @@ final class Scenario {
 
     /// Tells a box that was started again from one whose memory was kept: the kernel's run, the agent's process with
     /// the moment it began, and what /dev/shm is.
-    private func life(_ a: Agent, _ box: String) async throws -> [String: String] {
+    func life(_ a: Agent, _ box: String) async throws -> [String: String] {
         try await facts(box, """
         echo "boot=$(cat /proc/sys/kernel/random/boot_id)"
         pid=$(sed -n 's/^pid=//p' "$HOME/\(StandIn.folder)/\(a.talk).report")
@@ -801,8 +818,8 @@ let chosen = Mode.chosen(environment)
 let home = ControlPaths.supportDirectory.path
 guard arguments.count == 2, let mode = chosen, environment["XCTestConfigurationFilePath"] != nil, environment["HT_HOME"]?.isEmpty == false,
       home != FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tako").path,
-      !FileManager.default.fileExists(atPath: home + "/cloud"), !FileManager.default.fileExists(atPath: home + "/live") else {
-    print("usage: FeaturesLive <repo>, at most one of LIVE_COLD=1 and LIVE_TEN=1, with HT_HOME a new folder and XCTestConfigurationFilePath set (Tests/CloudHarness/run.sh features does that)")
+      again != nil || !["/cloud", "/live"].contains(where: { FileManager.default.fileExists(atPath: home + $0) }) else {
+    print("usage: FeaturesLive <repo>, at most one of LIVE_COLD=1, LIVE_TEN=1 and LIVE_LINK=1, with HT_HOME a new folder and XCTestConfigurationFilePath set (Tests/CloudHarness/run.sh features does that)")
     exit(2)
 }
 // Only what is in the clone counts, not how this Mac's user has set git up.
@@ -815,6 +832,8 @@ let scenario = MainActor.assumeIsolated { () -> Scenario in
     _ = NSApplication.shared
     return Scenario(mode)
 }
+if mode == .link { unsetenv("TAKO_CLOUD_TRANSPORT") }
+if let again { MainActor.assumeIsolated { scenario.takeUp(again) } }
 /// Why the run was cut short.
 var cut: String?
 let work = Task { @MainActor in try await scenario.run(arguments[1]) }
@@ -838,7 +857,7 @@ Task { @MainActor in
     case .failure(let error): end(cut ?? "\(error)")
     }
 }
-let signals = [SIGINT, SIGTERM, SIGHUP].map { number in
+let signals = stopSignals.map { number in
     // Caught, not ignored: what is ignored stays so in every ssh started from here.
     signal(number) { _ in }
     let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
@@ -846,7 +865,12 @@ let signals = [SIGINT, SIGTERM, SIGHUP].map { number in
     source.resume()
     return source
 }
-DispatchQueue.main.asyncAfter(deadline: .now() + mode.longest) { MainActor.assumeIsolated { cutShort("it took longer than \(Int(mode.longest)) seconds") } }
+// One that came while this program started itself again.
+var waiting = sigset_t(), blocked = stopSignalSet()
+sigpending(&waiting)
+if stopSignals.contains(where: { sigismember(&waiting, $0) == 1 }) { MainActor.assumeIsolated { cutShort("stopped by a signal during the crash") } }
+sigprocmask(SIG_UNBLOCK, &blocked, nil)
+DispatchQueue.main.asyncAfter(deadline: .now() + mode.longest - Date().timeIntervalSince(started)) { MainActor.assumeIsolated { cutShort("it took longer than \(Int(mode.longest)) seconds") } }
 withExtendedLifetime(signals) { RunLoop.main.run(until: Date().addingTimeInterval(mode.longest + 180)) }
 print("RESULT FAIL: the end took too long; look at \(home)/live/boxes-made")
 _exit(1)
