@@ -105,6 +105,7 @@ final class CloudSessions {
         }
         cloudIDs.insert(spec.id)
         CloudRegistry.add(spec.id, project: plan.project.key)
+        BoxNames.note(plan.project)
         plans[spec.id] = plan
         pulses[spec.id] = nil
         startWatching()
@@ -485,7 +486,7 @@ final class CloudSessions {
         if case .swarmLimit = reason { SwarmBook.shared.spent(key) }
         switch reason {
         case .dailyLimit, .swarmLimit, .silent: notify(sessions.first, reason.note)
-        case .idle, .noPanes, .itself: break
+        case .idle, .noPanes, .byUser, .itself: break
         }
     }
 
@@ -494,6 +495,19 @@ final class CloudSessions {
     private func endTurn(_ session: TerminalSession, _ reason: String) {
         guard session.state == .working || session.state == .starting else { return }
         session.apply(.processStarted, source: "cloud box", force: .failed(reason))
+    }
+
+    /// The user stopped the box from the Boxes list. Its panes say so and offer to start it again.
+    func stopBox(_ key: String) async throws {
+        try await boxes.stop(key: key)
+        boxStopped(key, .byUser, panes: agents(in: key))
+    }
+
+    /// The open agents of a project's box.
+    func agents(in key: String) -> [TerminalSession] {
+        cloudIDs.filter { CloudRegistry.project(of: $0) == key }
+            .compactMap { known[$0]?.session ?? TerminalSessionFactory.store?.session(forEnvironmentID: $0.uuidString) }
+            .sorted { $0.label < $1.label }
     }
 
     private func notify(_ session: TerminalSession?, _ text: String) {

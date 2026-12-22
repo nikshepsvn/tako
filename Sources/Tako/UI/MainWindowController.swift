@@ -408,6 +408,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         window.beginSheet(sheet)
     }
 
+    func presentCloudBoxes() {
+        guard sheetWindow == nil, let window = windowForSheet() else { return }
+        window.makeKeyAndOrderFront(nil)
+        let sheet = NSWindow(contentViewController: NSHostingController(rootView: BoxListView { [weak self] in self?.dismissSheet() }))
+        sheetWindow = sheet
+        window.beginSheet(sheet)
+    }
+
     // MARK: - Quick switcher
 
     private var switcher: SwitcherPanel?
