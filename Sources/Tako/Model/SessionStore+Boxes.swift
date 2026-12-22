@@ -51,6 +51,8 @@ extension SessionStore {
         // The base box is only ever part of what the user starts themselves.
         let isTheirs = CloudSessions.isStartedByUser(agent)
         let offer = await Task.detached { BoxOffer.read(project, running: count, isTheirs: isTheirs) }.value
+        // Another agent's question may have been answered since this one found the boxes full.
+        if BoxPlaces.shared.isAllowed(more: count, project) { return true }
         // A question that names the base box and one that doesn't are two questions.
         let key = "another-box|\(project.projectKey)" + (offer.preparesBase ? "|base" : "")
         let isYes = await withCheckedContinuation { done in

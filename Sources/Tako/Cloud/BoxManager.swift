@@ -164,6 +164,8 @@ actor BoxManager {
     private let upTimeout: TimeInterval
     /// Told, by project key, what a start is doing.
     private let tell: @Sendable (String, BoxProgress) -> Void
+    /// Whether a pane still waits for the box with that key.
+    private let isWanted: @Sendable (String) async -> Bool
     let macID: String
 
     private var records: [String: BoxRecord]
@@ -206,6 +208,7 @@ actor BoxManager {
          limits: @escaping @Sendable () -> BoxLimits = { .current },
          publicKey: @escaping @Sendable () -> String? = { BoxSSHKey().publicKey },
          upTimeout: TimeInterval = 300, macID: String = CloudSettings.macID,
+         isWanted: @escaping @Sendable (String) async -> Bool = { _ in true },
          tell: @escaping @Sendable (String, BoxProgress) -> Void = { _, _ in },
          beforeStop: @escaping @Sendable (String) async -> Void = { _ in }) {
         self.beforeStop = beforeStop
@@ -219,6 +222,7 @@ actor BoxManager {
         self.publicKey = publicKey
         self.upTimeout = upTimeout
         self.macID = macID
+        self.isWanted = isWanted
         self.tell = tell
         var broken: [String] = []
         func load<T: Decodable>(_ url: URL, empty: T) -> T {
@@ -376,7 +380,7 @@ actor BoxManager {
         var info = try await existingBox(for: project, ask)
         if info == nil {
             guard ask.mayStart else { throw BoxError.stopped }
-            info = try await create(for: project)
+            info = try await paced(project) { try await self.create(for: project) }
         }
         guard let found = info else { throw BoxError.badResponse("no box") }
         let box = try await settle(found, project: project, ask)
@@ -401,7 +405,7 @@ actor BoxManager {
             giveUpCopying(project, error)
             // If this fails the sweep tries again: no project uses the box any longer.
             await stopStray(found)
-            return try await settle(try await create(for: project, copying: false), project: project, ask)
+            return try await settle(try await paced(project) { try await self.create(for: project, copying: false) }, project: project, ask)
         }
     }
 
@@ -602,7 +606,7 @@ actor BoxManager {
     /// reached, it couldn't.
     private static func isAboutTheCopy(_ error: BoxError) -> Bool {
         switch error {
-        case .transport, .noAPIKey, .unauthorized, .limit, .dailyLimit, .stopped: return false
+        case .transport, .noAPIKey, .unauthorized, .limit, .startRate, .dailyLimit, .stopped: return false
         default: return true
         }
     }
@@ -632,14 +636,15 @@ actor BoxManager {
         var box = start
         var resumedAfter: Double?
         var waited = 0.0
-        let deadline = now().addingTimeInterval(upTimeout)
+        var deadline = now().addingTimeInterval(upTimeout)
         while !box.state.isUp {
             if let reason = Self.lossReason(box, macID: macID) {
                 throw BoxError.command("Box \(box.id) didn't start: \(reason)" + (box.failure.map { " (\($0))" } ?? ""))
             }
             if box.state.isStopped && !ask.mayStart { throw BoxError.stopped }
             if box.state.isStopped, resumedAfter == nil {
-                try await resume(box, project: project)
+                try await paced(project) { [box] in try await self.resume(box, project: project) }
+                deadline = now().addingTimeInterval(upTimeout)
                 resumedAfter = waited
             } else if box.state == .error, let since = resumedAfter, waited - since >= 10 {
                 // boat has had time to move on from the old error, so this is a new one.
@@ -671,6 +676,7 @@ actor BoxManager {
         running.insert(project.key)
         kinds[project.key] = .resumed
         forgetAddress(box.id)
+        let stoppedAt = records[project.key]?.stoppedAt
         records[project.key]?.stoppedAt = nil
         saveRecords()
         do {
@@ -686,6 +692,8 @@ actor BoxManager {
                 ledger.cancel(box: box.id, openedAt: opened)
                 running.remove(project.key)
                 saveLedger()
+                records[project.key]?.stoppedAt = stoppedAt
+                saveRecords()
             }
             if Self.isExpired(error), let record = records[project.key] {
                 records[project.key]?.expired = true
@@ -710,6 +718,50 @@ actor BoxManager {
         if known?.deadline == until, box.billingMultiplier == nil || known?.multiplier == box.billingMultiplier { return }
         ledger.open(box: box.id, project: key, until: until, multiplier: box.billingMultiplier, now: now())
         try persistLedger()
+    }
+
+    // MARK: - boat's limit on starts
+
+    /// Longer than this nobody sits in front of a pane, and the hour's and day's limits take longer.
+    static let longestPace = 180
+
+    /// Waits as long as boat says when it refuses a start because there were too many, and says so
+    /// in the panes. A refused start costs nothing and isn't on the ledger while it waits.
+    private func paced<T: Sendable>(_ project: CloudProject, _ start: () async throws -> T) async throws -> T {
+        var waited = 0
+        while true {
+            do { return try await start() } catch let error as BoxError {
+                guard case .startRate(_, _, let after) = error, let rule = error.startRule, project.key != GoldenBox.project.key,
+                      waited + max(1, after) <= Self.longestPace else { throw error }
+                tell(project.key, .step("\(rule); next try in \(max(1, after)) s"))
+                await pause(Double(max(1, after)))
+                waited += max(1, after)
+                guard await isWanted(project.key) else { throw StartAbandoned() }
+                tell(project.key, .step("Starting the box"))
+            }
+        }
+    }
+
+    // MARK: - Agents whose panes were closed
+
+    /// Ends an agent on its box. Written down first: a box that is stopped or out of reach ends it
+    /// with its next setup. `mayStillStart`: a setup that could make its session isn't known to be
+    /// over, so the note stays.
+    func end(_ session: String, id: String? = nil, project: CloudProject, mayStillStart: Bool) async {
+        guard let box = records[project.key]?.boxID else { return }
+        endLater(session, project: project)
+        guard running.contains(project.key), CloudTransport.isSafePathPart(session) else { return }
+        let hooks = id.flatMap { CloudTransport.isSafePathPart($0) ? " \"/dev/shm/tako-hooks/\($0)\"" : nil } ?? ""
+        let command = "tmux kill-session -t =\(session) 2>/dev/null; rm -rf \"$HOME/.tako/sessions/\(session).sh\" \"/dev/shm/tako-carry/\(session)\"\(hooks)\n" + BoxSignIn.release(session)
+        let ran = try? await provider.run(box, command: command, env: [:], stdin: nil, timeoutSeconds: 20)
+        if ran?.succeeded == true, !mayStillStart { ended([session], project: project) }
+    }
+
+    /// Ends those that a setup made after their panes were closed: noted as ended, and `alive`.
+    func endStragglers(alive: Set<String>, open: Set<String>, project: CloudProject) async {
+        for session in records[project.key]?.ended ?? [] where alive.contains(session) && !open.contains(session) {
+            await end(session, project: project, mayStillStart: false)
+        }
     }
 
     // MARK: - Today's limit

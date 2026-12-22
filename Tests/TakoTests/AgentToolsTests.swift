@@ -9,8 +9,8 @@ final class AgentToolsTests: XCTestCase {
 
     func testDefinitionsMapToTheirRequests() throws {
         let names = agentToolDefinitions.compactMap { $0["name"] as? String }
-        XCTAssertEqual(names, ["wait_for", "agent_changes", "team_board", "server_logs", "notify_user", "task_result"])
-        for name in names { XCTAssertNotNil(agentToolRequest(name, [:]), name) }
+        XCTAssertEqual(names, ["wait_for", "agent_changes", "team_board", "server_logs", "close_terminal", "notify_user", "task_result"])
+        for name in names where name != "close_terminal" { XCTAssertNotNil(agentToolRequest(name, [:]), name) }
         XCTAssertNil(agentToolRequest("list_terminals", [:]), "other tools stay with the server's own switch")
 
         let wait = try XCTUnwrap(agentToolRequest("wait_for", ["terminal": "@api", "pattern": "ready", "timeout": 30]))

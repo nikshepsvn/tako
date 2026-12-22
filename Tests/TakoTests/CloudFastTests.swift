@@ -42,6 +42,16 @@ final class CloudFastTests: XCTestCase {
         func index(_ name: String) -> Int { all.firstIndex(of: name) ?? -1 }
     }
 
+    private final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isSet: Bool
+        init(_ isSet: Bool) { self.isSet = isSet }
+        var value: Bool {
+            get { lock.withLock { isSet } }
+            set { lock.withLock { isSet = newValue } }
+        }
+    }
+
     /// Opens once; those who wait before that go on together.
     private actor Door {
         private var isOpen = false
@@ -456,11 +466,11 @@ final class CloudFastTests: XCTestCase {
         let boxes = manager()
         _ = try await prepared(boxes)
         let created = provider.created
-        provider.failures["fork"] = [.limit(code: "rate_limited", message: "slow down", retryAfter: 60)]
+        provider.failures["fork"] = [.limit(code: "limit_reached", message: "too many boxes", retryAfter: 60)]
         do {
             _ = try await boxes.ensureRunning(project("three"), .start)
             XCTFail("expected boat's limit")
-        } catch { XCTAssertTrue("\(error)".contains("slow down"), "\(error)") }
+        } catch { XCTAssertTrue("\(error)".contains("too many boxes"), "\(error)") }
         XCTAssertEqual(provider.created, created)
     }
 
@@ -589,6 +599,164 @@ final class CloudFastTests: XCTestCase {
         XCTAssertEqual(rows.map(\.workText), ["Nothing of yours"])
     }
 
+    // MARK: - boat's limit on starts
+
+    /// A manager that keeps what it told the panes and how long it waited.
+    private func pacedManager(_ said: Trail, isWanted: @escaping @Sendable (String) async -> Bool = { _ in true }) -> BoxManager {
+        let clock = clock!
+        return BoxManager(provider: provider, directory: directory, now: { clock.now }, pause: { if $0 >= 3 { said.add("waited \(Int($0))") } },
+                          limits: { BoxLimits(idleMinutes: 20, silentMinutes: 60, dailyDollars: 1) },
+                          publicKey: { "ssh-ed25519 AAAApub me@mac" }, macID: "mac1", isWanted: isWanted,
+                          tell: { _, progress in if case .step(let text) = progress { said.add(text) } })
+    }
+
+    func testTooManyStartsWaitAsLongAsBoatSaysAndThePaneSaysSo() async throws {
+        let said = Trail(), refused = BoxError.startRate(limit: 12, window: "minute", retryAfter: 20)
+        provider.failures["create"] = [refused, refused]
+        let boxes = pacedManager(said)
+        _ = try await boxes.ensureRunning(project("web"), .start)
+        let line = "boat allows 12 starts a minute; next try in 20 s"
+        XCTAssertEqual(said.all, [line, "waited 20", "Starting the box", line, "waited 20", "Starting the box"])
+        XCTAssertEqual(provider.created, 1)
+        let runs = await boxes.ledger.runs
+        XCTAssertEqual(runs.count, 1, "a refused start costs nothing")
+
+        // The same for a stopped box.
+        guard let id = await boxes.record(for: project("web"))?.boxID else { return XCTFail("no box") }
+        provider.boxes[id]?.state = .archived
+        provider.failures["resume"] = [refused]
+        _ = try await boxes.ensureRunning(project("web"), .start, fresh: true)
+        XCTAssertEqual(provider.count("resume"), 2)
+        XCTAssertEqual(said.all.filter { $0 == "waited 20" }.count, 3)
+    }
+
+    func testAnHoursLimitIsSaidInsteadOfWaitedFor() async throws {
+        let said = Trail(), boxes = pacedManager(said)
+        provider.failures["create"] = [.startRate(limit: 60, window: "hour", retryAfter: 1500)]
+        do {
+            _ = try await boxes.ensureRunning(project("web"), .start)
+            XCTFail("it started")
+        } catch { XCTAssertEqual("\(error)", "boat allows 60 starts an hour. Try again in 25 min") }
+        XCTAssertEqual(said.all, [])
+        XCTAssertEqual(provider.count("create"), 1)
+    }
+
+    func testABoxNobodyWaitsForAnyLongerIsNotTriedAgain() async throws {
+        let boxes = pacedManager(Trail(), isWanted: { _ in false })
+        provider.failures["create"] = [.startRate(limit: 12, window: "minute", retryAfter: 20)]
+        do {
+            _ = try await boxes.ensureRunning(project("web"), .start)
+            XCTFail("it started")
+        } catch { XCTAssertTrue(error is StartAbandoned, "\(error)") }
+        XCTAssertEqual(provider.created, 0)
+    }
+
+    func testBoatsAnswerToTooManyStartsIsRead() {
+        let body = #"{"ok":false,"code":"rate_limited","message":"m","window":"minute","limit":12,"retryAfterSeconds":20}"#
+        do {
+            _ = try BoatProvider.decode(status: 429, data: Data(body.utf8), retryAfter: nil, path: "sandboxes")
+            XCTFail("it passed")
+        } catch { XCTAssertEqual(error as? BoxError, .startRate(limit: 12, window: "minute", retryAfter: 20)) }
+    }
+
+    // MARK: - Panes closed while their agents start
+
+    /// Closed at each point: from there on nothing is started or sent.
+    func testNothingIsStartedOrSentForAClosedPane() async throws {
+        let isOpen = Flag(false), sent = Trail()
+        provider.onRun = { _, _, _ in
+            sent.add("setup")
+            return Self.result("box-ready\ncreated\n")
+        }
+        let start = BoxStart(boxes: manager(), provider: provider, gate: SetupGate(), pause: { _ in })
+        func attempt(_ one: BoxStart.Request) async {
+            do {
+                _ = try await start.run(one)
+                XCTFail("it started")
+            } catch { XCTAssertTrue(error is StartAbandoned, "\(error)") }
+        }
+        var one = request(1)
+        one.isWanted = { isOpen.value }
+        await attempt(one)
+        XCTAssertEqual(provider.calls, [], "closed before the box")
+
+        isOpen.value = true
+        one.carry = { _ in
+            isOpen.value = false
+            return [:]
+        }
+        one.lastCheck = { signIn, _ in
+            sent.add("sign-in")
+            return signIn
+        }
+        await attempt(one)
+        XCTAssertEqual(sent.all, [], "closed before the setup")
+        XCTAssertEqual(provider.count("start") + provider.count("run"), 0)
+    }
+
+    func testAClosedPaneTakesNothingFromThoseThatShareItsBox() async throws {
+        let isOpen = Flag(true), isWaiting = Door()
+        provider.onRun = { _, _, _ in Self.result("box-ready\ncreated\n") }
+        let start = BoxStart(boxes: manager(), provider: provider, gate: SetupGate(), pause: { _ in })
+        var one = request(1), two = request(2)
+        // It leads the setup when it finds its pane closed, and the other waits for it.
+        one.isWanted = { isOpen.value }
+        one.busy = { isBusy in if isBusy { isOpen.value = false } }
+        two.busy = { isBusy in if isBusy { await isWaiting.open() } }
+        let closed = one, other = two
+        let first = Task { try await start.run(closed) }
+        let second = Task { try await start.run(other) }
+        first.cancel()
+        let ready = try await second.value
+        XCTAssertTrue(BoxBootstrap.said("created", in: ready.output))
+        XCTAssertEqual(provider.created, 1)
+        do {
+            _ = try await first.value
+            XCTFail("it started")
+        } catch {}
+        await isWaiting.pass()
+    }
+
+    /// The setup may make the session after the first attempt to end it.
+    func testAnAgentThatAppearsAfterItsPaneWasClosedIsEnded() async throws {
+        let boxes = manager(), web = project("web")
+        provider.onRun = { _, _, _ in Self.result("") }
+        await boxes.end("tako-1", project: web, mayStillStart: true)
+        XCTAssertEqual(provider.calls, [], "there is no box")
+        _ = try await boxes.ensureRunning(web, .start)
+        await boxes.end("tako-1", id: "00000000-0000-0000-0000-000000000001", project: web, mayStillStart: true)
+        var marks = await boxes.record(for: web)?.ended
+        XCTAssertEqual(marks, ["tako-1"], "it stays noted")
+
+        let before = provider.count("run")
+        await boxes.endStragglers(alive: ["tako-2"], open: ["tako-2"], project: web)
+        await boxes.endStragglers(alive: ["tako-1"], open: ["tako-1"], project: web)
+        XCTAssertEqual(provider.count("run"), before, "not there, or opened again")
+        await boxes.endStragglers(alive: ["tako-1", "tako-2"], open: ["tako-2"], project: web)
+        XCTAssertEqual(provider.count("run"), before + 1)
+        marks = await boxes.record(for: web)?.ended
+        XCTAssertNil(marks)
+    }
+
+    /// While a question is open an idle box stays an idle one.
+    func testABoxIsAtWorkOnlyOnceTheQuestionsAreAnswered() async throws {
+        let trail = Trail()
+        provider.onRun = { _, _, _ in
+            trail.add("setup")
+            return Self.result("box-ready\ncreated\n")
+        }
+        let start = BoxStart(boxes: manager(), provider: provider, gate: SetupGate(), pause: { _ in })
+        var one = request(1)
+        one.carry = { _ in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            trail.add("answered")
+            return [:]
+        }
+        one.busy = { trail.add($0 ? "at work" : "done") }
+        _ = try await start.run(one)
+        XCTAssertEqual(trail.all, ["answered", "at work", "setup", "done"])
+    }
+
     // MARK: - Sizes and the daily limit
 
     func testAChosenSizeIsAskedForAndCountedAtItsPrice() async throws {
@@ -624,6 +792,18 @@ final class CloudFastTests: XCTestCase {
         XCTAssertTrue((58...60).contains(said.first ?? 0) && (8...10).contains(said.last ?? 0), "\(said)")
         let ahead = LimitAhead(minutesLeft: 60, spent: 0.9, limit: 1, boxes: 5)
         XCTAssertTrue(ahead.body.contains("$0.90 of today's $1.00") && ahead.body.contains("5 boxes are running"), ahead.body)
+    }
+
+    func testTheLimitReachedIsSaidOnceForAllBoxes() {
+        var said = LimitReached.Said()
+        let now = Date(), stop = BoxStop.dailyLimit(dollars: 1)
+        XCTAssertNil(said.news(["a": .idle(minutes: 20)], now: now))
+        let news = said.news(["a": stop, "b": stop, "c": .noPanes], now: now)
+        XCTAssertEqual(news, LimitReached(boxes: 2, limit: 1))
+        XCTAssertTrue(news?.body.hasPrefix("2 boxes stopped at $1.00; files on them are kept.") == true, news?.body ?? "")
+        XCTAssertNil(said.news(["d": stop], now: now.addingTimeInterval(60)), "one that took a minute longer")
+        XCTAssertEqual(said.news(["d": .dailyLimit(dollars: 2)], now: now)?.limit, 2, "the user raised it, and that is used too")
+        XCTAssertEqual(said.news(["d": .dailyLimit(dollars: 2)], now: now.addingTimeInterval(86_400))?.boxes, 1, "another day")
     }
 
     func testRaisingTheLimitCountsForOneDayAndOnce() {

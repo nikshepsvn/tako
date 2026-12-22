@@ -350,6 +350,8 @@ final class MoveScene {
     var mayStart = true
     var linkFails = false
     var agreedSignIn: BoxSignIn?
+    /// The one the last move used.
+    private(set) var moves: MoveBoxes?
     var lastCheck: (BoxSignIn?) -> BoxSignIn? = { $0 }
     /// What CloudSessions was asked for, and how often the box is still held up.
     var log: [String] = []
@@ -512,6 +514,7 @@ final class MoveScene {
                 return MoveHistory(root: home, items: beside.filter { FileManager.default.fileExists(atPath: home.appendingPathComponent($0).path) } + [transcript])
             },
             home: { box.home(of: MoveBoxProvider.disk($0.boxID)).path }))
+        self.moves = moves
         var places = moves.places(mayStart: mayStart)
         let (fill, start) = (places.fill, places.start)
         places.fill = { [self] plan, work, signIn in

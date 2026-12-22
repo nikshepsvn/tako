@@ -190,7 +190,13 @@ struct BoatProvider: BoxProvider {
             ?? String(decoding: data.prefix(200), as: UTF8.self)
         let details = nested?["details"] as? [String: Any]
         let retry = retryAfter ?? details?["retryAfter"] as? Int ?? object["retryAfterSeconds"] as? Int
+            ?? nested?["retryAfterSeconds"] as? Int ?? details?["retryAfterSeconds"] as? Int
         if isTemporary(code, details: details) { throw BoxError.temporary(code: code, message: message, retryAfter: retry) }
+        if status == 429, code == "rate_limited", let retry {
+            let limit = object["limit"] as? Int ?? nested?["limit"] as? Int ?? details?["limit"] as? Int
+            let window = object["window"] as? String ?? nested?["window"] as? String ?? details?["window"] as? String
+            throw BoxError.startRate(limit: limit, window: window, retryAfter: retry)
+        }
         switch status {
         case 401: throw BoxError.unauthorized(message)
         case 404: throw BoxError.notFound(path)

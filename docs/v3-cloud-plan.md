@@ -173,9 +173,10 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
   to the 2 h ceiling. On every link reconnect (wake, new network, restart) Tako extends it again.
   The boat API key never leaves the Mac.
 
-- **Live check.** `TAKO_TEST_BOX=<box> Tests/CloudHarness/run.sh bridge <repo>` runs all of this against a real box
-  with the generated `ht` standing in for an agent: hooks (Claude's and agy's), an approval, MCP
-  calls, the sleep TTL, a killed link, a taken port, and a crash and relaunch of Tako. Not yet seen
+- **Checked on a real box** once, with the generated `ht` standing in for an agent: hooks (Claude's and agy's),
+  an approval, MCP calls, the sleep TTL, a killed link, a taken port, and a crash and relaunch of Tako.
+  `LIVE_LINK=1 Tests/CloudHarness/run.sh features <repo>` checks all of these again, and mosh (see the live
+  check of several boxes, below); it is written, not run yet. Not yet seen
   with a signed-in Claude, Codex or agy on the box (phase 3 signs them in). boat's `default` box
   checked here had no `agy` installed.
 
@@ -349,6 +350,22 @@ the others wait, then run the short script. `git worktree add` holds the lock on
 the worktree, and files are checked out side by side. There is one ssh link and one poll per box. The
 box's sshd takes 40 sessions per connection instead of 10.
 
+**boat's limit on starts.** When boat refuses a start because there were too many (12 a minute on the $20
+plan), Tako waits as long as boat says and the panes show it: "boat allows 12 starts a minute; next try in
+20 s". It waits 3 minutes at most, so an hour's or a day's limit ends the start with that sentence. By default
+boat doesn't refuse at 12: it takes $0.03 or more per extra start from the account's wallet. Tako doesn't
+count that.
+
+**A pane closed while its agent starts.** Tako looks before the box, the files, the link and each setup
+script, and starts or sends nothing more for it. A setup that is already on its way runs to its end, and its agent is
+ended then. Until that is certain the box's record keeps the note (`ended`), and a poll that sees such an
+agent ends it. A box others wait for goes on.
+
+**Questions don't keep a box on.** A start counts as work only once its questions are answered.
+
+**After a stop** boat may bring a box back with its agents still running. The setup looks for the agent's
+tmux session first, and again under the agent's own lock, and attaches to it instead of starting a second one.
+
 **The prepared box** (`GoldenBox`) is a stopped box with mosh, the firewall rule and Tako's wrappers, which
 new boxes are copied from. Nobody waits for it: while there is none, or it is being made, boxes start from scratch.
 
@@ -374,7 +391,7 @@ a twelfth of a box's memory is free, its cards say so with the numbers. Tako nev
 
 **The daily limit** (`DailyLimit`). Tako warns when about 60 and about 10 minutes are left at the current
 number of boxes. "Raise for Today" on the notification, or the Run menu, adds one more daily limit until
-midnight. No tool, `ht` command or agent can do it.
+midnight. When the limit stops boxes, one notification says so for all of them, with the same button. No tool, `ht` command or agent can do it.
 
 **Times** (`StartTimes`). `cloud/timings.json` keeps the last 50 starts: step names, milliseconds, and
 whether the box was running, stopped, copied or new. `ht doctor` shows the last start with its slowest
@@ -554,7 +571,8 @@ only lends it connections, so the tests run it as it is, on the real `BoxManager
   conversation is sent. If not, the move ends and says where to sign in: nobody would see a sign-in
   page during a move.
 - *Ending copies.* A copy to be ended is written down first. It is off the list only after a run that
-  was asked to end it and worked.
+  was asked to end it and worked. When the box never answered a start, the copy may still appear: it
+  stays on the list, and `endStragglers` ends it when it shows.
 - *Chrome.* A helper in the user's Chrome never moves, and one an agent has closes when it comes home.
 
 **What may run on this Mac** (`MoveTrust`). On the way back, before anything starts, all of `.claude`,
@@ -606,7 +624,10 @@ the box's number in `CloudProject`. Tests: `ProjectBoxesTests`.
   a web server opened on the Mac, and a box stopped and started again. boat may keep a stopped box's memory:
   the check says whether it did, expects the same process and conversation then and a resumed one
   otherwise, types a line into the pane and waits for its hook, and wants a sent sign-in gone from RAM in
-  both cases. It refuses any box it isn't about, deletes
+  both cases. `LIVE_COLD=1` runs only that part, with one agent and 11 minutes between stop and start, so that
+  the agent has to resume. `LIVE_TEN=1` starts ten agents at once instead, and checks the boxes they went to,
+  one env upload for each box, a folder for each agent and the questions asked, and prints the time until all
+  were ready and each box's free memory (with small programs in Claude's place). `LIVE_LINK=1` checks one agent's link instead. It refuses any box it isn't about, deletes
   the ones it made, also after a failure or Ctrl-C, and asks boat about each. Not covered: Claude,
   Codex and agy themselves, their sign-ins, and Tako's real terminal. CI builds the driver (`cloud-harness` in app.yml); nothing runs it by itself.
 

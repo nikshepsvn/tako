@@ -37,6 +37,10 @@ final class MoveBoxes {
     private let host: Host
     /// Each box a move has reached, by the box's key.
     private var reached: [String: BoxEndpoint] = [:]
+    /// Moves that need a box, by its key, from before it is up.
+    private var atWork: [String: Int] = [:]
+    /// Agents whose start on a box was sent and never answered: they may still appear there.
+    private var unanswered: Set<String> = []
 
     init(provider: BoxProvider, boxes: BoxManager, carry: CloudCarry, host: Host) {
         (self.provider, self.boxes, self.carry, self.host) = (provider, boxes, carry, host)
@@ -47,7 +51,7 @@ final class MoveBoxes {
         MovePlaces(
             signIn: host.signIn,
             reach: { try await self.reach($0, mayStart: mayStart) },
-            leave: { self.host.release($0) },
+            leave: { self.leave($0) },
             run: { try await self.provider.run(try self.box($0), command: $1, env: $2, stdin: nil, timeoutSeconds: 600) },
             fill: { try await self.fill($0, with: $1, signIn: $2) },
             start: { try await self.start($0, signIn: $1) },
@@ -58,14 +62,22 @@ final class MoveBoxes {
             letGo: host.forget, plan: host.plan, history: host.history)
     }
 
+    func isAtWork(on key: String) -> Bool { atWork[key] != nil }
+
+    private func leave(_ project: CloudProject) {
+        atWork[project.key] = atWork[project.key].flatMap { $0 > 1 ? $0 - 1 : nil }
+        host.release(project)
+    }
+
     private func box(_ project: CloudProject) throws -> String {
         guard let box = reached[project.key] else { throw MoveFailure("the box isn't up") }
         return box.boxID
     }
 
-    /// The box up and linked. Pair with `release`, also after a failure.
+    /// The box up and linked. Pair with `leave`, also after a failure.
     private func reach(_ project: CloudProject, mayStart: Bool) async throws -> BoxShell {
         host.hold(project)
+        atWork[project.key, default: 0] += 1
         reached[project.key] = nil
         let endpoint: BoxEndpoint
         do { endpoint = try await boxes.ensureRunning(project, mayStart ? .start : .attach) } catch BoxError.stopped {
@@ -132,10 +144,14 @@ final class MoveBoxes {
                                            bridge: BoxBootstrap.bridgeEnvironment(for: plan, token: mine.token, port: ControlLink.boxPort),
                                            home: home, ended: others)
         if let ending { env["TAKO_END"] = (others + [ending]).joined(separator: " ") }
-        let result = try await BoxSetup(provider: provider, boxID: endpoint.boxID)
-            .run(BoxBootstrap.script(files: RemoteAgentConfig(port: ControlLink.boxPort, home: home).files()), env: env.merging(extra) { $1 },
+        let starts = extra["TAKO_HOLD"] == nil
+        if starts { unanswered.insert(plan.tmuxSession) }
+        let answer = try await BoxSetup(provider: provider, boxID: endpoint.boxID)
+            .answer(BoxBootstrap.script(files: RemoteAgentConfig(port: ControlLink.boxPort, home: home).files()), env: env.merging(extra) { $1 },
                  stdin: BoxBootstrap.launcher(for: plan), isSetUp: record?.bootstrapVersion == BoxBootstrap.version)
-        // `run` throws when the script failed; then all of it stays to be ended by the next one.
+        if starts { unanswered.remove(plan.tmuxSession) }
+        // Throws when the script failed; then all of it stays to be ended by the next one.
+        let result = try BoxSetup.checked(answer)
         await boxes.markBootstrapped(plan.project, version: BoxBootstrap.version)
         await boxes.ended(others, project: plan.project)
         // "attached" instead of "held" is an earlier copy that wouldn't end.
@@ -153,6 +169,7 @@ final class MoveBoxes {
         let command = "tmux kill-session -t =\(session) 2>/dev/null\n\(BoxSignIn.release(session))\ntmux has-session -t =\(session) 2>/dev/null && exit 1\n"
             + "rm -rf \"$HOME/.tako/sessions/\(session).sh\" \"/dev/shm/tako-hooks/\(id.uuidString)\""
         let ran = try? await provider.run(box, command: command, env: [:], stdin: nil, timeoutSeconds: 20)
-        if ran?.succeeded == true { await boxes.ended([session], project: project) }
+        // One that may still appear stays written down, and is ended when it does (`endStragglers`).
+        if ran?.succeeded == true, !unanswered.contains(session) { await boxes.ended([session], project: project) }
     }
 }

@@ -140,6 +140,37 @@ final class MoveBoxesTests: XCTestCase {
         XCTAssertNil(ended)
     }
 
+    /// The start may have been too late to be ended with the rest.
+    func testACopyWhoseStartWasntAnsweredIsStillLookedFor() async throws {
+        let scene = try MoveScene()
+        scene.provider.losesStartsAnswer = true
+        await refused(scene, "lost")
+        XCTAssertFalse(scene.box.isRunning(scene.tmux))
+        XCTAssertEqual(scene.agent.did, ["save"])
+        var ended = await scene.boxes.record(for: scene.project)?.ended
+        XCTAssertEqual(ended, [scene.tmux])
+        // It turns up after all, with no pane open for it.
+        _ = try await scene.box.run("bx", command: "tmux new-session -d -s \(scene.tmux)", env: [:], stdin: nil, timeoutSeconds: 5)
+        XCTAssertTrue(scene.box.isRunning(scene.tmux))
+        await scene.boxes.endStragglers(alive: [scene.tmux], open: [], project: scene.project)
+        XCTAssertFalse(scene.box.isRunning(scene.tmux))
+        ended = await scene.boxes.record(for: scene.project)?.ended
+        XCTAssertNil(ended)
+        scene.provider.losesStartsAnswer = false
+        _ = try await scene.move()
+        XCTAssertTrue(scene.box.isRunning(scene.tmux))
+    }
+
+    /// Until then no pane is there to say that somebody wants the box.
+    func testTheBoxIsWantedForAsLongAsTheMoveTakes() async throws {
+        let scene = try MoveScene()
+        var seen: [Bool] = []
+        scene.afterFill = { [unowned scene] _ in seen.append(scene.moves?.isAtWork(on: scene.project.key) == true) }
+        _ = try await scene.move()
+        XCTAssertEqual(seen, [true])
+        XCTAssertEqual(scene.moves?.isAtWork(on: scene.project.key), false)
+    }
+
     func testACopyThatCantBeEndedNowIsEndedLater() async throws {
         let scene = try MoveScene()
         let cloud = try await scene.move()
@@ -157,13 +188,17 @@ final class MoveBoxProvider: BoxProvider, @unchecked Sendable {
     let boat = FakeBoxProvider()
     private let lock = NSLock()
     private var done: BoxCommandResult?
+    /// The setup that starts the agent runs, and its answer never comes.
+    var losesStartsAnswer = false
 
     init(_ box: LocalBox) { self.box = box }
 
     static func disk(_ id: String) -> String { id.contains("newa") ? "bx" : "bx2" }
 
     func run(_ id: String, command: String, env: [String: String], stdin: String?, timeoutSeconds: Int) async throws -> BoxCommandResult {
-        try await box.run(Self.disk(id), command: command, env: env, stdin: stdin, timeoutSeconds: timeoutSeconds)
+        let result = try await box.run(Self.disk(id), command: command, env: env, stdin: stdin, timeoutSeconds: timeoutSeconds)
+        if losesStartsAnswer, command.contains("tako-setup.lock"), env["TAKO_HOLD"] == nil { throw BoxError.http(status: 400, code: "test", message: "lost") }
+        return result
     }
     func start(_ id: String, command: String, env: [String: String], stdin: String?) async throws -> Int {
         let result = try await run(id, command: command, env: env, stdin: stdin, timeoutSeconds: 600)
