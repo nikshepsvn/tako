@@ -54,7 +54,9 @@ final class BrowserSurfaceView: NSView, SessionSurface {
 
     func refreshPane() { host?.rootView = pane() }
 
-    /// Last time the user looked at it or an agent used it; hidden browsers idle past a limit sleep.
+    /// Last time the user could see it or an agent used it; hidden browsers idle past a limit sleep.
+    /// Counted from when it was hidden: one looked at for an hour, half a form filled in, isn't idle
+    /// the moment another tile covers it.
     private(set) var lastUsedAt = Date()
 
     func noteUse() { lastUsedAt = Date() }
@@ -145,7 +147,8 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         showOrHide()
-        guard window != nil else { return }
+        // Taken off its window, which hides it too.
+        guard window != nil else { return noteUse() }
         if isLive {
             host?.layoutSubtreeIfNeeded()
         } else if !isHiddenOrHasHiddenAncestor {
@@ -164,6 +167,7 @@ final class BrowserSurfaceView: NSView, SessionSurface {
 
     override func viewDidHide() {
         super.viewDidHide()
+        noteUse()
         showOrHide()
     }
 

@@ -556,6 +556,21 @@ final class CloudBrowserRouteTests: XCTestCase {
         XCTAssertNotNil((TerminalSessionFactory.makeSurface(spec: spec) as? BrowserSurfaceView)?.cloudPage)
     }
 
+    /// The ten minutes until a hidden page closes ran from when it was shown.
+    func testAPageIsUnusedOnlyFromWhenItWasHidden() async throws {
+        let store = SessionStore(previewSessions: [], previewLayout: .grid), tile = NSView()
+        let surface = BrowserSurfaceView(url: nil, label: "bravo", store: store, cloudPage: CloudBrowserPage(session: UUID(), owner: UUID(), url: nil))
+        tile.addSubview(surface)
+        let shown = surface.lastUsedAt
+        try await Task.sleep(for: .milliseconds(50))
+        tile.isHidden = true
+        XCTAssertGreaterThan(surface.lastUsedAt.timeIntervalSince(shown), 0.04)
+        let hidden = surface.lastUsedAt
+        try await Task.sleep(for: .milliseconds(50))
+        tile.isHidden = false
+        XCTAssertEqual(surface.lastUsedAt, hidden)
+    }
+
     func testACloudBrowserWithoutItsBoxStaysShut() async {
         let page = CloudBrowserPage(session: UUID(), owner: UUID(), url: URL(string: "https://a.test"))
         let store = SessionStore(previewSessions: [], previewLayout: .grid)
