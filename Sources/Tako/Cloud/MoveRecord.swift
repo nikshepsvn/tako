@@ -65,6 +65,19 @@ struct MoveJournal: Sendable {
         try JSONEncoder().encode(record).write(to: file(record.session), options: .atomic)
     }
 
+    private func leftFile(_ id: UUID) -> URL { folder.appendingPathComponent("left/\(id.uuidString).json") }
+
+    /// Kept for as long as the agent is on its box.
+    func remember(_ left: MoveLeft, of id: UUID) throws {
+        do {
+            try CloudSettings.makePrivateFolder(folder.appendingPathComponent("left"))
+            try JSONEncoder().encode(left).write(to: leftFile(id), options: .atomic)
+        } catch { throw MoveFailure("Tako couldn't write down the move: \(error.localizedDescription)") }
+    }
+
+    func left(of id: UUID) -> MoveLeft? { (try? Data(contentsOf: leftFile(id))).flatMap { try? JSONDecoder().decode(MoveLeft.self, from: $0) } }
+    func forgetLeft(_ id: UUID) { try? FileManager.default.removeItem(at: leftFile(id)) }
+
     func remove(_ id: UUID) { try? FileManager.default.removeItem(at: file(id)) }
 
     /// The moves the last run of Tako didn't finish, and the files that can't be read. Those say

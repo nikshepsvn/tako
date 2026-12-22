@@ -12,6 +12,10 @@ protocol MovingAgent: AnyObject {
     func show(_ text: String, holdsKeys: Bool)
     /// The agent as it is now, with the model and mode it is on.
     func currentSpec() -> LaunchSpec
+    /// How much it may do without asking, as its screen shows it; nil when Tako has no name for it.
+    var mode: PermissionMode? { get }
+    /// Asks the user whether an agent may start here with these files from the box (`MoveTrust`).
+    func mayRunHere(_ files: [String]) async -> Bool
     /// Ends the process in the pane, and returns once it is gone. For a cloud agent that is only
     /// the pane's connection: the agent stays on its box.
     func endPane() async
@@ -70,6 +74,8 @@ final class CloudMove {
     var pause: @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
     /// How long the copy may take to report in.
     var patience = 150.0
+    /// The mode the user's own new agents start in; nil for the CLI's own.
+    var usualMode: PermissionMode?
     /// Tests stop here, as a crash would: nothing after a step's write happens.
     var crash: ((MoveRecord.Step) throws -> Void)?
     private var isCancelled = false
@@ -212,6 +218,7 @@ final class CloudMove {
                 throw MoveFailure("what arrived on the box isn't what this Mac has")
             }
             try await stillAsPacked(folder, parcel, history)
+            try journal.remember(MoveLeft(commit: parcel.work.commit, mode: agent.mode ?? old.options?.mode), of: record.session)
             try enter(.starting, "Starting it on the box")
             try await places.start(plan)
             try await waitForCopy()
@@ -252,7 +259,9 @@ final class CloudMove {
         let name = name
         let data = try await Task.detached { try shell.get(move: name) }.value
         guard CarryParcel.hex(data) == sum else { throw MoveFailure("what the box sent arrived incomplete") }
-        let new = await Task.detached { Self.onMac(old, root: project.root) }.value
+        let left = journal.left(of: record.session), known = await Task.detached { MoveTrust.known(root: project.root, left: left?.commit) }.value
+        let mode = PermissionMode.home(from: agent.mode ?? old.options?.mode, left: left?.mode, usual: usualMode)
+        let new = await Task.detached { Self.onMac(old, root: project.root, mode: mode) }.value
         let history = await places.history(new)
         let landing = MoveLanding(root: project.root, path: new.workPath, branch: new.worktreeBranch ?? "", commit: at[0], tree: at[1], staged: staged)
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("tako-move-\(UUID().uuidString)")
@@ -263,6 +272,12 @@ final class CloudMove {
         try await Task.detached { try MoveArchive.unpack(data, into: scratch); try landing.land(scratch) }.value
         var isOut = false
         do {
+            let foreign = try await Task.detached { try MoveTrust.changed(in: new.workPath, known: known) }.value
+            if !foreign.isEmpty {
+                agent.show("Waiting for your answer: may it start here?", holdsKeys: true)
+                guard await agent.mayRunHere(foreign) else { throw MoveFailure("you didn't want its files to run on this Mac", isCancel: true) }
+                agent.show("Bringing its conversation here", holdsKeys: true)
+            }
             try await Task.detached {
                 for copy in MoveTalk.others(id: id, workFolder: new.workPath, root: history.root) { try MoveTalk.setAside(copy) }
                 guard try MoveTalk.place(scratch, id: id, workFolder: new.workPath, root: history.root) == talk else {
@@ -293,6 +308,7 @@ final class CloudMove {
             throw error
         }
         await places.end(plan)
+        journal.forgetLeft(record.session)
         return new
     }
 
@@ -325,9 +341,11 @@ final class CloudMove {
 
     /// The agent back on this Mac: always in a new worktree on a new branch, since the folder and
     /// branch it left are still here. Blocking: asks git.
-    nonisolated static func onMac(_ old: LaunchSpec, root: String) -> LaunchSpec {
+    nonisolated static func onMac(_ old: LaunchSpec, root: String, mode: PermissionMode) -> LaunchSpec {
         var new = old
         new.cloud = false
+        new.options = old.options ?? AgentOptions()
+        new.options?.mode = mode
         new.cwd = root
         new.forkOf = nil
         let folders = (try? FileManager.default.contentsOfDirectory(atPath: root + "/.claude/worktrees")) ?? []
@@ -359,6 +377,7 @@ final class CloudMove {
                          + "Commits, staged and unstaged changes and new files came along and were checked. Paths from the box don't exist here."]
         if !ignored.isEmpty { lines.append("Left on the box, because git ignores them: \(BoxText.printable(ignored.prefix(20).joined(separator: ", "))).") }
         lines.append("Commands and dev servers you had running, and subagents that hadn't finished, ended.")
+        if let mode = new.options?.mode { lines.append("Your permission mode here is \(mode.title), whatever it was on the box: \(mode.detail.prefix(1).lowercased() + mode.detail.dropFirst())") }
         return (lines + [ending(continues)]).joined(separator: " ")
     }
 }

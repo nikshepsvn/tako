@@ -466,6 +466,14 @@ The way back is the same in reverse, always into a new worktree on a new branch.
 left here is locked in git with the reason, so nothing cleans it up. An earlier copy of the conversation
 is renamed, not deleted: with two under one id, Claude resumes neither.
 
+**What may run on this Mac** (`MoveTrust`). On the way back, before anything starts, all of `.claude`,
+`.mcp.json` and the files that hooks and helper commands name are compared by content with GitHub's default
+branch as this Mac had it before the move, and with the commit the agent left with. Anything else is named
+and asked about; a no leaves the agent on its box. What such a script calls in turn isn't followed, so
+the first question also says that code from the box will run here. The permission mode never comes home wider than the agent had
+here or the user's own new agents get, and it is always passed: a resumed conversation would otherwise take up
+the mode it had on the box.
+
 After a crash the record decides before any session starts: earlier than `switched` the agent is where it
 was, from it on where it was going. The other copy is ended on the box, at its next setup if it is off.
 

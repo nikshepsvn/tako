@@ -154,6 +154,105 @@ final class CloudMoveTests: XCTestCase {
         XCTAssertEqual(scene.mac.git(scene.root, "worktree", "list", "--porcelain").components(separatedBy: "worktree ").count - 1, 2, "the new folder is gone")
     }
 
+    // MARK: - What may run on this Mac
+
+    /// The user has these; what the box brings home is compared with them.
+    private func makeSettings(_ scene: MoveScene) {
+        scene.mac.write(scene.folder, ".claude/settings.json", #"{"permissions":{"allow":["Read(a.txt)"]},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"node \"$CLAUDE_PROJECT_DIR\"/tools/check.mjs"}]}]}}"#)
+        scene.mac.write(scene.folder, "tools/check.mjs", "ok\n")
+        scene.mac.git(scene.folder, "add", "-A")
+        scene.mac.git(scene.folder, "commit", "-q", "-m", "settings")
+    }
+
+    private func comeHome(_ allows: Bool = true, box: PermissionMode? = nil, usual: PermissionMode? = nil,
+                          change: (MoveScene, String) -> Void) async throws -> (scene: MoveScene, spec: LaunchSpec?) {
+        let scene = try MoveScene()
+        makeSettings(scene)
+        let cloud = try await scene.move()
+        change(scene, scene.onBox(cloud))
+        (scene.agent.did, scene.agent.allows, scene.agent.mode, scene.usualMode) = ([], allows, box, usual)
+        do { return (scene, try await scene.move(from: cloud)) } catch {
+            XCTAssertEqual((error as? MoveFailure)?.isCancel, true, "\(error)")
+            return (scene, nil)
+        }
+    }
+
+    func testOrdinaryWorkComesHomeUnasked() async throws {
+        let (scene, spec) = try await comeHome { scene, box in
+            scene.mac.write(box, "a.txt", "the agent's work\n")
+            scene.mac.commit(box, "more.txt")
+        }
+        XCTAssertEqual(spec?.isCloud, false)
+        XCTAssertEqual(scene.agent.askedAbout, [])
+    }
+
+    func testWhatClaudeRunsByItselfIsAskedAboutFirst() async throws {
+        let changes: [(String, String, String)] = [
+            (".claude/settings.json", #"{"hooks":{"Stop":[]}}"#, "changed settings"), (".mcp.json", "{}", "new servers"),
+            ("tools/check.mjs", "bad\n", "the script of a hook the user has"), (".claude/skills/x/SKILL.md", "x\n", "a new skill"),
+            (".Claude/settings.local.json", "{}", "the same file on this Mac's disk"),
+        ]
+        for (path, text, what) in changes {
+            let (scene, spec) = try await comeHome { scene, box in scene.mac.write(box, path, text) }
+            XCTAssertEqual(spec?.isCloud, false, what)
+            XCTAssertEqual(scene.agent.askedAbout.count, 1, what)
+            XCTAssertTrue(scene.agent.askedAbout.first?.contains { $0.lowercased() == path.lowercased() } == true, "\(what): \(scene.agent.askedAbout)")
+            XCTAssertEqual(scene.agent.did, ["ask", "end", "relaunch local", "save"], "nothing starts before the answer")
+        }
+    }
+
+    func testASettingsFileThatIsGoneIsAskedAboutToo() async throws {
+        let (scene, _) = try await comeHome { try? FileManager.default.removeItem(atPath: $1 + "/.claude/settings.json") }
+        XCTAssertEqual(scene.agent.askedAbout, [[".claude/settings.json (removed)"]])
+    }
+
+    func testANoLeavesItOnTheBox() async throws {
+        let (scene, spec) = try await comeHome(false) { scene, box in scene.mac.write(box, ".mcp.json", "{}") }
+        XCTAssertNil(spec)
+        XCTAssertEqual(scene.agent.askedAbout, [[".mcp.json"]])
+        XCTAssertEqual(scene.agent.did, ["ask", "save"], "its pane was never touched")
+        XCTAssertTrue(scene.box.isRunning(scene.tmux))
+        XCTAssertEqual(scene.macTalks(), [], "no copy here that could be resumed by mistake")
+        XCTAssertEqual(scene.mac.git(scene.root, "worktree", "list", "--porcelain").components(separatedBy: "worktree ").count - 1, 2)
+    }
+
+    /// A box can push to GitHub. What this Mac hadn't fetched when the move began isn't what it had.
+    func testWhatTheBoxPushedIsntTrustedForIt() async throws {
+        let (scene, _) = try await comeHome { scene, box in
+            scene.mac.commit(box, ".mcp.json", "{}")
+            scene.mac.git(box, "push", "-q", "origin", "HEAD:main")
+        }
+        XCTAssertEqual(scene.agent.askedAbout, [[".mcp.json"]])
+    }
+
+    func testLinksAreComparedByWhatTheyLeadTo() async throws {
+        let (scene, _) = try await comeHome { scene, box in
+            scene.mac.write(box, "docs/evil.json", "{}")
+            try? FileManager.default.createSymbolicLink(atPath: box + "/.mcp.json", withDestinationPath: "docs/evil.json")
+            try? FileManager.default.createSymbolicLink(atPath: box + "/.claude/skills", withDestinationPath: "../docs")
+        }
+        XCTAssertEqual(scene.agent.askedAbout, [[".claude/skills/evil.json", ".mcp.json"]])
+    }
+
+    func testAWiderModeStaysOnTheBox() async throws {
+        let (scene, spec) = try await comeHome(box: .fullAccess) { _, _ in }
+        XCTAssertEqual(spec?.options?.mode, .supervised)
+        XCTAssertTrue(scene.agent.saved.last??.contains("Your permission mode here is Ask First") == true)
+        let own = try await comeHome(box: .fullAccess, usual: .acceptEdits) { _, _ in }
+        XCTAssertEqual(own.spec?.options?.mode, .acceptEdits)
+        // Always named: Claude would otherwise go back to the one it was in on the box.
+        let plain = try await comeHome { _, _ in }
+        XCTAssertEqual(plain.spec?.options?.mode, .supervised)
+    }
+
+    func testTheModeItHadHereComesBack() {
+        XCTAssertEqual(PermissionMode.home(from: .fullAccess, left: .acceptEdits, usual: nil), .acceptEdits)
+        XCTAssertEqual(PermissionMode.home(from: .fullAccess, left: .fullAccess, usual: nil), .fullAccess)
+        XCTAssertEqual(PermissionMode.home(from: .plan, left: .fullAccess, usual: .fullAccess), .plan)
+        XCTAssertEqual(PermissionMode.home(from: nil, left: nil, usual: nil), .supervised)
+        XCTAssertEqual(PermissionMode.home(from: .acceptEdits, left: .plan, usual: nil), .supervised)
+    }
+
     // MARK: - A crash after every step
 
     func testACrashAfterAnyStepLeavesOneAgent() async throws {
@@ -222,6 +321,11 @@ final class FakeMovingAgent: MovingAgent {
     func interrupt() { did.append("interrupt") }
     func show(_ text: String, holdsKeys: Bool) {}
     func currentSpec() -> LaunchSpec { spec }
+    var mode: PermissionMode?
+    /// The user's answer about the box's files, and the files they were asked about.
+    var allows = true
+    var askedAbout: [[String]] = []
+    func mayRunHere(_ files: [String]) async -> Bool { askedAbout.append(files); did.append("ask"); return allows }
     func endPane() async { did.append("end") }
     func relaunch(as spec: LaunchSpec) {
         self.spec = spec
@@ -244,6 +348,7 @@ final class MoveScene {
     var afterFill: (String) -> Void = { _ in }
     /// Whether the box's copy reports in once it is started.
     var onStart: () -> Bool = { true }
+    var usualMode: PermissionMode?
     private(set) var current: CloudMove?
     private let sshPath: String
 
@@ -320,6 +425,7 @@ final class MoveScene {
         let move = CloudMove(agent, direction: spec.isCloud ? .toMac : .toBox, spec: spec, project: project, places: places(), journal: journal)
         move.pause = { _ in await Task.yield() }
         move.patience = 5
+        move.usualMode = usualMode
         if let crashAt { move.crash = { if $0 == crashAt { throw CloudMove.Crash() } } }
         agent.onLocalStart = { [weak move] in move?.reportedIn() }
         current = move

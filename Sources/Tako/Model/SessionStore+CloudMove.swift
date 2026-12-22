@@ -60,6 +60,7 @@ extension SessionStore {
         let mover = SessionMover(session, in: self)
         let move = CloudMove(mover, direction: toBox ? .toBox : .toMac, spec: session.spec, project: project,
                              places: places ?? CloudSessions.shared.movePlaces(), journal: moveJournal)
+        move.usualMode = AppSettings.defaultMode
         cloudMoves[session.id] = move
         session.cloudMove = CloudMoveProgress(text: "Moving")
         session.record(.note, toBox ? "Moving to the cloud" : "Moving to this Mac")
@@ -67,7 +68,7 @@ extension SessionStore {
             do {
                 let new = try await move.run(interrupting: interrupting)
                 session.record(.note, toBox ? "Moved to the cloud with its conversation and its work. Its folder on this Mac stays as it is"
-                    : "Moved to this Mac with its conversation and its work, into \(abbreviateHome(new.workPath))")
+                    : "Moved to this Mac with its conversation and its work, into \(abbreviateHome(new.workPath)). Its mode here is \(new.options?.mode?.title ?? "the CLI's own")")
                 if !toBox {
                     self.recordWorktree(session.spec)
                     self.warmWorktree(session)
@@ -197,6 +198,19 @@ final class SessionMover: MovingAgent {
         return session.spec
     }
 
+    var mode: PermissionMode? {
+        guard !session.isAsleep else { return nil }
+        // The footer only, as in `keepChosenModes`: words in the conversation say nothing. One that
+        // isn't on screen says nothing either.
+        let screen = session.surface.readViewport()
+        guard PromptScreen.showsClaudePrompt(screen) else { return nil }
+        return PromptScreen.claudeMode(screen.split(separator: "\n").suffix(5).joined(separator: "\n"))
+    }
+
+    func mayRunHere(_ files: [String]) async -> Bool {
+        await store.confirmed(CloudMoveQuestion.trustTitle(session.label), CloudMoveQuestion.trustText(files))
+    }
+
     func endPane() async {
         await withCheckedContinuation { continuation in session.endForMove { continuation.resume() } }
     }
@@ -255,6 +269,8 @@ struct CloudMoveQuestion: Sendable {
             lines.append("Stays here: files git ignores" + (work.leftOut.isEmpty ? "" : ", and \(LeftOut.list(work.leftOut))") + ".")
         } else {
             lines.append("Its commits, uncommitted changes and whole conversation come along, into a new folder and branch here. Files git ignores stay on the box.")
+            lines.append("Code and a conversation from the box will then run on this Mac, with your files and sign-ins in reach. "
+                + "It may do no more without asking than it could here before, or than your own new agents can.")
         }
         lines.append(stops.isEmpty ? "Dev servers and commands it started don't come along." : "This ends \(stops.joined(separator: " and ")), and dev servers it started.")
         if !sharing.isEmpty {
@@ -265,6 +281,16 @@ struct CloudMoveQuestion: Sendable {
         if toBox { lines.append("Its folder here stays as it is.") }
         if let cost { lines.append(cost.note) }
         return lines.joined(separator: "\n\n")
+    }
+
+    static func trustTitle(_ label: String) -> String { "Start @\(label) on this Mac with files from its box?" }
+
+    /// The names come from the box, so they are shown as plain text and not without end.
+    static func trustText(_ files: [String]) -> String {
+        let shown = files.prefix(12).map { String(BoxText.printable($0).prefix(100)) }
+        return "Claude loads or runs these by itself, as you and without asking, and they aren't what this Mac has:\n\n"
+            + shown.joined(separator: "\n") + (files.count > shown.count ? "\nand \(files.count - shown.count) more" : "")
+            + "\n\nThey can start other code of the project too. Allow only what you know. Otherwise the agent stays on its box, where you can look at them."
     }
 
     @MainActor
