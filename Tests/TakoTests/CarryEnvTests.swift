@@ -171,6 +171,25 @@ final class CarryEnvTests: XCTestCase {
         XCTAssertEqual(scene.onBox(".env", in: "one"), "A=1\n", "\(scene.notes)")
     }
 
+    func testALateYesReachesEveryBoxThatStartedWithout() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        var answer: CheckedContinuation<Set<String>?, Never>?
+        scene.carry.ask = { _ in await withCheckedContinuation { answer = $0 } }
+        scene.carry.pause = { _ in }
+        var second = scene.plan("two")
+        second.box = 2
+        try await scene.start(scene.plan("one"))
+        try await scene.start(second, on: "bx2")
+        try XCTUnwrap(answer).resume(returning: [".env"])
+        let there = scene.box.home(of: "bx2").path + "/work/repo/.tako/worktrees/two/.env"
+        for _ in 0..<200 where scene.onBox(".env", in: "one") == nil || !FileManager.default.fileExists(atPath: there) {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(scene.onBox(".env", in: "one"), "A=1\n", "\(scene.notes)")
+        XCTAssertEqual(try String(contentsOfFile: there, encoding: .utf8), "A=1\n", "\(scene.notes)")
+    }
+
     func testANewFileIsAskedAboutWithoutHoldingTheStart() async throws {
         let scene = try CarryScene()
         scene.mac.write(scene.root, ".env", "A=1\n")

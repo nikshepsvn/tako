@@ -122,6 +122,63 @@ final class BoxSignInTests: XCTestCase {
         XCTAssertTrue(try launch("one", again.environment).output.contains(BoxSignIn.loginMarker))
     }
 
+    /// Claude's own sign-in, made on the box: each account in its folder, all with the box's conversations.
+    func testEachClaudeAccountSignsInOnTheBoxOnce() throws {
+        stub(home.appendingPathComponent(".tako/bin/claude"), #"""
+        echo "claude $*" >> "$ROOT/calls"
+        case "$*" in
+          "auth status") [ -f "$CLAUDE_CONFIG_DIR/.credentials.json" ] ;;
+          "auth login --claudeai") echo made-here > "$CLAUDE_CONFIG_DIR/.credentials.json" ;;
+        esac
+        """#)
+        XCTAssertEqual(BoxSignIn(kind: .claude, account: "default", way: .box).environment, ["TAKO_LOGIN": "claude"], "the box's own ~/.claude")
+        for account in ["work", "home"] {
+            let own = BoxSignIn(kind: .claude, account: account, way: .box)
+            XCTAssertEqual(try setup(own, session: "one").status, 0)
+            let folder = home.appendingPathComponent(".tako/accounts/claude-box/\(account)")
+            XCTAssertEqual(try json(folder.appendingPathComponent(".claude.json"))["hasCompletedOnboarding"] as? Bool, true)
+            XCTAssertEqual(folder.appendingPathComponent("projects").resolvingSymlinksInPath().path,
+                           home.appendingPathComponent(".claude/projects").resolvingSymlinksInPath().path)
+            var env = own.environment
+            env["CLAUDE_CONFIG_DIR"] = folder.path
+            XCTAssertTrue(try launch("one", env, kind: .claude).output.contains(BoxSignIn.loginMarker))
+            XCTAssertFalse(try launch("one", env, kind: .claude).output.contains(BoxSignIn.loginMarker), "once per box")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(".claude/.credentials.json").path))
+        XCTAssertEqual(try run(BoxSignIn.scrubScript, [:]).status, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(".tako/accounts").path), "none in a box others are made from")
+    }
+
+    /// Agents that start together on a new box: one signs in, the others wait and find it done.
+    func testOneSignInServesEveryAgentThatStartsWithIt() throws {
+        stub(bin.appendingPathComponent("flock"), #"""
+        # Enough of flock for one lock: held while the folder is there.
+        [ "$1" = -n ] && { mkdir "$ROOT/held" 2>/dev/null; exit; }
+        while ! mkdir "$ROOT/held" 2>/dev/null; do sleep 0.1; done
+        """#)
+        stub(home.appendingPathComponent(".tako/bin/claude"), #"""
+        case "$*" in
+          "auth status") [ -f "$ROOT/signed-in" ] || exit 1; rmdir "$ROOT/held" ;;
+          "auth login --claudeai") echo in >> "$ROOT/logins"; sleep 1; touch "$ROOT/signed-in"; rmdir "$ROOT/held" ;;
+        esac
+        """#)
+        let env = BoxSignIn(kind: .claude, account: "default", way: .box).environment
+        let group = DispatchGroup(), lock = NSLock()
+        nonisolated(unsafe) var outputs: [String] = []
+        for name in ["one", "two", "three"] {
+            group.enter()
+            DispatchQueue.global().async { [self] in
+                let output = (try? launch(name, env, kind: .claude))?.output ?? "failed"
+                lock.withLock { outputs.append(output) }
+                group.leave()
+            }
+        }
+        group.wait()
+        XCTAssertEqual(outputs.filter { $0.contains(BoxSignIn.loginMarker) }.count, 1, "\(outputs)")
+        XCTAssertEqual(outputs.filter { $0.contains("[tako] Waiting") }.count, 2, "\(outputs)")
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("logins"), encoding: .utf8), "in\n")
+    }
+
     func testTheAgentIsReplacedOncePerRequest() throws {
         live("one")
         var env = codex().environment
@@ -165,14 +222,6 @@ final class BoxSignInTests: XCTestCase {
         XCTAssertEqual(second.output, "attached\n")
         XCTAssertEqual(try filesHolding("nn.nn.nn"), ["shm/tako-signin/codex-default.json"])
         XCTAssertEqual(try filesHolding("aa.bb.cc"), [])
-
-        // An account that can't run on a box never starts there, but one that runs is still shown.
-        let refused = BoxSignIn(kind: .claude, account: "work", way: .box, refusal: "no token")
-        XCTAssertEqual(try run(BoxBootstrap.script, BoxBootstrap.environment(for: plan, secrets: [:], signIn: refused)).output, "attached\n")
-        plan.tmuxSession = "two"
-        let stopped = try run(BoxBootstrap.script, BoxBootstrap.environment(for: plan, secrets: [:], signIn: refused))
-        XCTAssertNotEqual(stopped.status, 0)
-        XCTAssertEqual(stopped.output, "no token\n")
     }
 
     func testAValueThatIsNoTokenIsLeftOut() {
@@ -196,9 +245,9 @@ final class BoxSignInTests: XCTestCase {
         return try run(around, env)
     }
 
-    private func launch(_ session: String, _ env: [String: String]? = nil) throws -> (status: Int32, output: String) {
+    private func launch(_ session: String, _ env: [String: String]? = nil, kind: SessionKind = .codex) throws -> (status: Int32, output: String) {
         let env = env ?? ["TAKO_SIGNIN": "codex-default", "CODEX_HOME": home.appendingPathComponent(".tako/accounts/codex/default").path]
-        return try run(BoxSignIn.launch("exec \"$HOME\"/.tako/bin/codex go", session: session, kind: .codex), env)
+        return try run(BoxSignIn.launch("exec \"$HOME\"/.tako/bin/\(kind.rawValue) go", session: session, kind: kind), env)
     }
 
     private func run(_ script: String, _ env: [String: String]) throws -> (status: Int32, output: String) {

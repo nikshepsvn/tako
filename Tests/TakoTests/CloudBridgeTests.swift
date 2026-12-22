@@ -245,6 +245,20 @@ final class CloudBridgeTests: XCTestCase {
         XCTAssertNil(BoxSnapshot(""), "no answer is not an empty box")
     }
 
+    /// Any program on the box can print what the poll prints; no number may end Tako.
+    func testNumbersNoBoxCanHaveAreDropped() throws {
+        XCTAssertNil(BoxSnapshot("now \(Int.max)"), "a clock no box has")
+        let lines = "now 1000\nwork \(Int.max) 0\nwork 1 \(Int.max)\nwork 2 3\npane tako-a 0 \(Int.min) 5\npane tako-b 0 990 \(Int.max)\npane tako-c 0 990 7"
+        let snapshot = try XCTUnwrap(BoxSnapshot(lines))
+        XCTAssertEqual([snapshot.unpushed, snapshot.changed], [2, 3])
+        XCTAssertEqual(snapshot.panes, ["tako-c": .init(alive: true, activity: 990, ticks: 7)])
+        var pulse = AgentPulse()
+        for pane in [BoxSnapshot("now 0\npane x 0 1000000000000 0"), BoxSnapshot("now 1000000000000\npane x 0 0 1000000000000")] {
+            let read = try XCTUnwrap(pane)
+            pulse.note(try XCTUnwrap(read.panes["x"]), boxNow: read.now, at: Date())
+        }
+    }
+
     func testUnpushedAndChangedWorkOnTheBoxIsCounted() throws {
         let repo = root.appendingPathComponent("work/web").path
         try FileManager.default.createDirectory(atPath: repo + "/.tako/worktrees/w", withIntermediateDirectories: true)
