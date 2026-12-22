@@ -432,10 +432,10 @@ final class CloudSignIns: ObservableObject {
 
     /// Tako is about to stop `box`: what was sent goes first, since the box may keep its memory. An
     /// agent that outlives the stop gets the newest token when its pane attaches, or with the next renewal.
-    /// Also without a link: that ends with the last pane, before the box does.
+    /// Also without a link, which ends with the last pane, before the box does; and whatever Tako
+    /// remembers of the box, since its list may be lost.
     func beforeStop(_ box: String) async {
         let keys = grants.holding.filter { $0.value[box] != nil }.map(\.key)
-        guard !keys.isEmpty else { return }
         stopping[box] = sources.now()
         for (id, use) in uses where use.box == box && use.way == .sent { uses[id]?.secret = nil }
         let (send, pause) = (send, sources.pause)
