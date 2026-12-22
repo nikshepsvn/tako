@@ -20,6 +20,8 @@ final class ControlLink {
     private let routes: BoxRoutes?
     /// Answered, but ssh got no further there: the next try takes the other, whatever answers.
     private var avoided: BoxRoute?
+    /// ssh got through on this dial, so its address works even if the connection drops soon after.
+    private var hasSignedIn = false
     private let localPort: () -> UInt16?
     private let onConnect: () -> Void
     /// Whether the box runs (nil: can't tell now). Asked before every redial, so a box that
@@ -188,6 +190,7 @@ final class ControlLink {
             return retryLater()
         }
         process = task
+        hasSignedIn = false
         missed = 0
         startedAt = Date()
         waitUntilUp(task)
@@ -221,7 +224,8 @@ final class ControlLink {
             MainActor.assumeIsolated {
                 guard let self, self.process === task, task.isRunning else { return }
                 guard signedIn else {
-                    return self.waitUntilUp(task, signedIn: FileManager.default.fileExists(atPath: self.socketPath))
+                    self.hasSignedIn = FileManager.default.fileExists(atPath: self.socketPath)
+                    return self.waitUntilUp(task, signedIn: self.hasSignedIn)
                 }
                 self.connected = true
                 self.attempt = 0
@@ -258,6 +262,8 @@ final class ControlLink {
                         self?.freeing = false
                     }
                 }
+            } else if hasSignedIn, aliasIndex % 2 == 1 {
+                // IPv4 worked and was cut off: leaving it for an IPv6 that may be dead costs ten seconds.
             } else {
                 // ssh's words when no connection stood; BoxRoutes sees that for itself.
                 let isUnreached = said.contains("connect to host")

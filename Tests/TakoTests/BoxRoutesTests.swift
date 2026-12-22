@@ -145,8 +145,9 @@ final class BoxRoutesTests: XCTestCase {
 
     // MARK: - The link
 
-    /// An ssh whose IPv6 dial does `six`, and whose IPv4 one signs in. Each dial is written down.
-    private func ssh(six: String) throws -> (path: String, dials: () -> [String], socket: String) {
+    /// An ssh whose IPv6 dial does `six`, and whose IPv4 one signs in; with `cutOff`, the first of
+    /// those ends a second and a half later. Each dial is written down.
+    private func ssh(six: String, cutOff: Bool = false) throws -> (path: String, dials: () -> [String], socket: String) {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("rt-" + UUID().uuidString.prefix(8))
         folders.append(folder)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -155,7 +156,9 @@ final class BoxRoutesTests: XCTestCase {
         try """
         #!/bin/sh
         case "$*" in
-          *" -N "*-4) echo four >> '\(log.path)'; \(signIn) ;;
+          *" -N "*-4) echo four >> '\(log.path)'
+            if \(cutOff) && [ "$(grep -c four '\(log.path)')" = 1 ]; then : > '\(socket)'; /bin/sleep 1.5; rm -f '\(socket)'; exit 255; fi
+            \(signIn) ;;
           *" -N "*) echo six >> '\(log.path)'; \(six == "works" ? signIn : six) ;;
         esac
         """.write(to: ssh, atomically: true, encoding: .utf8)
@@ -197,6 +200,14 @@ final class BoxRoutesTests: XCTestCase {
         let (link, _) = try await connect(ssh, routes)
         defer { link.stop() }
         XCTAssertEqual(ssh.dials(), ["four"])
+    }
+
+    func testAnIPv4LinkThatWasCutOffIsDialedThereAgain() async throws {
+        let ssh = try ssh(six: "exec /bin/sleep 10", cutOff: true), net = Net(sixAfter: nil), routes = BoxRoutes(answers: net.answers)
+        _ = await routes.find(box("2001:db8::1", "203.0.113.9"))
+        let (link, _) = try await connect(ssh, routes)
+        defer { link.stop() }
+        XCTAssertEqual(ssh.dials(), ["four", "four"])
     }
 
     /// Something answers on IPv6, but ssh can't sign in there.
