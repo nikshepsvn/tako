@@ -56,7 +56,9 @@ final class CloudPageGuard: @unchecked Sendable {
 
     /// Before any script of the page: its name in Tako, which the page can't change to pass for
     /// a local agent's; no WebRTC, whose connections don't go through a proxy (the profile stops
-    /// those too, CefFence); and no copying, since the clipboard is the user's.
+    /// those too, CefFence); and no copying, since the clipboard is the user's. What runs later uses
+    /// only what it took here, and turns the command's name into text once: a page can replace
+    /// every built-in function, and its own object may say "bold" first and "copy" after.
     static func script(tag: String) -> String {
         """
         (() => {
@@ -64,9 +66,11 @@ final class CloudPageGuard: @unchecked Sendable {
           for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection']) { try { delete window[name]; } catch {} }
           const refuse = () => Promise.reject(new DOMException('Not available in this browser', 'NotAllowedError'));
           if (window.Clipboard) { Object.assign(Clipboard.prototype, { write: refuse, writeText: refuse, read: refuse, readText: refuse }); }
-          const run = Document.prototype.execCommand;
-          Document.prototype.execCommand = function (name, ...rest) {
-            return /^(copy|cut|paste)$/i.test(String(name)) ? false : run.call(this, name, ...rest);
+          const { apply } = Reflect, { toLowerCase, startsWith } = String.prototype, run = Document.prototype.execCommand;
+          Document.prototype.execCommand = function (name, ui, value) {
+            const text = `${name}`, plain = apply(toLowerCase, text, []);
+            for (let i = 0; i < 3; i++) { if (apply(startsWith, plain, [i ? i > 1 ? 'paste' : 'cut' : 'copy'])) return false; }
+            return apply(run, this, [text, ui, value]);
           };
         })();
         """

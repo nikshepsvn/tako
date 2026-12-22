@@ -1,5 +1,6 @@
 import CoreGraphics
 import ImageIO
+import JavaScriptCore
 import XCTest
 @testable import Tako
 
@@ -146,6 +147,35 @@ final class CloudBrowserToolTests: XCTestCase {
         XCTAssertFalse(gate.fromClient(["id": 1_500_000_001, "method": "Runtime.evaluate", "sessionId": "S1"]).pass)
         // A tab opened later is attached at once.
         XCTAssertEqual((gate.add(other).toBrowser.first?["params"] as? [String: Any])?["targetId"] as? String, "T2")
+    }
+
+    func testAPageGetsNoCopyByAnyNameOrBorrowedFunction() throws {
+        let page = try XCTUnwrap(JSContext())
+        page.evaluateScript("""
+        var window = globalThis, ran = [];
+        class Document {} class Clipboard {}
+        Document.prototype.execCommand = function (name, ui, value) { ran.push(`${name}${value ?? ''}`); return true; };
+        var document = new Document();
+        """)
+        page.evaluateScript(CloudPageGuard.script(tag: "cloud:x"))
+        XCTAssertNil(page.exception)
+        page.evaluateScript("""
+        document.execCommand('copy'); document.execCommand('CuT'); document.execCommand('pasteAndMatchStyle');
+        let n = 0;
+        document.execCommand({ toString: () => n++ ? 'copy' : 'bold' });
+        // Its own versions of what the check could call.
+        let real;
+        const { call } = Function.prototype;
+        Function.prototype.call = Function.prototype.apply = Reflect.apply = function () { real = this; };
+        RegExp.prototype.test = RegExp.prototype.exec = String.prototype.startsWith = () => false;
+        String.prototype.toLowerCase = () => 'bold'; globalThis.String = () => 'bold';
+        Array.prototype[Symbol.iterator] = function* () { real = this; };
+        document.execCommand('copy'); document.execCommand('foreColor', false, 'red');
+        """)
+        XCTAssertNil(page.exception)
+        XCTAssertEqual(page.evaluateScript("ran.join()")?.toString(), "bold,foreColorred")
+        XCTAssertEqual(page.evaluateScript("typeof real")?.toString(), "undefined")
+        XCTAssertEqual(page.evaluateScript("window.__tako = 'alpha'; window.__tako")?.toString(), "cloud:x")
     }
 
     func testASandboxedHelperReachesItsGateAlone() {
