@@ -381,7 +381,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     func presentWorktreeCleanup() {
         guard sheetWindow == nil, let window = windowForSheet() else { return }
-        let roots = store.sessions.compactMap { $0.git.map(GitInfo.mainRoot) }
+        // Closed agents' repositories too: the disk warning sends people here for their worktrees.
+        let roots = store.sessions.compactMap { $0.git.map(GitInfo.mainRoot) } + WorktreeLedger.load().compactMap(\.root)
         let inUse = Set(store.sessions.map(\.spec.workPath))
         // Closed agents' checkpoints live in the shared repo; archiving their worktree prunes them.
         let closedIDs = Dictionary(grouping: store.recentlyClosed, by: \.workPath).mapValues { $0.map(\.id.uuidString) }

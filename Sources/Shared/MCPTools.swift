@@ -113,7 +113,7 @@ func mcpInstructions(selfLabel: String?, me: SessionInfo?, heavyCommand: String?
         kebab-case label (1–3 words, e.g. auth-refactor, fix-flaky-tests, landing-page). Don't rename for small detours.
         """
     }
-    let heavy = heavyCommand.map { "Run builds and test suites as `\($0) <command>` so they queue when memory is short. " } ?? ""
+    let heavy = heavyCommand.map { "Run builds and test suites as `\($0) <command>`, in the background, so they queue when memory is short. " } ?? ""
     return """
     \(intro) \(naming) The user runs several labeled terminals side by side: Claude Code, Codex and Antigravity (agy) agents, shells, and \
     dev servers. Refer to them by @label; the user may also write a label without the @, or just its first letter \
