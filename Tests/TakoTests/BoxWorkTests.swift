@@ -31,6 +31,8 @@ final class BoxWorkTests: XCTestCase {
         task.arguments = ["-c", script]
         task.environment = ["PATH": "/usr/bin:/bin", "HOME": home, "TAKO_PROC_DIR": home, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"]
+        // In a terminal, rm asks before it removes git's read-only files, and nobody would answer.
+        task.standardInput = FileHandle.nullDevice
         task.standardOutput = out
         task.standardError = FileHandle.nullDevice
         do { try task.run() } catch { XCTFail("\(error)", file: file, line: line); return "" }
@@ -89,9 +91,9 @@ final class BoxWorkTests: XCTestCase {
     /// Whatever breaks, it is said that Tako couldn't look, and what it could read still counts.
     func testWhatGitCannotReadIsNeverNothing() throws {
         let add = "cd \"$HOME/work/web\" && git worktree add -q -b tako/w .tako/worktrees/w && "
-        for damage in [add + "rm .tako/worktrees/w/.git", add + "echo junk > .tako/worktrees/w/.git", add + "echo junk > .git/worktrees/w/HEAD",
-                       add + "rm -r .git/worktrees/w", add + "echo junk > .git/worktrees/w/index",
-                       "echo junk > \"$HOME/work/web/.git/HEAD\"", "rm -r \"$HOME/work/web/.git\"",
+        for damage in [add + "rm -f .tako/worktrees/w/.git", add + "echo junk > .tako/worktrees/w/.git", add + "echo junk > .git/worktrees/w/HEAD",
+                       add + "rm -rf .git/worktrees/w", add + "echo junk > .git/worktrees/w/index",
+                       "echo junk > \"$HOME/work/web/.git/HEAD\"", "rm -rf \"$HOME/work/web/.git\"",
                        "mkdir \"$HOME/work/notes\" && echo n > \"$HOME/work/notes/n\""] {
             tearDown()
             setUp()
@@ -113,7 +115,7 @@ final class BoxWorkTests: XCTestCase {
     func testADeletedWorktreeStillHoldsItsCommits() throws {
         run("""
             cd "$HOME/work/web" && git worktree add -q --detach .tako/worktrees/w && (cd .tako/worktrees/w && git commit -q --allow-empty -m b)
-            rm -r .tako/worktrees/w
+            rm -rf .tako/worktrees/w
             """)
         XCTAssertEqual(numbers(try look()), [1, 0, 0])
     }
