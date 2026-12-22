@@ -8,11 +8,14 @@
 #   Tests/CloudHarness/run.sh live create <repo>     create one box, ssh fallback, then delete it
 #   Tests/CloudHarness/run.sh bridge <repo>    the bridge end to end on $TAKO_TEST_BOX: hooks, MCP, approvals,
 #                                           poll, sleep TTL, a killed link, a taken port, a Tako restart
+#   Tests/CloudHarness/run.sh features <repo>  five agents on two boxes it makes and deletes (at most 8 minutes, $0.25):
+#                                           what travels, one upload for many, a web server, a stopped box.
+#                                           <repo>: a public GitHub repo's https URL, or a checkout of one
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 H="$ROOT/Tests/CloudHarness"
 W="${HARNESS_DIR:-${TMPDIR:-/tmp}/tako-cloud-harness}"
-mkdir -p "$W/Sources/Tako" "$W/Sources/GhosttyKit" "$W/Sources/XCTest" "$W/Sources/Runner" "$W/Sources/Live" "$W/Sources/BridgeLive"
+mkdir -p "$W/Sources/Tako" "$W/Sources/GhosttyKit" "$W/Sources/XCTest" "$W/Sources/Runner" "$W/Sources/Live" "$W/Sources/BridgeLive" "$W/Sources/FeaturesLive"
 ln -sfn "$ROOT/Sources/Tako" "$W/Sources/Tako/Tako"
 ln -sfn "$ROOT/Sources/Shared" "$W/Sources/Tako/Shared"
 if [ ! -f "$W/Sources/GhosttyKit/ghostty.h" ]; then
@@ -22,6 +25,8 @@ printf 'module GhosttyKit {\n  header "ghostty.h"\n  export *\n}\n' > "$W/Source
 cp "$H/XCTestShim.swift" "$W/Sources/XCTest/XCTest.swift"
 cp "$H/LiveDriver.swift" "$W/Sources/Live/main.swift"
 cp "$H/BridgeLive.swift" "$W/Sources/BridgeLive/main.swift"
+cp "$H/FeaturesLive.swift" "$W/Sources/FeaturesLive/main.swift"
+cp "$H/FeaturesSupport.swift" "$W/Sources/FeaturesLive/FeaturesSupport.swift"
 rm -f "$W"/Sources/Runner/*Tests.swift
 for t in BoatProviderTests BoxManagerTests CloudTransportTests BoxBootstrapTests CloudBridgeTests CloudSafetyTests CloudSetupTests BridgeTests BoxPortsTests SwarmTests BoxListTests ProjectBoxesTests BoxSignInTests CloudSignInsTests CarrySupport CarryEnvTests CarryWorkTests CarrySetupTests GitFixture ChromeHelperTests MessagingTestSupport; do
   ln -sfn "$ROOT/Tests/TakoTests/$t.swift" "$W/Sources/Runner/$t.swift"
@@ -44,6 +49,7 @@ let package = Package(
     .executableTarget(name: "Runner", dependencies: ["Tako", "XCTest"], swiftSettings: v5, linkerSettings: lookup),
     .executableTarget(name: "Live", dependencies: ["Tako"], swiftSettings: v5, linkerSettings: lookup),
     .executableTarget(name: "BridgeLive", dependencies: ["Tako"], swiftSettings: v5, linkerSettings: lookup),
+    .executableTarget(name: "FeaturesLive", dependencies: ["Tako"], swiftSettings: v5, linkerSettings: lookup),
   ])
 PKG
 cd "$W"
@@ -51,7 +57,17 @@ sh "$H/gen-runner.sh" Sources/Runner/*Tests.swift
 # Only the drivers, for a Mac that can't build them (.github/workflows/app.yml).
 if [ "${1:-}" = build ]; then
   swift build --product Live
-  exec swift build --product BridgeLive
+  swift build --product BridgeLive
+  exec swift build --product FeaturesLive
+fi
+if [ "${1:-}" = features ]; then
+  : "${2:?a public GitHub repo: its https URL, or a checkout of it}"
+  swift build --product FeaturesLive
+  # New each time: the driver takes a folder with an earlier run's boxes for somebody else's.
+  mkdir -p "$W/features"
+  HT_HOME="$(mktemp -d "$W/features/home.XXXXXX")"
+  export HT_HOME XCTestConfigurationFilePath=harness TAKO_CLOUD_TRANSPORT="${TAKO_CLOUD_TRANSPORT:-ssh}"
+  exec .build/debug/FeaturesLive "$2"
 fi
 if [ "${1:-}" = bridge ]; then
   : "${TAKO_TEST_BOX:?set TAKO_TEST_BOX to a box you may stop and start}"
