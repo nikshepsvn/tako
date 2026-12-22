@@ -537,6 +537,16 @@ final class CloudFastTests: XCTestCase {
             XCTAssertTrue(found.contains(part), "\(part) in \(found)")
         }
         XCTAssertFalse(found.contains(token), "names only")
+
+        // RAM outlives a stop, so a sign-in nobody took off is still there when the box is looked at.
+        let signIns = shm.appendingPathComponent("tako-signin")
+        try FileManager.default.createDirectory(at: signIns, withIntermediateDirectories: true)
+        XCTAssertFalse(try look().stdout.contains("sign-ins"), "an empty folder holds none")
+        try token.write(to: signIns.appendingPathComponent("codex-a.json"), atomically: true, encoding: .utf8)
+        let left = try look()
+        XCTAssertTrue(left.stdout.contains("found sign-ins in \(signIns.path)"), left.stdout)
+        XCTAssertFalse(left.stdout.contains(token), "names only")
+        XCTAssertNotNil(GoldenBox.problem(in: left))
         XCTAssertFalse(GoldenBox.install(files: []).contains("TOKEN"), "and nothing brings one")
     }
 
