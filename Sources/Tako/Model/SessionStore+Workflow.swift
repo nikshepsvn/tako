@@ -89,7 +89,8 @@ extension SessionStore {
         spec.labelSource = .auto
         spec.forkOf = conversation
         spec.options = session.spec.options
-        spec.account = session.spec.account
+        // Named even when it is Default: the conversation it forks only exists there.
+        spec.account = session.spec.account ?? AgentAccount.defaultID
         spec.baseBranch = session.spec.baseBranch
         spec.cloud = session.spec.cloud
         // No port copied: two dev servers on one port collide, so the fork is given its own.
@@ -331,36 +332,6 @@ extension SessionStore {
             encoder.dateEncodingStrategy = .iso8601
             if let data = try? encoder.encode(specs) { try? data.write(to: url, options: .atomic) }
         }
-    }
-
-    // MARK: - Rate limits
-
-    /// When the account's limit resets, tells the agent to carry on.
-    func continueAtReset(_ session: TerminalSession) {
-        let limits = self.limits(for: session)
-        guard let reset = [limits?.fiveHourResets, limits?.sevenDayResets].compactMap({ $0 })
-            .filter({ $0 > Date() }).min() else { return }
-        session.resumeAt = reset
-        session.record(.note, "Will continue at \(reset.formatted(date: .omitted, time: .shortened))")
-        // A minute's grace: resets land on the minute, and the first request after one can still bounce.
-        // Wall time: the uptime clock stops while the Mac sleeps, which would push this past the reset.
-        let delay = reset.timeIntervalSinceNow + 60
-        DispatchQueue.main.asyncAfter(wallDeadline: .now() + delay) { [weak session] in
-            guard let session, session.resumeAt == reset else { return }
-            session.resumeAt = nil
-            _ = session.deliver("Your usage limit has reset. Continue where you left off.", from: nil)
-        }
-    }
-
-    func cancelContinue(_ session: TerminalSession) {
-        session.resumeAt = nil
-    }
-
-    /// The reset time to offer, when an agent stopped on a rate limit.
-    func rateLimitReset(for session: TerminalSession) -> Date? {
-        guard case .failed(let reason) = session.state, reason.lowercased().contains("rate") else { return nil }
-        let limits = self.limits(for: session)
-        return [limits?.fiveHourResets, limits?.sevenDayResets].compactMap { $0 }.filter { $0 > Date() }.min()
     }
 
     // MARK: - Project actions
