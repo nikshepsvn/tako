@@ -10,10 +10,14 @@ struct MoveCommands {
     let real: String
     /// The project's files that this Mac doesn't have like this, by path.
     let differing: Set<String>
+    /// Other folders with files that came from a box. Nothing says what this Mac had in their place.
+    var brought: [String] = []
     var home = NSHomeDirectory()
 
     /// They run the file that comes first after their name.
     private static let interpreters: Set = ["sh", "bash", "zsh", "node", "python", "python3", "ruby", "perl"]
+    /// Folders of installed programs, which are known by their name, unlike a script of the user's own.
+    private static let toolFolders: Set = ["bin", "sbin", "shims"]
     /// They run nothing and read no settings from the folder they are in.
     private static let plain: Set = ["echo", "printf", "true", "cat", "afplay", "say", "osascript", "curl", "jq"]
 
@@ -32,13 +36,19 @@ struct MoveCommands {
         guard let place = command.place.map({ full($0, in: folder) }) ?? folder else { return nil }
         var found: [String] = []
         let name = (program as NSString).lastPathComponent
-        if program.contains("/"), !isTool(program) {
-            guard let files = script(program, in: place) else { return nil }
+        if program.contains("/") {
+            guard let files = self.program(program, in: place) else { return nil }
             found += files
-        } else if Self.interpreters.contains(name) {
+        } else if differing.contains(where: { Self.key(($0 as NSString).lastPathComponent) == Self.key(name) }) {
+            // The user's PATH may lead into the project.
+            return nil
+        }
+        if Self.isInterpreter(name) {
             guard let first = rest.popFirst(), !first.hasPrefix("-"), let files = script(first, in: place) else { return nil }
             found += files
-        } else if !Self.plain.contains(name) { return nil }
+        } else if isTool(program), !Self.plain.contains(name) { return nil }
+        // "do shell script", "run script": what they run is in the middle of a sentence.
+        if name == "osascript", rest.contains(where: { $0.lowercased().contains("script") && $0.contains(" ") }) { return nil }
         for value in command.environment {
             guard let value = Self.expand(value, folder: folder, home: home) else { return nil }
             rest += value.split(separator: " ").map(String.init)
@@ -53,10 +63,25 @@ struct MoveCommands {
         return found
     }
 
-    /// An installed program, which is known by its name, unlike a script of the user's own.
+    /// Whether its name says what it does. That says nothing of where it came from: see `program`.
     private func isTool(_ program: String) -> Bool {
-        guard program.hasPrefix("/"), !program.hasPrefix(home + "/.tako/") else { return false }
-        return ["bin", "sbin"].contains(((program as NSString).deletingLastPathComponent as NSString).lastPathComponent)
+        guard program.contains("/") else { return true }
+        guard !program.hasPrefix(home + "/.tako/") else { return false }
+        return Self.toolFolders.contains(((program as NSString).deletingLastPathComponent as NSString).lastPathComponent.lowercased())
+    }
+
+    /// Also "python3.12".
+    private static func isInterpreter(_ name: String) -> Bool {
+        let name = name.lowercased()
+        return interpreters.contains(name) || interpreters.contains(String(name.reversed().drop { $0.isNumber || ".-".contains($0) }.reversed()))
+    }
+
+    /// The program itself, where it is one of the project's files: a box can bring its own python in
+    /// `.venv/bin`. An installed one that isn't there runs nothing.
+    private func program(_ word: String, in place: String) -> [String]? {
+        guard let path = full(word, in: place) else { return nil }
+        if isTool(word), inProject(path)?.isEmpty == true, !FileManager.default.fileExists(atPath: path) { return [] }
+        return script(word, in: place)
     }
 
     private func full(_ word: String, in place: String) -> String? {
@@ -78,20 +103,50 @@ struct MoveCommands {
             return FileManager.default.fileExists(atPath: word.hasPrefix("/") ? word : place + "/" + word) ? nil : []
         }
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isFolder) else { return [] }
-        let inside = inProject(path)
+        guard let inside = inProject(path) else { return nil }
         guard isFolder.boolValue else { return inside }
         return inside.contains { !Self.beneath($0, in: differing).isEmpty } ? nil : []
     }
 
-    /// The path in the project, as it is written and as its links lead to it.
-    private func inProject(_ path: String) -> [String] {
-        func steps(_ path: String) -> [Substring] { path.split(separator: "/").filter { $0 != "." } }
-        return [(path, folder), (path, real), (CloudTransport.realPath(path), real)].reduce(into: []) { found, pair in
-            let path = steps(pair.0), root = steps(pair.1)
-            guard path.starts(with: root, by: { Self.key(String($0)) == Self.key(String($1)) }) else { return }
-            let name = path.dropFirst(root.count).joined(separator: "/")
-            if !found.contains(name) { found.append(name) }
+    /// The path in the project, as it is written and at each step its links take; nil when one of
+    /// them is in a folder a box has filled, or they lead nowhere.
+    private func inProject(_ path: String) -> [String]? {
+        guard let trail = Self.trail(path) else { return nil }
+        var found: [String] = []
+        for step in trail {
+            for root in Set([folder, real]) {
+                if let name = Self.name(of: step, in: root), !found.contains(name) { found.append(name) }
+            }
         }
+        // The agent's own folder can be in one of those.
+        return found.isEmpty && trail.contains { step in brought.contains { Self.name(of: step, in: $0) != nil } } ? nil : found
+    }
+
+    private static func steps(_ path: String) -> [String] { path.split(separator: "/").filter { $0 != "." }.map(String.init) }
+
+    private static func name(of path: String, in root: String) -> String? {
+        let path = steps(path), root = steps(root)
+        guard path.starts(with: root, by: { key($0) == key($1) }) else { return nil }
+        return path.dropFirst(root.count).joined(separator: "/")
+    }
+
+    /// The path, what it is after each link on the way, and where it ends. A link in the middle can be
+    /// the one the box has changed.
+    private static func trail(_ path: String) -> [String]? {
+        var found = [path], rest = steps(path)[...], place: [String] = [], links = 0
+        while let next = rest.popFirst() {
+            if next == ".." { _ = place.popLast(); continue }
+            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: "/" + (place + [next]).joined(separator: "/")) else {
+                place.append(next)
+                continue
+            }
+            links += 1
+            guard links <= 40 else { return nil }
+            rest = (steps(target) + rest)[...]
+            if target.hasPrefix("/") { place = [] }
+            found.append("/" + (place + rest).joined(separator: "/"))
+        }
+        return found + ["/" + place.joined(separator: "/")]
     }
 
     /// This Mac's disk ignores case, and how an accent is written.

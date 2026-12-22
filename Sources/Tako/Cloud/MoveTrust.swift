@@ -46,7 +46,9 @@ enum MoveTrust {
         let differing = try differing(in: folder, from: commits, or: why)
         let hooks = gitHooks(in: folder)
         var here = try loaded(in: folder, or: why)
-        let settings = named(by: settings(in: folder, project: project, account: account), in: folder, differing: differing)
+        // Where agents that came home before work, and what a conversation brings along.
+        let brought = [".claude/worktrees", ".tako/worktrees"].map { project + "/" + $0 } + ["projects", "file-history", "tasks"].map { account.appendingPathComponent($0).path }
+        let settings = named(by: settings(in: folder, project: project, account: account), in: folder, differing: differing, brought: brought)
         here.formUnion(settings.files)
         here.formUnion(instructions(from: here, in: folder))
         if let hooks {
@@ -203,8 +205,9 @@ enum MoveTrust {
 
     /// The project's files that settings name, to be compared, and the commands that can't be followed
     /// to theirs. With nothing of the box's in the project, those do what they always did.
-    private static func named(by settings: [(name: String, contents: Any?)], in folder: String, differing: Set<String>) -> (files: Set<String>, commands: [String]) {
-        let follow = MoveCommands(folder: folder, real: CloudTransport.realPath(folder), differing: differing)
+    private static func named(by settings: [(name: String, contents: Any?)], in folder: String, differing: Set<String>, brought: [String]) -> (files: Set<String>, commands: [String]) {
+        let follow = MoveCommands(folder: folder, real: CloudTransport.realPath(folder), differing: differing,
+                                  brought: brought.flatMap { [$0, CloudTransport.realPath($0)] })
         let inPath = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-/@+"))
         var files: Set<String> = [], unknown: [String] = []
         for (name, contents) in settings {

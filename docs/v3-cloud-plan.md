@@ -624,7 +624,9 @@ and asked about; a no leaves the agent on its box. Commands of hooks, helpers an
 settings and in the user's own, are followed to the files they run (`MoveCommands`) only when each is one
 plain call of a script by its full name. With any file of the project changed, every other command is named
 and asked about: `npm run lint`, `node ./server`, `npx`, anything with `&&`. There is no list of dangerous
-ones to keep up. What a script calls in turn isn't followed, nor what skills and plugins do:
+ones to keep up. A program in a `bin` folder is known by its name only where no box can have put it: in the project
+(`.venv/bin/python`), or where a link leads through it, it is one more file to compare, and in the folders of agents
+that came home before it is asked about. What a script calls in turn isn't followed, nor what skills and plugins do:
 both questions say that, and the first also that code from the box will run here. The permission mode never comes home wider than the agent had
 here or the user's own new agents get, and it is always passed: a resumed conversation would otherwise take up
 the mode it had on the box.

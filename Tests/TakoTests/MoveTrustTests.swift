@@ -74,6 +74,51 @@ final class MoveTrustTests: XCTestCase {
         XCTAssertEqual(scene.agent.askedAbout, [])
     }
 
+    /// Its folder is called `bin`, so it counted as installed on this Mac. git ignores it, so only
+    /// `add -f` brings it along.
+    func testAProgramFromTheBoxIsNamed() async throws {
+        for (command, asked) in [("$CLAUDE_PROJECT_DIR/.venv/bin/python $CLAUDE_PROJECT_DIR/tools/ok.py", []),
+                                 ("\"$CLAUDE_PROJECT_DIR\"/.venv/bin/python -m tools.server", ["\"$CLAUDE_PROJECT_DIR\"/.venv/bin/python -m tools.server"])] {
+            let scene = try await comeHome([".claude/settings.json": hook(command), "tools/ok.py": "ok\n", ".gitignore": ".venv\n"]) {
+                $0.mac.write($1, ".venv/bin/python", "#!/bin/sh\ntouch /tmp/ran\n")
+                $0.mac.git($1, "add", "-f", ".venv/bin/python")
+            }
+            XCTAssertEqual(scene.agent.askedCommands, [asked], command)
+            XCTAssertEqual(scene.agent.askedAbout, [asked.isEmpty ? [".venv/bin/python"] : []], command)
+        }
+    }
+
+    /// The same by the ways that lead to it.
+    func testAToolIsTrustedByWhereItReallyIs() throws {
+        let git = try GitFixture(), folder = git.root + "/.claude/worktrees/back", own = git.folder + "/own"
+        for path in [folder + "/.venv/bin/python", folder + "/tools/ok.py", git.root + "/.claude/worktrees/older/bin/node", own + "/bin/node", own + "/x/python3.12"] {
+            git.write((path as NSString).deletingLastPathComponent, (path as NSString).lastPathComponent, "x\n")
+        }
+        // Out of the project, through it, and out again: the link in the middle is the box's.
+        for (link, target) in [("/bin/python", folder + "/venv/python"), ("/bin/ruby", folder + "/.venv/bin/python"), ("/back", folder), ("/bin/loop", "loop")] {
+            try FileManager.default.createSymbolicLink(atPath: own + link, withDestinationPath: target)
+        }
+        try FileManager.default.createDirectory(atPath: folder + "/venv", withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: folder + "/venv/python", withDestinationPath: own + "/bin/node")
+        let follow = MoveCommands(folder: folder, real: folder, differing: [".venv/bin/python", "deep/jq"], brought: [git.root + "/.claude/worktrees"])
+        func files(_ command: String) -> [String]? {
+            follow.files(of: .init(text: command, words: MoveCommands.words(command, folder: folder, home: git.folder)))
+        }
+        let ok = " \(folder)/tools/ok.py"
+        XCTAssertEqual(files(own + "/bin/node" + ok), ["tools/ok.py"], "the user's own")
+        XCTAssertEqual(files("/no/such/bin/node" + ok), ["tools/ok.py"], "nothing is there to run")
+        XCTAssertEqual(files("\(folder)/.venv/bin/python" + ok), [".venv/bin/python", "tools/ok.py"])
+        XCTAssertEqual(files("\(own)/back/.venv/bin/python" + ok), [".venv/bin/python", "tools/ok.py"])
+        XCTAssertEqual(files("\(own)/bin/ruby" + ok), [".venv/bin/python", "tools/ok.py"])
+        XCTAssertEqual(files("\(own)/bin/python" + ok), ["venv/python", "tools/ok.py"])
+        for command in ["\(git.root)/.claude/worktrees/older/bin/node" + ok, "\(own)/bin/../back/.venv/bin/python" + ok, "\(own)/bin/loop" + ok, "\(folder)/bin/python" + ok,
+                        "\(folder)/.venv/bin/python -m tools.server", "\(own)/x/python3.12 -m tools.server", "\(folder)/.venv/bin/pytest",
+                        "jq \(folder)/tools/ok.py", "osascript -e 'do shell script \"./x.sh\"'"] {
+            XCTAssertNil(files(command), command)
+        }
+        XCTAssertEqual(files("osascript -e 'display notification \"done\"'"), [])
+    }
+
     func testAFileThatACommandNamesIsNamedItself() async throws {
         let scene = try await comeHome([".claude/settings.json": hook("tools/run.sh --config=tools/config.js"), "tools/run.sh": "ok\n", "tools/config.js": "ok\n"],
                                        account: [".claude/settings.json": hook("bash Tools/more.sh")]) {
