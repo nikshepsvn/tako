@@ -27,6 +27,8 @@ final class WaitGroup {
     }
 
     var isSatisfied: Bool { mode == .any ? !outcomes.isEmpty : outcomes.count == order.count }
+    /// The next target to be done answers the caller.
+    var isOneShort: Bool { mode == .any || outcomes.count + 1 == order.count }
 }
 
 extension SessionStore {
@@ -41,7 +43,7 @@ extension SessionStore {
         if let refusal = waitCapRefusal(caller) { return reply(refusal) }
         for target in targets where group.outcomes[target.id] == nil {
             let targetID = target.id
-            group.members[targetID] = registerWait(on: target, caller: caller, goal: goal, regex: regex, group: group.id) { [weak self] response in
+            group.members[targetID] = registerWait(on: target, caller: caller, goal: goal, regex: regex, group: group) { [weak self] response in
                 MainActor.assumeIsolated { self?.groupMemberDone(group, targetID, response.text ?? response.error ?? "") }
             }
         }

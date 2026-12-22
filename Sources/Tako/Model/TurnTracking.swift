@@ -137,15 +137,18 @@ struct TurnTracker {
         return result
     }
 
-    /// The last turn turns out to have stopped on a limit, which its hook didn't say.
-    mutating func markLimited(_ reason: String, within: TimeInterval = 60, now: Date = Date()) {
+    /// How the last turn really ended, which its hook didn't say. False when none ended lately.
+    @discardableResult
+    mutating func correctLast(_ status: TurnResult.Status, reason: String, within: TimeInterval = 60, now: Date = Date()) -> Bool {
         if settling != nil {
-            settling?.status = .limited
+            settling?.status = status
             settling?.reason = reason
-        } else if let last = results.indices.last, now.timeIntervalSince(results[last].endedAt) < within {
-            results[last].status = .limited
-            results[last].reason = reason
+            return true
         }
+        guard let last = results.indices.last, now.timeIntervalSince(results[last].endedAt) < within else { return false }
+        results[last].status = status
+        results[last].reason = reason
+        return true
     }
 
     func result(for message: String) -> TurnResult? { results.last { $0.messages.contains(message) } }
@@ -223,8 +226,11 @@ extension SessionStore {
             endTurn(session, .failed, reason: reason, confirmed: true)
         case .exited(let code) where session.turnLog.running || !session.turnLog.owed.isEmpty:
             endTurn(session, .exited, reason: code == 0 ? nil : "exit code \(code)", confirmed: true)
-        case .starting where session.stateSource == "restart":
-            if session.turnLog.running { endTurn(session, .interrupted, reason: "it was restarted", confirmed: true) }
+        case .starting where session.stateSource == "restart" || session.stateSource == "move":
+            // A move restarts it too, but its state is already "starting" by then.
+            let reason = session.stateSource == "move"
+                ? "it was stopped to move it to another account; when it goes on, that result comes too" : "it was restarted"
+            if session.turnLog.running { endTurn(session, .interrupted, reason: reason, confirmed: true) }
             let owed = session.turnLog.owed
             owed.forEach { session.turnLog.forgive($0) }
         default:

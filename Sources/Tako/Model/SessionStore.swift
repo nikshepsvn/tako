@@ -177,7 +177,7 @@ final class SessionStore: ObservableObject {
     var addressBook = AddressBook()
     /// While the last run's messages are put back, and once this one is quitting, nothing is written.
     var messagesFrozen = false
-    /// Saved messages for sessions that aren't back yet, kept until they are.
+    /// Messages for sessions that aren't back yet, kept until they are.
     var messagesHeld: [SavedMessages.Item] = []
     /// Told of every turn whose result stands (TurnTracking).
     var onTurnSettled: [(TerminalSession, TurnResult) -> Void] = []

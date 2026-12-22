@@ -198,7 +198,7 @@ extension SessionStore {
             noteBackgroundJob(session, json)
         case "Stop":
             session.activity = nil
-            stoppedUnseen = !session.turnLog.running
+            stoppedUnseen = !session.turnLog.running && !appServerEndedTurn(of: session)
             if !session.turnIsMessage { checkpoint(session, phase: .end, prompt: "") }
             if let last = json["last_assistant_message"] as? String {
                 session.lastReply = last
@@ -418,7 +418,7 @@ extension SessionStore {
                 let stop = LimitStop.reached(limits) ?? LimitStop(scope: .unknown)
                 session.limitStop = stop
                 session.record(.failure, stop.text())
-                session.turnLog.markLimited(stop.text())
+                if codexServers[session.id]?.followed.isEmpty ?? true { session.turnLog.correctLast(.limited, reason: stop.text()) }
             }
         }
         // The log names the last turn's model; the app-server also a change made since.

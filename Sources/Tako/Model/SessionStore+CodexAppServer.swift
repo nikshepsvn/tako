@@ -59,13 +59,14 @@ extension SessionStore {
     /// sign-in would otherwise look like an agent that finished.
     func codexTurnFailed(_ session: TerminalSession, kind: String?, message: String) {
         let reason: String
+        var status = TurnResult.Status.failed
         switch kind {
         case "usageLimitExceeded":
             var stop = LimitStop.reached(limits(for: session)) ?? LimitStop(scope: .unknown)
             stop.words = message.isEmpty ? nil : message
             session.limitStop = stop
             reason = stop.text()
-            session.turnLog.ending = (.limited, reason)
+            status = .limited
         case "unauthorized":
             session.signInNeeded = true
             reason = "Signed out · sign in to carry on"
@@ -73,7 +74,19 @@ extension SessionStore {
             reason = summarize(message) ?? "Turn ended with an error"
         }
         session.record(.failure, reason)
+        // Its Stop hook may have come first, and that turn was taken as finished.
+        let seen = session.turnLog.running || !session.turnLog.owed.isEmpty
+        let corrected = !seen && session.turnLog.correctLast(status, reason: reason)
+        if corrected { delegatedTurnCorrected(session) } else { session.turnLog.ending = (status, reason) }
         session.apply(.processStarted, source: TerminalSession.codexFailure, force: .failed(reason))
+        // A turn Tako never saw, or one that failed the same way as the last, changed no state.
+        if !corrected, !seen || !session.turnLog.owed.isEmpty { turnStoppedUnseen(session) }
+    }
+
+    /// Whether the app-server already said how the turn a Stop hook is about ended.
+    func appServerEndedTurn(of session: TerminalSession) -> Bool {
+        guard case .failed = session.state, session.stateSource == TerminalSession.codexFailure else { return false }
+        return session.turnLog.owed.isEmpty
     }
 
     /// The connection those requests came over is gone, so no answer from Tako can reach Codex: its

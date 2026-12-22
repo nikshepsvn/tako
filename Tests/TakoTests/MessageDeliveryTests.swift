@@ -59,6 +59,18 @@ final class MessageDeliveryTests: XCTestCase {
         XCTAssertEqual(f.surface("api").returns, 0, "and Tako adds none of its own")
     }
 
+    func testAPromptTheUserClearsAtOnceStillAnswersTheSender() async throws {
+        let f = MessagingFixture([("api", .idle), ("web", .working)])
+        let answer = f.send("rebase please", to: "api", from: f["web"])
+        f.surface("api").unsent = ""
+        f["api"].surfaceUserEdited(clearsDraft: true)
+        try await eventually("answered") { answer.response != nil }
+        XCTAssertTrue(answer.text?.contains("NOT delivered yet; it was cleared from @api's prompt") == true, answer.text ?? "")
+        try await eventually("typed again and submitted") { f.surface("api").returns == 1 }
+        XCTAssertEqual(f.surface("api").typed.count, 2)
+        XCTAssertTrue(f.store.messageReceipts.pending[f["web"].id]?.first?.contains("reached @api") == true)
+    }
+
     func testAnUndisturbedMessageIsDeliveredOnceReturnIsPressed() async throws {
         let f = MessagingFixture([("api", .idle), ("web", .working)])
         let answer = f.send("rebase please", to: "api", from: f["web"])
