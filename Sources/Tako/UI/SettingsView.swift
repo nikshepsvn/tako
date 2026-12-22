@@ -72,7 +72,10 @@ struct SettingsView: View {
             Hairline()
             switch pane {
             case .general: GeneralSettings()
-            case .accounts: AccountsView(accounts: AccountStore.shared, signIn: signIn)
+            case .accounts:
+                if let store = TerminalSessionFactory.store {
+                    AccountsView(accounts: AccountStore.shared, usages: store.accountUsages, signIn: signIn)
+                }
             case .integrations: IntegrationSettings()
             case .link:
                 if let link = TerminalSessionFactory.store?.link { LinkSettings(link: link) }

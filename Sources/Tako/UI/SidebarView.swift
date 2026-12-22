@@ -1149,14 +1149,7 @@ struct UsageMeter: View {
             HStack(spacing: Space.s) {
                 Text(title).foregroundStyle(Tone.faint)
                     .frame(width: Self.titleWidth, alignment: .leading)
-                Capsule().fill(Tone.raised)
-                    .frame(height: 3)
-                    .overlay(alignment: .leading) {
-                        GeometryReader { bar in
-                            Capsule().fill(high ? Palette.attention : Tone.muted)
-                                .frame(width: bar.size.width * fraction)
-                        }
-                    }
+                UsageBar(fraction: fraction, high: high)
                 Text(isReset ? "reset" : "\(Int(percent))%").monospacedDigit().foregroundStyle(high ? Palette.attention : Tone.faint)
                     .frame(width: Self.percentWidth, alignment: .trailing)
             }
@@ -1165,6 +1158,23 @@ struct UsageMeter: View {
             .help("\(title == "5h" ? "5-hour" : "Weekly") usage"
                   + (reset.map { " · \(isReset ? "reset" : "resets") \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""))
         }
+    }
+}
+
+/// The thin bar of a usage window.
+struct UsageBar: View {
+    let fraction: Double
+    let high: Bool
+
+    var body: some View {
+        Capsule().fill(Tone.raised)
+            .frame(height: 3)
+            .overlay(alignment: .leading) {
+                GeometryReader { bar in
+                    Capsule().fill(high ? Palette.attention : Tone.muted)
+                        .frame(width: bar.size.width * fraction)
+                }
+            }
     }
 }
 
