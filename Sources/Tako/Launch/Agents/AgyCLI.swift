@@ -62,6 +62,13 @@ enum AgyCLI {
         return address.contains("@") ? String(address) : nil
     }
 
+    // MARK: - Models
+
+    /// `agy models`, as it prints it. It asks the network and takes seconds; call off the main thread.
+    static func modelList() -> String? {
+        executable().flatMap { runProcess($0, ["models"], timeout: 40) }
+    }
+
     // MARK: - Quota
 
     /// The account's quota now. Blocks for agy's round trip; call off the main thread.

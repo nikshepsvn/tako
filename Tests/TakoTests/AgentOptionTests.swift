@@ -29,8 +29,18 @@ final class AgentOptionTests: XCTestCase {
         XCTAssertEqual(AgentOptions(model: "opus").arguments(for: .claude), ["--model", "opus"])
         XCTAssertEqual(AgentOptions(model: "gpt-5-codex", effort: .high).arguments(for: .codex),
                        ["-m", "gpt-5-codex", "-c", "model_reasoning_effort=\"high\""])
-        // Claude has no effort flag here; the choice is ignored rather than guessed.
-        XCTAssertEqual(AgentOptions(effort: .high).arguments(for: .claude), [])
+        XCTAssertEqual(AgentOptions(model: "fable", effort: .xhigh).arguments(for: .claude), ["--model", "fable", "--effort", "xhigh"])
+        XCTAssertEqual(AgentOptions(effort: ReasoningEffort(rawValue: "persistent")).arguments(for: .codex),
+                       ["-c", "model_reasoning_effort=\"persistent\""])
+        XCTAssertEqual(AgentOptions(model: "nova-1-high").arguments(for: .agy), ["--model", "nova-1-high"])
+    }
+
+    func testAnEffortThatCouldBreakTheShellIsDropped() {
+        for level in ["high\" -c x=\"1", "$(whoami)", "", "High Effort"] {
+            for kind in [SessionKind.claude, .codex, .agy] {
+                XCTAssertEqual(AgentOptions(effort: ReasoningEffort(rawValue: level)).arguments(for: kind), [], "\(level)")
+            }
+        }
     }
 
     func testModelNamesThatCouldBreakTheShellAreDropped() {
@@ -43,11 +53,32 @@ final class AgentOptionTests: XCTestCase {
 
     func testSummary() {
         XCTAssertEqual(AgentOptions(mode: .plan, model: "opus").summary, "Opus · Plan")
+        XCTAssertEqual(AgentOptions(model: "claude-opus-4-6", effort: .xhigh).summary, "claude-opus-4-6 · Extra High effort")
         XCTAssertNil(AgentOptions().summary)
     }
 
     func testRoundTripsThroughJSON() throws {
         let options = AgentOptions(mode: .acceptEdits, model: "sonnet", effort: .low)
         XCTAssertEqual(try JSONDecoder().decode(AgentOptions.self, from: JSONEncoder().encode(options)), options)
+    }
+
+    func testOldSavedOptionsLoadAndAnUnknownLevelSurvives() throws {
+        let old = try JSONDecoder().decode(AgentOptions.self, from: Data(#"{"mode":"plan","effort":"high"}"#.utf8))
+        XCTAssertEqual(old, AgentOptions(mode: .plan, effort: .high))
+        for json in [#"{"effortLevel":"galactic"}"#, #"{"effort":"galactic"}"#] {
+            let unknown = try JSONDecoder().decode(AgentOptions.self, from: Data(json.utf8))
+            XCTAssertEqual(unknown.effort?.rawValue, "galactic")
+            XCTAssertEqual(try JSONDecoder().decode(AgentOptions.self, from: JSONEncoder().encode(unknown)), unknown)
+        }
+    }
+
+    /// An older Tako read `effort` as one of three words and lost the whole session on any other.
+    func testANewLevelIsKeptWhereAnOlderTakoDoesNotTripOnIt() throws {
+        func keys(_ options: AgentOptions) throws -> Set<String> {
+            let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(options)) as? [String: Any]
+            return Set(json?.keys.map { $0 } ?? [])
+        }
+        XCTAssertEqual(try keys(AgentOptions(effort: .medium)), ["effort"])
+        XCTAssertEqual(try keys(AgentOptions(effort: .xhigh)), ["effortLevel"])
     }
 }
