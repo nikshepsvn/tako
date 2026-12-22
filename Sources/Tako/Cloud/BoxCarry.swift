@@ -71,7 +71,7 @@ enum BoxCarry {
     case " ${TAKO_CARRY:-}" in *" env:"*) ;; *) [ -d "$HOME/.tako/carry/env-$name" ] && place_env ;; esac
     case " ${TAKO_CARRY:-}" in *" setup:"*) ;; *) [ -d "$HOME/.tako/carry/setup" ] && refill_setup ;; esac
     rm -rf "$carry" "$carry.lists"
-    ) </dev/null 9>&-
+    ) </dev/null 8>&- 9>&-
     """#
 
     /// `step` for a box that is set up already.

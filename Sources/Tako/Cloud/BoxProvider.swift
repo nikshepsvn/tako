@@ -134,6 +134,8 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
     case unauthorized(String)
     /// 429 or a trial/plan 4xx: concurrent boxes, start rate, compute hours, machine size.
     case limit(code: String, message: String, retryAfter: Int?)
+    /// Too many starts in one of boat's windows ("minute", "hour" or "day"). This one didn't count.
+    case startRate(limit: Int?, window: String?, retryAfter: Int)
     case notFound(String)
     case conflict(code: String, message: String)
     /// boat says to ask again shortly (`BoxRetry` does).
@@ -157,6 +159,8 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
         case .unauthorized(let message): return "boat refused the API key: \(message)"
         case .limit(let code, let message, let retry):
             return "boat limit reached (\(code)): \(message)" + (retry.map { " Retry in \($0) s." } ?? "")
+        case .startRate(_, _, let seconds):
+            return "\(startRule ?? ""). Try again in " + (seconds < 120 ? "\(seconds) s" : "\((seconds + 59) / 60) min")
         case .notFound(let id): return "Box \(id) no longer exists"
         case .conflict(let code, let message): return "boat: \(message) (\(code))"
         case .temporary(let code, let message, _): return "boat is still not ready: \(message) (\(code)). Try again in a minute"
@@ -171,6 +175,13 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
                 + "It starts again at midnight. " + CloudSettings.raiseTodayHint + CloudSettings.raiseLimitHint
         case .lost(let message): return message
         }
+    }
+
+    /// "boat allows 12 starts a minute"; nil for every other error.
+    var startRule: String? {
+        guard case .startRate(let limit, let window, _) = self else { return nil }
+        guard let limit, let window, ["minute", "hour", "day"].contains(window) else { return "boat allows no more starts right now" }
+        return "boat allows \(limit) starts \(window == "hour" ? "an" : "a") \(window)"
     }
 
     /// Asking again later can work, without the user doing anything.
