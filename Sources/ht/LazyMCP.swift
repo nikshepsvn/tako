@@ -45,9 +45,14 @@ func runLazyMCPConfig(_ args: [String]) -> Never {
               let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { exit(0) }
         let cwd = FileManager.default.currentDirectoryPath
         // Claude keeps local-scope servers under the repository's main checkout.
-        let projects = config["projects"] as? [String: Any] ?? [:]
-        let project = [gitRoot(cwd), cwd].compactMap { $0 }.first { projects[$0] != nil } ?? cwd
-        let servers = LazyMCP.claudeServers(config: config, projectPath: project, ht: ht, eager: eager)
+        let places = [gitRoot(cwd), cwd].compactMap { $0 }
+        var servers = LazyMCP.claudeServers(config: config, projectPath: LazyMCP.claudeProject(config, among: places), ht: ht, eager: eager)
+        // Another account, which the user chose to give the default account's servers too.
+        if env["HT_MCP_SHARED"] == "1", env["CLAUDE_CONFIG_DIR"] != nil,
+           let data = try? Data(contentsOf: home.appendingPathComponent(".claude.json")),
+           let shared = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            servers.merge(LazyMCP.sharedClaudeServers(from: shared, to: config, places: places, ht: ht)) { own, _ in own }
+        }
         guard !servers.isEmpty,
               let out = try? JSONSerialization.data(withJSONObject: ["mcpServers": servers], options: [.sortedKeys, .withoutEscapingSlashes])
         else { exit(0) }
