@@ -4,6 +4,8 @@ import Foundation
 enum BoxLoss: Equatable, Sendable {
     /// Everything was pushed when Tako looked, at this time.
     case nothingSeen(Date)
+    /// The same, but the box stopped before Tako could look into folders of installed packages.
+    case partlySeen(Date)
     case work(BoxWork)
     /// Tako never got to look, or git couldn't read what is there.
     case unknown
@@ -16,18 +18,25 @@ enum BoxLoss: Equatable, Sendable {
         if record.expired == true { self = .gone }
         else if let golden = record.golden, golden.unfit == nil { self = .base }
         else if let work = record.work, work.isUnread == true, work.seen.isEmpty { self = .unknown }
-        else if let work = record.work { self = work.isEmpty ? .nothingSeen(work.checkedAt) : .work(work) }
+        else if let work = record.work {
+            self = !work.isEmpty ? .work(work) : work.isPartial == true ? .partlySeen(work.checkedAt) : .nothingSeen(work.checkedAt)
+        }
         else { self = .unknown }
     }
 
-    /// Said before the user confirms. Tako looks every five minutes, so what came later isn't known.
+    /// Said before the user confirms. Tako looks every five minutes and before it stops a box, so
+    /// what came later isn't known.
     func sentence(now: Date) -> String {
         switch self {
         case .base: return "Nothing of yours is on it. Until Tako prepares another, new boxes are set up from scratch."
         case .gone: return "boat has deleted its disk already, so nothing more is lost."
         case .nothingSeen(let date): return "Everything on it was pushed when Tako last looked, \(elapsed(since: date, now: now)) ago. Anything newer is lost."
+        case .partlySeen(let date):
+            return "Everything Tako saw on it was pushed \(elapsed(since: date, now: now)) ago. It couldn't look into folders of installed packages "
+                + "(node_modules and the like) before the box stopped. Anything there that wasn't pushed is lost, and so is anything newer."
         case .work(let work):
-            let more = work.isUnread == true ? "Tako couldn't look at the rest, and anything there that wasn't pushed is lost too. " : ""
+            let more = work.isUnread == true ? "Tako couldn't look at the rest, and anything there that wasn't pushed is lost too. "
+                : work.isPartial == true ? "Tako didn't look into folders of installed packages (node_modules and the like), and anything there that wasn't pushed is lost too. " : ""
             return "It has \(work.seen) that exist nowhere else, as of \(elapsed(since: work.checkedAt, now: now)) ago. They are lost. \(more)To keep them, start an agent of the project and have it push."
         case .unknown: return "Tako couldn't look at what is on it. Anything that wasn't pushed is lost."
         }
@@ -36,7 +45,7 @@ enum BoxLoss: Equatable, Sendable {
     /// Whether the button has to say more than "Delete".
     var isSerious: Bool {
         switch self {
-        case .work, .unknown: return true
+        case .work, .unknown, .partlySeen: return true
         case .nothingSeen, .gone, .base: return false
         }
     }
@@ -58,6 +67,13 @@ struct BoxRow: Identifiable, Equatable {
     /// Deleting takes the disk away under an open agent, so those are closed first.
     var mayDelete: Bool { state != .running && agents.isEmpty }
 
+    /// Whether what isn't pushed is marked. While a box runs, the part not looked into is no news: Tako
+    /// looks there when it stops the box.
+    var isAtRisk: Bool {
+        if case .partlySeen = loss, state == .running { return false }
+        return loss.isSerious
+    }
+
     var stateText: String {
         switch state {
         case .running: return id == GoldenBox.project.key ? "Being prepared" : "Running"
@@ -69,6 +85,7 @@ struct BoxRow: Identifiable, Equatable {
     var workText: String {
         switch loss {
         case .nothingSeen: return "None seen"
+        case .partlySeen: return state == .running ? "None seen" : "Not fully known"
         case .work(let work): return work.summary
         case .unknown: return "Not known"
         case .gone: return "Gone"

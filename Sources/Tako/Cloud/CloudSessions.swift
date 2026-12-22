@@ -122,7 +122,7 @@ final class CloudSessions {
             await CloudSessions.active?.mayPay(project, offer)
         }, tell: { key, progress in
             Task { @MainActor in CloudSessions.active?.tellAll(key, progress) }
-        }, beforeStop: { await CloudSignIns.shared.beforeStop($0) })
+        }, beforeStop: { await CloudSignIns.shared.beforeStop($0) }, search: { await BoxSnapshot.searched($0, by: provider) })
         signIns.send = { box, script, env in
             do { return try await provider.run(box, command: script, env: env, stdin: nil, timeoutSeconds: 60).succeeded } catch {
                 // A box that is gone has no sign-in to take off, and no agent to renew one for.

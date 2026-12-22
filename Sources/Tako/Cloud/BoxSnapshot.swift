@@ -21,6 +21,8 @@ struct BoxSnapshot: Equatable, Sendable {
     var stashes = 0
     /// A clone or worktree there that git couldn't read, so the counts leave something out.
     var isUnread = false
+    /// Folders of installed packages were passed over; `search` looks there too.
+    var isPartial = false
     /// TCP ports the agents' processes listen on; nil when the box couldn't say.
     var listeners: [BoxListener]?
     /// More than any project opens; the box writes this list.
@@ -63,6 +65,27 @@ struct BoxSnapshot: Equatable, Sendable {
         """# + "\n" + BoxMemory.script + (work ? "\n" + workScript : "")
     }
 
+    /// The whole of the work, folders of installed packages included. One of those takes longer to
+    /// look through than all the rest, so this is for right before a box stops: a stopped box can't be
+    /// looked at, and only a stopped one is ever deleted, by the user here or after 14 days by boat.
+    static let search = "echo \"now $(date +%s)\"\neverything=1\n" + workScript
+    /// Seconds: what `search` may take on the box, and what a stop waits for it at most.
+    static let searchLimit = 40, searchPatience = 45.0
+
+    /// Nil when the box gave no whole answer in time.
+    static func searched(_ box: String, by provider: BoxProvider,
+                         pause: @escaping @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }) async -> BoxWork? {
+        let asked = Task { () -> BoxWork? in
+            guard let result = try? await provider.run(box, command: search, env: [:], stdin: nil, timeoutSeconds: searchLimit), result.succeeded else { return nil }
+            return BoxSnapshot(result.stdout)?.work(at: Date())
+        }
+        return await Patience.value(of: asked, orAfter: { await pause(searchPatience) }) ?? nil
+    }
+
+    /// What package managers and builds fill, by the folder's name. A repository in there is a rare thing,
+    /// and one that somebody works in rarer still.
+    static let installed = ["node_modules", ".venv", "venv", ".tox", "target", "Pods", ".next", ".nuxt", ".gradle", ".build", "DerivedData"]
+
     /// Counted over every branch, stash and worktree of each clone, a worktree's own HEAD included:
     /// commits made there may be on no branch. Tako's and Claude's worktree folders are left out of
     /// the clone's status, which would list them as new files. "unread" stands for whatever git
@@ -74,7 +97,8 @@ struct BoxSnapshot: Equatable, Sendable {
     /// Nothing here may wait for ever: the Mac gives up on a poll, but what it started would stay on
     /// the box, one more every five minutes. So git gets no input, asks nothing, runs no program the
     /// repository names, and ends after ten seconds where the box has `timeout` (Linux does). The
-    /// repositories inside get five seconds together, so that the poll still ends in time.
+    /// repositories inside get five seconds together, so that the poll still ends in time, or 20 with
+    /// `$everything`. Without it `installed` is passed over, and "skipped" says that there was any.
     private static let workScript = #"""
         export GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0
         limit=$(command -v timeout) && limit="$limit -k 2 10"
@@ -99,8 +123,9 @@ struct BoxSnapshot: Equatable, Sendable {
             echo "work $u $(printf '%s\n' "$c" | grep -vx unread | grep -c .)"
             echo "stashes $(printf '%s\n' "$stashes" | grep -c .)"
 
-            [ -z "$limit" ] || limit="${limit% *} 5"
-            ends=$(($(date +%s) + 5))
+            most=5; [ -z "${everything:-}" ] || most=20
+            [ -z "$limit" ] || limit="${limit% *} $most"
+            ends=$(($(date +%s) + most))
             in_time() { [ "$(date +%s)" -le "$ends" ]; }
             # What the repository with git folder $1 and files in $2 has; without files for a submodule.
             holds() (
@@ -127,10 +152,14 @@ struct BoxSnapshot: Equatable, Sendable {
             { printf '%s\n' "$r"; printf '%s\n' "$list" | sed -n 's/^worktree //p'; } | while IFS= read -r top; do
               case "$top" in "$r"/*) continue ;; esac
               [ -d "$top" ] || continue
-              $limit find "$top" -name .git -prune -print
+              if [ -n "${everything:-}" ]; then
+                $limit find "$top" -name .git -prune -print
+              else
+                $limit find "$top" -mindepth 1 \( -name .git -o -type d \( \#(installed.map { "-name " + $0 }.joined(separator: " -o ")) \) \) -prune -print
+              fi
               [ $? -lt 124 ] || echo unread
             done | sort -u | while IFS= read -r p; do
-              [ "$p" != unread ] || { echo unread; continue; }
+              case "$p" in unread) echo unread; continue ;; */.git) ;; *) echo skipped; continue ;; esac
               d="${p%/.git}"
               printf '%s\n' "$list" | grep -qxF "worktree $d" && continue
               # An empty folder of that name, as in test data.
@@ -172,6 +201,7 @@ struct BoxSnapshot: Equatable, Sendable {
                 changed = (changed ?? 0) + files
             case "stashes" where fields.count == 2: stashes += Self.number(fields[1]) ?? 0
             case "unread" where fields.count == 1: isUnread = true
+            case "skipped" where fields.count == 1: isPartial = true
             default: continue
             }
         }
@@ -182,7 +212,7 @@ struct BoxSnapshot: Equatable, Sendable {
     /// What the box holds that no remote has; nil from a poll that didn't look.
     func work(at date: Date) -> BoxWork? {
         guard isUnread || (unpushed != nil && changed != nil) else { return nil }
-        return BoxWork(unpushed: unpushed ?? 0, changed: changed ?? 0, stashes: stashes, isUnread: isUnread, checkedAt: date)
+        return BoxWork(unpushed: unpushed ?? 0, changed: changed ?? 0, stashes: stashes, isUnread: isUnread, isPartial: isPartial ? true : nil, checkedAt: date)
     }
 
     /// Anything on the box can print these lines: a number no clock or count gets to is dropped,

@@ -57,6 +57,8 @@ struct BoxWork: Codable, Equatable, Sendable {
     var stashes: Int?
     /// git couldn't read all of it, so there may be more than the numbers say.
     var isUnread: Bool?
+    /// Folders of installed packages weren't looked into (`BoxSnapshot.installed`).
+    var isPartial: Bool?
     var checkedAt: Date
 
     var isEmpty: Bool { counts.isEmpty && isUnread != true }
@@ -195,6 +197,8 @@ actor BoxManager {
     private var stopping: [String: Task<Bool, Never>] = [:]
     /// Takes the user's sign-ins off a box; answers within seconds, whatever the box does.
     private let beforeStop: @Sendable (String) async -> Void
+    /// Looks for everything on a running box that exists nowhere else.
+    private let search: @Sendable (String) async -> BoxWork?
     /// Boxes Tako brought up and has not seen stop, by project key.
     private(set) var running: Set<String> = []
     private var lastActive: [String: Date] = [:]
@@ -225,8 +229,10 @@ actor BoxManager {
          isWanted: @escaping @Sendable (UUID) async -> Bool = { _ in true },
          mayPay: @escaping @Sendable (CloudProject, ExtraStartOffer) async -> Bool? = { _, _ in nil },
          tell: @escaping @Sendable (String, BoxProgress) -> Void = { _, _ in },
-         beforeStop: @escaping @Sendable (String) async -> Void = { _ in }) {
+         beforeStop: @escaping @Sendable (String) async -> Void = { _ in },
+         search: @escaping @Sendable (String) async -> BoxWork? = { _ in nil }) {
         self.beforeStop = beforeStop
+        self.search = search
         self.provider = provider
         self.storeURL = directory.appendingPathComponent(CloudFile.boxes)
         self.ledgerURL = directory.appendingPathComponent(CloudFile.usage)
@@ -295,6 +301,8 @@ actor BoxManager {
 
     func note(_ work: BoxWork, project key: String) {
         guard records[key] != nil else { return }
+        // A poll that was on its way when the box stopped knows less than the search before the stop.
+        if work.isPartial == true, stopping[key] != nil || !running.contains(key) { return }
         records[key]?.work = work
         saveRecords()
     }
@@ -533,8 +541,9 @@ actor BoxManager {
             work = "Tako couldn't look at everything on it\(seen.seen.isEmpty ? "" : ", and saw \(seen.seen) that existed nowhere else"). Anything that was not pushed is gone with it."
         } else if let seen = record.work, !seen.isEmpty {
             work = "When Tako last looked, \(seen.summary) on it existed nowhere else."
-        } else if record.work != nil {
-            work = "When Tako last looked, everything on it was pushed."
+        } else if let seen = record.work {
+            work = seen.isPartial == true ? "When Tako last looked, everything it saw was pushed. It hadn't looked into folders of installed packages (node_modules and the like)."
+                : "When Tako last looked, everything on it was pushed."
         } else {
             work = "Anything on it that was not pushed is gone with it."
         }
@@ -1281,8 +1290,11 @@ actor BoxManager {
     /// Whether boat took the stop. Until it does, the box stays watched and is tried again.
     private func stop(_ key: String, box: String) async -> Bool {
         if let task = stopping[key] { return await task.value }
-        let task = Task { [provider, beforeStop, retry = BoxRetry(limit: 20, pause: pause)] in
-            await beforeStop(box)
+        let task = Task { [provider, beforeStop, search, retry = BoxRetry(limit: 20, pause: pause)] in
+            async let cleared: Void = beforeStop(box)
+            // The last chance to look. Nobody ever works on the base box.
+            if key != GoldenBox.project.key, let found = await search(box), self.records[key]?.boxID == box { self.note(found, project: key) }
+            await cleared
             var done = true
             do {
                 try await retry { try await provider.stop(box) }

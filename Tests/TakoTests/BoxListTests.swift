@@ -81,6 +81,67 @@ final class BoxListTests: XCTestCase {
         XCTAssertTrue(left.isEmpty)
     }
 
+    private func searching(_ search: @escaping @Sendable (String) async -> BoxWork?) -> BoxManager {
+        BoxManager(provider: provider, directory: directory, pause: { _ in }, limits: { BoxLimits() },
+                   publicKey: { "ssh-ed25519 AAAApub me@mac" }, macID: "mac1", search: search)
+    }
+
+    /// Only a stopped box can be deleted and nothing can be looked for on one, so the whole search comes
+    /// before the stop. What it finds is what the question then says.
+    func testABoxIsSearchedBeforeItStopsAndTheQuestionSaysWhatWasFound() async throws {
+        let provider = provider!, poll = BoxWork(unpushed: 0, changed: 0, isPartial: true, checkedAt: Date())
+        let found = BoxWork(unpushed: 1, changed: 0, checkedAt: Date())
+        let manager = searching { _ in
+            XCTAssertEqual(provider.count("stop"), 0, "it still runs")
+            return found
+        }
+        let record = try await stopped(manager, poll)
+        XCTAssertEqual(record.work, found)
+        // A poll that was on its way comes too late to say less.
+        await manager.note(poll, project: project.key)
+        let said = await refused { try await manager.delete(key: self.project.key, accepting: BoxLoss(BoxRecord(boxID: record.boxID, work: poll))) }
+        XCTAssertNotNil(said)
+        XCTAssertEqual(provider.count("delete"), 0)
+        try await manager.delete(key: project.key, accepting: .work(found))
+        XCTAssertEqual(provider.count("delete"), 1)
+    }
+
+    /// The box stopped by itself, or the search gave no answer: what wasn't looked at is said to be at risk.
+    func testABoxThatWasNotSearchedIsNeverCalledEmpty() async throws {
+        let poll = BoxWork(unpushed: 0, changed: 0, isPartial: true, checkedAt: Date())
+        let record = try await stopped(searching { _ in nil }, poll)
+        let loss = BoxLoss(record)
+        XCTAssertEqual(loss, .partlySeen(poll.checkedAt))
+        XCTAssertTrue(loss.isSerious && loss.sentence(now: Date()).contains("couldn't look into folders of installed packages"))
+        let rows = { (running: Set<String>) in
+            BoxRow.rows(records: ["a": record], running: running, ledger: BoxLedger(), names: [:], agents: [:], now: Date())[0]
+        }
+        XCTAssertEqual(rows([]).workText, "Not fully known")
+        XCTAssertTrue(rows([]).isAtRisk)
+        XCTAssertFalse(rows(["a"]).isAtRisk, "it is looked into when the box stops")
+    }
+
+    func testASearchWithoutAWholeAnswerFindsNothingOut() async {
+        let provider = provider!
+        provider.onRun = { script, env, _ in
+            XCTAssertEqual(script, BoxSnapshot.search)
+            XCTAssertEqual(env, [:])
+            return BoxCommandResult(exitCode: 0, stdout: "now 5\nwork 2 0\nstashes 0\nunread\n", stderr: "", timedOut: false)
+        }
+        let whole = await BoxSnapshot.searched("bx_a", by: provider)
+        XCTAssertEqual(whole?.unpushed, 2)
+        XCTAssertEqual(whole?.isUnread, true, "unread still counts as work")
+        provider.onRun = { _, _, _ in BoxCommandResult(exitCode: nil, stdout: "now 5\nwork 0 0\n", stderr: "", timedOut: true) }
+        let cut = await BoxSnapshot.searched("bx_a", by: provider)
+        XCTAssertNil(cut)
+        provider.onRun = { _, _, _ in
+            try await Task.sleep(nanoseconds: 300_000_000)
+            return BoxCommandResult(exitCode: 0, stdout: "now 5\nwork 0 0\n", stderr: "", timedOut: false)
+        }
+        let late = await BoxSnapshot.searched("bx_a", by: provider, pause: { _ in })
+        XCTAssertNil(late, "a stop doesn't wait for ever")
+    }
+
     func testABoxBoatSaysIsRunningIsLeftAlone() async throws {
         let manager = manager(), record = try await stopped(manager, nil)
         provider.boxes[record.boxID]?.state = .running
