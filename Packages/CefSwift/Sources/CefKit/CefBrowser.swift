@@ -290,6 +290,7 @@ extension CefBrowser {
         )
 
         let client = BrowserClient()
+        if case .fenced = options.profile?.kind { client.isFenced = true }  // Tako patch
         let clientPointer = client.makeClient()
 
         var windowInfo = cef_window_info_t()

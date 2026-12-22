@@ -33,7 +33,7 @@ model. The patch adds the delegate call `didFinishLoad url httpStatus` and `CefW
 For browsers driven by something trusted less than the user (agents on cloud boxes). The patch adds
 `CefProfile.fenced(proxyPort:)`: an in-memory profile whose every connection goes through one SOCKS5
 proxy on this Mac, loopback included, which also looks up its names; with no WebRTC around it, no
-clipboard, and nothing but the web's own schemes (`file:` and `chrome:` are cancelled where requests
+clipboard, no printing, none of the user's certificates, and nothing but the web's own schemes (`file:` and `chrome:` are cancelled where requests
 start). The rules are preferences of the request context, so `prepare()` must return true first. A
 profile that wasn't prepared, or whose rules didn't take, gives no context and no browser is created.
 

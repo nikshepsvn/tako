@@ -35,6 +35,9 @@ final class BrowserClient {
     nonisolated(unsafe) private var fileDialogPointer: UnsafeMutablePointer<cef_dialog_handler_t>?
     nonisolated(unsafe) var renderPointer: UnsafeMutablePointer<cef_render_handler_t>?
 
+    /// Tako patch: set before `makeClient()` for a browser of a fenced profile.
+    var isFenced = false
+
     /// The OSR host (set for offscreen browsers only). When non-nil,
     /// `makeRenderHandler()` is invoked so CEF's `get_render_handler` returns a
     /// live handler and the browser renders windowless.
@@ -739,6 +742,16 @@ extension BrowserClient {
                 // Cancel: returning 0 cancels immediately; release the callback.
                 cefRelease(callback.map(UnsafeMutableRawPointer.init))
                 return 0
+            }
+        }
+        // Tako patch: a certificate says who the user is, and CEF would show a chooser with theirs.
+        if isFenced {
+            handler.pointee.on_select_client_certificate = { _, browser, _, _, _, count, certificates, callback in
+                cefRelease(browser.map(UnsafeMutableRawPointer.init))
+                for index in 0..<count { cefRelease(certificates?[index].map(UnsafeMutableRawPointer.init)) }
+                callback?.pointee.select?(callback, nil)
+                cefRelease(callback.map(UnsafeMutableRawPointer.init))
+                return 1
             }
         }
         handler.pointee.get_auth_credentials = {

@@ -94,6 +94,9 @@ final class CefFence: @unchecked Sendable {
         let rules = set(context, "webrtc.ip_handling_policy") { value in
             CefStringUtil.withCefString("disable_non_proxied_udp") { value.pointee.set_string?(value, $0) } == 1
         } && set(context, "net.network_prediction_options") { $0.pointee.set_int?($0, 2) == 1 }
+            // The print panel is modal: a page that calls print() would hold up the whole app, and
+            // offer the user's printers.
+            && set(context, "printing.enabled") { $0.pointee.set_bool?($0, 0) == 1 }
         guard rules else { return false }
         // The clipboard is the user's. (Chromium has no default to set for "sanitized" writes, and
         // crashes when asked to; Tako stops those in the page.)
