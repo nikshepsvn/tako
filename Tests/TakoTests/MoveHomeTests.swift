@@ -104,17 +104,43 @@ final class MoveHomeTests: XCTestCase {
     /// Git sends a pointer in their place, to contents that only this side has.
     func testFilesInLfsAreRefusedAlsoOnceCommitted() async throws {
         let here = try MoveScene()
-        here.mac.commit(here.folder, ".gitattributes", "*.psd filter=lfs\n")
+        here.mac.commit(here.folder, ".gitattributes", "*.psd filter=stand-in\n")
         here.mac.commit(here.folder, "art.psd")
         await refused(here, "art.psd goes through a git filter")
 
         let scene = try MoveScene()
-        scene.mac.commit(scene.folder, ".gitattributes", "*.psd filter=lfs\n")
+        scene.mac.commit(scene.folder, ".gitattributes", "*.psd filter=stand-in\n")
         let (cloud, place) = try await moved(scene)
         scene.mac.write(place, "art.psd", "x\n")
         await refused(scene, from: cloud, "art.psd goes through a git filter")
         scene.mac.commit(place, "art.psd")
         await refused(scene, from: cloud, "art.psd goes through a git filter")
+    }
+
+    /// Git then stops with "the remote end hung up unexpectedly", and names no file.
+    func testAFilterThatIsNotInstalledIsStillNamed() async throws {
+        func breakFilter(_ scene: MoveScene, _ folder: String) {
+            scene.mac.git(folder, "config", "filter.stand-in.clean", "no-such-filter clean")
+            scene.mac.git(folder, "config", "filter.stand-in.process", "no-such-filter process")
+            scene.mac.git(folder, "config", "filter.stand-in.required", "true")
+        }
+        let words = ["the file art.psd goes through a git filter", "Commit and push it first", "no-such-filter: command not found"]
+        let here = try MoveScene()
+        here.mac.commit(here.folder, ".gitattributes", "*.psd filter=stand-in\n")
+        here.mac.commit(here.folder, "art.psd")
+        here.mac.git(here.folder, "push", "-q", "origin", "HEAD:topic")
+        breakFilter(here, here.folder)
+        here.mac.write(here.folder, "art.psd", "changed\n")
+        await refused(here, words[0], words[1], words[2])
+
+        let scene = try MoveScene()
+        scene.mac.commit(scene.folder, ".gitattributes", "*.psd filter=stand-in\n")
+        scene.mac.commit(scene.folder, "art.psd")
+        scene.mac.git(scene.folder, "push", "-q", "origin", "HEAD:topic")
+        let (cloud, place) = try await moved(scene)
+        breakFilter(scene, place)
+        scene.mac.write(place, "art.psd", "changed\n")
+        await refused(scene, from: cloud, words[0], words[1])
     }
 
     // MARK: - Staged although git ignores it

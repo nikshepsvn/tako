@@ -131,7 +131,7 @@ final class CloudMoveTests: XCTestCase {
         scene.mac.commit(scene.folder, "server.pem", "x\n")
         await assertStaysHere(scene, "server.pem")
         let lfs = try MoveScene()
-        lfs.mac.write(lfs.folder, ".gitattributes", "*.psd filter=lfs\n")
+        lfs.mac.write(lfs.folder, ".gitattributes", "*.psd filter=stand-in\n")
         lfs.mac.write(lfs.folder, "a.psd", "x\n")
         await assertStaysHere(lfs, "a.psd goes through a git filter")
     }

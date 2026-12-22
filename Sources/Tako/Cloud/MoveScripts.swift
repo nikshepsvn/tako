@@ -30,10 +30,28 @@ enum MoveScripts {
         unpushed "$sub" "$2$sub/"
       done | head -n 1
     )
+    changes() { git -c core.fsmonitor=false status --porcelain=v1 -z --untracked-files=all --no-renames --ignore-submodules=none > "$scratch/status" 2> "$1"; }
+    # The same without the filters git is set up to run. One that isn't installed, or that an app
+    # opened from the Finder has no path to, stops git before it says which file it was about.
+    changes_unfiltered() (
+      n=${GIT_CONFIG_COUNT:-0}
+      git config --name-only -z --get-regexp '^filter\..*\.(clean|process|required)$' | records > "$scratch/filters"
+      while IFS= read -r key; do
+        case "$key" in *.required) value=false ;; *) value= ;; esac
+        export "GIT_CONFIG_KEY_$n=$key" "GIT_CONFIG_VALUE_$n=$value"
+        n=$((n + 1))
+      done < "$scratch/filters"
+      export GIT_CONFIG_COUNT=$n
+      changes /dev/null
+    )
     refuse() {
       export LC_ALL=C
-      git -c core.fsmonitor=false status --porcelain=v1 -z --untracked-files=all --no-renames --ignore-submodules=none > "$scratch/status" 2> "$scratch/said" \
-        || fail "git couldn't read the agent's folder: $(tail -n 1 "$scratch/said")"
+      unread= why=
+      changes "$scratch/said" || {
+        unread=$(tail -n 3 "$scratch/said" | tr '\n' ' ' | sed 's/ $//')
+        why=" (git couldn't run that filter from here: $unread)"
+        changes_unfiltered || fail "git couldn't read the agent's folder: $unread"
+      }
       records < "$scratch/status" > "$scratch/changes"
       while IFS= read -r line; do
         path=${line#???}
@@ -47,7 +65,9 @@ enum MoveScripts {
       # In git such a file is only a pointer; what it leads to would stay behind.
       { sed 's/^...//' "$scratch/changes"; git log --format= --name-only --no-renames -c -z HEAD --not --remotes=origin | records; } | sed '/^$/d' | tr '\n' '\0' \
         | git check-attr -z --stdin filter | records | awk 'NR % 3 == 1 { path = $0 } NR % 3 == 0 && $0 != "unspecified" && $0 != "unset" { print path; exit }' > "$scratch/filtered"
-      IFS= read -r path < "$scratch/filtered" && fail "the file $path goes through a git filter such as LFS, which Tako can't move yet. Commit and push it first"
+      IFS= read -r path < "$scratch/filtered" && fail "the file $path goes through a git filter such as LFS, which Tako can't move yet. Commit and push it first$why"
+      # No file to name, and what git couldn't read isn't known to be all there is.
+      [ -z "$unread" ] || fail "git couldn't read the agent's folder: $unread"
       unset LC_ALL
     }
 

@@ -641,7 +641,8 @@ was, from it on where it was going. The other copy is ended on the box, at its n
 
 Not offered: Codex (it finds a copied rollout, but asks which folder to use) and agy (unknown). Refused in
 words, by the same script on both sides (`MoveScripts.refusals`): a repository inside the project, a submodule
-with changes or commits that aren't pushed, files under a git filter such as LFS, also in unpushed commits.
+with changes or commits that aren't pushed, files under a git filter such as LFS, also in unpushed commits. A filter git can't run
+(git-lfs isn't installed, or isn't on the PATH of an app opened from the Finder) is named with its file too.
 Besides these a merge or rebase in progress, a secret in an unpushed commit, and work over the limits of
 `LocalWork`. A move to the box leaves stashes and other branches on this Mac, and says so.
 

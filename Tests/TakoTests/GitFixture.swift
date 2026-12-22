@@ -7,7 +7,15 @@ final class GitFixture {
     let folder: String
     var root: String { folder + "/repo" }
 
+    /// Nothing the user or a CI runner has set up for git, such as filters, signing or hooks. For
+    /// the whole process, as the app's own git calls take their environment from it.
+    private static let shutsOutOtherSettings: Void = {
+        setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1)
+        setenv("GIT_CONFIG_SYSTEM", "/dev/null", 1)
+    }()
+
     init() throws {
+        Self.shutsOutOtherSettings
         let made = NSTemporaryDirectory() + "git-fixture-" + UUID().uuidString
         try FileManager.default.createDirectory(atPath: made + "/repo", withIntermediateDirectories: true)
         // Git reports real paths (/private/var for /var).
