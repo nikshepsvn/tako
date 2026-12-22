@@ -580,10 +580,24 @@ trusts that address, or a VPN's public names); act in whatever the user signs in
 use the Mac's processor and network within the limits above; show the user a misleading page in the tile; and try a
 hole in Chromium itself. Copying is stopped by a script in the page, not by Chromium.
 
-**Open, so this doesn't ship yet.** Tried in real Chromium: a page that floods the console, its title or another frame
-with messages stops every other page from answering, and Chromium's memory grows by up to 2 GB a second until
-Chromium ends itself, and Tako with it. Any page in Tako's browser can, a local one too; a box may mean to. And a cloud page can pass for a local agent's in
-`ht browser-mcp`, whose servers also wait for a cloud page that never answers.
+**Local agents don't see these pages.** Each local agent's `ht browser-mcp` puts a gate of its own
+(`Shared/UserPagesGate`) between chrome-devtools-mcp and Chromium. It lets through the pages Chromium says are in the
+user's own profile, by `browserContextId`, which no page can choose; one of an unknown profile is left out, and if
+Chromium doesn't name the user's profile, no page is shown and the tool says it couldn't connect. The gate attaches to
+the user's pages itself, so a cloud page gets no debugger from a local agent. Refused: attaching to another page
+or the whole browser, handing the protocol to a page, making or naming profiles, and `Browser.*` beyond its own
+window. Neither gate asks Chromium about workers: a page names those at any length, and a 70 MB name ended every agent's
+connection. `BrowserJanitor` knows cloud pages by Chromium's id and gives any page two seconds to answer, and
+Import Chrome Logins names the user's profile.
+
+This gate protects local agents from cloud pages, not the other way round. Chromium's port on loopback is
+still open to any program of the user's, so a local agent with a shell, or one that opens the port's address in its
+browser, reaches every page, a cloud agent's too.
+
+**Open: a page can still end Chromium, and Tako with it.** Tried in real Chromium: a page that floods the
+console, its title or another frame with messages stops every other page from answering, and Chromium's memory grows by
+up to 2 GB a second until it ends itself. Any page in Tako's browser can, a local one too; a box may mean to.
+Only a Chromium of their own for the cloud browsers would contain it.
 
 ## Several boxes per project
 
