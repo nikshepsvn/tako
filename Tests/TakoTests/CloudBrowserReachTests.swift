@@ -103,9 +103,23 @@ final class CloudBrowserReachTests: XCTestCase {
         XCTAssertNil(TranslatedNetwork(answer: IPAddress("2606:4700::1111")!))
     }
 
+    /// `nas.local` was refused in 4 ms where there is one and in 5 s where there isn't.
+    func testANameOnlyThisNetworkKnowsIsNotEvenLookedUp() {
+        nonisolated(unsafe) var asked: [String] = []
+        var reach = reach()
+        reach.lookUp = { asked.append($0); return [] }
+        for host in ["nas.local", "NAS.Local.", "local", "router", "router.", "printer.lan", "x.home.arpa", "db.corp", "a.b.internal", "fritz.box", "2130706433"] {
+            XCTAssertEqual(reach.verdict(host: host, port: 80), .refused(.notFound(host: host)))
+        }
+        XCTAssertEqual(asked, [])
+        for host in ["example.com", "local.example.com", "notlocal", "thelocal.se", "x.notlan.test"] { _ = reach.verdict(host: host, port: 80) }
+        XCTAssertEqual(asked, ["example.com", "local.example.com", "thelocal.se", "x.notlan.test"])
+        XCTAssertEqual(reach.verdict(host: "app.localhost", port: 3000), .box(41_000), "the box's own")
+    }
+
     func testARefusalTellsTheBoxNothingOfTheNetwork() {
-        let known = reach(names: ["nas.local": ["192.168.1.23"]]).verdict(host: "nas.local", port: 80)
-        let unknown = reach().verdict(host: "nas.local", port: 80)
+        let known = reach(names: ["nas.company.test": ["192.168.1.23"]]).verdict(host: "nas.company.test", port: 80)
+        let unknown = reach().verdict(host: "nas.company.test", port: 80)
         guard case .refused(let here) = known, case .refused(let nowhere) = unknown else { return XCTFail("let through") }
         XCTAssertFalse(here.explanation.contains("192.168"), here.explanation)
         XCTAssertEqual(here.explanation, nowhere.explanation, "whether the name exists isn't told either")

@@ -187,7 +187,11 @@ struct CloudBrowserReach: Sendable {
         while name.hasSuffix(".") { name.removeLast() }
         // On the box, `localhost` is the box.
         if name == "localhost" || name.hasSuffix(".localhost") { return loopback(port) }
-        let addresses = IPAddress(name).map { [$0] } ?? lookUp(name)
+        let address = IPAddress(name)
+        // Not even looked up: a name that is there is refused in milliseconds and one that isn't in
+        // seconds, and by that a page could learn what this network has.
+        if address == nil, Self.isOnlyLocal(name) { return .refused(.notFound(host: host)) }
+        let addresses = address.map { [$0] } ?? lookUp(name)
         guard let first = addresses.first else { return .refused(.notFound(host: host)) }
         // A name for the machine itself, such as app.lvh.me: the box's, too.
         if addresses.allSatisfy(\.isLoopback) { return loopback(port) }
@@ -198,6 +202,14 @@ struct CloudBrowserReach: Sendable {
             return granted.contains(Grant(address: end, port: port)) && mayBeGranted(end, port)
         }
         return open.isEmpty ? .refused(.local(host: host, own.leads(addresses.first { !$0.isLoopback } ?? first), port)) : .open(open)
+    }
+
+    /// Endings no name of the internet has: kept for local use, or what routers and companies call
+    /// their own machines. A single word is completed by the network's own domain.
+    private static let localEndings = ["local", "localdomain", "home.arpa", "internal", "intranet", "private", "corp", "home", "lan", "fritz.box"]
+
+    static func isOnlyLocal(_ name: String) -> Bool {
+        !name.contains(".") || localEndings.contains { name == $0 || name.hasSuffix("." + $0) }
     }
 
     private func loopback(_ port: UInt16) -> Verdict {
