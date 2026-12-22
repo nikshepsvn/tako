@@ -392,4 +392,45 @@ final class SwarmTests: XCTestCase {
         let facts = WorkFacts(branch: "ht/api-1a2b", isOnBox: true)
         XCTAssertTrue(facts.line.contains("ht/api-1a2b") && facts.line.contains("cloud box"), facts.line)
     }
+
+    func testFactsFromTheBoxSayWhatIsPushed() throws {
+        let facts = try XCTUnwrap(BoxWorkFacts.parse("branch ht/api\nunpushed 0\nuncommitted 2\nfile a b.swift\nfile \u{1B}[2Jx\nfiles 260\n"))
+        XCTAssertEqual(facts.files, ["a b.swift", "[2Jx"])
+        XCTAssertTrue(facts.line.contains("2 files not committed") && facts.line.contains("(260)"), facts.line)
+        let pushed = try XCTUnwrap(BoxWorkFacts.parse("branch ht/api\nunpushed 0\nuncommitted 0\nfiles 0"))
+        XCTAssertTrue(pushed.line.contains("all of it is on GitHub"), pushed.line)
+        XCTAssertNil(BoxWorkFacts.parse("branch x\nunpushed many"))
+        XCTAssertNil(BoxWorkFacts.script(project: "web", folder: ".tako/worktrees/$(id)", base: nil))
+    }
+
+    /// The real script in a real clone, in a fake home.
+    func testTheScriptReadsAClone() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("facts-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let script = try XCTUnwrap(BoxWorkFacts.script(project: "web", folder: ".tako/worktrees/one", base: "main"))
+        let setUp = #"""
+        set -e; export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com GIT_CONFIG_GLOBAL=/dev/null
+        mkdir -p "$HOME/work"; git init -q -b main "$HOME/origin"; cd "$HOME/origin"; echo a > a; git add a; git commit -qm one
+        git clone -q "$HOME/origin" "$HOME/work/web"; cd "$HOME/work/web"; git worktree add -q -b ht/one .tako/worktrees/one
+        cd .tako/worktrees/one; echo b > b; git add b; git commit -qm two; echo c > "c d"; echo x >> a
+        """#
+        func sh(_ text: String) throws -> String {
+            let task = Process(), out = Pipe()
+            task.executableURL = URL(fileURLWithPath: "/bin/sh")
+            task.arguments = ["-c", text]
+            task.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin"]
+            task.standardOutput = out
+            try task.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            return String(decoding: data, as: UTF8.self)
+        }
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        _ = try sh(setUp)
+        let facts = try XCTUnwrap(BoxWorkFacts.parse(try sh(script)))
+        XCTAssertEqual(facts.branch, "ht/one")
+        XCTAssertEqual(facts.unpushed, 1)
+        XCTAssertEqual(facts.uncommitted, 2)
+        XCTAssertEqual(facts.files, ["a", "b", "c d"])
+    }
 }

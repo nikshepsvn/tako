@@ -355,7 +355,9 @@ takes `where`: `mac`, `cloud`, or nothing for the project's setting.
 - **Results** come back as for local helpers. Hooks wait on the box while the link is down. When the box
   stops under a working helper, or a helper never comes up, whoever gave it the task is told once with the
   reason; if it goes on later, that result comes too. An agent whose screen merely went quiet counts as
-  interrupted, not finished.
+  interrupted, not finished. The result names the branch, its changed files, and
+  what of it is not on GitHub, read with one command over the box's open link when the result is due
+  (`Cloud/BoxWorkFacts.swift`). With the link down it names the branch alone.
 - **Which box** is `BoxPlacing.place` (`Cloud/BoxPlacing.swift`), asked once per helper before it starts. Today
   every helper goes to the project's one box; `LaunchSpec.cloudBox` holds another choice.
 - **This Mac short of memory.** Cloud helpers under a yes don't wait for room here and don't count towards
