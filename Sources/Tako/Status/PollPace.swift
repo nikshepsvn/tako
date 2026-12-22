@@ -79,7 +79,7 @@ final class InspectorPace {
 
     private func conditions() -> PollPace.Conditions {
         guard !NSApp.isActive else { return .init() }
-        // The menu-bar item and Sumi's floating button are on screen whatever covers Tako.
+        // The menu-bar item is a window too, on screen whatever covers Tako.
         let visible = NSApp.windows.contains { $0.isVisible && $0.level.rawValue < NSWindow.Level.statusBar.rawValue && $0.occlusionState.contains(.visible) }
         return .init(active: false, visible: visible, pending: isPending,
                      savingPower: ProcessInfo.processInfo.isLowPowerModeEnabled || PollPace.onBattery())
