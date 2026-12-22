@@ -63,7 +63,7 @@ final class CloudChromium {
 
     /// Opens a page behind the proxy on `proxyPort`, starting the process first if need be. Nil once
     /// it was asked for, or what went wrong.
-    func open(_ tile: CloudTile, at address: URL, proxyPort: UInt16) async -> String? {
+    func open(_ tile: CloudTile, at address: String, proxyPort: UInt16) async -> String? {
         ending?.cancel()
         ending = nil
         if let problem = await start() {
@@ -83,7 +83,7 @@ final class CloudChromium {
             running.send(.init(page: number, command: command))
             if case .close = command { self.gone(number) }
         }
-        running.send(.init(page: number, command: .open(address: address.absoluteString, proxyPort: proxyPort, frame: tile.frame)))
+        running.send(.init(page: number, command: .open(address: address, proxyPort: proxyPort, frame: tile.frame)))
         tile.opened()
         keepAsking()
         return nil

@@ -22,7 +22,7 @@ final class CloudChromiumTests: XCTestCase {
     }
 
     private func tile() -> CloudTile { CloudTile(model: CefWebViewModel(), size: CGSize(width: 100, height: 100), scale: 2) }
-    private let address = URL(string: "about:blank")!
+    private let address = CloudPageGuard.address(nonce: CloudPageGuard.newNonce())
 
     /// The bar above the page says whose it is.
     func testAPagesDropdownStaysInsideItsPage() {
@@ -84,7 +84,8 @@ final class CloudChromiumTests: XCTestCase {
         chromium.keep(only: [2])
         try await Task.sleep(for: .seconds(0.6))
         XCTAssertEqual(chromium.pid, pid)
-        let forgotten = try String(contentsOf: told, encoding: .utf8).split(separator: "\n").filter { $0.contains("forget") }
+        let lines = try String(contentsOf: told, encoding: .utf8).split(separator: "\n"), forgotten = lines.filter { $0.contains("forget") }
+        XCTAssertEqual(lines.filter { $0.contains("\"\(address)\"") }.count, 2, "the address as it was given: \(lines)")
         XCTAssertEqual(forgotten.count, 1, "once, and only the other box's")
         XCTAssertTrue(forgotten.first?.contains(#""proxyPort":1"#) == true, "\(forgotten)")
         _ = await chromium.open(third, at: address, proxyPort: 2)

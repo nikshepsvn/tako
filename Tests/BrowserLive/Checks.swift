@@ -62,6 +62,13 @@ final class Checks {
         return await Wire(port: AgentBrowser.port) { ($0["url"] as? String)?.hasPrefix("http://127.0.0.1") == true }
     }
 
+    /// What Chromium says it shows, for a page that isn't found.
+    private func addresses() async -> String {
+        guard let port = await CloudChromium.shared.devToolsPort(), let url = URL(string: "http://127.0.0.1:\(port)/json/list") else { return "no DevTools port" }
+        guard let (data, _) = try? await URLSession.shared.data(from: url), let list = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { return "no answer" }
+        return list.isEmpty ? "none" : list.map { "\($0["type"] ?? "?") \($0["url"] ?? "?")" }.joined(separator: ", ")
+    }
+
     /// The page as its agent's tools reach it.
     func gated(_ browser: BrowserSurfaceView) async -> (gate: DevToolsGateServer, wire: Wire)? {
         guard let port = await CloudChromium.shared.devToolsPort(), let tab = browser.cloudPage?.tab,
@@ -82,9 +89,11 @@ final class Checks {
 
     func page() async {
         let stage = Stage(out: out), tile = browser("hello.html", in: whole, on: stage)
+        note("macOS \(ProcessInfo.processInfo.operatingSystemVersionString); a URL writes about:blank#tako-a as \(URL(string: "about:blank#tako-a")?.absoluteString ?? "nothing")")
         let took = await isUp(tile, "hello")
         await rest(1)
         stage.shoot("1-page")
+        if took == nil { note("Chromium's pages: " + (await addresses())) }
         check(took != nil, "a cloud page shows in a tile", took.map { ms($0) + " from nothing" } ?? "title \(tile.model.title), problem \(tile.cloudPage?.problem ?? "none")")
         guard took != nil, let pid = CloudChromium.shared.pid else { return }
         check(ProcessUsage.path(pid)?.hasSuffix("Tako.app/Contents/Frameworks/Tako Browser.app/Contents/MacOS/Tako Browser") == true, "it is painted by the Tako Browser.app inside Tako.app")

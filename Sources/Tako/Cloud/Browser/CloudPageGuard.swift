@@ -17,24 +17,38 @@ final class CloudPageGuard: @unchecked Sendable {
     /// The tag of the browser each session belongs to.
     private var tags: [String: String] = [:]
     private var waiting: [Int: CheckedContinuation<[String: Any]?, Never>] = [:]
-    /// The word looked for, and the ids of what shows it in its address, by type.
-    private var search: (word: String, found: [String: String])?
+    /// The word looked for, and the ids of what has it in its address, by type.
+    private var search: (nonce: String, found: [String: String])?
     private var closed = false
     /// Called when the connection is lost, and with it what was set on the page.
     private let onLost: @Sendable () -> Void
 
     init(onLost: @escaping @Sendable () -> Void) { self.onLost = onLost }
 
-    /// In lower case, as Tako's Chromium shows it whatever it was given.
-    static func address(nonce: String) -> URL { URL(string: "about:blank#" + word(nonce))! }
-    private static func word(_ nonce: String) -> String { "tako-" + nonce.lowercased() }
+    /// 32 hex digits, in lower case, as Tako's Chromium shows an address whatever it was given.
+    static func newNonce() -> String { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
+
+    private static let empty = "about:blank#tako-"
+    /// Text all the way to Chromium and back, never a URL's: the parser behind NSURL, and behind URL
+    /// before macOS 26, writes this "#" as "%23". That is another page to Chromium, and was never found.
+    static func address(nonce: String) -> String { empty + nonce }
+
+    /// The word in an address Chromium tells of, if it is one of these and nothing else.
+    static func nonce(in address: String) -> String? {
+        guard address.hasPrefix(empty) else { return nil }
+        let word = address.dropFirst(empty.count)
+        return word.utf8.count == 32 && word.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } ? String(word) : nil
+    }
+
+    /// Whether a URL is such a page's, however this macOS writes it.
+    static func isOwn(_ url: URL) -> Bool { [empty, "about:blank%23tako-"].contains { url.absoluteString.hasPrefix($0) } }
 
     /// The browser showing `address(nonce:)`, with `tag` and the rules set on its page; nil when
     /// it isn't there in time or a rule can't be set. `browser` is Chromium's DevTools address.
     /// On a busy Mac Chromium can take many seconds to make a page.
     func adopt(nonce: String, tag: String, browser: URL, within seconds: Double = 20) async -> DevToolsGate.Tab? {
         connect(browser)
-        guard let tab = await find(Self.word(nonce), within: seconds) else { return nil }
+        guard let tab = await find(nonce, within: seconds) else { return nil }
         guard let session = (await call("Target.attachToTarget", ["targetId": tab.page, "flatten": true]))?["sessionId"] as? String,
               await setRules(tag: tag, session) else { return nil }
         queue.sync { tags[session] = tag }
@@ -93,10 +107,9 @@ final class CloudPageGuard: @unchecked Sendable {
     /// and a few very long ones would make it too long to take. It tells of each as it is when
     /// asked, and not of a tab whose address changed since, so it is asked again until both showed it.
     /// What it tells counts whenever it comes, also after its answer: only this page has the address.
-    /// The word is enough: how the rest of the address is written is up to macOS and Chromium.
-    private func find(_ word: String, within seconds: Double) async -> DevToolsGate.Tab? {
+    private func find(_ nonce: String, within seconds: Double) async -> DevToolsGate.Tab? {
         let filter = [["type": "tab"], ["type": "page"]], clock = SuspendingClock(), end = clock.now + .seconds(seconds)
-        queue.sync { search = (word, [:]) }
+        queue.sync { search = (nonce, [:]) }
         defer { queue.sync { search = nil } }
         while clock.now < end, !Task.isCancelled {
             _ = await call("Target.setDiscoverTargets", ["discover": true, "filter": filter])
@@ -110,7 +123,7 @@ final class CloudPageGuard: @unchecked Sendable {
     }
 
     private func noticed(_ info: [String: Any]) {
-        guard let search, (info["url"] as? String)?.hasSuffix(search.word) == true, let type = info["type"] as? String, let id = info["targetId"] as? String else { return }
+        guard let search, (info["url"] as? String).flatMap(Self.nonce(in:)) == search.nonce, let type = info["type"] as? String, let id = info["targetId"] as? String else { return }
         self.search?.found[type] = id
     }
 

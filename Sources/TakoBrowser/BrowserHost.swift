@@ -62,7 +62,7 @@ final class BrowserHost {
     }
 
     private func open(_ number: Int, _ address: String, _ proxyPort: UInt16, _ frame: BrowserWire.Frame) {
-        guard pages[number] == nil, let url = URL(string: address) else { return }
+        guard pages[number] == nil else { return }
         let page = HostedPage(number: number, pictures: pictures, frame: frame, tell: { [weak self] in self?.tell(number, $0) }, closed: { [weak self] in
             self?.pages[number] = nil
             self?.tell(number, .closed)
@@ -79,7 +79,7 @@ final class BrowserHost {
             }
             // Closed meanwhile.
             guard pages[number] === page else { return }
-            page.open(url, in: profile)
+            page.open(address, in: profile)
         }
     }
 

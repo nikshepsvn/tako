@@ -2,7 +2,7 @@ name: browser live
 
 # The cloud browsers' own process with real Chromium: builds Tako.app, runs Tako Browser.app from inside
 # it with pages of this repo only, and keeps screenshots, numbers and logs (Tests/BrowserLive). No secrets.
-#   gh run download <run> -n browser-live -D <folder>
+#   gh run download <run> -n browser-live -D <folder>          (macOS 26; browser-live-macos-15 is the other)
 on:
   push:
     branches: ["app/browser*"]
@@ -16,7 +16,21 @@ permissions:
 
 jobs:
   live:
-    runs-on: ${{ vars.MACOS_26_RUNNER || 'macos-26' }}
+    name: live (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both that Tako runs on: Foundation, Network and WindowServer differ between them.
+        include:
+          - os: macos-15
+            runner: MACOS_15_RUNNER
+            xcode: Xcode_16
+            artifact: browser-live-macos-15
+          - os: macos-26
+            runner: MACOS_26_RUNNER
+            xcode: Xcode_26
+            artifact: browser-live
+    runs-on: ${{ vars[matrix.runner] || matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -25,8 +39,8 @@ jobs:
 
       - name: Tools
         run: |
-          sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
-          xcodebuild -downloadComponent MetalToolchain || true
+          sudo xcode-select -s "$(ls -d /Applications/${{ matrix.xcode }}*.app | sort -V | tail -1)"
+          if [ "${{ matrix.os }}" = macos-26 ]; then xcodebuild -downloadComponent MetalToolchain || true; fi
           brew install xcodegen
 
       - name: Restore libghostty
@@ -68,6 +82,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: browser-live
+          name: ${{ matrix.artifact }}
           path: out
           retention-days: 3

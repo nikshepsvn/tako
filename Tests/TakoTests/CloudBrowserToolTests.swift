@@ -201,6 +201,8 @@ final class CloudBrowserToolTests: XCTestCase {
         XCTAssertEqual(page.evaluateScript("window.__tako = 'alpha'; window.__tako")?.toString(), "cloud:x")
     }
 
+    fileprivate static let a = String(repeating: "a", count: 32), b = String(repeating: "b", count: 32)
+
     /// A worker with a name of 70 MB, on one box: Chromium tells of it in one message, past what a
     /// connection takes.
     func testAPageThatBreaksItsGuardBreaksNoOther() async throws {
@@ -210,7 +212,7 @@ final class CloudBrowserToolTests: XCTestCase {
         let oneLost = OnceFlag(), otherLost = OnceFlag()
         let one = CloudPageGuard { _ = oneLost.take() }, other = CloudPageGuard { _ = otherLost.take() }
         defer { one.close() }
-        let first = await one.adopt(nonce: "a", tag: "cloud:a", browser: browser), second = await other.adopt(nonce: "b", tag: "cloud:b", browser: browser)
+        let first = await one.adopt(nonce: Self.a, tag: "cloud:a", browser: browser), second = await other.adopt(nonce: Self.b, tag: "cloud:b", browser: browser)
         XCTAssertEqual(first, .init(tab: "tab-a", page: "page-a"), chromium.summary)
         XCTAssertEqual(second, .init(tab: "tab-b", page: "page-b"), chromium.summary)
         XCTAssertFalse(chromium.methods.contains("Target.getTargets"), "a list of every page's address has no limit")
@@ -227,7 +229,17 @@ final class CloudBrowserToolTests: XCTestCase {
 
     /// What finding a page rests on, piece by piece: its address, and that no message is lost.
     func testAnEmptyPagesAddressAndTheNewsOfItArrive() async throws {
-        XCTAssertEqual(CloudPageGuard.address(nonce: "A").absoluteString, "about:blank#tako-a")
+        let made = CloudPageGuard.newNonce(), address = CloudPageGuard.address(nonce: made)
+        XCTAssertEqual(CloudPageGuard.nonce(in: address), made)
+        XCTAssertEqual(CloudPageGuard.address(nonce: Self.a), "about:blank#tako-" + Self.a)
+        for other in ["about:blank%23tako-" + Self.a, "about:blank#tako-" + Self.a + "a", "about:blank#tako-" + String(Self.a.dropLast()),
+                      "about:blank#tako-" + String(repeating: "g", count: 32), "http://x/about:blank#tako-" + Self.a, "about:blank?#tako-" + Self.a, "about:blank", ""] {
+            XCTAssertNil(CloudPageGuard.nonce(in: other), other)
+        }
+        // How macOS 15 writes it: still Tako's own empty page to the address bar.
+        for written in [address, "about:blank%23tako-" + made] { XCTAssertEqual(URL(string: written).map(CloudPageGuard.isOwn), true, written) }
+        XCTAssertEqual(URL(string: "about:blank").map(CloudPageGuard.isOwn), false)
+        print("NOTE a page's address as a URL writes it here: \(URL(string: CloudPageGuard.address(nonce: "a"))?.absoluteString ?? "none")")
         let chromium = try StubChromium(), browser = try await chromium.start(), heard = Held<[String]>(), queue = DispatchQueue(label: "heard")
         defer { chromium.stop() }
         let socket = DevToolsSocket(url: browser, queue: queue)
@@ -248,8 +260,8 @@ final class CloudBrowserToolTests: XCTestCase {
             defer { chromium.stop() }
             let browser = try await chromium.start()
             let one = CloudPageGuard {}, other = CloudPageGuard {}
-            async let first = one.adopt(nonce: "a", tag: "cloud:a", browser: browser)
-            async let second = other.adopt(nonce: "b", tag: "cloud:b", browser: browser)
+            async let first = one.adopt(nonce: Self.a, tag: "cloud:a", browser: browser)
+            async let second = other.adopt(nonce: Self.b, tag: "cloud:b", browser: browser)
             let tabs = await [first, second]
             XCTAssertEqual(tabs, [.init(tab: "tab-a", page: "page-a"), .init(tab: "tab-b", page: "page-b")], "\(order): \(chromium.summary)")
             one.close()
@@ -262,7 +274,7 @@ final class CloudBrowserToolTests: XCTestCase {
         let never = try StubChromium(.never)
         defer { never.stop() }
         let lost = CloudPageGuard {}, address = try await never.start()
-        let missing = await lost.adopt(nonce: "a", tag: "cloud:a", browser: address, within: 0.5)
+        let missing = await lost.adopt(nonce: Self.a, tag: "cloud:a", browser: address, within: 0.5)
         XCTAssertNil(missing)
         XCTAssertFalse(never.methods.contains("Target.attachToTarget"))
         lost.close()
@@ -270,7 +282,7 @@ final class CloudBrowserToolTests: XCTestCase {
             let chromium = try StubChromium(refusing: rule)
             defer { chromium.stop() }
             let one = CloudPageGuard {}, browser = try await chromium.start()
-            let tab = await one.adopt(nonce: "a", tag: "cloud:a", browser: browser)
+            let tab = await one.adopt(nonce: Self.a, tag: "cloud:a", browser: browser)
             XCTAssertNil(tab, rule)
             XCTAssertTrue(chromium.methods.contains(rule), chromium.summary)
             one.close()
@@ -713,6 +725,8 @@ private final class StubChromium: @unchecked Sendable {
     private var asked: [String] = []
     /// How often each connection asked for the pages.
     private var rounds: [ObjectIdentifier: Int] = [:]
+    /// How often it told of each address, counted once the message was taken, or why it wasn't.
+    private var told: [String: Int] = [:]
     /// Sends lines without end, each as soon as the last was taken, to whoever attaches.
     var floods = false
     private var sent = 0
@@ -722,7 +736,10 @@ private final class StubChromium: @unchecked Sendable {
     /// For a failure on a machine nobody can look at.
     var summary: String {
         let counts = Dictionary(grouping: methods) { $0 }.map { "\($0.key) \($0.value.count)" }.sorted()
-        return "\(openCount) connections, \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) s, asked: \(counts.joined(separator: ", "))"
+        let looked = [CloudBrowserToolTests.a, CloudBrowserToolTests.b].map { CloudPageGuard.address(nonce: $0) }
+        let news = lock.withLock { told }.map { "\($0.key) \($0.value)" }.sorted()
+        return "\(openCount) connections, \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) s, asked: \(counts.joined(separator: ", ")); "
+            + "looked for: \(looked.joined(separator: ", ")); told: \(news.joined(separator: ", "))"
     }
 
     init(_ order: Order = .beforeTheAnswer, refusing refused: String? = nil) throws {
@@ -780,9 +797,9 @@ private final class StubChromium: @unchecked Sendable {
                 rounds[ObjectIdentifier(connection), default: 0] += 1
                 return (asked.filter { $0 == method }.count, rounds[ObjectIdentifier(connection)] ?? 0)
             }
-            for name in ["a", "b"] {
+            for (name, nonce) in [("a", CloudBrowserToolTests.a), ("b", CloudBrowserToolTests.b)] {
                 for type in ["tab", "page"] {
-                    let url = times == 1 && type == "tab" ? "" : "about:blank#tako-" + name
+                    let url = times == 1 && type == "tab" ? "" : "about:blank#tako-" + nonce
                     let news: [String: Any] = ["method": "Target.targetCreated", "params": ["targetInfo": ["targetId": "\(type)-\(name)", "type": type, "url": url]]]
                     switch order {
                     case .beforeTheAnswer: send(news, connection)
@@ -818,7 +835,11 @@ private final class StubChromium: @unchecked Sendable {
     private func send(_ message: [String: Any], _ connection: NWConnection, then: @escaping () -> Void = {}) {
         let data = try? JSONSerialization.data(withJSONObject: message)
         let context = NWConnection.ContentContext(identifier: "text", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
-        connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { if $0 == nil { then() } })
+        let address = ((message["params"] as? [String: Any])?["targetInfo"] as? [String: Any])?["url"] as? String
+        connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { [self] error in
+            if let address { lock.withLock { told[error.map { "\(address) (\($0))" } ?? "\"\(address)\"", default: 0] += 1 } }
+            if error == nil { then() }
+        })
     }
 }
 

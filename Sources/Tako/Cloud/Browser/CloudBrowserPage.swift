@@ -40,7 +40,7 @@ final class CloudBrowserPage {
     }
 
     /// Tako's own empty page, which counts as blank.
-    static func isOwn(_ url: URL?) -> Bool { url?.absoluteString.hasPrefix("about:blank#tako-") == true }
+    static func isOwn(_ url: URL?) -> Bool { url.map(CloudPageGuard.isOwn) == true }
 
     func attach(_ surface: BrowserSurfaceView) { self.surface = surface }
 
@@ -79,7 +79,7 @@ final class CloudBrowserPage {
         }
         // Its agent ended meanwhile.
         guard self.box == box else { return false }
-        let nonce = UUID().uuidString, address = CloudPageGuard.address(nonce: nonce)
+        let nonce = CloudPageGuard.newNonce(), address = CloudPageGuard.address(nonce: nonce)
         let tile = CloudTile(model: surface.model, size: surface.pageArea, scale: surface.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
         tile.onLost = { [weak self, weak tile] problem in
             guard let self, let tile, self.tile === tile else { return }
@@ -87,7 +87,8 @@ final class CloudBrowserPage {
         }
         tile.onCrash = { [weak self] in self?.stop = .text(byGuard: $0) }
         tile.onRefusedDownload = { [weak self] in self?.refused($0) }
-        surface.model.url = address
+        // To show, and to know it by when it is left; Chromium gets the text.
+        surface.model.url = URL(string: address)
         self.tile = tile
         surface.showPage()
         if let problem = await CloudChromium.shared.open(tile, at: address, proxyPort: proxyPort) { return drop(tile, problem) }

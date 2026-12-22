@@ -81,6 +81,8 @@ process to the other over a Mach port and says which process each came from.
   which upstream left out, so dead keys, Japanese and emoji did nothing.
 - `sendKeyDown(_:commands:)` passes on what macOS makes of a Command or Control key (Command-Left, Control-K),
   over DevTools, as CEF's own call has no place for it; upstream did nothing there and beeped.
+- `createOSRBrowser` takes the first address as text. Before macOS 26 a `URL` writes `about:blank#x` as
+  `about:blank%23x`, which is another page.
 - `CefBrowser.onCreated`: what is asked of an offscreen browser before is lost.
 - `CefMenuModel.isEnabled(at:)`; menu entries that can't be chosen are grey.
 

@@ -360,14 +360,14 @@ extension CefBrowser {
     /// - Parameters:
     ///   - initialSize: Logical (DIP) size of the view.
     ///   - scale: Backing scale factor (e.g. 2.0 on retina).
-    ///   - url: Initial URL.
+    ///   - address: Initial URL, passed on as it is written (Tako patch: upstream takes a `URL`).
     ///   - options: Background color etc. (runtime style is forced to Alloy).
     ///   - host: The view that supplies geometry and receives frames.
     ///   - delegate: Navigation/state observer (typically the same model).
     public static func createOSRBrowser(
         initialSize: CGSize,
         scale: CGFloat,
-        url: URL,
+        address: String,
         options: CefBrowserOptions = .init(),
         host: CefOSRHost,
         delegate: CefBrowserDelegate?
@@ -426,7 +426,7 @@ extension CefBrowser {
         client.pendingOSRBrowser = browser
 
         CefRuntime.shared.noteBrowserCreationRequested()
-        _ = CefStringUtil.withCefString(url.absoluteString) { cefURL in
+        _ = CefStringUtil.withCefString(address) { cefURL in
             cef_browser_host_create_browser(&windowInfo, clientPointer, cefURL, &browserSettings, nil, requestContext)
         }
         return browser

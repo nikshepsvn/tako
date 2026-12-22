@@ -267,7 +267,7 @@ public final class CefMetalHostView: NSView, CefOSRHost {
         let browser = CefBrowser.createOSRBrowser(
             initialSize: size,
             scale: scale,
-            url: url,
+            address: url.absoluteString,
             options: model.options,
             host: self,
             delegate: model

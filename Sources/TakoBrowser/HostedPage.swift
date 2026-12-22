@@ -34,13 +34,13 @@ final class HostedPage: CefOSRHost, CefBrowserDelegate {
         (self.number, self.pictures, self.frame, self.tell, self.closed) = (number, pictures, frame, tell, closed)
     }
 
-    /// `profile` is prepared: Chromium took its rules.
-    func open(_ address: URL, in profile: CefProfile) {
+    /// `profile` is prepared: Chromium took its rules. The address stays the text Tako looks for.
+    func open(_ address: String, in profile: CefProfile) {
         var options = CefBrowserOptions()
         options.profile = profile
         options.hostDrivesFrames = false
         browser = CefBrowser.createOSRBrowser(initialSize: CGSize(width: frame.width, height: frame.height), scale: frame.scale,
-                                              url: address, options: options, host: self, delegate: self)
+                                              address: address, options: options, host: self, delegate: self)
         // Not in the middle of Chromium's own call.
         browser?.onCreated = { [weak self] in DispatchQueue.main.async { MainActor.assumeIsolated { self?.created() } } }
     }
