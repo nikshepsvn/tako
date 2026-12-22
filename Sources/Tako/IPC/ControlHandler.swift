@@ -407,8 +407,10 @@ struct ControlHandler {
             reply(response)
         }
         let (store, select) = (self.store, isUser)
-        Task { @MainActor in
-            respond(await store.launch(spec, select: select, worktree: request.worktree ?? false, task: request.text))
+        withModel(request, for: spec, reply: reply) { spec, _ in
+            Task { @MainActor in
+                respond(await store.launch(spec, select: select, worktree: request.worktree ?? false, task: request.text))
+            }
         }
     }
 
@@ -432,22 +434,24 @@ struct ControlHandler {
         if let refusal = MessageLimit.refusal(task, what: "task") { return reply(.failure(refusal)) }
         let cwd = request.cwd ?? parent.spec.workPath
         let worktree = request.worktree ?? true
-        store.confirmUnlessPhoneMode(
-            "@\(parent.label) wants to start a \(kind.displayName) agent",
-            "\(abbreviateHome(cwd))\(worktree ? " · own worktree" : "")\n\n\(task)"
-        ) { [store] approved in
-            guard approved else {
-                reply(.failure("the user declined to start that agent"))
-                return
+        var spec = LaunchSpec(label: request.label ?? "", kind: kind, cwd: cwd)
+        if spec.labelSource == .user { spec.labelSource = .agent }
+        if parent.kind == kind {
+            spec.account = parent.spec.account ?? AgentAccount.defaultID
+            spec.options = parent.spec.options
+        }
+        spec.delegatedBy = Delegator(session: parent.id, label: parent.label)
+        withModel(request, for: spec, reply: reply) { [store] spec, model in
+            store.confirmUnlessPhoneMode(
+                "@\(parent.label) wants to start a \(kind.displayName) agent",
+                "\(abbreviateHome(cwd))\(worktree ? " · own worktree" : "")\(model.map { " · " + $0 } ?? "")\n\n\(task)"
+            ) { approved in
+                guard approved else {
+                    reply(.failure("the user declined to start that agent"))
+                    return
+                }
+                launchForAgent(spec, task: Self.delegatedBrief(task, parent: parent.label), worktree: worktree, parent: parent, reply: reply)
             }
-            var spec = LaunchSpec(label: request.label ?? "", kind: kind, cwd: cwd)
-            if spec.labelSource == .user { spec.labelSource = .agent }
-            if parent.kind == kind {
-                spec.account = parent.spec.account ?? AgentAccount.defaultID
-                spec.options = parent.spec.options
-            }
-            spec.delegatedBy = Delegator(session: parent.id, label: parent.label)
-            launchForAgent(spec, task: Self.delegatedBrief(task, parent: parent.label), worktree: worktree, parent: parent, reply: reply)
         }
     }
 
@@ -527,8 +531,17 @@ struct ControlHandler {
             return
         }
         let path = expandTilde(folder)
+        var spec = LaunchSpec(label: "", kind: kind, cwd: path)
+        spec.options = AppSettings.defaultMode.map { AgentOptions(mode: $0) }
+        withModel(request, for: spec, reply: reply) { spec, _ in
+            startForSumi(request, options: spec.options, kind: kind, task: task, path: path, count: count, reply: reply)
+        }
+    }
+
+    private func startForSumi(_ request: ControlRequest, options: AgentOptions?, kind: SessionKind, task: String, path: String,
+                              count: Int, reply: @escaping ControlServer.Reply) {
         let launch = { [self] (autoTrust: Bool) in
-            launchForSumi(request, kind: kind, task: task, folder: path, count: count, autoTrust: autoTrust, reply: reply)
+            launchForSumi(request, options: options, kind: kind, task: task, folder: path, count: count, autoTrust: autoTrust, reply: reply)
         }
         // A folder the CLI doesn't trust stops every agent at its trust prompt before any hook
         // runs: ask the user once for the folder, however many start calls name it, then let
@@ -561,7 +574,7 @@ struct ControlHandler {
     /// Starts the agents, then waits (bounded, `request.wait` seconds) until each reaches its
     /// prompt, stops on a screen, or exits, so Sumi hears "exited" now instead of finding the
     /// terminal gone later.
-    private func launchForSumi(_ request: ControlRequest, kind: SessionKind, task: String, folder: String, count: Int,
+    private func launchForSumi(_ request: ControlRequest, options: AgentOptions?, kind: SessionKind, task: String, folder: String, count: Int,
                                autoTrust: Bool, reply: @escaping ControlServer.Reply) {
         let base = normalizeLabel(request.label ?? "")
         let isolate = request.worktree ?? true
@@ -575,7 +588,7 @@ struct ControlHandler {
                 var spec = LaunchSpec(label: base.isEmpty || count == 1 ? base : "\(base)-\(index)",
                                       kind: kind, cwd: folder)
                 if spec.labelSource == .user { spec.labelSource = .agent }
-                spec.options = AppSettings.defaultMode.map { AgentOptions(mode: $0) }
+                spec.options = options
                 let briefed = await store.withTeamBoard(task, folder: folder)
                 let child = await store.launch(spec, select: false, isolateIfPossible: isolate, task: briefed)
                 if autoTrust { store.startupGate.trustOnStart(child.id) }

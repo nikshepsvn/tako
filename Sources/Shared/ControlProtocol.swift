@@ -72,6 +72,9 @@ struct ControlRequest: Codable {
     var worktree: Bool?
     /// For `new`: the Claude/Codex account an agent runs on.
     var account: String?
+    /// For `new`: the model and effort an agent runs on, by the CLI's own names. Nil is its default.
+    var model: String?
+    var effort: String?
     /// For `hook`: when the hook process started (continuous clock, ns), to order events.
     var sentAt: UInt64?
     /// For `arrange`: the grid's tiles, as a tree of splits whose leaves are labels.
