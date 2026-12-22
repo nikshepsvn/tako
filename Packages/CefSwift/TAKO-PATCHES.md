@@ -42,3 +42,21 @@ profile that wasn't prepared, or whose rules didn't take, gives no context and n
 Adds hooks to the view model for navigations and page dialogs (`onNavigationDecision`, `onJSDialog`)
 and `showsFileDialogs`, which answers a page's file chooser with "cancelled" (`browserMayShowFileDialog`).
 Unset, everything is as upstream.
+
+## The pump finishes its work, and says when it can't (`CefMessagePump.swift`, `CefRuntime.swift`)
+
+`cef_do_message_loop_work()` stops after 10 ms and doesn't ask to go on, so with work left over
+upstream waits for the next poll: Chromium got about a third of the time it needed, and one page
+logging every frame held up every other page for half a second. The patch goes on right after the
+app's run loop had its turn. `CefRuntime.watchQueue` puts a task in Chromium's UI queue about eight
+times a second while browsers exist and reports how long it waits; Tako's `FloodGuard` uses it.
+
+## Console messages nobody reads (`CefBrowserDelegate.swift`, `BrowserClient.swift`, `CefWebViewModel.swift`)
+
+Upstream copies every console message into Swift strings and lets CEF write it to its log. With
+`wantsConsoleMessages` false (a view model without `onConsoleMessage`) neither happens. DevTools, and so
+agents' tools, still get every message.
+
+## A page whose process is gone (`CefWebViewModel.swift`)
+
+`CefWebViewModel.terminated` holds why the renderer went away until the next load starts.

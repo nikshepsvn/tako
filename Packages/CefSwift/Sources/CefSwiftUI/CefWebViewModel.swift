@@ -64,6 +64,9 @@ public final class CefWebViewModel {
     /// The URL of the page's favicon, if one has been reported.
     public private(set) var faviconURL: URL?
 
+    /// Tako patch: why the page's renderer process went away, until the next load starts.
+    public private(set) var terminated: CefTerminationReason?
+
     /// The underlying CEF browser, available once the hosting view has created it.
     public private(set) var browser: CefBrowser?
 
@@ -213,6 +216,7 @@ extension CefWebViewModel: CefBrowserDelegate {
         self.canGoForward = canGoForward
         if isLoading {
             showsErrorPage = false
+            terminated = nil
         } else {
             estimatedProgress = 1
         }
@@ -257,12 +261,18 @@ extension CefWebViewModel: CefBrowserDelegate {
         return CefWindowOpenPolicy.defaultAction(for: request)
     }
 
+    public func browser(_ b: CefBrowser, renderProcessDidTerminate reason: CefTerminationReason, errorCode: Int) {
+        terminated = reason
+    }
+
     public func browserDidClose(_ b: CefBrowser) {
         detach()
         isLoading = false
         canGoBack = false
         canGoForward = false
     }
+
+    public var wantsConsoleMessages: Bool { onConsoleMessage != nil }
 
     public func browser(
         _ b: CefBrowser,

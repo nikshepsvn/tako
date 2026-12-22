@@ -254,6 +254,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// so it reopens there.
     private func bindBrowser() {
         guard let browser = surface as? BrowserSurfaceView else { return }
+        browser.onStop = { [weak self] stop in self?.record(.note, stop.title + ": " + stop.detail) }
         browser.onNavigate = { [weak self, unowned browser] url, title in
             guard let self else { return }
             // A cloud browser's own empty page says nothing of where it will reopen.

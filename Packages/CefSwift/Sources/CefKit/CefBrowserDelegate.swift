@@ -68,6 +68,9 @@ public protocol CefBrowserDelegate: AnyObject {
     func browser(_ b: CefBrowser, decideWindowOpenFor request: CefWindowOpenRequest) -> CefWindowOpenAction
     /// The browser finished closing; release any references to it.
     func browserDidClose(_ b: CefBrowser)
+    /// Tako patch: whether console messages are wanted. If not, CEF's callback returns at once
+    /// and the message isn't written to CEF's log either; DevTools still gets it.
+    var wantsConsoleMessages: Bool { get }
     /// A console message was logged by the page.
     func browser(_ b: CefBrowser, didReceiveConsoleMessage message: String, level: CefLogSeverity, source: String, line: Int)
     /// A download is about to begin; decide what happens to it. The default
@@ -189,6 +192,7 @@ extension CefBrowserDelegate {
         return CefWindowOpenPolicy.action(for: legacy, request: request)
     }
     public func browserDidClose(_ b: CefBrowser) {}
+    public var wantsConsoleMessages: Bool { true }
     public func browser(_ b: CefBrowser, didReceiveConsoleMessage message: String, level: CefLogSeverity, source: String, line: Int) {}
     public func browser(_ b: CefBrowser, decidePolicyForDownload download: CefDownload, suggestedName: String) -> CefDownloadDecision {
         .allow(destination: nil)

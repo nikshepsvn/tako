@@ -255,8 +255,12 @@ enum DevTools {
         socket.resume()
         defer { socket.cancel(with: .normalClosure, reason: nil) }
 
+        // Named, so they can't land in any profile but the user's own.
+        try await socket.send(.string(#"{"id":0,"method":"Target.getBrowserContexts"}"#))
+        guard let profile = usersProfile(in: try await receive(from: socket)) else { throw ImportError.devTools("it didn't name your profile") }
+
         struct Command: Encodable {
-            struct Params: Encodable { let cookies: [BrowserCookie] }
+            struct Params: Encodable { let cookies: [BrowserCookie]; let browserContextId: String }
             let id: Int
             let method = "Storage.setCookies"
             let params: Params
@@ -265,11 +269,18 @@ enum DevTools {
         var failures = 0
         for (index, start) in stride(from: 0, to: cookies.count, by: 400).enumerated() {
             let batch = Array(cookies[start..<min(start + 400, cookies.count)])
-            let message = try JSONEncoder().encode(Command(id: index + 1, params: .init(cookies: batch)))
+            let message = try JSONEncoder().encode(Command(id: index + 1, params: .init(cookies: batch, browserContextId: profile)))
             try await socket.send(.string(String(decoding: message, as: UTF8.self)))
             if try await receive(from: socket).contains("\"error\"") { failures += 1 }
         }
         if failures > 0 && failures * 400 >= cookies.count { throw ImportError.devTools("every batch was rejected") }
+    }
+
+    /// The user's own profile in Chromium's answer to `Target.getBrowserContexts`.
+    static func usersProfile(in reply: String) -> String? {
+        let message = (try? JSONSerialization.jsonObject(with: Data(reply.utf8))) as? [String: Any]
+        let profile = (message?["result"] as? [String: Any])?["defaultBrowserContextId"] as? String
+        return profile?.isEmpty == false ? profile : nil
     }
 
     /// The next text reply, or an error if the browser says nothing for 10 seconds.

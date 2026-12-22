@@ -29,6 +29,10 @@ struct BrowserPane: View {
                                          servers: servers, isCloud: cloudPage != nil,
                                          open: { url in cloudPage.map { $0.load(url) } ?? model.load(url) })
                     }
+                } else if isLive, model.terminated != nil {
+                    AppKitLayer {
+                        BrowserStoppedPage(text: BrowserStop.text(byGuard: FloodGuard.shared.stoppedJustNow)) { model.reload() }
+                    }
                 }
             }
         }
@@ -339,6 +343,41 @@ private struct BrowserStartPage: View {
                 }
                 .padding(.top, 4)
             }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: Theme.terminalBackground))
+    }
+}
+
+/// What a tile shows once its page's process is gone; Chromium itself leaves it blank.
+private struct BrowserStoppedPage: View {
+    /// As it was when the page stopped; the guard forgets.
+    @State var text: BrowserStop
+    let reload: () -> Void
+
+    init(text: BrowserStop, reload: @escaping () -> Void) {
+        _text = State(initialValue: text)
+        self.reload = reload
+    }
+
+    var body: some View {
+        VStack(spacing: 18) {
+            ZStack {
+                Circle().fill(Palette.attention.opacity(0.14)).frame(width: 58, height: 58)
+                Image(systemName: "exclamationmark.triangle")
+                    .font(Typeface.title.weight(.light))
+                    .foregroundStyle(Palette.attention)
+            }
+            VStack(spacing: 6) {
+                Text(text.title).font(Typeface.title)
+                Text(text.detail)
+                    .font(Typeface.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+            }
+            Button("Reload", action: reload).buttonStyle(.primaryAction)
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

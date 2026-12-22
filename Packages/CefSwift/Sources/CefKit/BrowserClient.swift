@@ -274,6 +274,8 @@ final class BrowserClient {
         display.pointee.on_console_message = { handlerSelf, browser, level, message, source, line in
             cefRelease(browser.map(UnsafeMutableRawPointer.init))
             guard let client = BrowserClient.owner(handlerSelf.map(UnsafeMutableRawPointer.init)) else { return 0 }
+            // Tako patch: a page can send thousands a second, so none is copied or logged for nobody.
+            guard MainActor.assumeIsolated({ client.browser?.delegate?.wantsConsoleMessages ?? false }) else { return 1 }
             let message = CefStringUtil.string(from: message)
             let source = CefStringUtil.string(from: source)
             let severity = CefLogSeverity(cefValue: level)

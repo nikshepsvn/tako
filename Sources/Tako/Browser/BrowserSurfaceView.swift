@@ -24,6 +24,9 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     private(set) var isLive = false
     /// Called with the page's address and title as they change, to persist and show them.
     var onNavigate: ((URL?, String) -> Void)?
+    /// Called when the page's process is gone, with what to say about it.
+    var onStop: ((BrowserStop) -> Void)?
+    private var wasStopped = false
     private var host: NSHostingView<BrowserPane>?
     private var destroyed = false
     private var lastSearch = ""
@@ -164,13 +167,16 @@ final class BrowserSurfaceView: NSView, SessionSurface {
 
     private func observeModel() {
         withObservationTracking {
-            _ = (model.url, model.title, model.isLoading)
+            _ = (model.url, model.title, model.isLoading, model.terminated)
         } onChange: { [weak self] in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, !self.destroyed else { return }
                     self.onNavigate?(self.model.url, self.model.title)
                     if !self.model.isLoading { self.mark() }
+                    let isStopped = self.model.terminated != nil
+                    if isStopped, !self.wasStopped { self.onStop?(.text(byGuard: FloodGuard.shared.stoppedJustNow)) }
+                    self.wasStopped = isStopped
                     self.observeModel()
                 }
             }
