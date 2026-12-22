@@ -26,6 +26,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Not published: agent TUIs animate their title many times a second and no view shows it.
     private(set) var title: String = ""
     @Published var ports: [Int] = []
+    /// Whether `ports` are those of the process it runs now.
+    var portsSeen = PortsSeen()
     @Published var foregroundProcess: String?
     /// Background shells under the agent CLI, from the last process snapshot (see `canSleep`).
     var backgroundShells = 0
@@ -319,7 +321,13 @@ final class TerminalSession: ObservableObject, Identifiable {
         flushScheduled = false
         shellAtPrompt = false
         surface.events = nil
-        destroySurface()
+        let number = portsSeen.restarted()
+        destroySurface { [weak self] in
+            let gone = Date()
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.portsSeen.oldProcessGone(restart: number, at: gone) }
+            }
+        }
         surface.removeFromSuperview()
         surface = TerminalSessionFactory.makeSurface(spec: spec)
         surface.events = self
@@ -480,9 +488,13 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// Closing the terminal hangs up its shell; this also stops what it started that wouldn't
     /// hang up with it (nohup, setsid, daemons).
-    private func destroySurface() {
+    /// `whenGone` runs, on another queue, once everything that ran in it has ended.
+    private func destroySurface(whenGone: (@Sendable () -> Void)? = nil) {
         if kind != .browser {
-            ProcessInspector.shared.takeProcesses(ofSession: id.uuidString) { SessionReaper.stop($0) }
+            ProcessInspector.shared.takeProcesses(ofSession: id.uuidString) { processes in
+                SessionReaper.stop(processes)
+                if let whenGone { SessionReaper.whenGone(processes, whenGone) }
+            }
         }
         surface.destroy()
     }
