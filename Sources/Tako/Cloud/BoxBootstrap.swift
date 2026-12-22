@@ -80,7 +80,6 @@ enum BoxBootstrap {
         runs() { tmux has-session -t "=$s" 2>/dev/null; }
         attached() { cat >/dev/null; echo attached; exit 0; }
         runs && attached
-        [ -z "${TAKO_REFUSE:-}" ] || fail "$TAKO_REFUSE"
 
         command -v flock >/dev/null 2>&1 || fail "the box has no flock (util-linux), which Tako needs to set it up safely"
         exec 9>"$shm/tako-setup.lock"

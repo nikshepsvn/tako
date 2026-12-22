@@ -51,8 +51,6 @@ final class CloudCarry {
     /// One upload for the agents that start together, until the last of them has set up.
     private struct Shared { var task: Task<String, Error>; var users: Set<String> }
 
-    // What the user agreed to goes by project (`projectKey`), the rest by box (`CloudProject.key`).
-
     /// Open questions, by project: agents started together wait for the same answer.
     private var asking: [String: Task<Void, Never>] = [:]
     /// By project, then by box: the files follow to each.
@@ -70,6 +68,9 @@ final class CloudCarry {
         self.provider = provider
         self.directory = directory
     }
+
+    /// The answer is about the project, whichever of its boxes an agent goes to.
+    private func answerKey(_ plan: CloudSessionPlan) -> String { CloudProject(root: plan.projectRoot, name: plan.projectName).key }
 
     // MARK: - Reading and asking, while the box starts
 
@@ -143,7 +144,7 @@ final class CloudCarry {
 
     /// Returns once it is known what may go: at once when everything was asked about before.
     private func settle(_ found: [EnvFile], plan: CloudSessionPlan, attended: Bool, note: @escaping Note) async {
-        let key = plan.project.projectKey
+        let key = answerKey(plan)
         guard let record = record(note) else { return }
         let choice = record.env[key]
         let new = EnvChoice.sort(found, by: choice).new
@@ -172,7 +173,7 @@ final class CloudCarry {
     }
 
     private func put(_ question: EnvQuestion, plan: CloudSessionPlan, note: @escaping Note) async {
-        let key = plan.project.projectKey
+        let key = answerKey(plan)
         let picked = await ask(question)
         asking[key] = nil
         let ahead = wentAhead.removeValue(forKey: key) ?? [:]
@@ -202,7 +203,7 @@ final class CloudCarry {
     // MARK: - Sending, once the box is up
 
     func send(_ load: Load, plan: CloudSessionPlan, to box: String, note: @escaping Note) async -> Sent {
-        let key = plan.project.projectKey
+        let key = answerKey(plan)
         // From here on an answer comes too late for this start.
         if asking[key] != nil { wentAhead[key, default: [:]][plan.project.key] = Ahead(plan: plan, box: box, note: note) }
         var sent = Sent(box: box)
@@ -312,7 +313,7 @@ final class CloudCarry {
         let (plan, box, note) = (ahead.plan, ahead.box, ahead.note)
         guard await boxIsUp(plan.project) else { return note("The box has stopped. The env files go along with the next start.") }
         guard let found = await envFiles(plan.projectRoot).value, let record = record(note),
-              let env = envParcel(found.files, key: plan.project.projectKey, box: box, record: record) else { return }
+              let env = envParcel(found.files, key: answerKey(plan), box: box, record: record) else { return }
         do {
             let session = "late-" + plan.tmuxSession
             let parcel = try await CarryUpload(provider: provider, boxID: box, retry: BoxRetry(pause: pause)).send(env.parcel, session: session)

@@ -9,11 +9,18 @@ struct SignInGrants {
     }
 
     static let key = "cloudSignIns"
+    private static let leftKey = "cloudSignInsLeft"
     private static let no = "no"
     var defaults: UserDefaults = .standard
 
     func sharesAny(_ kind: SessionKind) -> Bool {
         (defaults.dictionary(forKey: Self.key) ?? [:]).contains { $0.key.hasPrefix(kind.rawValue + "/") && $0.value as? String != Self.no }
+    }
+
+    /// Boxes that didn't answer when sharing ended, by account key: they are told once they do.
+    var left: [String: [String]] {
+        get { defaults.dictionary(forKey: Self.leftKey) as? [String: [String]] ?? [:] }
+        nonmutating set { defaults.set(newValue.filter { !$0.value.isEmpty }, forKey: Self.leftKey) }
     }
 
     subscript(account: AgentAccount) -> Choice? {
@@ -36,6 +43,17 @@ struct SignInGrants {
 enum SignInWords {
     static let title = "Let cloud agents use this sign-in?"
     static let stop = "You can stop this in Settings › Accounts."
+    static let oldToken = "A token from before is still in your Keychain; no box gets it any more."
+
+    /// Sharing ended, but not everything the user was told went through.
+    static func notTaken(from boxes: Int) -> String {
+        "Nothing more is sent, but \(boxes == 1 ? "1 box" : "\(boxes) boxes") didn't answer, so the token may still be there. "
+            + "A box that was stopped has lost it already: it is only in memory. Tako takes it off the others when they answer."
+    }
+
+    static func notRemoved(_ account: AgentAccount, _ service: String) -> String {
+        "No box gets “\(account.name)”'s token any more, but macOS didn't let Tako remove it from your Keychain. Try again, or delete “\(service)” in Keychain Access."
+    }
 
     static func codex(_ account: AgentAccount, _ access: CodexAccess) -> String {
         """
@@ -68,6 +86,8 @@ enum SignInWords {
         Claude then starts signed in on every box you use, with the token from claude setup-token in your Keychain. It lasts up to a year. Remote Control and claude.ai connectors don't work with it.
 
         Any code that runs on a box can copy the token, and it works until it ends or you revoke it at claude.ai. \(stop)
+
+        If you don't allow it, Claude asks you to sign in once on each box.
         """
     }
 
@@ -99,7 +119,7 @@ struct BoxLogin: Equatable {
     var page: URL
     var code: String?
 
-    private static let hosts = ["openai.com", "chatgpt.com", "google.com", "antigravity.google"]
+    private static let hosts = ["openai.com", "chatgpt.com", "claude.ai", "claude.com", "anthropic.com", "google.com", "antigravity.google"]
 
     init?(_ screen: String) {
         guard let marker = screen.range(of: BoxSignIn.loginMarker, options: .backwards) else { return nil }
@@ -117,10 +137,10 @@ struct BoxLogin: Equatable {
         var index = first
         while lines[index].count >= width, lines[index].hasSuffix(link.suffix(1)), index + 1 < lines.count {
             index += 1
-            let more = lines[index].prefix { !$0.isWhitespace }
-            guard !more.isEmpty else { break }
+            // The rest of a link is alone on its line; words after it are the next thing said.
+            let more = lines[index].trimmingCharacters(in: .whitespaces)
+            guard !more.isEmpty, !more.contains(where: \.isWhitespace) else { break }
             link += more
-            if more.count < lines[index].count { break }
         }
         guard let url = URL(string: link), url.scheme == "https", url.user == nil, let host = url.host?.lowercased(),
               hosts.contains(where: { host == $0 || host.hasSuffix("." + $0) }) else { return nil }
