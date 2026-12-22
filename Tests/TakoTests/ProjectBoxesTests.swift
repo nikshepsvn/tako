@@ -247,6 +247,28 @@ final class ProjectBoxesTests: XCTestCase {
         XCTAssertEqual(Array(left.keys), [box(1).key])
     }
 
+    /// One heartbeat stops both; the first is wanted again while the second's stop is still going.
+    func testALateStopReportLeavesABoxStartedAgainAlone() async throws {
+        let manager = manager()
+        for number in 1...2 { _ = try await manager.ensureRunning(box(number), .start) }
+        clock.advance(minutes: 25)
+        final class Restart: @unchecked Sendable { var task: Task<String, Error>? }
+        let restart = Restart(), first = box(1), provider = provider!
+        provider.whileStopping = {
+            guard provider.count("stop") == 2, restart.task == nil else { return }
+            restart.task = Task { try await manager.ensureRunning(first, .start).boxID }
+            while provider.count("resume") == 0 { await Task.yield() }
+        }
+        let report = await manager.heartbeat([:])
+        XCTAssertEqual(Set(report.stopped.keys), [box(1).key, box(2).key])
+        let starting = await manager.stillStopped(report.stopped)
+        XCTAssertEqual(Array(starting.keys), [box(2).key], "it is starting again")
+        let id = try await restart.task?.value
+        XCTAssertEqual(id, "bx_newa2345")
+        let runs = await manager.stillStopped(report.stopped)
+        XCTAssertEqual(Array(runs.keys), [box(2).key], "it runs again")
+    }
+
     func testOneBoxLostLeavesTheOthersAlone() async throws {
         let manager = manager()
         for number in 1...3 {

@@ -668,7 +668,10 @@ final class CloudSessions {
             self.tickInFlight = false
             for (key, warning) in report.warnings { self.warn(byProject[key] ?? [], warning) }
             if let ahead = report.limit { sessions.first?.store?.notifier.postCloudLimit(ahead) }
-            for (key, reason) in report.stopped { self.boxStopped(key, reason, panes: byProject[key] ?? []) }
+            // A pane being set up is a start as well, before its box is asked for.
+            for (key, reason) in await self.boxes.stillStopped(report.stopped) where self.preparing[key] == nil {
+                self.boxStopped(key, reason, panes: byProject[key] ?? [])
+            }
             await self.settleCaps(report.stopped)
         }
     }

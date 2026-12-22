@@ -817,6 +817,12 @@ actor BoxManager {
         return report
     }
 
+    /// Of the boxes a heartbeat found stopped, those that still are. With several to stop, the first
+    /// may be started again before the last is done, and must not lose its link and agents then.
+    func stillStopped(_ stopped: [String: BoxStop]) -> [String: BoxStop] {
+        stopped.filter { !running.contains($0.key) && !isStarting($0.key) }
+    }
+
     /// Today's limit, an hour and again ten minutes before it is reached; each once, and anew when
     /// the limit was changed.
     private func limitAhead() -> LimitAhead? {
