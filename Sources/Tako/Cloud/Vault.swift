@@ -1,8 +1,7 @@
 import Foundation
-import Security
 
 /// Secrets for cloud boxes. They live in the Mac's Keychain (or come from `gh`) and reach a box
-/// only as per-command env over HTTPS; nothing here logs or writes them.
+/// only as per-command env over HTTPS; nothing here logs or writes them anywhere else.
 enum Vault {
     static let boatService = "tako-boat-api-key"
     static let claudeTokenService = "tako-claude-oauth-token"
@@ -14,50 +13,54 @@ enum Vault {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var cache: [String: String] = [:]
+    /// Counts saves and removals, so a slow read that began before one can't bring the old value back.
+    nonisolated(unsafe) private static var changes = 0
+    nonisolated(unsafe) private static var store: SecretStore = TestHost.isActive ? MemorySecretStore() : KeychainSecretStore()
+
+    /// Another place for secrets, with nothing remembered from the last one. For tests.
+    static func use(_ other: SecretStore) {
+        lock.withLock { store = other; cache = [:]; changes += 1 }
+    }
 
     private static func cached(_ service: String) -> String? {
-        if let value = lock.withLock({ cache[service] }) { return value }
-        guard let value = genericPassword(service: service) else { return nil }
-        lock.withLock { cache[service] = value }
+        let (known, store, seen) = lock.withLock { (cache[service], self.store, changes) }
+        if let known { return known }
+        guard let value = store.read(service) else { return nil }
+        lock.withLock { if changes == seen { cache[service] = value } }
         return value
     }
 
-    /// A generic password stored for this user, e.g. with
-    /// `security add-generic-password -s tako-boat-api-key -a $USER -w`.
-    static func genericPassword(service: String, account: String = NSUserName()) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return nil }
-        let value = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? nil : value
-    }
-
-    /// Whether a boat key is stored, without reading it: asking for attributes alone never raises
-    /// the "allow access" dialog. Still a Keychain call, so off the main thread.
+    /// Whether a boat key is stored, without reading it: this never raises the "allow access"
+    /// dialog. Still a Keychain call, so off the main thread.
     static func hasBoatKey() -> Bool { has(boatService) }
 
-    static func has(_ service: String) -> Bool {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: NSUserName(),
-            kSecReturnAttributes as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        return SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess
+    static func has(_ service: String) -> Bool { lock.withLock { store }.has(service) }
+
+    /// Saves and removals count from the next request on: the remembered value goes with them.
+    static func save(_ value: String, service: String) throws {
+        forget(service)
+        try lock.withLock { store }.save(value, service: service)
+        // Remembered, not read back: that read could raise the dialog for what was just typed.
+        lock.withLock { cache[service] = value; changes += 1 }
+    }
+
+    static func remove(_ service: String) throws {
+        defer { forget(service) }
+        try lock.withLock { store }.remove(service)
+    }
+
+    private static func forget(_ service: String) {
+        lock.withLock { cache[service] = nil; changes += 1 }
+    }
+
+    /// The GitHub CLI on this Mac, if it is installed where it usually is.
+    static var githubCLI: String? {
+        ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"].first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     /// The Mac's GitHub CLI token, for cloning private repos and pushing from the box.
     static func githubToken() -> String? {
-        let candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"]
-        guard let gh = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return nil }
+        guard let gh = githubCLI else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: gh)
         process.arguments = ["auth", "token"]
@@ -70,6 +73,7 @@ enum Vault {
     /// Tokens are passed into shell env files on the box; anything outside the token alphabet
     /// is refused rather than quoted, so a value can never become shell syntax.
     static func isPlainToken(_ value: String) -> Bool {
-        !value.isEmpty && value.range(of: "^[A-Za-z0-9._~+/=:-]+$", options: .regularExpression) != nil
+        // `$` alone would let a last line break through.
+        value.range(of: "\\A[A-Za-z0-9._~+/=:-]+\\z", options: .regularExpression) != nil
     }
 }

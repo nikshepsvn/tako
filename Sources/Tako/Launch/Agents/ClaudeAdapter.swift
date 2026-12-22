@@ -98,6 +98,7 @@ struct ClaudeAdapter: AgentAdapter {
         \(AgentIntegration.wrapperPrelude)
         # Signing in takes none of the options below.
         [ "$1" = "auth" ] && exec claude "$@"
+        [ "$1" = "setup-token" ] && exec claude "$@"
         CHANNEL=""
         [ "$HT_CHANNELS" = "1" ] && CHANNEL="--dangerously-load-development-channels server:tako"
         # The user's own stdio MCP servers, same names, started on first use (ht mcp-lazy).

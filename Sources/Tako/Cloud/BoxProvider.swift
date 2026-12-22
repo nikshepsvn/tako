@@ -118,7 +118,7 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
     var description: String {
         switch self {
         case .noAPIKey:
-            return "No boat API key: add it to the Keychain as service tako-boat-api-key (account \(NSUserName()))"
+            return "No boat API key. " + CloudSettings.setupHint
         case .unauthorized(let message): return "boat refused the API key: \(message)"
         case .limit(let code, let message, let retry):
             return "boat limit reached (\(code)): \(message)" + (retry.map { " Retry in \($0) s." } ?? "")

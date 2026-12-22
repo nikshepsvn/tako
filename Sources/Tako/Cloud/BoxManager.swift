@@ -141,7 +141,7 @@ actor BoxManager {
          now: @escaping @Sendable () -> Date = { Date() },
          pause: @escaping @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
          limits: @escaping @Sendable () -> BoxLimits = { .current },
-         publicKey: @escaping @Sendable () -> String? = { CloudTransport.publicKey() },
+         publicKey: @escaping @Sendable () -> String? = { BoxSSHKey().publicKey },
          upTimeout: TimeInterval = 300, macID: String = CloudSettings.macID) {
         self.provider = provider
         self.storeURL = directory.appendingPathComponent(CloudFile.boxes)
@@ -239,7 +239,7 @@ actor BoxManager {
     private func bringUp(_ project: CloudProject, _ ask: Ask) async throws -> BoxEndpoint {
         // Before anything that could cost money: without the key the box would be unreachable.
         guard let key = publicKey() else {
-            throw BoxError.command("No SSH key at \(CloudTransport.keyPath): Tako connects to boxes with it")
+            throw BoxError.command("No SSH key pair at \(abbreviateHome(CloudTransport.keyPath)): Tako connects to boxes with it. " + CloudSettings.setupHint)
         }
         if let unreadable {
             throw BoxError.command("Tako can't read \(unreadable), so it can't tell its boxes or what they cost. Fix or delete the file and restart Tako")
