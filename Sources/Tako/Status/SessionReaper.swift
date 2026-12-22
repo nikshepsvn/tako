@@ -27,6 +27,33 @@ struct ProcessLedger: Codable {
     static let url = ControlPaths.supportDirectory.appendingPathComponent("processes.json")
 }
 
+/// What the last run started and the launch sweep couldn't stop. No session is restored while
+/// something of its own is in here and still running.
+struct OldCopies: Sendable {
+    var processes: [TrackedProcess] = []
+
+    /// What keeps `session` from starting: its own processes, and any that were never traced to
+    /// a session, which may be its.
+    func blocking(_ session: UUID) -> [TrackedProcess] {
+        processes.filter {
+            ($0.session == session.uuidString || $0.session.hasPrefix(ProcessInspector.unclaimedPrefix)) && SessionReaper.isRunning($0)
+        }
+    }
+
+    /// Stops the ones launchd has adopted since the sweep looked (their terminal went later).
+    func stopOrphans() {
+        SessionReaper.stop(SessionReaper.leftovers(processes, facts: SessionReaper.facts), grace: 0.5)
+    }
+}
+
+/// How the launch sweep ended.
+enum SweepOutcome: Sendable {
+    /// The last run is over; sessions may come back, each once its own old copy has gone.
+    case done(OldCopies)
+    /// The Tako that wrote the ledger is still running, with its agents.
+    case ownerRunning(pid_t)
+}
+
 /// Stops what sessions started. Closing a terminal hangs up its shell, but jobs that left it
 /// (nohup, setsid, double-forked daemons) would otherwise run on under launchd.
 enum SessionReaper {
@@ -268,27 +295,62 @@ enum SessionReaper {
     /// running, notes each in events.jsonl, and calls `completion` on the main queue once they are
     /// gone. Restoring only then means a resumed agent never shares its conversation, worktree
     /// lock or dev-server port with the copy it replaces. With nothing to stop, `completion`
-    /// runs at once.
-    static func sweepLeftovers(ledger url: URL = ProcessLedger.url, grace: TimeInterval = 2,
-                               log: (String, String) -> Void = { EventLog.record("sweep", session: $1, $0) },
-                               completion: @escaping @MainActor () -> Void = {}) {
-        let found = leftovers(inLedger: url)
-        guard !found.isEmpty else { MainActor.assumeIsolated { completion() }; return }
-        for process in found {
-            log("stopped leftover \(facts(process.pid)?.name ?? "?") pid \(process.pid)", process.session)
+    /// runs at once. What outlives even SIGKILL is handed over, for its session to wait on.
+    ///
+    /// An earlier Tako that is still quitting is given `ownerGrace` to finish: its agents aren't
+    /// orphans yet, so there is nothing to sweep while they still run.
+    static func sweepLeftovers(ledger url: URL = ProcessLedger.url, grace: TimeInterval = 2, ownerGrace: TimeInterval = 10,
+                               log: @escaping (String, String) -> Void = { EventLog.record("sweep", session: $1, $0) },
+                               completion: @escaping @MainActor (SweepOutcome) -> Void = { _ in }) {
+        guard let ledger = readLedger(url) else {
+            MainActor.assumeIsolated { completion(.done(OldCopies())) }
+            return
         }
-        queue.async {
+        let owner = TrackedProcess(pid: ledger.ownerPID, start: ledger.ownerStart, session: "")
+        let finish: @Sendable (SweepOutcome) -> Void = { outcome in
+            DispatchQueue.main.async { MainActor.assumeIsolated { completion(outcome) } }
+        }
+        nonisolated(unsafe) let log = log
+        // Not `queue`: a quitting Tako may take seconds, and closes wait their turn there.
+        let sweep: @Sendable () -> Void = {
+            let found = leftovers(ledger, at: url)
+            for process in found {
+                log("stopped leftover \(facts(process.pid)?.name ?? "?") pid \(process.pid)", process.session)
+            }
             stopAndWait(found, grace: grace)
-            DispatchQueue.main.async { MainActor.assumeIsolated { completion() } }
+            finish(.done(OldCopies(processes: ledger.processes.filter(isRunning))))
         }
+        if isRunning(owner) {
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard waitUntilGone([owner], timeout: ownerGrace) else { return finish(.ownerRunning(owner.pid)) }
+                sweep()
+            }
+        } else if ledger.processes.contains(where: isRunning) {
+            DispatchQueue.global(qos: .userInitiated).async(execute: sweep)
+        } else {
+            _ = leftovers(ledger, at: url)
+            MainActor.assumeIsolated { completion(.done(OldCopies())) }
+        }
+    }
+
+    private static func readLedger(_ url: URL) -> ProcessLedger? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(ProcessLedger.self, from: data)
     }
 
     /// What the ledger's run left behind, once that run is over (removing the ledger).
     static func leftovers(inLedger url: URL) -> [TrackedProcess] {
-        guard let data = try? Data(contentsOf: url),
-              let ledger = try? JSONDecoder().decode(ProcessLedger.self, from: data) else { return [] }
+        guard let ledger = readLedger(url) else { return [] }
         if let owner = facts(ledger.ownerPID), owner.start == ledger.ownerStart { return [] }
-        try? FileManager.default.removeItem(at: url)
+        return leftovers(ledger, at: url)
+    }
+
+    /// The same for a ledger already read. By now this run may have written its own in its place,
+    /// which stays.
+    private static func leftovers(_ ledger: ProcessLedger, at url: URL) -> [TrackedProcess] {
+        if let now = readLedger(url), now.ownerPID == ledger.ownerPID, now.ownerStart == ledger.ownerStart {
+            try? FileManager.default.removeItem(at: url)
+        }
         return leftovers(ledger.processes, facts: facts)
     }
 }

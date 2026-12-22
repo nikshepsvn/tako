@@ -19,6 +19,11 @@ struct SidebarView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Space.xxs) {
+                        if !store.interruptedSessions.isEmpty {
+                            InterruptedRow(labels: store.interruptedSessions.map(\.label),
+                                           resume: { store.continueInterrupted() }, dismiss: { store.dismissInterrupted() })
+                                .padding(.top, Space.m)
+                        }
                         ForEach(store.projects, id: \.name) { project in
                             header(project.name, count: project.agents.count)
                             ForEach(project.agents) { session in

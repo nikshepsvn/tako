@@ -44,6 +44,7 @@ enum ControlCommand: String, Codable {
     // Tako Link, the user's side (`ht link`): text = status | on | off | name | pair | confirm | cancel
     // | unpair | approve | deny; label = name, peer or approval id; payload = edited text
     case link
+    case quit          // quits Tako the way its menu does (`ht quit`); submit = even with agents mid-turn
 }
 
 struct ControlRequest: Codable {

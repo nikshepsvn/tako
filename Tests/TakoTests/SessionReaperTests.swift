@@ -247,7 +247,7 @@ final class SessionReaperTests: XCTestCase {
 
         var logged: [String] = []
         let done = expectation(description: "restored")
-        SessionReaper.sweepLeftovers(ledger: url, grace: 0.3, log: { line, _ in logged.append(line) }) {
+        SessionReaper.sweepLeftovers(ledger: url, grace: 0.3, log: { line, _ in logged.append(line) }) { _ in
             XCTAssertTrue(pids.allSatisfy { SessionReaper.facts($0) == nil }, "a leftover still runs as sessions restore")
             done.fulfill()
         }
@@ -258,7 +258,37 @@ final class SessionReaperTests: XCTestCase {
 
     func testSweepWithNothingLeftCompletesAtOnce() {
         var completed = false
-        SessionReaper.sweepLeftovers(ledger: URL(fileURLWithPath: "/nonexistent/ledger.json"), log: { _, _ in }) { completed = true }
+        SessionReaper.sweepLeftovers(ledger: URL(fileURLWithPath: "/nonexistent/ledger.json"), log: { _, _ in }) { _ in completed = true }
         XCTAssertTrue(completed)
+    }
+
+    /// A Tako that is still quitting: its agents aren't orphans yet, and restoring beside them
+    /// would run two of each.
+    func testSweepWaitsForAnEarlierTakoToQuit() throws {
+        let owner = Process()
+        owner.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        owner.arguments = ["2"]
+        try owner.run()
+        defer { owner.terminate() }
+        let start = try XCTUnwrap(SessionReaper.facts(owner.processIdentifier)?.start)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ledger-\(UUID().uuidString).json")
+        try JSONEncoder().encode(ProcessLedger(ownerPID: owner.processIdentifier, ownerStart: start, processes: [])).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let refused = expectation(description: "still running")
+        SessionReaper.sweepLeftovers(ledger: url, ownerGrace: 0.2, log: { _, _ in }) { outcome in
+            if case .ownerRunning(let pid) = outcome { XCTAssertEqual(pid, owner.processIdentifier) } else { XCTFail("restored beside it") }
+            refused.fulfill()
+        }
+        wait(for: [refused], timeout: 3)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "kept for the next try")
+
+        let done = expectation(description: "it quit")
+        SessionReaper.sweepLeftovers(ledger: url, ownerGrace: 10, log: { _, _ in }) { outcome in
+            if case .done(let copies) = outcome { XCTAssertTrue(copies.processes.isEmpty) } else { XCTFail("it had quit") }
+            XCTAssertNil(SessionReaper.facts(owner.processIdentifier))
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 8)
     }
 }

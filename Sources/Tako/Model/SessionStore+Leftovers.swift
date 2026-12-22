@@ -10,9 +10,10 @@ extension SessionStore {
 
     /// At launch, once sessions are restored: worktrees and checkpoints nobody can use any more.
     func collectLeftoverWork() {
-        guard persists else { return }
+        // A saved session that couldn't be read still needs its worktree and checkpoints.
+        guard persists, !restoration.hidesSessions else { return }
         let known = leftoverKnowledge()
-        let specs = sessions.map(\.spec) + recentlyClosed
+        let specs = knownSpecs + recentlyClosed
         let keep = Set(specs.map(\.id.uuidString))
         WorktreeJanitor.queue.async {
             var records = WorktreeLedger.load()
@@ -44,7 +45,7 @@ extension SessionStore {
     /// After an agent with its own worktree closes, however it closed: archives the worktree if
     /// nothing in it is left to lose (unmerged work stays for `WorktreeJanitor.keepFor`).
     func collectWorktree(afterClosing spec: LaunchSpec) {
-        guard persists, spec.isWorktree else { return }
+        guard persists, spec.isWorktree, !restoration.hidesSessions else { return }
         let path = spec.workPath
         SessionReaper.whenStopped(session: spec.id.uuidString) { [weak self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.closeCollectionDelay) { [weak self] in
@@ -66,9 +67,10 @@ extension SessionStore {
         let worktrees = recentlyClosed.filter(\.isWorktree)
         var closed: [String: Date] = [:]
         for spec in worktrees { closed[spec.workPath] = max(closed[spec.workPath] ?? .distantPast, spec.memory?.closedAt ?? spec.createdAt) }
-        let all = sessions.map(\.spec) + recentlyClosed
+        let open = knownSpecs
+        let all = open + recentlyClosed
         return WorktreeJanitor.Known(
-            live: Set(sessions.map(\.spec.workPath)),
+            live: Set(open.map(\.workPath)),
             closed: closed,
             sessions: Dictionary(grouping: all.filter(\.isWorktree), by: \.workPath).mapValues { $0.map(\.id.uuidString) },
             bases: Dictionary(all.compactMap { spec in spec.baseBranch.map { (spec.workPath, $0) } }, uniquingKeysWith: { first, _ in first }))

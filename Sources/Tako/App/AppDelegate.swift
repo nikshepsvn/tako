@@ -40,8 +40,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         FirstRun.settle(existingInstall: SessionStore.hasSavedState)
         // Marks each run in events.jsonl, so `ht doctor` can count sweeps per launch.
         EventLog.record("launch", "Tako started", fields: ["pid": Int(getpid())])
-        // Sessions restore once both the sweep and the rest of launch are done.
-        SessionReaper.sweepLeftovers { [weak self] in self?.restoreWhenReady() }
+        // Read before anything can start a session or save the list; see SessionStore+Restore.
+        store.loadSavedState()
+        sweepLastRun()
         TerminalSessionFactory.store = store
         startHookServer()
         AgentIntegration.install()
@@ -52,6 +53,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windowController = controller
         controller.showWindow(nil)
         LaunchTiming.watchWindow(controller.window)
+        whenDrawn(controller.window) { [weak self] in
+            self?.windowDrawn = true
+            self?.restoreWhenReady()
+        }
 
         statusBar = StatusBarController(store: store)
         startControlServer()
@@ -63,6 +68,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return $0.isAsleep
         }
         startInspector()
+        store.onAgentStarting = { [weak self] in self?.startupWatch.begin() }
+        store.onQuit = { [weak self] in
+            self?.quitConfirmed = true
+            NSApp.terminate(nil)
+        }
         store.notifier.onActivate = { [weak self] id in
             guard let self, let session = self.store.sessions.first(where: { $0.id == id }) else { return }
             self.windowController?.showWindow(nil)
@@ -87,23 +97,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Off by default: nothing listens or browses until the user turns Link on.
         store.startLink()
         NSApp.activate(ignoringOtherApps: true)
-        restoreWhenReady()
         LaunchTiming.mark(.didFinish)
     }
 
-    /// The launch sweep and the rest of launch, each of which calls `restoreWhenReady`.
-    private var stepsBeforeRestore = 2
+    private var windowDrawn = false
+    /// What the last run started and the sweep couldn't stop; nil until the sweep is done.
+    private var oldCopies: OldCopies?
+    private var restoring = false
 
-    /// Restores after the sweep has stopped what the last run left, so a resumed agent or server
-    /// never overlaps its old copy (same conversation, same worktree lock, same port). Then
-    /// collects what closed sessions left behind.
-    private func restoreWhenReady() {
-        stepsBeforeRestore -= 1
-        guard stepsBeforeRestore == 0 else { return }
-        _ = store.restore()
-        LaunchTiming.watchRestore(store.sessions)
-        store.collectLeftoverWork()
+    /// Stops what the last run left. A Tako that is still quitting gets a moment to finish; one
+    /// that stays keeps its agents, so the user decides and nothing is restored beside them.
+    private func sweepLastRun() {
+        SessionReaper.sweepLeftovers { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .done(let copies):
+                self.oldCopies = copies
+                self.restoreWhenReady()
+            case .ownerRunning(let pid):
+                let alert = NSAlert()
+                alert.messageText = "The last Tako is still running"
+                alert.informativeText = "Its agents are still at work, so yours stay closed: two copies would write to the same conversations. Quit it (process \(pid)), then try again."
+                alert.addButton(withTitle: "Try Again")
+                alert.addButton(withTitle: "Quit")
+                if alert.runModal() == .alertFirstButtonReturn { self.sweepLastRun() } else { NSApp.terminate(nil) }
+            }
+        }
     }
+
+    /// Restores once the window is on screen and the sweep has stopped what the last run left, so
+    /// a resumed agent or server never overlaps its old copy (same conversation, same worktree
+    /// lock, same port). Then collects what closed sessions left behind.
+    private func restoreWhenReady() {
+        guard windowDrawn, let oldCopies, !restoring else { return }
+        restoring = true
+        let store = self.store
+        Task { @MainActor in
+            await store.restoreSessions(oldCopies: oldCopies)
+            LaunchTiming.watchRestore(store.sessions)
+            // Git over every repository: not while the agents are coming up.
+            try? await Task.sleep(for: .seconds(10))
+            store.collectLeftoverWork()
+        }
+    }
+
+    /// Runs `body` once `window`'s first contents are on screen: before the run loop sleeps, and
+    /// after Core Animation's observer (order 2,000,000) and LaunchTiming's. A window that never
+    /// shows (Tako launched hidden, or behind a full-screen app) isn't waited for past a second.
+    private func whenDrawn(_ window: NSWindow?, _ body: @escaping @MainActor () -> Void) {
+        let giveUp = Date().addingTimeInterval(1)
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 2_000_002) { observer, _ in
+            MainActor.assumeIsolated {
+                guard window?.occlusionState.contains(.visible) == true || Date() >= giveUp else { return }
+                CFRunLoopObserverInvalidate(observer)
+                body()
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        // Wakes the loop, so the observer looks again even when nothing else happens.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {}
+    }
+
+    /// Codex and agy report nothing when they come up: their screens are watched closely while
+    /// they start, instead of once per poll.
+    private lazy var startupWatch = StartupWatch(
+        sessions: { [weak store] in store?.sessions ?? [] },
+        processes: { [inspector] reply in inspector.look { snapshots in DispatchQueue.main.async { MainActor.assumeIsolated { reply(snapshots) } } } },
+        found: { [weak self] in self?.trackAgentProcess($0, $1) })
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         confirmQuit() ? .terminateNow : .terminateCancel
@@ -164,9 +224,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// One Tako owns the socket and the session list. A second copy (another build, a
-    /// double launch) activates the first and quits instead of stealing them.
+    /// double launch) activates the first and quits instead of stealing them. One that holds the
+    /// socket without answering is asked about: taking the socket would cut its agents off.
     private func handOffToRunningInstance() -> Bool {
-        guard (try? sendControlRequest(ControlRequest(cmd: .list)))?.ok == true else { return false }
+        while true {
+            switch RunningInstance.probe() {
+            case .none: return false
+            case .answering: break
+            case .silent:
+                let alert = NSAlert()
+                alert.messageText = "Another Tako isn't responding"
+                alert.informativeText = "It's open but didn't answer, and it may still be running your agents. Wait a moment and try again, or quit it in Activity Monitor first."
+                alert.addButton(withTitle: "Try Again")
+                alert.addButton(withTitle: "Quit")
+                if alert.runModal() == .alertFirstButtonReturn { continue }
+                NSApp.terminate(nil)
+                return true
+            }
+            break
+        }
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
             .filter { $0.processIdentifier != getpid() }
         others.first?.activate()
@@ -386,6 +462,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func newSessionOfKind(_ sender: Any?) {
         guard let kind = (sender as? KindSender)?.kind else { return }
         if kind == .server { windowController?.presentNewSession(kind: .server) } else { windowController?.quickCreate(kind) }
+    }
+
+    @objc func showAbout(_ sender: Any?) {
+        let build = BuildInfo.current
+        NSApp.orderFrontStandardAboutPanel(options: [.applicationVersion: build.version, .version: build.detail])
+    }
+
+    /// The agents the last quit cut off mid-turn; the sidebar offers the same.
+    @objc func continueInterrupted(_ sender: Any?) {
+        guard !store.interruptedSessions.isEmpty else { NSSound.beep(); return }
+        store.continueInterrupted()
     }
 
     @objc func find(_ sender: Any?) { windowController?.showSearch() }

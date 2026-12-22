@@ -189,15 +189,6 @@ extension SessionStore {
 
     // MARK: - Recently closed
 
-    nonisolated private static var recentlyClosedURL: URL { ControlPaths.supportDirectory.appendingPathComponent("closed.json") }
-
-    nonisolated static func loadRecentlyClosed() -> [LaunchSpec] {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? Data(contentsOf: recentlyClosedURL) else { return [] }
-        return (try? decoder.decode([LaunchSpec].self, from: data)) ?? []
-    }
-
     /// Every agent but Sumi is kept for reopening, with what it did and how it ended.
     func rememberClosed(_ session: TerminalSession) {
         guard session.kind.isAgent, !session.isSumi else { return }
@@ -280,20 +271,29 @@ extension SessionStore {
     }
 
     /// Resumes the conversation when there is one; otherwise starts a fresh agent in its folder.
-    @discardableResult
-    func reopen(_ spec: LaunchSpec) -> TerminalSession? { reopenExplained(spec).session }
+    func reopen(_ spec: LaunchSpec) {
+        Task { _ = await reopenExplained(spec) }
+    }
 
     /// `reopen`, and what happened to a missing folder: it is made again from its branch, or the
-    /// session opens in its repository. A session that can't come back stays in the list.
-    func reopenExplained(_ spec: LaunchSpec) -> (session: TerminalSession?, note: String?) {
+    /// session opens in its repository. A session that can't come back stays in the list. Git
+    /// runs off the main thread, so a second click meanwhile is ignored rather than opening it twice.
+    func reopenExplained(_ spec: LaunchSpec, select: Bool = true) async -> (session: TerminalSession?, note: String?) {
+        guard reopening.insert(spec.id).inserted else { return (nil, "@\(spec.label) is already being reopened") }
+        defer { reopening.remove(spec.id) }
         var spec = spec
         var note: String?
-        switch Self.reopenPlace(for: spec, exists: { FileManager.default.fileExists(atPath: $0) },
-                                branchExists: { runGit(["-C", $0, "rev-parse", "--verify", "--quiet", "refs/heads/\($1)"]) != nil }) {
+        let closed = spec
+        let place = await Task.detached(priority: .userInitiated) {
+            Self.reopenPlace(for: closed, exists: { FileManager.default.fileExists(atPath: $0) },
+                             branchExists: { runGit(["-C", $0, "rev-parse", "--verify", "--quiet", "refs/heads/\($1)"]) != nil })
+        }.value
+        switch place {
         case .asIs:
             break
         case .recreate(let root, let path, let branch):
-            guard runGit(["-C", root, "worktree", "add", path, branch]) != nil else {
+            let made = await Task.detached(priority: .userInitiated) { runGit(["-C", root, "worktree", "add", path, branch]) != nil }.value
+            guard made else {
                 lastError = UserFacingError(headline: "Couldn't reopen @\(spec.label).",
                                             detail: "@\(spec.label)'s worktree is gone and couldn't be made again from branch \(branch).")
                 return (nil, nil)
@@ -309,27 +309,32 @@ extension SessionStore {
             lastError = UserFacingError(headline: "Couldn't reopen @\(spec.label).", detail: reason)
             return (nil, nil)
         }
+        spec.label = sessions.contains { $0.label == spec.label } ? "" : spec.label
+        let session = await launch(spec, resume: spec.canResume, select: select)
+        // Only now: until it runs again, its worktree is kept because it is in this list.
         recentlyClosed.removeAll { $0.id == spec.id }
         saveRecentlyClosed()
-        spec.label = sessions.contains { $0.label == spec.label } ? "" : spec.label
-        let session = create(spec, resume: spec.canResume)
         if let note { session.record(.note, note) }
         return (session, note)
     }
 
     func forgetClosed() {
         recentlyClosed = []
+        // The user asked for an empty list. A dated copy of the unreadable ones is in backups/.
+        unreadableClosed = []
         saveRecentlyClosed()
     }
 
     private func saveRecentlyClosed() {
-        guard persists else { return }
-        let specs = recentlyClosed
-        let url = Self.recentlyClosedURL
+        guard mayPersist else { return }
+        let specs = recentlyClosed, unreadable = unreadableClosed
+        let url = recentlyClosedFile
         Self.persistQueue.async {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            if let data = try? encoder.encode(specs) { try? data.write(to: url, options: .atomic) }
+            do {
+                try SavedListFile.encode(specs, unreadable: unreadable, pretty: false).write(to: url, options: .atomic)
+            } catch {
+                EventLog.record("error", "couldn't save \(url.lastPathComponent): \(error)")
+            }
         }
     }
 
