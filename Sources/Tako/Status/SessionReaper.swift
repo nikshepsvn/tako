@@ -25,6 +25,8 @@ struct ProcessLedger: Codable, Sendable {
     let processes: [TrackedProcess]
 
     static let url = ControlPaths.supportDirectory.appendingPathComponent("processes.json")
+
+    func isSameRun(as other: ProcessLedger) -> Bool { ownerPID == other.ownerPID && ownerStart == other.ownerStart }
 }
 
 /// What the last run started and the launch sweep couldn't stop. No session is restored while
@@ -300,7 +302,12 @@ enum SessionReaper {
     /// An earlier Tako that is still quitting is given `ownerGrace` to finish: its agents aren't
     /// orphans yet, so there is nothing to sweep while they still run.
     /// Asking again takes the `ledger` from that answer: this run may have written its own since.
+    ///
+    /// The ledger stays until nothing in it runs, and `carry` gets what does before anything is
+    /// stopped, for the ledgers this run writes: Tako can die or quit at any point from here, and
+    /// the launch after it must still know which sessions have an old copy.
     static func sweepLeftovers(ledger url: URL = ProcessLedger.url, again earlier: ProcessLedger? = nil, grace: TimeInterval = 2, ownerGrace: TimeInterval = 10,
+                               carry: @escaping @Sendable ([TrackedProcess]) -> Void = { ProcessInspector.shared.carry($0) },
                                log: @escaping (String, String) -> Void = { EventLog.record("sweep", session: $1, $0) },
                                completion: @escaping @MainActor (SweepOutcome) -> Void = { _ in }) {
         guard let ledger = earlier ?? readLedger(url) else {
@@ -312,24 +319,31 @@ enum SessionReaper {
             DispatchQueue.main.async { MainActor.assumeIsolated { completion(outcome) } }
         }
         nonisolated(unsafe) let log = log
+        let running = ledger.processes.filter(isRunning)
+        if !running.isEmpty { carry(running) }
         // Not `queue`: a quitting Tako may take seconds, and closes wait their turn there.
-        let sweep: @Sendable () -> Void = {
-            let found = leftovers(ledger, at: url)
+        let sweep: @Sendable (ProcessLedger) -> Void = { ledger in
+            let found = leftovers(ledger.processes, facts: facts)
             for process in found {
                 log("stopped leftover \(facts(process.pid)?.name ?? "?") pid \(process.pid)", process.session)
             }
             stopAndWait(found, grace: grace)
-            finish(.done(OldCopies(processes: ledger.processes.filter(isRunning))))
+            let survivors = ledger.processes.filter(isRunning)
+            if survivors.isEmpty { remove(ledger, at: url) }
+            finish(.done(OldCopies(processes: survivors)))
         }
         if isRunning(owner) {
             DispatchQueue.global(qos: .userInitiated).async {
                 guard waitUntilGone([owner], timeout: ownerGrace) else { return finish(.ownerRunning(ledger)) }
-                sweep()
+                // It may have started more since the ledger was read.
+                let last = readLedger(url).flatMap { $0.isSameRun(as: ledger) ? $0 : nil } ?? ledger
+                carry(last.processes.filter(isRunning))
+                sweep(last)
             }
-        } else if ledger.processes.contains(where: isRunning) {
-            DispatchQueue.global(qos: .userInitiated).async(execute: sweep)
+        } else if !running.isEmpty {
+            DispatchQueue.global(qos: .userInitiated).async { sweep(ledger) }
         } else {
-            _ = leftovers(ledger, at: url)
+            remove(ledger, at: url)
             MainActor.assumeIsolated { completion(.done(OldCopies())) }
         }
     }
@@ -339,19 +353,10 @@ enum SessionReaper {
         return try? JSONDecoder().decode(ProcessLedger.self, from: data)
     }
 
-    /// What the ledger's run left behind, once that run is over (removing the ledger).
-    static func leftovers(inLedger url: URL) -> [TrackedProcess] {
-        guard let ledger = readLedger(url) else { return [] }
-        if let owner = facts(ledger.ownerPID), owner.start == ledger.ownerStart { return [] }
-        return leftovers(ledger, at: url)
-    }
-
-    /// The same for a ledger already read. By now this run may have written its own in its place,
-    /// which stays.
-    private static func leftovers(_ ledger: ProcessLedger, at url: URL) -> [TrackedProcess] {
-        if let now = readLedger(url), now.ownerPID == ledger.ownerPID, now.ownerStart == ledger.ownerStart {
-            try? FileManager.default.removeItem(at: url)
-        }
-        return leftovers(ledger.processes, facts: facts)
+    /// Removes a ledger nothing is left of. By now this run may have written its own in its
+    /// place, which stays.
+    private static func remove(_ ledger: ProcessLedger, at url: URL) {
+        guard readLedger(url)?.isSameRun(as: ledger) == true else { return }
+        try? FileManager.default.removeItem(at: url)
     }
 }
