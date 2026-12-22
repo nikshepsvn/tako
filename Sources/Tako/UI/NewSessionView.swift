@@ -43,6 +43,8 @@ struct NewSessionView: View {
     @ObservedObject private var cloud = CloudAvailability.shared
     /// The folder's project is set to Cloud.
     @State private var projectInCloud = false
+    /// The accounts set for the folder's project.
+    @State private var projectAccounts: [SessionKind: String] = [:]
     @FocusState private var focus: Field?
 
     private enum Field { case label, command }
@@ -53,7 +55,11 @@ struct NewSessionView: View {
 
     /// The account the agent will start on: the one picked, else the one new agents use.
     private var account: AgentAccount? {
-        AccountStore.shared.account(draft.account ?? AccountStore.shared.preferredID(for: draft.kind), kind: draft.kind)
+        AccountStore.shared.account(accountID, kind: draft.kind)
+    }
+
+    private var accountID: String {
+        AccountStore.shared.startingID(chosen: draft.account, project: projectAccounts[draft.kind], kind: draft.kind)
     }
 
     private var launchBlock: LaunchBlock? {
@@ -147,7 +153,8 @@ struct NewSessionView: View {
         .task(id: draft.cwd) {
             let folder = draft.cwd
             let set = await Task.detached { CloudSettings.isCloud(folder: folder) }.value
-            if !Task.isCancelled { projectInCloud = set }
+            let accounts = await Task.detached { ProjectAccounts.accounts(folder: folder) }.value
+            if !Task.isCancelled { projectInCloud = set; projectAccounts = accounts }
         }
     }
 
@@ -155,7 +162,7 @@ struct NewSessionView: View {
         if AccountStore.shared.accounts(for: draft.kind).count > 1 {
             FieldRow(title: "Account") {
                 Picker("Account", selection: Binding(
-                    get: { draft.account ?? AccountStore.shared.preferredID(for: draft.kind) },
+                    get: { accountID },
                     set: { draft.account = $0 })) {
                     ForEach(AccountStore.shared.accounts(for: draft.kind)) { account in
                         Text(account.name + (AccountStore.signedInEmail(account).map { " · \($0)" } ?? " · not signed in"))
@@ -164,6 +171,7 @@ struct NewSessionView: View {
                 }
                 .labelsHidden()
                 .frame(width: Size.picker, alignment: .leading)
+                .help(draft.account == nil && projectAccounts[draft.kind] == accountID ? "This project's account" : "The account this agent runs on")
                 .accessibilityLabel("Account")
             }
         }
