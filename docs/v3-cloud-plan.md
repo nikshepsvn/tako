@@ -661,10 +661,10 @@ numbers). The first page shows after about 0.6 seconds, a second one after 0.07.
 
 | 12 seconds each, two rounds | Own process | As the user's browsers |
 | --- | --- | --- |
-| A still page | 1.2-1.3% of a core, 198 MB | 0.7-1.3%, 160 MB |
-| A small animation | 1.2-1.5%, 190 MB | 1.5%, 152 MB |
-| A canvas at 60 frames a second | 32-38%, 250 MB | 26-28%, 216 MB |
-| A video | 34-35%, 294 MB | 29%, 288 MB |
+| A still page | 1.2-1.3% of a core, 200 MB | 1.6%, 163 MB |
+| A small animation | 1.5-1.9%, 193 MB | 1.3%, 152 MB |
+| A canvas at 60 frames a second | 37-38%, 248 MB | 25-27%, 214 MB |
+| A video | 33-36%, 305 MB | 27-29%, 280 MB |
 
 - Killed or stuck, both tiles say why and Reload brings them back; the user's own page goes on. A stuck process is
   ended after 18 seconds.
@@ -672,11 +672,10 @@ numbers). The first page shows after about 0.6 seconds, a second one after 0.07.
   501 MB at most and Tako's main thread held up for 87 ms at most. The other cloud page goes on.
 - Dropdowns, right click, dead keys, Japanese, the Mac's Command and Control keys, copy and paste, scroll, zoom and a refused download work, and a click
   shows after 20 ms (the middle one). The fence holds: no other port of the Mac, no file and no DevTools.
-- Its processes are gone within a second of Tako's end.
+- Its processes and its folder are gone within seconds of Tako's end, also when Tako is killed. A small shell that starts
+  before Chromium does removes the folder: one started as the process ended left it behind in about half the runs, and
+  why isn't known.
 
-**Still open**: about half the runs left the process's folder behind when what removes it was started as the process
-ended; why isn't known. A small shell now starts before Chromium does and waits for the process's end, so a killed
-one's folder goes too. CI has yet to confirm it.
 **Not checked on CI**: a trackpad's phases, momentum and pinching, the user's own keyboard layouts and input methods, and
 two screens.
 
