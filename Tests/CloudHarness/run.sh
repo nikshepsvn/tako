@@ -7,7 +7,7 @@
 #   Tests/CloudHarness/run.sh features <repo>  five agents on two boxes it makes and deletes (at most 8 minutes, $0.25):
 #                                           what travels, one upload for many, a web server, a stopped box.
 #                                           <repo>: a public GitHub repo's https URL, or a checkout of one
-#     LIVE_COLD=1  instead: one agent on one box, stopped for 11 minutes, so that boat has let its memory go
+#     LIVE_COLD=1  instead: one agent on one box that comes back in another size, so on a new machine
 #     LIVE_TEN=1   instead: ten agents at once, on the three boxes Tako picks for them
 #     LIVE_LINK=1  instead: approvals, MCP calls, the Mac's sleep, mosh, a killed link, a taken port, a Tako
 #                  that crashes and starts again; one box

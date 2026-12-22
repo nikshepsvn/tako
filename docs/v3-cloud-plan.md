@@ -598,7 +598,7 @@ the box's number in `CloudProject`. Tests: `ProjectBoxesTests`.
   a web server opened on the Mac, and a box stopped and started again. boat may keep a stopped box's memory:
   the check says whether it did, expects the same process and conversation then and a resumed one
   otherwise, types a line into the pane and waits for its hook, and wants a sent sign-in gone from RAM in
-  both cases. `LIVE_COLD=1` runs only that part, with one agent and 11 minutes between stop and start, so that
+  both cases. `LIVE_COLD=1` runs only that part, with one agent and another box size after the stop, so that
   the agent has to resume. `LIVE_TEN=1` starts ten agents at once instead, and checks the boxes they went to,
   one env upload for each box, a folder for each agent and the questions asked, and prints the time until all
   were ready and each box's free memory (with small programs in Claude's place). `LIVE_LINK=1` checks one agent's link instead. It refuses any box it isn't about, deletes
