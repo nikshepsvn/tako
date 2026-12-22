@@ -107,6 +107,8 @@ enum BrowserWire {
         var kind: Kind
         var modifiers: UInt32, windowsCode: Int32, nativeCode: Int32
         var character: UInt16, plainCharacter: UInt16
+        /// The editing commands macOS makes of it, where Chromium knows none by itself.
+        var commands: [String] = []
     }
 
     /// The part of a page a picture is of.

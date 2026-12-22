@@ -79,6 +79,8 @@ public final class CefMetalHostView: NSView, CefOSRHost {
         var markedSelectionRange = NSRange(location: NSNotFound, length: 0)
         var setMarkedReplacement: NSRange?
         var unmarkTextCalled = false
+        /// Tako patch: what macOS makes of the key ("moveToLeftEndOfLine").
+        var commands: [String] = []
     }
     var keyInput = KeyInputState()
 
@@ -584,6 +586,14 @@ extension CefMetalHostView: @preconcurrency NSTextInputClient {
         } else {
             osrBrowser?.imeFinishComposing(keepSelection: true)
         }
+    }
+
+    /// Tako patch: upstream left these to AppKit, which finds nobody for them and beeps. Those that
+    /// insert (Tab, Return) are the page's to decide on, as in Chromium's own view.
+    public override func doCommand(by selector: Selector) {
+        let name = NSStringFromSelector(selector)
+        guard keyInput.handlingKeyDown, name.hasSuffix(":"), !name.hasPrefix("insert"), !["noop:", "cancelOperation:"].contains(name) else { return }
+        keyInput.commands.append(String(name.dropLast()))
     }
 
     public func selectedRange() -> NSRange {

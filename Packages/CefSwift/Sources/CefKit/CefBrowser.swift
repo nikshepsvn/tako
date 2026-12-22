@@ -53,6 +53,7 @@ public final class CefBrowser: Identifiable {
     let client: BrowserClient?
     /// Tako patch: an offscreen browser takes nothing before this. Called once.
     public var onCreated: (() -> Void)?
+    private var lastDevToolsMessage = 0
 
     init(raw: UnsafeMutablePointer<cef_browser_t>?, client: BrowserClient?, delegate: CefBrowserDelegate?) {
         self.raw = raw
@@ -496,6 +497,23 @@ extension CefBrowser {
         }
     }
 
+    /// Tako patch: a key press with the editing commands macOS makes of it ("moveToLeftEndOfLine").
+    /// Blink knows none of the Mac's Command and Control ones by itself, and CEF's own call can't
+    /// carry them; DevTools' can.
+    public func sendKeyDown(_ event: cef_key_event_t, commands: [String]) {
+        guard !commands.isEmpty else { return sendKeyEvent(event) }
+        lastDevToolsMessage += 1
+        let key = CefKeyEvent.DevTools(event)
+        let message: [String: Any] = ["id": lastDevToolsMessage, "method": "Input.dispatchKeyEvent", "params": [
+            "type": "rawKeyDown", "modifiers": key.modifiers, "windowsVirtualKeyCode": Int(event.windows_key_code),
+            "key": key.key, "code": key.code, "commands": commands,
+        ] as [String: Any]]
+        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
+        withHostInternal { host in
+            data.withUnsafeBytes { _ = host.pointee.send_dev_tools_message?(host, $0.baseAddress, $0.count) }
+        }
+    }
+
     // MARK: Focus
 
     /// Sets the browser's logical focus (call from `becomeFirstResponder` /
@@ -549,28 +567,25 @@ extension CefBrowser {
                     size: MemoryLayout<cef_composition_underline_t>.stride,
                     range: cef_range_t(from: 0, to: UInt32(text.utf16.count)),
                     color: 0xFF000000, background_color: 0, thick: 0, style: CEF_CUS_SOLID)
-                if let replacementRange {
-                    var rep = cef_range_t(from: UInt32(max(0, replacementRange.location)),
-                                          to: UInt32(max(0, replacementRange.location + replacementRange.length)))
-                    host.pointee.ime_set_composition?(host, cefText, 1, &underline, &rep, &sel)
-                } else {
-                    host.pointee.ime_set_composition?(host, cefText, 1, &underline, nil, &sel)
-                }
+                var rep = Self.replacing(replacementRange)
+                host.pointee.ime_set_composition?(host, cefText, 1, &underline, &rep, &sel)
             }
         }
+    }
+
+    /// Tako patch: CEF ignores the whole call when it gets no range, so "nothing to replace" is a
+    /// range of its own (`CefRange::InvalidRange`).
+    private static func replacing(_ range: NSRange?) -> cef_range_t {
+        guard let range else { return cef_range_t(from: .max, to: .max) }
+        return cef_range_t(from: UInt32(max(0, range.location)), to: UInt32(max(0, range.location + range.length)))
     }
 
     /// Commits IME text (bridged from `NSTextInputClient.insertText`).
     public func imeCommitText(_ text: String, replacementRange: NSRange?) {
         withHostInternal { host in
             CefStringUtil.withCefString(text) { cefText in
-                if let replacementRange {
-                    var rep = cef_range_t(from: UInt32(max(0, replacementRange.location)),
-                                          to: UInt32(max(0, replacementRange.location + replacementRange.length)))
-                    host.pointee.ime_commit_text?(host, cefText, &rep, 0)
-                } else {
-                    host.pointee.ime_commit_text?(host, cefText, nil, 0)
-                }
+                var rep = Self.replacing(replacementRange)
+                host.pointee.ime_commit_text?(host, cefText, &rep, 0)
             }
         }
     }

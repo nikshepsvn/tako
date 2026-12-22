@@ -77,6 +77,10 @@ process to the other over a Mach port and says which process each came from.
 - As with windowed ones, no browser is created when the profile asked for gives no context, and a
   fenced profile's rules hold (`isFenced`).
 - A page changes the cursor only while the mouse is over it, and a closed dropdown leaves no picture.
+- Text from an input method arrives: CEF drops the whole call when it isn't given a range to replace,
+  which upstream left out, so dead keys, Japanese and emoji did nothing.
+- `sendKeyDown(_:commands:)` passes on what macOS makes of a Command or Control key (Command-Left, Control-K),
+  over DevTools, as CEF's own call has no place for it; upstream did nothing there and beeped.
 - `CefBrowser.onCreated`: what is asked of an offscreen browser before is lost.
 - `CefMenuModel.isEnabled(at:)`; menu entries that can't be chosen are grey.
 

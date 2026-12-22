@@ -128,6 +128,7 @@ final class CloudChromiumTests: XCTestCase {
             .open(address: "https://a.b/\n", proxyPort: 65_535, frame: .init()), .forget(proxyPort: 1), .reload(fresh: true), .find("ü", forward: false),
             .attention(isShown: true, isUsed: false), .button(.right, isDown: true, x: 1.5, y: 2, clicks: 2, modifiers: 3),
             .key(.init(kind: .character, modifiers: 1, windowsCode: 65, nativeCode: 0, character: 97, plainCharacter: 97)),
+            .key(.init(kind: .down, modifiers: 128, windowsCode: 37, nativeCode: 123, character: 0xF702, plainCharacter: 0xF702, commands: ["moveToLeftEndOfLine"])),
             .compose("に", selection: .init(NSRange(location: 0, length: 1)), replacing: .init(NSRange(location: NSNotFound, length: 0))), .chose(nil), .chose(114)]
         for command in commands {
             let line = BrowserWire.line(BrowserWire.ToBrowser(page: 3, command: command))

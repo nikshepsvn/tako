@@ -83,7 +83,7 @@ final class HostedPage: CefOSRHost, CefBrowserDelegate {
             isDown ? browser.sendMouseDown(at: CGPoint(x: x, y: y), button: which, clickCount: clicks, modifiers: modifiers)
                 : browser.sendMouseUp(at: CGPoint(x: x, y: y), button: which, clickCount: clicks, modifiers: modifiers)
         case .wheel(let x, let y, let dx, let dy, let modifiers): browser.sendMouseWheel(at: CGPoint(x: x, y: y), deltaX: dx, deltaY: dy, modifiers: modifiers)
-        case .key(let key): browser.sendKeyEvent(cef_key_event_t(key))
+        case .key(let key): browser.sendKeyDown(cef_key_event_t(key), commands: key.commands)
         case .compose(let text, let selection, let replacing):
             browser.imeSetComposition(text: text, selectionRange: selection.range, replacementRange: replacing?.range)
         case .commit(let text, let replacing): browser.imeCommitText(text, replacementRange: replacing?.range)

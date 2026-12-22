@@ -165,10 +165,11 @@ final class CloudTile: CefBrowserControl {
     func sendMouseWheel(at point: CGPoint, deltaX: CGFloat, deltaY: CGFloat, modifiers: UInt32) {
         send?(.wheel(x: point.x, y: point.y, dx: deltaX, dy: deltaY, modifiers: modifiers))
     }
-    func sendKeyEvent(_ event: cef_key_event_t) {
+    func sendKeyEvent(_ event: cef_key_event_t) { sendKeyDown(event, commands: []) }
+    func sendKeyDown(_ event: cef_key_event_t, commands: [String]) {
         let kind: BrowserWire.Key.Kind = event.type == KEYEVENT_KEYUP ? .up : event.type == KEYEVENT_CHAR ? .character : .down
         send?(.key(.init(kind: kind, modifiers: event.modifiers, windowsCode: event.windows_key_code, nativeCode: event.native_key_code,
-                         character: event.character, plainCharacter: event.unmodified_character)))
+                         character: event.character, plainCharacter: event.unmodified_character, commands: commands)))
     }
     func setFocus(_ focused: Bool) { send?(.focus(focused)) }
 

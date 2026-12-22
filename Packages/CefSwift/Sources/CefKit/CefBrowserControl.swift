@@ -20,6 +20,7 @@ public protocol CefBrowserControl: AnyObject {
     func sendMouseUp(at point: CGPoint, button: CefMouseButton, clickCount: Int, modifiers: UInt32)
     func sendMouseWheel(at point: CGPoint, deltaX: CGFloat, deltaY: CGFloat, modifiers: UInt32)
     func sendKeyEvent(_ event: cef_key_event_t)
+    func sendKeyDown(_ event: cef_key_event_t, commands: [String])
     func setFocus(_ focused: Bool)
 
     // The view it shows in

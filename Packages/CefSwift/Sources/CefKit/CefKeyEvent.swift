@@ -70,3 +70,24 @@ public struct CefKeyEvent: Sendable, Equatable {
         )
     }
 }
+
+extension CefKeyEvent {
+    /// Tako patch: a key as DevTools' `Input.dispatchKeyEvent` names it.
+    struct DevTools: Equatable {
+        var modifiers = 0
+        /// `KeyboardEvent.key`, and `KeyboardEvent.code` for the keys that are in one place on every layout.
+        var key: String, code: String
+
+        init(_ event: cef_key_event_t) {
+            for (flag, bit) in [(EVENTFLAG_ALT_DOWN, 1), (EVENTFLAG_CONTROL_DOWN, 2), (EVENTFLAG_COMMAND_DOWN, 4), (EVENTFLAG_SHIFT_DOWN, 8)]
+            where event.modifiers & UInt32(flag.rawValue) != 0 { modifiers |= bit }
+            code = Self.names[event.windows_key_code] ?? ""
+            key = code.isEmpty ? String(utf16CodeUnits: [event.unmodified_character], count: event.unmodified_character == 0 ? 0 : 1) : code
+        }
+
+        private static let names: [Int32: String] = [
+            0x08: "Backspace", 0x09: "Tab", 0x0D: "Enter", 0x1B: "Escape", 0x21: "PageUp", 0x22: "PageDown", 0x23: "End", 0x24: "Home",
+            0x25: "ArrowLeft", 0x26: "ArrowUp", 0x27: "ArrowRight", 0x28: "ArrowDown", 0x2E: "Delete",
+        ]
+    }
+}
