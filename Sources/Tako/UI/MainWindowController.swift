@@ -570,6 +570,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func createSession(from draft: NewSessionDraft) {
         let spec = draft.spec
+        CloudSessions.startedByUser(spec.id)
         Task { @MainActor [weak self] in
             guard let self else { return }
             await store.launch(spec, worktree: draft.worktree)
@@ -598,6 +599,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     func quickCreate(_ kind: SessionKind) {
         let cwd = store.selected?.spec.cwd ?? NSHomeDirectory()
         let spec = LaunchSpec(label: "", kind: kind, cwd: cwd)
+        CloudSessions.startedByUser(spec.id)
         Task { @MainActor [weak self] in
             guard let self else { return }
             await store.launch(spec)
