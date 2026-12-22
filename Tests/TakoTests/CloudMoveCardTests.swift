@@ -52,7 +52,7 @@ final class CloudMoveCardTests: XCTestCase {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             var old = LaunchSpec(label: "alpha", kind: .claude, cwd: folder.path)
             old.agentSessionId = "11111111-2222-3333-4444-555555555555"
-            try JSONEncoder().encode([old]).write(to: folder.appendingPathComponent("sessions.json"))
+            try SavedListFile.encode([old], unreadable: [], pretty: true).write(to: folder.appendingPathComponent("sessions.json"))
             let new = CloudMove.onBox(old, root: folder.path, branch: "main", taken: [])
             let journal = MoveJournal(directory: folder.appendingPathComponent("cloud"))
             try journal.write(MoveRecord(session: old.id, direction: .toBox, step: step, old: old, new: new, projectRoot: folder.path, projectName: "p", notice: "Tako moved you"))
@@ -65,8 +65,30 @@ final class CloudMoveCardTests: XCTestCase {
             store.finishMovesCutOff()
             XCTAssertEqual(store.messagesHeld.map(\.message.text), ["Tako moved you"])
             try await eventually("the record is gone") { journal.unfinished().records.isEmpty }
-            let saved = try JSONDecoder().decode([LaunchSpec].self, from: Data(contentsOf: folder.appendingPathComponent("sessions.json")))
+            let saved = SavedListFile.read(folder.appendingPathComponent("sessions.json"), as: LaunchSpec.self).entries
             XCTAssertEqual(saved.first?.isCloud, true, "and only once that is saved")
         }
+    }
+
+    /// A list this build can't read says nothing of the agent, so the record of its move must outlive
+    /// this run: without it a readable list would later bring back the copy that has ended.
+    func testTheRecordOfAnAgentThatCouldntBeReadStays() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("move-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var old = LaunchSpec(label: "alpha", kind: .claude, cwd: folder.path)
+        old.agentSessionId = "11111111-2222-3333-4444-555555555555"
+        let new = CloudMove.onBox(old, root: folder.path, branch: "main", taken: [])
+        let journal = MoveJournal(directory: folder.appendingPathComponent("cloud"))
+        let record = MoveRecord(session: old.id, direction: .toBox, step: .switched, old: old, new: new, projectRoot: folder.path, projectName: "p", notice: "Tako moved you")
+        try journal.write(record)
+        try Data(#"[{"kind":"from-the-future"}]"#.utf8).write(to: folder.appendingPathComponent("sessions.json"))
+
+        let store = SessionStore(savedIn: folder)
+        store.loadSavedState()
+        XCTAssertTrue(store.restoration.hidesSessions)
+        store.finishMovesCutOff()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(journal.unfinished().records, [record])
     }
 }

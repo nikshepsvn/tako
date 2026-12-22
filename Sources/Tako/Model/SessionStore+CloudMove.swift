@@ -120,7 +120,11 @@ extension SessionStore {
     /// Ends what a cut-off move left at the other place, once the sessions are back and before
     /// their queued messages go on.
     func finishMovesCutOff() {
-        let records = movesCutOff
+        // An agent this build couldn't read from the list wasn't put anywhere: its record stays, for
+        // the run that can read it. Without the record it would come back at its old place.
+        let records = movesCutOff.filter { record in
+            sessions.contains { $0.id == record.session } || restoration.waiting[record.session] != nil || !restoration.hidesSessions
+        }
         movesCutOff = []
         guard !records.isEmpty else { return }
         for record in records {
