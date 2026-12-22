@@ -255,11 +255,15 @@ enum AgentChanges {
         }
         let branch = Review.currentBranch(at: path) ?? "HEAD"
         var lines = ["Workspace \(abbreviateHome(path)) · branch \(branch) at \(head)" + (base.map { " · base \($0)" } ?? "")]
-        if !uncommitted, let base, let commits = commitList(at: path, base: base), !commits.isEmpty {
+        if !uncommitted, let base, let commits = Review.ownCommits(at: path, base: base), !commits.isEmpty {
             lines.append("Commits since \(base):")
             lines += commits.map { "  " + $0 }
         }
-        var files = Review.fileDiffs(at: path, base: base, scope: uncommitted ? .uncommitted : .branch)
+        var files: [Review.FileDiff]
+        switch Review.changes(at: path, base: base, scope: uncommitted ? .uncommitted : .branch) {
+        case .success(let changes): files = changes
+        case .failure(let error): return (lines + [error.description]).joined(separator: "\n")
+        }
         if !paths.isEmpty {
             files = files.filter { file in paths.contains { ClaimPath.overlaps($0, file.path) } }
         }
@@ -277,12 +281,5 @@ enum AgentChanges {
             text = String(text.prefix(patchLimit)) + "\n… patch cut at \(patchLimit / 1000)k characters; pass paths to see the rest"
         }
         return lines.joined(separator: "\n") + "\n\n" + text
-    }
-
-    /// Commits on the branch that its base doesn't have, newest first (at most 30).
-    private static func commitList(at path: String, base: String) -> [String]? {
-        guard base != "HEAD", let mergeBase = runGit(["-C", path, "merge-base", "HEAD", base]) else { return nil }
-        let log = runGit(["-C", path, "log", "--oneline", "--no-decorate", "-n", "30", "\(mergeBase)..HEAD"]) ?? ""
-        return log.split(separator: "\n").map(String.init)
     }
 }

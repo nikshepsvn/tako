@@ -34,12 +34,12 @@ final class InspectorPerformanceTests: XCTestCase {
         let calls = Counter()
         let inspector = GitInspector(clock: { now }, git: { calls.increment(); return runGit($0) })
         let initial = try XCTUnwrap(inspector.info(for: path.path))
-        for tick in stride(from: 9.0, through: 54.0, by: 9.0) {
+        for tick in stride(from: 9.0, through: 297.0, by: 9.0) {
             now = tick
             XCTAssertEqual(inspector.info(for: path.path), initial)
         }
         XCTAssertEqual(calls.value, 1, "Stable metadata should not spawn git each poll")
-        now = 63
+        now = 303
         XCTAssertEqual(inspector.info(for: path.path), initial)
         XCTAssertEqual(calls.value, 2, "Repository topology still gets a periodic full probe")
     }

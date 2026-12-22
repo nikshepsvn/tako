@@ -48,7 +48,8 @@ final class GitInspector: @unchecked Sendable {
     private let clock: () -> TimeInterval
     private let git: ([String]) -> String?
     private static let checkInterval: TimeInterval = 8
-    private static let queryInterval: TimeInterval = 60
+    /// The files watched below say when to ask git again; this is only the safety net.
+    private static let queryInterval: TimeInterval = 300
 
     init(clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          git: @escaping ([String]) -> String? = runGit) {
@@ -110,6 +111,8 @@ final class GitInspector: @unchecked Sendable {
     }
 
     private static func probe(_ directory: String, git: ([String]) -> String?) -> Probe? {
+        // A plain folder (a shell in ~, say) has nothing to ask git about, poll after poll.
+        guard GitPlace.hasMarker(above: directory) else { return nil }
         let output = git(["-C", directory, "rev-parse", "--path-format=absolute", "--show-toplevel",
                           "--abbrev-ref", "HEAD", "--git-common-dir", "--absolute-git-dir"])
         let lines = output?.split(separator: "\n").map(String.init) ?? []
@@ -171,27 +174,61 @@ final class GitInspector: @unchecked Sendable {
     }
 }
 
+/// How one git command went.
+struct GitResult {
+    /// Trimmed standard output, whatever the exit code.
+    var output = ""
+    var errors = ""
+    /// Nil when it was stopped, or never started.
+    var exitCode: Int32?
+    var timedOut = false
+
+    var succeeded: Bool { exitCode == 0 && !timedOut }
+
+    /// Why it failed, in git's own words.
+    var reason: String {
+        if timedOut { return "git took too long and was stopped" }
+        return Self.lastLines(errors) ?? Self.lastLines(output) ?? "git failed without saying why"
+    }
+
+    /// The last few lines a command printed, without git's hints, overwritten progress, or a
+    /// password or token that is part of a remote's address.
+    static func lastLines(_ text: String, limit: Int = 4) -> String? {
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n")
+            .compactMap { $0.split(separator: "\r").last.map { $0.trimmingCharacters(in: .whitespaces) } }
+            .filter { !$0.isEmpty && !$0.hasPrefix("hint:") }
+        guard !lines.isEmpty else { return nil }
+        return lines.suffix(limit).joined(separator: "\n")
+            .replacingOccurrences(of: "://[^/@\\s]+@", with: "://", options: .regularExpression)
+    }
+}
+
 /// Runs git with repo-supplied hooks and fsmonitor disabled: Tako runs git inside
-/// agent-controlled repos and must not execute their config. It runs at utility priority and
-/// takes no optional locks, so polling never slows or blocks the agents' own git.
-func runGit(_ arguments: [String]) -> String? {
+/// agent-controlled repos and must not execute their config. It takes no optional locks, so
+/// polling never blocks the agents' own git, and runs at utility priority on a background queue,
+/// so polling never slows them either. Where a person is waiting (the caller's own priority says
+/// so) it runs at normal priority.
+func gitResult(_ arguments: [String], timeout: TimeInterval = 15, environment extra: [String: String] = [:]) -> GitResult {
     let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    process.executableURL = URL(fileURLWithPath: GitBinary.path)
     process.arguments = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"] + arguments
-    process.qualityOfService = .utility
+    process.qualityOfService = qos_class_self().rawValue >= QOS_CLASS_DEFAULT.rawValue ? .default : .utility
     var environment = ProcessInfo.processInfo.environment
     environment["GIT_OPTIONAL_LOCKS"] = "0"
+    // There is no terminal to answer in: fail with a reason instead of waiting for a password.
+    environment["GIT_TERMINAL_PROMPT"] = "0"
+    environment.merge(extra) { _, new in new }
     process.environment = environment
-    let out = Pipe()
-    process.standardOutput = out
-    process.standardError = FileHandle.nullDevice
-    process.standardInput = FileHandle.nullDevice
-    do { try process.run() } catch { return nil }
-    let killer = DispatchWorkItem { if process.isRunning { process.terminate() } }
-    DispatchQueue.global().asyncAfter(deadline: .now() + 15, execute: killer)
-    let data = out.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    killer.cancel()
-    guard process.terminationReason == .exit, process.terminationStatus == 0 else { return nil }
-    return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    let result: ChildProcess.Result
+    do { result = try ChildProcess.run(process, capturesErrors: true, timeout: timeout) } catch {
+        return GitResult(errors: "couldn't start git: \(error.localizedDescription)")
+    }
+    return GitResult(output: String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines),
+                     errors: String(decoding: result.errors, as: UTF8.self), exitCode: result.exitCode, timedOut: result.timedOut)
+}
+
+/// `gitResult`'s output, or nil when git failed or took longer than 15 s.
+func runGit(_ arguments: [String]) -> String? {
+    let result = gitResult(arguments)
+    return result.succeeded ? result.output : nil
 }
