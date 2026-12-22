@@ -112,16 +112,20 @@ final class CloudFastTests: XCTestCase {
             trail.add("signed in")
             return BoxStart.SignIns(token: "t", secrets: [:])
         }
+        let said = Told()
         one.carry = { _ in
+            await boxAsked.open()
             trail.add("carry")
+            XCTAssertEqual(said.steps, ["Starting the box"], "the box has nothing to set up yet")
             return ["TAKO_CARRY": "env:abc:1"]
         }
-        one.tell = { progress in if progress == .step("Setting up the agent on the box") { Task { await boxAsked.open() } } }
+        one.tell = { said.add($0) }
         let boxes = manager()
         let ready = try await BoxStart(boxes: boxes, provider: provider, gate: SetupGate(), pause: { _ in }).run(one)
         XCTAssertEqual(ready.kind, .created)
         XCTAssertTrue(trail.index("signed in") < trail.index("setup") && trail.index("carry") < trail.index("setup"), "\(trail.all)")
         XCTAssertTrue(trail.index("setup") < trail.index("linked"), "\(trail.all)")
+        XCTAssertEqual(said.steps, ["Starting the box", "Setting up the agent on the box", "Opening the agent"])
         let version = await boxes.record(for: project("web"))?.bootstrapVersion
         XCTAssertEqual(version, BoxBootstrap.version)
     }

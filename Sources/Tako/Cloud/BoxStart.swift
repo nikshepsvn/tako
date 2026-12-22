@@ -34,7 +34,8 @@ struct BoxStart: Sendable {
         var fresh = false
         var signIns: @Sendable () async -> SignIns
         /// Sends what travels to the box, once it is up; the setup then puts it in place, told by
-        /// the variables this returns. It never fails a start.
+        /// the variables this returns. It never fails a start. The setup waits for it, so until it
+        /// is over it says in the pane what this Mac is doing.
         var carry: @Sendable (BoxInfo) async -> [String: String] = { _ in [:] }
         /// Asked right before the account's sign-in leaves this Mac, with the box's id: the user may
         /// have stopped sharing it since the click.
@@ -74,7 +75,6 @@ struct BoxStart: Sendable {
         try await check(request)
         let box = try await clock.time(.box) { try await boxes.up(project, request.ask, by: UUID(uuidString: request.plan.sessionID), fresh: request.fresh) }
         let kind = await boxes.startKind(project)
-        request.tell(.step("Setting up the agent on the box"))
         async let reached = clock.time(.connection) { () -> BoxEndpoint in
             let endpoint = try await boxes.reach(box, fresh: request.fresh)
             try await check(request)
@@ -102,6 +102,8 @@ struct BoxStart: Sendable {
     private func attempt(_ request: Request, box: BoxInfo, signIns: Task<SignIns, Never>, carried: Task<[String: String], Never>,
                          home: String) async -> Result<String, Error> {
         let signIns = await signIns.value, carried = await carried.value
+        // Not before: until now nothing happened on the box.
+        request.tell(.step("Setting up the agent on the box"))
         await request.busy(true)
         let result = await request.clock.time(.setup) { () -> Result<String, Error> in
             do { return .success(try await setUp(request, box: box.id, signIns: signIns, carried: carried, home: home)) } catch { return .failure(error) }

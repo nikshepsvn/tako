@@ -557,6 +557,8 @@ with the Mac's, and goes back to where it was if either differs.
   often far smaller, so between 25 and 100 MB they are packed to find out).
 - All of it ends after 15 seconds, git included. The agent then starts from GitHub's version, and the pane
   says so and that pushing brings the rest.
+- Meanwhile the pane says what this Mac is doing (env files, agent setup, unpushed work, sending), and
+  "Setting up the agent on the box" only once that has begun. A clone says how big the project is on GitHub.
 - Files are read 4 MB at a time. The patterns for secrets take time that grows with a file and no faster:
   each starts at something files have few of, and no two starts read the same run of characters.
 - Claude's worktree is made by Tako at the path Claude would use, so the work and env files are in it

@@ -110,6 +110,34 @@ final class CarryLimitsTests: XCTestCase {
         XCTAssertEqual(try ChildProcess.run(look).output, Data(), "git and what it started have ended")
     }
 
+    /// The pane says what this Mac is busy with; the box does nothing meanwhile.
+    func testWhatThisMacIsDoingIsSaid() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, "new.txt", "x\n")
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        scene.carry.ask = { _ in [] }
+        let plan = scene.plan("one")
+        var doing: [String] = []
+        let load = await scene.carry.gather(plan, attended: true, note: { _ in }, doing: { doing.append($0) })
+        XCTAssertEqual(doing.first, "Looking for this project's env files")
+        XCTAssertTrue(doing.contains("Waiting for your answer about the env files"), "\(doing)")
+        XCTAssertEqual(doing.last, "Checking this Mac's unpushed work")
+        _ = await scene.carry.send(load, plan: plan, to: "bx", note: { _ in }, doing: { doing.append($0) })
+        XCTAssertEqual(doing.last?.hasPrefix("Sending this Mac's unpushed work to the box ("), true, "\(doing)")
+    }
+
+    func testACloneSaysHowMuchThereIsToCopy() {
+        XCTAssertTrue(BoxBootstrap.script.contains(ProjectSize.cloneStep))
+        XCTAssertEqual(ProjectSize.cloning(nil), "Copying the project to the box")
+        XCTAssertEqual(ProjectSize.cloning(ProjectSize.bytes("1400000\n")), "Copying the project to the box (1.4 GB on GitHub)")
+        XCTAssertNil(ProjectSize.bytes("0"))
+        XCTAssertNil(ProjectSize.bytes("Not Found"))
+        XCTAssertEqual(ProjectSize.repository("https://github.com/acme/web.git"), "acme/web")
+        for other in ["https://gitlab.com/acme/web.git", "https://github.com/acme", "https://github.com/acme/web/x", "https://github.com/../x", "/tmp/origin.git"] {
+            XCTAssertNil(ProjectSize.repository(other), other)
+        }
+    }
+
     // MARK: - Memory
 
     private nonisolated static func footprint() -> Int {
