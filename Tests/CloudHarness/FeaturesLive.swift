@@ -6,6 +6,8 @@
 //        LIVE_COLD=1  only a box that comes back on a new machine, in another size: 1 box, 4 minutes
 //        LIVE_TEN=1   only ten agents at once, on the boxes Tako picks for them: 3 boxes, 8 minutes
 //        LIVE_LINK=1  only the link between agent and Tako (FeaturesLink.swift): 1 box over mosh, 9 minutes
+//        LIVE_BIG=1   only two agents, one after the other, in a big project (give a repo of a gigabyte or more) with
+//                     1.2 GB of files in it that git doesn't know: 1 box, 6 minutes
 //        LIVE_SEARCH=1  also times Tako's two looks for unpushed work, the poll's and the one before a stop, beside a
 //                     real node_modules, alone or with LIVE_COLD: no box more, 4 minutes longer
 // It works in a clone of its own and never in the checkout given. At most 2 boxes, $0.25 and 8
@@ -22,7 +24,7 @@ setvbuf(stdout, nil, _IOLBF, 0)
 let again = Again.read(ProcessInfo.processInfo.environment)
 let started = again?.started ?? Date()
 enum Mode: Sendable {
-    case all, cold, ten, link
+    case all, cold, ten, link, big
 
     /// At most so many boxes, each a request to boat that is let through.
     var boxes: Int { self == .all ? 2 : self == .ten ? 3 : 1 }
@@ -31,7 +33,7 @@ enum Mode: Sendable {
 
     /// Nil when more than one is asked for.
     static func chosen(_ environment: [String: String]) -> Mode? {
-        let asked = [("LIVE_COLD", Mode.cold), ("LIVE_TEN", .ten), ("LIVE_LINK", .link)].filter { environment[$0.0] == "1" }
+        let asked = [("LIVE_COLD", Mode.cold), ("LIVE_TEN", .ten), ("LIVE_LINK", .link), ("LIVE_BIG", .big)].filter { environment[$0.0] == "1" }
         return asked.count > 1 ? nil : asked.first?.1 ?? .all
     }
 }
@@ -244,6 +246,10 @@ final class Scenario {
         let name = String((url as NSString).lastPathComponent.dropLast(".git".count))
         guard CloudTransport.isSafePathPart(name) else { throw Stop("can't name a folder after \(url)") }
         try FileManager.default.createDirectory(at: live, withIntermediateDirectories: true)
+        if mode == .big {
+            try makeBigClone(of: url, name)
+            return try takeAsProject()
+        }
         try git(["clone", "--quiet", url, name], at: live)
         clone = live.appendingPathComponent(name)
         guard try git(["ls-files", "--", ".env", "tako-live"]).isEmpty else { throw Stop("the repo tracks a .env or a tako-live folder itself") }
@@ -259,6 +265,28 @@ final class Scenario {
         let status = try git(["status", "--porcelain", "--untracked-files=all", "--", "tako-live"])
         guard status == "M  tako-live/staged.txt\n M tako-live/unstaged.txt\n?? tako-live/new.txt\n" else { throw Stop("the clone isn't as this check needs it:\n\(status)") }
 
+        try takeAsProject()
+    }
+
+    /// The box copies all of the repo. Here only the files at its top are needed, beside a lot of new ones, which take
+    /// no room on the disk as nothing is written in them.
+    private func makeBigClone(of url: String, _ name: String) throws {
+        try git(["clone", "--quiet", "--filter=blob:none", "--depth", "1", "--sparse", url, name], at: live)
+        clone = live.appendingPathComponent(name)
+        guard try git(["ls-files", "--", ".env", "tako-live"]).isEmpty else { throw Stop("the repo tracks a .env or a tako-live folder itself") }
+        for folder in 0..<12 {
+            let place = clone.appendingPathComponent("tako-live/\(folder)")
+            try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+            for file in 0..<1000 {
+                let path = place.appendingPathComponent("\(file).txt").path
+                guard FileManager.default.createFile(atPath: path, contents: nil), truncate(path, 100_000) == 0 else { throw Stop("can't write \(path)") }
+            }
+        }
+        try writeEnv()
+        try "/.env\n".write(to: clone.appendingPathComponent(".git/info/exclude"), atomically: true, encoding: .utf8)
+    }
+
+    private func takeAsProject() throws {
         guard let root = GitInspector.query(clone.path)?.mainRoot else { throw Stop("Tako doesn't take the clone for a project") }
         project = CloudProject(root: root, name: (root as NSString).lastPathComponent)
         Wire.shared.allow(Set((1...mode.boxes).map { CloudProject.key(project.key, box: $0) }), record: live.appendingPathComponent("boxes-made"))
@@ -459,6 +487,8 @@ final class Scenario {
             try await part("ten agents at once") { try await self.tenAtOnce() }
         case .link:
             try await link()
+        case .big:
+            try await part("two agents in a big project") { try await self.bigProject() }
         }
         lastChecks()
     }
@@ -472,6 +502,25 @@ final class Scenario {
     }
 
     /// Nothing else can be looked at without it, so its failure ends the run.
+    /// What takes long here is the copy of the project, once for each box, and never the look at this Mac's own work.
+    private func bigProject() async throws {
+        let refusal = "This Mac's unpushed work can't go to the box"
+        for (name, longest) in [("live-a", 150.0), ("live-b", 60)] {
+            let agent = try await start(name), mark = agent.clicked
+            let look = Task { @MainActor () -> Date? in try await self.wait(longest) { agent.pane.shows(refusal) } ? Date() : nil }
+            guard cameUp(agent, try await arrival(agent, 300)) else { throw Stop("\(name) didn't come up") }
+            let up = Date()
+            let refused = try await look.value
+            check("\(name)'s pane says that this Mac's work is too much, within 20 s", refused.map { $0.timeIntervalSince(mark) < 20 } == true,
+                  "after \(seconds(mark, refused))\n" + paneLines(agent))
+            check("\(name) is up within \(Int(longest)) s", up.timeIntervalSince(mark) < longest, "after \(seconds(mark, up))")
+            say("     \(name): this Mac's work refused after \(seconds(mark, refused)), up after \(seconds(mark, up))")
+            try await printSteps(1)
+            try await typeInto(agent)
+        }
+        say("     box 1 is \(try await boxID(1))")
+    }
+
     private func firstAgent() async throws {
         say("-- the first agent, on a new box")
         let head = try git(["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines), tree = try treeHere()
@@ -920,7 +969,7 @@ let longest = (chosen?.longest ?? 0) + (timesSearch ? 240 : 0)
 guard arguments.count == 2, let mode = chosen, !timesSearch || mode == .all || mode == .cold, environment["XCTestConfigurationFilePath"] != nil, environment["HT_HOME"]?.isEmpty == false,
       home != FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".tako").path,
       again != nil || !["/cloud", "/live"].contains(where: { FileManager.default.fileExists(atPath: home + $0) }) else {
-    print("usage: FeaturesLive <repo>, at most one of LIVE_COLD=1, LIVE_TEN=1 and LIVE_LINK=1, LIVE_SEARCH=1 only alone or with LIVE_COLD=1, with HT_HOME a new folder and XCTestConfigurationFilePath set (Tests/CloudHarness/run.sh features does that)")
+    print("usage: FeaturesLive <repo>, at most one of LIVE_COLD=1, LIVE_TEN=1, LIVE_LINK=1 and LIVE_BIG=1, LIVE_SEARCH=1 only alone or with LIVE_COLD=1, with HT_HOME a new folder and XCTestConfigurationFilePath set (Tests/CloudHarness/run.sh features does that)")
     exit(2)
 }
 // Only what is in the clone counts, not how this Mac's user has set git up.
