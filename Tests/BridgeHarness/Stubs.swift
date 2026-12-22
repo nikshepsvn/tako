@@ -16,11 +16,28 @@ enum CallerIdentity: Sendable, Equatable { case session(String), detachedInside,
 
 enum SessionKind: String { case claude, codex, shell, server
     var isAgent: Bool { self == .claude || self == .codex }
+    var displayName: String { rawValue }
 }
 
-struct Spec { var workPath: String; var previousLabels: [String]? }
+/// Nobody delegates here, and helpers aren't started.
+struct Delegator {
+    var session: UUID
+    static let deepest = 2
+    static func depth(of spec: Spec) -> Int { 0 }
+}
+enum HelperPlace: String { case mac, cloud }
+
+/// The user's own Chrome, which nobody turned on.
+enum AskChrome {
+    static func offered(_ reply: [String: Any]) -> [String: Any] { reply }
+    static func isCall(_ message: [String: Any]) -> Bool { false }
+    @MainActor static func answer(_ message: [String: Any], from caller: TerminalSession, store: SessionStore, respond: @escaping ([String: Any]?) -> Void) { respond(nil) }
+}
+
+struct Spec { var workPath: String; var previousLabels: [String]?; var delegatedBy: Delegator? }
 
 final class TerminalSession {
+    var boxPorts: [BoxPort] = []
     let id: UUID; let label: String; let kind: SessionKind; var spec: Spec; var isSumi = false
     init(id: UUID = UUID(), label: String, kind: SessionKind, cwd: String) {
         self.id = id; self.label = label; self.kind = kind; spec = Spec(workPath: cwd)

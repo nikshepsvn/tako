@@ -2,9 +2,11 @@ import Foundation
 
 /// How one agent signs in on its box, and the parts of the scripts that see to it.
 ///
-/// A sign-in sent from this Mac is only ever in the box's memory (/dev/shm), which a stopped box,
-/// a prepared box and a fork don't have. Codex reads it from a file: `CODEX_HOME` is a folder per
-/// account whose `auth.json` points into memory and whose conversations and config are the box's
+/// A sign-in sent from this Mac is only ever in the box's memory (/dev/shm), never on its disk.
+/// Stopping a box doesn't erase it: boat keeps the machine for some minutes, and one that comes back
+/// in that time has its memory and its agents. So Tako takes it off before it stops a box.
+///
+/// Codex reads it from a file: `CODEX_HOME` is a folder per account whose `auth.json` points into memory and whose conversations and config are the box's
 /// own `~/.codex`, so an agent moved to another account finds its conversation. Claude's is in the
 /// agent's environment. What isn't sent, the CLI asks for once per box, and the box keeps it; for
 /// Claude and Codex in a folder per account, so one account never runs on another's sign-in.
@@ -25,6 +27,8 @@ struct BoxSignIn: Equatable, Sendable {
     var secret: Secret?
     /// Whose ChatGPT workspace the Codex token is for; nil for an API key.
     var codexWorkspace: String?
+    /// When the secret stops working by itself.
+    var expires: Date?
     /// The box's own sign-in was refused: ask again although there is one.
     var signInAgain = false
 
@@ -188,6 +192,13 @@ struct BoxSignIn: Equatable, Sendable {
     sign_lock
     rm -f "$sign_dir/$TAKO_SIGNIN.json" || exit 1
     echo forgotten
+    """
+
+    /// Before Tako stops a box: every account's. Who uses them stays noted, so an agent that
+    /// outlives the stop gets the next token.
+    static let clearScript = """
+    #!/bin/sh
+    rm -f "${TAKO_SHM_DIR:-/dev/shm}"/tako-signin/*.json "${TAKO_SHM_DIR:-/dev/shm}"/tako-signin/.codex-*
     """
 
     /// For a pane the user closed: its launcher may not have got to it.

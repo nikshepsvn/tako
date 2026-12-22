@@ -112,9 +112,12 @@ final class CloudSessions {
         _ = SwarmBook.shared
         self.boxes = BoxManager(provider: provider, directory: Self.directory, tell: { key, progress in
             Task { @MainActor in CloudSessions.active?.tellAll(key, progress) }
-        })
+        }, beforeStop: { await CloudSignIns.shared.beforeStop($0) })
         signIns.send = { box, script, env in
-            (try? await provider.run(box, command: script, env: env, stdin: nil, timeoutSeconds: 60))?.succeeded == true
+            do { return try await provider.run(box, command: script, env: env, stdin: nil, timeoutSeconds: 60).succeeded } catch {
+                // A box that is gone has no sign-in to take off, and no agent to renew one for.
+                return (error as? BoxError)?.isNotFound == true
+            }
         }
         self.carry = CloudCarry(provider: provider, directory: Self.directory)
         carry.boxIsUp = { [boxes] in await boxes.isUp($0) != false }

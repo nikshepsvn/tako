@@ -61,6 +61,10 @@ final class CloudSignIns: ObservableObject {
     private var asking: [String: Task<Bool, Never>] = [:]
     /// By account key, then box: when a sign-in went there.
     private var onTheWay: [String: [String: Date]] = [:]
+    /// Boxes about to stop, since when: nothing is renewed there for a minute.
+    private var stopping: [String: Date] = [:]
+    /// When every box still holding a sign-in nobody shares was last told, reachable or not.
+    private var toldAll = Date.distantPast
     private var renewing = false
     private var usageAsked: [String: Date] = [:]
 
@@ -177,6 +181,7 @@ final class CloudSignIns: ObservableObject {
             return BoxSignIn(kind: account.kind, account: account.id, way: .box)
         }
         onTheWay[account.key, default: [:]][box] = sources.now()
+        hold(signIn, account, box)
         return signIn
     }
 
@@ -187,15 +192,24 @@ final class CloudSignIns: ObservableObject {
         signingInAgain.remove(id)
         guard signIn.way == .sent else { return }
         onTheWay[account.key]?[box] = nil
+        hold(signIn, account, box)
         if case .shared? = grants[account] { return }
-        guard account.kind != .claude else { return }
-        setLeft(box, true, of: account)
-        Task { setLeft(box, await !takeOff(account, [box]).isEmpty, of: account) }
+        Task { await takeOff(account, [box]) }
     }
 
-    private func setLeft(_ box: String, _ isLeft: Bool, of account: AgentAccount) {
-        let others = (grants.left[account.key] ?? []).filter { $0 != box }
-        grants.left[account.key] = (others + (isLeft ? [box] : [])).sorted()
+    /// Claude's token goes with its agent; Codex's is in a file for the whole box.
+    private func hold(_ signIn: BoxSignIn, _ account: AgentAccount, _ box: String) {
+        guard account.kind == .codex, signIn.secret != nil else { return }
+        grants.holding[account.key, default: [:]][box] = signIn.expires?.timeIntervalSince1970 ?? 0
+    }
+
+    /// Boxes that may have the account's sign-in, without those where it has ended by now.
+    private func holders(_ key: String) -> Set<String> {
+        let now = sources.now().timeIntervalSince1970
+        guard let all = grants.holding[key] else { return [] }
+        let live = all.filter { $0.value == 0 || $0.value > now }
+        if live.count != all.count { grants.holding[key] = live }
+        return Set(live.keys)
     }
 
     /// Boxes a sign-in was sent to in the last minutes with no word yet that the agent started: it
@@ -278,7 +292,8 @@ final class CloudSignIns: ObservableObject {
     private static func sendable(_ account: AgentAccount, _ answer: CodexSignIn.Answer) -> (signIn: BoxSignIn, owner: String, question: String)? {
         switch answer {
         case .access(let access):
-            return (BoxSignIn(kind: .codex, account: account.id, way: .sent, secret: access.token, codexWorkspace: access.workspace),
+            return (BoxSignIn(kind: .codex, account: account.id, way: .sent, secret: access.token, codexWorkspace: access.workspace,
+                              expires: access.expires),
                     CodexSignIn.owner(access.workspace + (access.email ?? "")), SignInWords.codex(account, access))
         case .apiKey(let key):
             return (BoxSignIn(kind: .codex, account: account.id, way: .sent, secret: key), CodexSignIn.owner(key.value), SignInWords.codexKey(account))
@@ -307,7 +322,7 @@ final class CloudSignIns: ObservableObject {
         guard !renewing else { return }
         renewing = true
         defer { renewing = false }
-        await takeOffLeft(reachable)
+        await takeOffUnshared(reachable)
         let sent = uses.values.filter { $0.account.kind == .codex && $0.way == .sent && reachable.contains($0.box) }
         for account in Set(sent.map(\.account)) { await renew(account, reachable: reachable) }
     }
@@ -333,8 +348,9 @@ final class CloudSignIns: ObservableObject {
         }
         let boxes = Set(uses.values.filter { $0.account == account && $0.way == .sent && (force || $0.secret != found.signIn.secret) }.map(\.box))
         var allTook = true
-        for box in boxes where reachable?.contains(box) ?? true {
+        for box in boxes where reachable?.contains(box) ?? true && !isStopping(box) {
             guard await send(box, BoxSignIn.renewScript, found.signIn.environment) else { allTook = false; continue }
+            hold(found.signIn, account, box)
             for (id, use) in uses where use.box == box && use.account == account && use.way == .sent { uses[id]?.secret = found.signIn.secret }
         }
         return allTook
@@ -376,12 +392,9 @@ final class CloudSignIns: ObservableObject {
                 problem = SignInWords.notRemoved(account, Self.service(account))
             }
         } else {
-            let boxes = Set(uses.values.filter { $0.account == account && $0.way == .sent }.map(\.box))
-                .union(grants.left[account.key] ?? []).union(pending(account.key))
-            // Kept before the first try: Tako may quit, or a start may end, in between.
-            grants.left[account.key] = boxes.sorted()
-            let left = await takeOff(account, boxes)
-            grants.left[account.key] = left.union(pending(account.key)).sorted()
+            // A stopped box refuses at once: boat starts none for a command.
+            await takeOff(account, holders(account.key))
+            let left = holders(account.key).subtracting(pending(account.key))
             if !left.isEmpty { problem = SignInWords.notTaken(from: left.count) }
         }
         trouble[account.key] = nil
@@ -390,28 +403,49 @@ final class CloudSignIns: ObservableObject {
         return problem
     }
 
-    /// The boxes that didn't take it.
-    private func takeOff(_ account: AgentAccount, _ boxes: Set<String>) async -> Set<String> {
+    /// A box that did it holds the sign-in no more, unless a start may still bring it there.
+    private func takeOff(_ account: AgentAccount, _ boxes: Set<String>) async {
         let env = BoxSignIn(kind: account.kind, account: account.id, way: .sent).environment
-        var left: Set<String> = []
-        for box in boxes where !(await send(box, BoxSignIn.forgetScript, env)) { left.insert(box) }
-        return left
+        for box in boxes.sorted() where await send(box, BoxSignIn.forgetScript, env) {
+            if !pending(account.key).contains(box) { grants.holding[account.key]?[box] = nil }
+        }
     }
 
-    /// Boxes that were out of reach when sharing ended, now that they answer.
-    private func takeOffLeft(_ reachable: Set<String>) async {
-        for (key, boxes) in grants.left {
+    /// Boxes that were stopped or out of reach when sharing ended, now that they answer. The others
+    /// are tried every ten minutes: one may run without a pane here, or be gone.
+    private func takeOffUnshared(_ reachable: Set<String>) async {
+        let all = sources.now().timeIntervalSince(toldAll) >= 10 * 60
+        if all { toldAll = sources.now() }
+        for key in grants.holding.keys {
             let parts = key.split(separator: "/", maxSplits: 1).map(String.init)
             guard parts.count == 2, let kind = SessionKind(rawValue: parts[0]) else { continue }
             let account = AgentAccount(id: parts[1], kind: kind, name: parts[1])
-            // Agreed to again since: the box may have it.
-            if case .shared? = grants[account] { grants.left[key] = nil; continue }
-            let now = reachable.intersection(boxes)
-            guard !now.isEmpty else { continue }
-            let still = await takeOff(account, now).union(pending(key))
-            // Read again: a start may have added a box meanwhile.
-            grants.left[key] = (grants.left[key] ?? []).filter { !now.contains($0) || still.contains($0) }
+            if case .shared? = grants[account] { continue }
+            await takeOff(account, all ? holders(key) : holders(key).intersection(reachable))
         }
+    }
+
+    // MARK: - A box stops
+
+    /// Seconds a stop waits for its box to be cleared. It then goes on either way.
+    nonisolated static let clearing = 4.0
+
+    /// Tako is about to stop `box`: what was sent goes first, since the box may keep its memory. An
+    /// agent that outlives the stop gets the newest token when its pane attaches, or with the next renewal.
+    /// Also without a link, which ends with the last pane, before the box does; and whatever Tako
+    /// remembers of the box, since its list may be lost.
+    func beforeStop(_ box: String) async {
+        let keys = grants.holding.filter { $0.value[box] != nil }.map(\.key)
+        stopping[box] = sources.now()
+        for (id, use) in uses where use.box == box && use.way == .sent { uses[id]?.secret = nil }
+        let (send, pause) = (send, sources.pause)
+        let cleared = Task { await send(box, BoxSignIn.clearScript, [:]) }
+        guard await Patience.value(of: cleared, orAfter: { await pause(Self.clearing) }) == true else { return }
+        for key in keys { grants.holding[key]?[box] = nil }
+    }
+
+    private func isStopping(_ box: String) -> Bool {
+        stopping[box].map { sources.now().timeIntervalSince($0) < 60 } ?? false
     }
 
     /// The account was removed from Tako: another by its name must not find its sign-in here.
@@ -465,7 +499,9 @@ final class CloudSignIns: ObservableObject {
         case .shared?:
             let detail = account.kind == .codex ? "Boxes get a short-lived access token, never the sign-in itself. This Mac renews it." : "Its token goes to each cloud agent as it starts. Code on a box can use it."
             return CloudSignInStatus(title: "Signed in on your boxes", detail: detail, isReady: true)
-        case .declined?: return CloudSignInStatus(title: "Not sent", detail: "\(name) signs in on each box itself, once.")
+        case .declined?:
+            let left = holders(account.key).count
+            return CloudSignInStatus(title: "Not sent", detail: "\(name) signs in on each box itself, once." + (left == 0 ? "" : " " + SignInWords.notTaken(from: left)))
         case nil: return CloudSignInStatus(title: "Asks at the first start", detail: "Nothing has been sent. Tako asks when you first start a cloud agent on this account.")
         }
     }

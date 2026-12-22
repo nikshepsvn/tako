@@ -31,7 +31,7 @@ start = src.index("    static let browserReadOnlyTools")
 open(sys.argv[2], "w").write("struct ClaudeAdapter {\n" + src[start:src.index("    ]\n", start) + 6] + "}\n")
 PY
 swiftc -swift-version 5 -parse-as-library -Onone Tests/BridgeHarness/Stubs.swift Tests/BridgeHarness/Harness.swift "$OUT/CodexStub.swift" "$OUT/AgyStub.swift" "$OUT/ClaudeStub.swift" \
-  Sources/Shared/*.swift Sources/Tako/IPC/HookServer.swift Sources/Tako/Cloud/HookSecret.swift Sources/Tako/Cloud/CloudRegistry.swift Sources/Tako/Cloud/RemoteHooks.swift Sources/Tako/IPC/Bridge.swift Sources/Tako/IPC/BridgeScope.swift Sources/Tako/IPC/RemoteAgentConfig.swift \
+  Sources/Shared/*.swift Sources/Tako/IPC/HookServer.swift Sources/Tako/Cloud/HookSecret.swift Sources/Tako/Cloud/CloudRegistry.swift Sources/Tako/Cloud/RemoteHooks.swift Sources/Tako/Cloud/ForwardedPorts.swift Sources/Tako/IPC/Bridge.swift Sources/Tako/IPC/BridgeScope.swift Sources/Tako/IPC/RemoteAgentConfig.swift \
   Sources/Tako/IPC/Bridge+Browser.swift Sources/Tako/IPC/CallerWatch.swift \
   $(for f in Reach Proxy Helper Tools Image Agent Server; do echo Sources/Tako/Cloud/Browser/CloudBrowser$f.swift; done) \
   Sources/Tako/Cloud/Browser/DevTools*.swift Sources/Tako/Cloud/Browser/Gzip.swift \
