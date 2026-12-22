@@ -51,6 +51,9 @@ final class DoctorTests: XCTestCase {
         XCTAssertTrue(report.contains("✓ browser (CEF): not started"), report)
         XCTAssertTrue(report.contains("✓ channels: on, registered as tako"), report)
         XCTAssertTrue((12...30).contains(lines.count), "\(lines.count) lines")
+        XCTAssertFalse(report.contains("cloud"), "nothing to say while cloud isn't used")
+        snapshot.cloud = CloudDoctor.lines(CloudDoctor.Facts(now: now))
+        XCTAssertTrue(Doctor.report(snapshot, events: events).contains("\n! cloud: no boat API key"))
     }
 
     func testDoctorFlagsWhatNeedsALook() {
