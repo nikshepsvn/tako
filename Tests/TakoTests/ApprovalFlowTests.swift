@@ -79,6 +79,15 @@ final class ApprovalFlowTests: XCTestCase {
         XCTAssertTrue(api.hasHookApproval)
     }
 
+    func testPhoneModeHoldsAChangeWhenAnyOfItsFilesIsOutside() throws {
+        let (store, api) = fixture()
+        store.setPhoneMode(true)
+        let payload: [String: Any] = ["hook_event_name": "PermissionRequest", "tool_name": "Edit",
+                                      "tool_input": ["file_path": "/tmp/a.swift", "also_changes": ["/tmp/b.swift", "/etc/hosts"]]]
+        store.registerApproval(for: api, source: "codex-app-server", payload: String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)) { _ in }
+        XCTAssertTrue(api.hasHookApproval, "one file outside the workspace holds the whole change")
+    }
+
     // MARK: - ⌘J
 
     func testAttentionGoesToTheBlockedThenTheFailedThenTheUnread() {

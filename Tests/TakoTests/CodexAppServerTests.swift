@@ -59,7 +59,7 @@ final class CodexAppServerTests: XCTestCase {
         withPath.paths = ["/tmp/work/a.swift", "/etc/hosts"]
         let input = try XCTUnwrap(withPath.hookPayload["tool_input"] as? [String: Any])
         XCTAssertEqual(input["also_changes"] as? [String], ["/etc/hosts"], "one yes covers every file, so each is named")
-        XCTAssertNotNil(RiskyRequest.reason(tool: "Edit", request: RiskyRequest.text(tool: "Edit", input: input), workspace: "/tmp/work"))
+        XCTAssertNotNil(RiskyRequest.reason(tool: "Edit", request: RequestDetail.guarded(tool: "Edit", input: input, workspace: "/tmp/work"), workspace: "/tmp/work"))
         withPath.paths = ["/tmp/work/a.swift"]
         XCTAssertEqual((withPath.hookPayload["tool_input"] as? [String: Any])?["file_path"] as? String, "/tmp/work/a.swift")
     }
