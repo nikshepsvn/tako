@@ -241,7 +241,7 @@ init = o["initialize"].get("result", {})
 check("initialize", init.get("serverInfo", {}).get("name") == "tako" and "tools" in init.get("capabilities", {}), init)
 tools = o["tools"].get("result", {}).get("tools", [])
 names = {t["name"] for t in tools}
-expected = {"list_terminals", "send_message", "read_terminal", "set_status", "rename_terminal", "restart_server",
+expected = {"list_terminals", "send_message", "read_terminal", "set_status", "rename_terminal", "restart_server", "stop_server",
             "start_agent", "open_in_browser", "start_server", "wait_for", "agent_changes", "team_board",
             "server_logs", "notify_user"}
 check("tools/list names (mcp__tako__*)", names == expected, sorted(names ^ expected))

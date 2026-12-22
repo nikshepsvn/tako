@@ -113,6 +113,9 @@ struct ControlRequest: Codable {
     /// last poll. Sent, even empty, only by pollers that confirm; an older `ht` leaves it out
     /// and its hand-off counts as delivery, as before.
     var acks: [String]?
+    /// Names this call while it is open, so work held for it can end when its caller hangs up.
+    /// Set by ControlServer; whatever a client sends here is overwritten.
+    var call: String?
 }
 
 /// The most agents one start_agent call may start on the same task.
@@ -180,6 +183,8 @@ struct ControlResponse: Codable {
     var text: String?
     /// For `browser`: the DevTools endpoint the browser is actually listening on.
     var endpoint: String?
+    /// For `browser`: something the agent should be told besides the label in `text`.
+    var note: String?
 
     static func success(text: String? = nil) -> ControlResponse {
         ControlResponse(ok: true, text: text)
