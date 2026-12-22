@@ -6,31 +6,76 @@ import Foundation
 /// It sees only the line. A script written by an earlier request and run by an ordinary name
 /// (`bash scripts/check.sh`) can't be told from any other script.
 enum RiskyCommand {
-    /// Why the line needs the user's yes, or nil.
+    /// Why the line needs the user's yes, or nil. A rule can only add a reason: what the parser
+    /// finds ordinary goes through `Net`.
     static func reason(_ line: String, workspace: String?) -> String? {
-        reason(line, whole: line, place: Place(workspace: workspace), depth: 0)
+        reason(line, work: Work(whole: line), place: Place(workspace: workspace), depth: 0)
     }
 
-    /// `whole` is the request this line is part of, for what only its words can tell.
-    static func reason(_ line: String, whole: String, place: Place, depth: Int) -> String? {
-        guard depth < ShellCommands.depthLimit else { return "a command nested too deep to read" }
-        let (commands, isWhole) = ShellCommands.read(line)
-        // A line the splitter lost its way in is judged by its words as well.
-        if !isWhole, let why = RiskyRequest.textReason(line) { return why }
+    private static let tooLong = "a command too long to check", tooDeep = "a command nested too deep to read", unclosed = "a command that can't be read to its end"
+    /// Reasons that say nothing about a text that was no shell line to begin with.
+    static let unread: Set<String> = [tooLong, tooDeep, unclosed]
+
+    /// The request a line is part of, and what is left to spend on it: the text comes from an
+    /// agent, and the app waits for the answer.
+    final class Work {
+        static let characters = 20_000, variables = 60
+        let whole: String
+        /// None of the words a file of secrets goes by is in it.
+        let namesNoSecret: Bool
+        private var steps = 1_500
+
+        init(whole: String) {
+            self.whole = whole
+            namesNoSecret = whole.utf8.count > Self.characters
+                || whole.range(of: #"\.env|\.ssh|\.aws|\.gnupg|\.kube|keychains|\.netrc|id_rsa|id_ed|secret|credential"#, options: [.regularExpression, .caseInsensitive]) == nil
+        }
+
+        /// Reading a text costs by its length.
+        func read(_ text: String) -> Bool { spend(10 + text.utf8.count / 50) }
+
+        /// False once there is nothing left.
+        func spend(_ cost: Int = 1) -> Bool {
+            steps -= cost
+            return steps > 0
+        }
+    }
+
+    static func reason(_ line: String, work: Work, place: Place, depth: Int) -> String? {
+        guard line.utf8.count <= Work.characters, work.read(line) else { return tooLong }
+        guard depth < ShellCommands.depthLimit else { return tooDeep }
+        let reading = ShellCommands.read(line), commands = reading.commands
+        if reading.isTooDeep { return tooDeep }
         let script = Script(commands: commands)
-        var place = place
+        guard commands.count <= ShellCommands.commandLimit, script.variables.count <= Work.variables else { return tooLong }
+        var place = place, judged: [Judged] = []
         for (index, command) in commands.enumerated() {
-            if let why = redirectReason(command, script) { return why }
+            let texts = Judged(place: place)
+            judged.append(texts)
+            if let why = redirectReason(command, script, texts) { return why }
             for words in script.readings(of: command.words) {
-                let checker = Checker(command: command, index: index, script: script, whole: whole, place: place, depth: depth)
+                guard work.spend() else { return tooLong }
+                let checker = Checker(command: command, index: index, script: script, work: work, judged: texts, place: place, depth: depth)
                 if let why = checker.reason(words) { return why }
                 place.follow(words)
             }
         }
-        return nil
+        guard reading.isWhole else { return RiskyRequest.textReason(line) ?? unclosed }
+        if runsDownloadInBlock(line, commands) { return "piping a download into a shell" }
+        return Net.reason(line, reading, judged)
     }
 
-    private static func redirectReason(_ command: ShellCommand, _ script: Script) -> String? {
+    /// `curl … | (cd /tmp && bash)`: every command of a block reads what is piped into the block.
+    private static func runsDownloadInBlock(_ line: String, _ commands: [ShellCommand]) -> Bool {
+        func program(_ command: ShellCommand) -> String { withoutPrefixes(command.words).first.map(Programs.name(of:)) ?? "" }
+        guard let from = commands.firstIndex(where: { ["curl", "wget"].contains(program($0)) }),
+              line.range(of: #"\|&?\s*([({]|(while|until|if|for)\b)"#, options: .regularExpression) != nil else { return false }
+        return commands[(from + 1)...].contains { command in
+            Programs.shells.contains(program(command)) && withoutPrefixes(command.words).dropFirst().allSatisfy { $0.hasPrefix("-") }
+        }
+    }
+
+    private static func redirectReason(_ command: ShellCommand, _ script: Script, _ judged: Judged) -> String? {
         let outputs = script.readings(of: command.outputs).flatMap { $0 }, inputs = script.readings(of: command.inputs).flatMap { $0 }
         if outputs.contains(where: RiskyRequest.isShellStartupFile) { return "a write to a shell startup file" }
         if (outputs + inputs).contains(where: { Secrets.isFile($0, isPath: true) }) { return Secrets.why }
@@ -38,14 +83,16 @@ enum RiskyCommand {
         // What a block is given goes to a command inside it: `{ psql; } <<EOF`.
         if let input = command.input, ["}", "done", "fi", nil].contains(command.words.first) {
             if let why = Code.reason(input) ?? (deletesData(input) ? Rules.deletesData : nil) { return why }
+            judged.texts.insert(input)
         }
         return outputs.contains(where: Rules.isDatabaseFile) ? Rules.deletesData : nil
     }
 
     static func deletesData(_ text: String) -> Bool {
-        text.range(of: #"\bdelete\s+from\s+\S|\btruncate\s+(table\s+)?["`\w]|\bdrop\s+(table|database|schema|view|index|column|materialized)\b"#,
-                   options: [.regularExpression, .caseInsensitive]) != nil
+        dataLoss.matches(text)
     }
+
+    private static let dataLoss = Pattern(#"\bdelete\s+from\s+\S|\btruncate\s+(table\s+)?["`\w]|\bdrop\s+(table|database|schema|view|index|column|materialized)\b"#)
 
     static func programName(_ word: String) -> String { (word as NSString).lastPathComponent }
 
@@ -57,7 +104,10 @@ enum RiskyCommand {
     }
 
     static func isAssignment(_ word: String) -> Bool {
-        word.range(of: #"^[A-Za-z_][A-Za-z0-9_]*\+?="#, options: .regularExpression) != nil
+        guard let equals = word.utf8.firstIndex(of: UInt8(ascii: "=")), let first = word.utf8.first, !(48...57).contains(first) else { return false }
+        var name = word.utf8[..<equals]
+        if name.last == UInt8(ascii: "+") { name = name.dropLast() }
+        return !name.isEmpty && name.allSatisfy { $0 == 95 || (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) }
     }
 
     // MARK: - Where a command runs
@@ -111,7 +161,7 @@ enum RiskyCommand {
         /// Files the line writes, moves or downloads in a way their text can't be followed, by name, and by what.
         let made: [String: String]
         /// Every value each variable is given, since which one holds isn't worked out.
-        private let variables: [String: [String]]
+        let variables: [String: [String]]
 
         init(commands: [ShellCommand]) {
             self.commands = commands
@@ -145,11 +195,12 @@ enum RiskyCommand {
 
         /// The command with the variables set on this line filled in: `F=prod.db; rm $F`.
         func readings(of words: [String]) -> [[String]] {
-            variables.reduce([words]) { readings, variable in
+            guard !variables.isEmpty, words.contains(where: { $0.contains("$") }) else { return [words] }
+            return variables.reduce([words]) { readings, variable in
+                guard words.contains(where: { $0.contains("$" + variable.key) || $0.contains("${" + variable.key + "}") }) else { return readings }
+                guard readings.count * variable.value.count <= 100 else { return readings }
                 let pattern = #"\$(\{"# + variable.key + #"\}|"# + variable.key + #"\b)"#
-                guard words.contains(where: { $0.range(of: pattern, options: .regularExpression) != nil }) else { return readings }
-                let filled = readings.flatMap { reading in variable.value.map { Self.fill(reading, pattern, $0) } }
-                return filled.count > 200 ? readings : filled
+                return readings.flatMap { reading in variable.value.map { Self.fill(reading, pattern, $0) } }
             }
         }
 
@@ -185,28 +236,40 @@ enum RiskyCommand {
         let command: ShellCommand
         let index: Int
         let script: Script
-        let whole: String
+        let work: Work
+        let judged: Judged
         var place: Place
         let depth: Int
+        /// How many wrappers it is inside: `env nice time …`.
+        var wraps = 0
 
         func reason(_ words: [String]) -> String? {
             let words = withoutPrefixes(words)
             guard let first = words.first else { return nil }
             let args = Array(words.dropFirst())
-            return Secrets.reason(programName(first), args, source: script.source(of: index)) ?? judge(first, args)
+            if !work.namesNoSecret, let why = Secrets.reason(programName(first), args, source: script.source(of: index)) { return why }
+            return judge(first, args)
         }
 
-        private func run(_ text: String) -> String? { RiskyCommand.reason(text, whole: whole, place: place, depth: depth + 1) }
+        private func run(_ text: String) -> String? {
+            judged.texts.insert(text)
+            guard judged.lines.insert(text).inserted else { return nil }
+            return RiskyCommand.reason(text, work: work, place: place, depth: depth + 1)
+        }
 
         /// A program and its arguments, whether typed first or handed to a wrapper.
         private func judge(_ word: String, _ args: [String]) -> String? {
-            // `npx vercel@latest` runs vercel, `python3.12` python.
-            let name = programName(word).split(separator: "@").first.map(String.init) ?? ""
+            guard wraps < 12 else { return tooDeep }
+            guard work.spend() else { return tooLong }
+            var inner = self
+            inner.wraps += 1
+            return inner.decide(word, args)
+        }
+
+        private func decide(_ word: String, _ args: [String]) -> String? {
             // What runs is known only once it runs: `$CMD`, `$(which rm)`, xargs' `{}`.
-            if word.contains("$") || word == "{}", let why = RiskyRequest.textReason(whole) { return why }
-            // A Mac's disk doesn't tell RM from rm.
-            let spelled = Programs.isKnown(name) ? name : name.lowercased()
-            let program = name.range(of: #"^python[\d.]*$"#, options: .regularExpression) != nil ? "python" : Programs.isKnown(spelled) ? spelled : name
+            if word.contains("$") || word == "{}", let why = RiskyRequest.textReason(work.whole) { return why }
+            let program = Programs.name(of: word)
             if Programs.shells.contains(program) { return shell(args) }
             if program == "eval" { return inline(args) }
             if program == "source" || program == "." { return args.first.flatMap { $0.hasPrefix("$(…)") ? inline([$0]) : file($0, []) } }
@@ -214,13 +277,13 @@ enum RiskyCommand {
             if Programs.interpreters.contains(program) { return interpreter(program, args) }
             if Programs.wrappers.contains(program), let why = wrapped(program, args) { return why }
             if let why = Rules.reason(program, args, command: command, place: place) ?? sql(program, args) { return why }
-            if program == "git" { return Rules.commandsInGit(args).lazy.compactMap(run).first }
-            if program == "find" || program == "fd" { return Rules.commandsInFind(args).lazy.compactMap { judge($0[0], Array($0.dropFirst())) }.first }
+            if program == "git" { return Rules.commandsInGit(args).firstReason(run) }
+            if program == "find" || program == "fd" { return Rules.commandsInFind(args).firstReason { judge($0[0], Array($0.dropFirst())) } }
             // `vim -c '!git push'`
-            if ["vim", "vi", "nvim"].contains(program) { return args.lazy.filter { $0.contains("!") }.compactMap { run(String($0.drop { $0 != "!" }.dropFirst())) }.first }
+            if ["vim", "vi", "nvim"].contains(program) { return args.filter { $0.contains("!") }.firstReason { run(String($0.drop { $0 != "!" }.dropFirst())) } }
             // They run later what they are given now.
-            if ["at", "batch", "crontab"].contains(program), command.piped || command.input != nil { return RiskyRequest.textReason(whole) }
-            if program == "awk" || program == "gawk" { return args.lazy.compactMap(code).first }
+            if ["at", "batch", "crontab"].contains(program), command.piped || command.input != nil { return RiskyRequest.textReason(work.whole) }
+            if program == "awk" || program == "gawk" { return args.firstReason(code) }
             let isHost = program == "railway" || program == "heroku"
             return Programs.ordinary.contains(program) || (Programs.wrappers.contains(program) && !isHost) ? nil : unknown(word, args)
         }
@@ -258,15 +321,21 @@ enum RiskyCommand {
             if args.contains(where: { $0.contains("$(…)") }), first.hasPrefix("$(…)"),
                // `$(<setup.sh)` is a `cat` without the word.
                script.commands.contains(where: { $0.words.first.map { unread.contains(programName($0)) } ?? !$0.inputs.isEmpty }) { return pipedShell }
-            return run(first) ?? (args.count > 1 ? run(args.joined(separator: " ")) : nil) ?? sqlInside(first)
+            if let why = run(first) { return why }
+            if args.count > 1 {
+                if let why = run(args.joined(separator: " ")) { return why }
+                judged.texts.formUnion(args)
+            }
+            return sqlInside(first)
         }
 
         /// `sh -c 'psql' < drop.sql`: what the shell is given goes on to the client.
         private func sqlInside(_ text: String) -> String? {
             guard command.input != nil || command.piped || !command.inputs.isEmpty else { return nil }
-            return ShellCommands.parse(text).lazy.map { withoutPrefixes($0.words) }.compactMap { words in
-                words.first.flatMap { sql(programName($0), Array(words.dropFirst())) }
-            }.first
+            return ShellCommands.parse(text).firstReason { command in
+                let words = withoutPrefixes(command.words)
+                return words.first.flatMap { sql(programName($0), Array(words.dropFirst())) }
+            }
         }
 
         /// A script run by its path. Its name is all there is to go by, unless this line wrote it.
@@ -275,7 +344,7 @@ enum RiskyCommand {
             if let text = script.written[name], let why = run(text) ?? code(text) { return why }
             if let maker = script.made[name] {
                 if maker == "curl" || maker == "wget" { return "running a download nobody has read" }
-                if let why = RiskyRequest.textReason(whole) { return why }
+                if let why = RiskyRequest.textReason(work.whole) { return why }
             }
             if let why = Rules.reason(name, args, command: command, place: place) { return why }
             // Any other flag, `--dry-run` too, does only what the script makes of it.
@@ -284,7 +353,10 @@ enum RiskyCommand {
 
         /// Code in another language, given on the line: only its words and strings can be read.
         private func code(_ text: String) -> String? {
-            Code.reason(text) ?? Code.commands(in: text).lazy.compactMap(run).first
+            judged.texts.insert(text)
+            guard judged.codes.insert(text).inserted else { return nil }
+            guard work.read(text) else { return tooLong }
+            return Code.reason(text) ?? Code.commands(in: text).firstReason(run)
         }
 
         private func interpreter(_ program: String, _ args: [String]) -> String? {
@@ -292,7 +364,7 @@ enum RiskyCommand {
             var rest = args[...]
             if program == "deno", let action = rest.first {
                 rest = rest.dropFirst()
-                if action == "eval" { return rest.lazy.compactMap(code).first }
+                if action == "eval" { return rest.firstReason(code) }
                 if action != "run" { return action == "task" ? Rules.runner("deno", Array(rest)) : nil }
             }
             while let flag = rest.first, flag.hasPrefix("-"), flag != "-" {
@@ -300,7 +372,7 @@ enum RiskyCommand {
                 if program == "python", flag == "-m" { return rest.first.flatMap { judge($0, Array(rest.dropFirst())) } }
                 if program == "python", flag.hasPrefix("-c"), flag.count > 2 { return code(String(flag.dropFirst(2))) }
                 if flag.hasPrefix("--eval=") || flag.hasPrefix("--print=") { return code(flag) }
-                if Programs.givesCode(program, flag) { return rest.lazy.compactMap(code).first }
+                if Programs.givesCode(program, flag) { return rest.firstReason(code) }
                 if program == "node", flag == "--check" || flag == "-c" { return nil }
                 if program == "node", flag == "--run" { return rest.first.flatMap { ScriptName.reason($0) } }
                 if Programs.interpreterValueFlags.contains(flag) { rest = rest.dropFirst() }
@@ -332,7 +404,7 @@ enum RiskyCommand {
             }
             // Only npm needs `run`: `yarn release` runs the script, `yarn vercel` the program.
             guard program != "npm", !Programs.packageCommands.contains(action) else { return nil }
-            if program == "bun", args.contains(where: { $0 == "-e" || $0 == "--eval" }) { return args.lazy.compactMap(code).first }
+            if program == "bun", args.contains(where: { $0 == "-e" || $0 == "--eval" }) { return args.firstReason(code) }
             return (ScriptName.isPath(action) ? nil : ScriptName.reason(action)) ?? judge(action, rest)
         }
 
@@ -381,7 +453,7 @@ enum RiskyCommand {
             if Rules.asksForHelp(args) { return nil }
             if let why = file(word, args) { return why }
             if let input = command.input, let why = Code.reason(input) { return why }
-            if let why = args.lazy.filter({ $0.contains(where: \.isWhitespace) }).compactMap({ run($0) ?? code($0) }).first { return why }
+            if let why = args.filter({ $0.contains(where: \.isWhitespace) }).firstReason({ run($0) ?? code($0) }) { return why }
             if let why = ScriptName.reason(ofSubcommands: Rules.withoutFlags(args)) { return why }
             for (index, arg) in args.enumerated() where Rules.names.contains(programName(arg)) && index + 1 < args.count {
                 if let why = Rules.reason(programName(arg), Array(args[(index + 1)...]), command: command, place: place) { return why }
