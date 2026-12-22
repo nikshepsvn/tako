@@ -106,16 +106,42 @@ extension SessionStore {
     // MARK: - Dispatch to several agents
 
     /// Starts one agent per entry in `kinds` on the same task, each in its own worktree, so their
-    /// results can be compared side by side and the best one merged.
-    func dispatch(_ task: String, kinds: [SessionKind], cwd: String, options: AgentOptions?) {
-        for (index, spec) in dispatchSpecs(task, kinds: kinds, cwd: cwd, options: options).enumerated() {
-            let select = index == 0
-            Task { @MainActor [weak self, spec] in
-                guard let self else { return }
-                await self.launch(spec, select: select, isolateIfPossible: true, task: task)
+    /// results can be compared side by side and the best one merged. `completion` hears whether
+    /// any started, so the task's text can be kept when none did.
+    func dispatch(_ task: String, kinds: [SessionKind], cwd: String, options: AgentOptions?,
+                  completion: @escaping @MainActor (Bool) -> Void = { _ in }) {
+        let specs = dispatchSpecs(task, kinds: kinds, cwd: cwd, options: options)
+        guard specs.count > 1 else {
+            Task { @MainActor [weak self] in
+                guard let self, let spec = specs.first else { return completion(false) }
+                await self.launch(spec, isolateIfPossible: true, task: task)
+                completion(true)
+            }
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return completion(false) }
+            completion(await self.race(specs, task: task, in: cwd))
+        }
+    }
+
+    /// Racers never share a folder: they would overwrite each other's work, and there would be
+    /// nothing to compare. One that can't get its own isn't started, and the user hears why.
+    private func race(_ specs: [LaunchSpec], task: String, in cwd: String) async -> Bool {
+        if let refusal = await Task.detached(operation: { RaceRules.refusal(folder: cwd) }).value {
+            report(refusal)
+            return false
+        }
+        var started = 0, refusals: [String] = []
+        for spec in specs {
+            switch await launchRacer(spec, select: started == 0, task: task) {
+            case .success: started += 1
+            case .failure(let refusal): refusals.append(refusal.why)
             }
         }
-        if kinds.count > 1, layout == .focus { setLayout(.grid) }
+        if started > 1, layout == .focus { setLayout(.grid) }
+        if let why = refusals.first { report(RaceRules.partial(started: started, of: specs.count, why: why)) }
+        return started > 0
     }
 
     /// The agents `dispatch` starts: named from the task, and sharing one race when there are several.

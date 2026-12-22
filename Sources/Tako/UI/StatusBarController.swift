@@ -44,7 +44,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             let entry = NSMenuItem(title: title, action: #selector(open(_:)), keyEquivalent: "")
             entry.target = self
             entry.representedObject = session.id
-            if let line = session.state.needsAttention ? session.pendingRequest ?? session.state.detail : session.agentStatus ?? session.summary {
+            if let line = session.state.needsAttention ? session.pendingDetail?.excerpt(limit: 1500).text ?? session.pendingRequest ?? session.state.detail : session.agentStatus ?? session.summary {
                 entry.toolTip = line
             }
             entry.image = NSImage(systemSymbolName: session.state.needsAttention ? "circle.fill" : "circle", accessibilityDescription: nil)

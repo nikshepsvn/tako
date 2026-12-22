@@ -99,7 +99,7 @@ extension SessionStore {
             }
             session.apply(.codexTurnComplete, source: "codex notify")
             checkpoint(session, phase: .end, prompt: "")
-            refreshReview(session)
+            refreshReview(session, turnEnded: true)
         default:
             break
         }
@@ -119,11 +119,14 @@ extension SessionStore {
         // So does the held call's own PreToolUse, which can arrive after its PermissionRequest.
         let toolEvent = ["PreToolUse", "PostToolUse", "PostToolUseFailure"].contains(event)
         let held = toolEvent && session.hasHookApproval ? session.heldToolCall : nil
-        let parallelTool = held.map { $0.matches(json) ? event == "PreToolUse" : $0.runsAlongside(json) } ?? false
+        // Nor does the end of a call allowed a moment ago, while the next request is held.
+        let allowedOneEnded = toolEvent && event != "PreToolUse" && session.finishAllowedCall(json)
+        let parallelTool = held.map { allowedOneEnded || ($0.matches(json) ? event == "PreToolUse" : $0.runsAlongside(json)) } ?? false
         // A tool call moving on means a prompt held open was answered in the terminal itself.
         if !parallelTool, held != nil || ["PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "UserPromptSubmit"].contains(event) {
             // A turn ending or a new prompt means nothing in line is still waiting either.
             if ["Stop", "StopFailure", "UserPromptSubmit"].contains(event) { dropAllApprovals(for: session) } else { dropApproval(for: session) }
+            if event == "Stop" || event == "UserPromptSubmit" { session.allowedToolCalls = [] }
             session.pendingQuestion = nil
         }
 
@@ -149,18 +152,22 @@ extension SessionStore {
                 }
             }
             session.readyForReview = false
+            session.editedThisTurn = false
             session.agentStatus = nil
         case "PreToolUse":
             if let tool = json["tool_name"] as? String {
                 let input = json["tool_input"] as? [String: Any] ?? [:]
-                let text = AgentText.describeTool(name: tool, input: input, cwd: cwd)
+                let call = PendingToolCall(tool: tool, input: input, cwd: cwd, workspace: session.spec.workPath)
+                let text = call.summary
                 session.activity = text
                 if !parallelTool {
                     session.pendingRequest = text
+                    session.pendingCall = call
                     question = tool == "AskUserQuestion" ? PendingQuestion.parse(toolInput: input) : nil
                     session.pendingQuestion = question
                 }
                 let isEdit = ["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"].contains(tool)
+                if isEdit { session.editedThisTurn = true }
                 if tool != "Read" && tool != "Glob" && tool != "Grep" { session.record(isEdit ? .edit : .tool, text) }
             }
         case "PostToolUse", "PostToolUseFailure":
@@ -173,7 +180,7 @@ extension SessionStore {
                 session.summary = summarize(last)
                 session.record(.done, summarize(last, limit: 200) ?? "Turn complete")
             }
-            refreshReview(session)
+            refreshReview(session, turnEnded: true)
         case "StopFailure":
             session.activity = nil
             let reason = failureReason(type: json["error"] as? String, details: json["error_details"] as? String, limits: limits(for: session))
@@ -260,17 +267,22 @@ extension SessionStore {
         }
     }
 
-    /// After a turn: recompute the diff and mark the agent ready for review when it changed files.
-    func refreshReview(_ session: TerminalSession) {
+    /// Recomputes the diff and, after a turn, marks the agent ready for review when it changed files.
+    func refreshReview(_ session: TerminalSession, turnEnded: Bool = false) {
         guard !session.spec.isCloud else { return }
-        let path = session.spec.workPath
-        let base = session.spec.baseBranch
-        DispatchQueue.global(qos: .utility).async {
+        let path = session.spec.workPath, base = session.spec.baseBranch, id = session.id.uuidString
+        let turn = OwnChanges.Turn(ownFolder: session.spec.isWorktree, edited: session.editedThisTurn,
+                                   fromMessage: session.turnIsMessage, checkpointed: AppSettings.checkpointsEnabled)
+        // Behind the turn's closing checkpoint, which shares this queue.
+        checkpointQueue(for: session).async {
             let stat = Review.diffStat(at: path, base: base)
+            let changed = turnEnded && OwnChanges.happened(in: turn, at: path, session: id)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     session.diffStat = stat
-                    if let stat, !stat.isEmpty, session.state == .idle { session.readyForReview = true }
+                    if changed { session.hasUnreviewedWork = true }
+                    // What an earlier turn changed still wants a review after one that changed nothing.
+                    if turnEnded, session.hasUnreviewedWork, let stat, !stat.isEmpty, session.state == .idle { session.readyForReview = true }
                 }
             }
         }

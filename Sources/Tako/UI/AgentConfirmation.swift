@@ -1,0 +1,130 @@
+import AppKit
+
+/// Something an agent asks Tako itself to do (start a server or an agent, close a terminal), which
+/// needs the user's yes. The user didn't open it and may be typing, here or in another app, so it
+/// floats over the window without taking the keyboard, and no key means Allow: the next Return
+/// belongs to whatever they were writing.
+@MainActor
+final class AgentConfirmation: NSObject {
+    let id = UUID()
+    let title: String
+    let message: String
+    private let alert = NSAlert()
+    private(set) var buttons: (allow: NSButton, deny: NSButton)?
+    private var completion: ((Bool) -> Void)?
+
+    var panel: NSWindow { alert.window }
+
+    /// More than this scrolls inside the alert, so its buttons never leave the screen.
+    private static let rows = 12, columns = 44
+    private static let scrollSize = NSSize(width: 320, height: 200)
+
+    init(title: String, message: String, completion: @escaping (Bool) -> Void) {
+        self.title = title
+        self.message = message
+        self.completion = completion
+        super.init()
+        let request = RequestDetail(summary: message)
+        alert.messageText = title
+        if request.preview(rows: Self.rows, columns: Self.columns).isWhole {
+            alert.informativeText = request.text
+        } else {
+            alert.accessoryView = Self.scrolling(request.text)
+        }
+        // NSAlert gives its first button Return; its own actions end a modal session there isn't.
+        let allow = alert.addButton(withTitle: "Allow"), deny = alert.addButton(withTitle: "Don't Allow")
+        alert.layout()
+        for button in [allow, deny] {
+            button.keyEquivalent = ""
+            button.target = self
+        }
+        allow.action = #selector(allowed)
+        deny.action = #selector(denied)
+        buttons = (allow, deny)
+        panel.defaultButtonCell = nil
+        (panel as? NSPanel)?.becomesKeyOnlyIfNeeded = true
+        panel.hidesOnDeactivate = false
+    }
+
+    /// Over the window when it is on screen, else on its own. Never key, never activating Tako.
+    func show(over window: NSWindow?) {
+        if let window, window.isVisible, !window.isMiniaturized {
+            let frame = window.frame, size = panel.frame.size
+            panel.setFrameOrigin(NSPoint(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2))
+            window.addChildWindow(panel, ordered: .above)
+        } else {
+            panel.center()
+            panel.orderFront(nil)
+        }
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [
+            .announcement: title + ". " + message, .priority: NSAccessibilityPriorityLevel.high.rawValue,
+        ])
+    }
+
+    @objc private func allowed() { finish(true) }
+    @objc private func denied() { finish(false) }
+
+    private func finish(_ answer: Bool) {
+        guard let completion else { return }
+        self.completion = nil
+        panel.parent?.removeChildWindow(panel)
+        panel.orderOut(nil)
+        completion(answer)
+    }
+
+    private static func scrolling(_ text: String) -> NSView {
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(origin: .zero, size: scrollSize)
+        if let view = scroll.documentView as? NSTextView {
+            view.string = text
+            view.isEditable = false
+            view.font = Typeface.codeSmallNS
+        }
+        return scroll
+    }
+}
+
+/// The confirmations agents have raised, shown one at a time in the order they came.
+@MainActor
+final class AgentConfirmations {
+    private(set) var waiting: [AgentConfirmation] = []
+    private let notifier: AttentionNotifier
+    private let window: () -> NSWindow?
+
+    init(notifier: AttentionNotifier, window: @escaping () -> NSWindow?) {
+        self.notifier = notifier
+        self.window = window
+    }
+
+    func ask(_ title: String, _ message: String, completion: @escaping (Bool) -> Void) {
+        var id: UUID?
+        let confirmation = AgentConfirmation(title: title, message: message) { [weak self] answer in
+            if let id { self?.answered(id) }
+            completion(answer)
+        }
+        id = confirmation.id
+        waiting.append(confirmation)
+        if waiting.count == 1 { confirmation.show(over: window()) }
+        guard !NSApp.isActive else { return }
+        notifier.postConfirmation(id: confirmation.id, title: title, body: message)
+        if !TestHost.isActive { NSApp.requestUserAttention(.criticalRequest) }
+    }
+
+    /// The user came to answer: from a banner, or by bringing the window back.
+    func bringForward() {
+        guard let first = waiting.first else { return }
+        first.panel.parent?.removeChildWindow(first.panel)
+        first.show(over: window())
+    }
+
+    /// Hiding the window takes the floating question with it; it comes back with the window.
+    func showIfHidden() {
+        if let first = waiting.first, !first.panel.isVisible { first.show(over: window()) }
+    }
+
+    private func answered(_ id: UUID) {
+        waiting.removeAll { $0.id == id }
+        notifier.clearConfirmation(id: id)
+        waiting.first?.show(over: window())
+    }
+}

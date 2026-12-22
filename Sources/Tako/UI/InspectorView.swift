@@ -199,7 +199,7 @@ private struct ChangesView: View {
             if files.isEmpty {
                 EmptyMessage(symbol: loading ? "hourglass" : "checkmark.circle",
                              title: loading ? "Reading changes…" : emptyTitle,
-                             detail: loading ? "" : "Changes \(session.label) makes appear here. Double-click a line to leave a comment for it.")
+                             detail: loading ? "" : "Changes \(session.label) makes appear here. Double-click a line, or press C on it, to leave a comment.")
             } else {
                 fileList
                 Hairline()
@@ -209,7 +209,10 @@ private struct ChangesView: View {
             footer
         }
         .task(id: LoadKey(stat: session.diffStat, scope: scope, whitespace: ignoreWhitespace, turns: session.turns)) { await load() }
-        .onAppear { session.readyForReview = false }
+        .onAppear {
+            session.readyForReview = false
+            session.hasUnreviewedWork = false
+        }
         .onReceive(store.$reviewTurn) { turn in
             guard let turn else { return }
             scope = .turn(turn)
@@ -289,6 +292,7 @@ private struct ChangesView: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .help("View options")
+            .accessibilityLabel("View options")
         }
         .padding(.horizontal, Space.m)
         .frame(height: Size.barHeight + Space.xs)
@@ -409,7 +413,8 @@ private struct ChangesView: View {
                 } else {
                     Button("Commit…") { committing = true }
                         .buttonStyle(.secondaryAction)
-                        .disabled(files.isEmpty)
+                        .disabled(files.isEmpty || agentBusy)
+                        .help(agentBusy ? "Wait for \(session.label) to finish its turn" : "Commit everything in \(session.label)'s folder")
                 }
                 Menu("More") {
                     Button("Push") { let directory = path; run { Review.push(at: directory) } }
@@ -585,11 +590,13 @@ private struct ChangesView: View {
 
 /// Writes the message (with the agent's help), then commits.
 private struct CommitSheet: View {
-    let session: TerminalSession
+    @ObservedObject var session: TerminalSession
     let scope: Review.Scope
     let finish: (String?) -> Void
-    @State private var message = ""
+    @State private var draft = CommitDraft()
     @State private var writing = false
+
+    private var agentBusy: Bool { session.state == .working || session.state == .starting || session.state.needsAttention }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
@@ -597,18 +604,30 @@ private struct CommitSheet: View {
             Text("Commits everything in \(shortPath(session.spec.workPath)).")
                 .font(Typeface.callout)
                 .foregroundStyle(Tone.muted)
-            TextEditor(text: $message)
+            TextEditor(text: $draft.message)
                 .font(Typeface.code)
                 .scrollContentBackground(.hidden)
                 .padding(Space.s)
                 .frame(minHeight: 120)
                 .background(Tone.surface, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
                 .overlay(alignment: .topLeading) {
-                    if message.isEmpty && !writing {
+                    if draft.message.isEmpty && !writing {
                         Text("Message").font(Typeface.code).foregroundStyle(Tone.faint).padding(Space.s + Space.xs)
                             .allowsHitTesting(false)
                     }
                 }
+                .accessibilityLabel("Commit message")
+            if draft.offered != nil {
+                HStack(spacing: Space.s) {
+                    Text("A draft is ready. What you typed is kept.").font(Typeface.caption).foregroundStyle(Tone.muted)
+                    Button("Use Draft") { draft.useOffered() }.buttonStyle(.secondaryAction).controlSize(.small)
+                }
+            }
+            if agentBusy {
+                Text("\(session.label) is still working. Commit once its turn ends, so half an edit doesn't go in.")
+                    .font(Typeface.caption)
+                    .foregroundStyle(Palette.attention)
+            }
             HStack(spacing: Space.s) {
                 Button {
                     write()
@@ -622,17 +641,19 @@ private struct CommitSheet: View {
                 Button("Cancel") { finish(nil) }
                     .buttonStyle(.secondaryAction)
                     .keyboardShortcut(.cancelAction)
-                Button("Commit") { finish(message.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                // ⌘Return, since Return is a new line in the message.
+                Button("Commit") { finish(draft.trimmed) }
                     .buttonStyle(.primaryAction)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(draft.trimmed.isEmpty || agentBusy)
+                    .help(agentBusy ? "Wait for \(session.label) to finish its turn" : "Commit (⌘Return)")
             }
         }
         .padding(Space.l)
         .frame(width: 480)
         .background(Tone.deep)
         .onAppear {
-            if message.isEmpty { write() }
+            if draft.message.isEmpty { write() }
         }
     }
 
@@ -645,8 +666,8 @@ private struct CommitSheet: View {
                 CommitWriter.commitMessage(diff: Review.patchText(at: path, base: base, scope: scope), context: context, at: path)
             }.value
             writing = false
-            if let text { message = text } else if message.isEmpty {
-                message = String((context ?? "Changes from \(session.label)").trimmingCharacters(in: CharacterSet(charactersIn: "› ")).prefix(72))
+            if let text { draft.receive(text) } else if draft.message.isEmpty {
+                draft.receive(String((context ?? "Changes from \(session.label)").trimmingCharacters(in: CharacterSet(charactersIn: "› ")).prefix(72)))
             }
         }
     }
@@ -853,6 +874,14 @@ private struct TurnRow: View {
     let session: TerminalSession
     let store: SessionStore
     @State private var hovering = false
+    @FocusState private var focused: Bool
+
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: Radius.row, style: .continuous) }
+
+    private func showChanges() {
+        store.reviewTurn = turn.index
+        store.inspectorTab = .changes
+    }
 
     var body: some View {
         HStack(spacing: Space.s) {
@@ -868,19 +897,28 @@ private struct TurnRow: View {
                     .foregroundStyle(turn.end == nil ? Palette.working : Tone.faint)
             }
             Spacer(minLength: Space.xs)
-            if hovering {
-                Button("Changes") {
-                    store.reviewTurn = turn.index
-                    store.inspectorTab = .changes
-                }
-                .buttonStyle(.secondaryAction)
-                .controlSize(.small)
+            if hovering || focused {
+                Button("Changes", action: showChanges)
+                    .buttonStyle(.secondaryAction)
+                    .controlSize(.small)
+                    .accessibilityHidden(true)
             }
         }
         .padding(Space.xs)
-        .background(hovering ? Tone.surface : .clear, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
+        .background(hovering || focused ? Tone.surface : .clear, in: shape)
+        .contentShape(shape)
         .onHover { hovering = $0 }
+        .focusable(interactions: .activate)
+        .focused($focused)
+        .focusEffectDisabled()
+        .overlay(shape.strokeBorder(focused ? Tone.focus : .clear))
+        .onKeyPress(keys: [.return, .space], phases: .down) { _ in
+            showChanges()
+            return .handled
+        }
         .help(turn.prompt)
+        .accessibilityElement(children: .combine)
+        .accessibilityAction(named: "Changes", showChanges)
     }
 }
 
@@ -928,6 +966,7 @@ private struct FollowUp: View {
                 .fixedSize()
                 .disabled(text.isEmpty)
                 .help(busy ? "Queue for after this turn (Return). More: send now." : "Send (Return)")
+                .accessibilityLabel(busy ? "Queue message" : "Send message")
             }
             .padding(Space.s)
             .background(Tone.surface, in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))

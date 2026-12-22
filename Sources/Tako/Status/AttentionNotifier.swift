@@ -33,12 +33,19 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     var onApprovalAction: ((UUID, PromptAnswer) -> Void)?
     /// A Tako Link banner was clicked: show Sumi, where its messages and approvals are.
     var onLinkActivate: (() -> Void)?
+    /// A banner about something an agent asks Tako itself to do was clicked: show the question.
+    var onConfirmationActivate: (() -> Void)?
     /// Whether the user is looking at the session right now (its tile on screen in the key
     /// window): a banner would only repeat what they see.
     var isLooking: ((TerminalSession) -> Bool)?
     let sink: NotificationSink
     private var gate = NotificationGate()
     private var flushScheduled = false
+    /// Who has a banner held at the gate, to ask when it goes out whether it is still true.
+    private var held: [UUID: () -> TerminalSession?] = [:]
+    /// The request each session's banner on screen is about. A banner left over from an earlier
+    /// request must not answer the next one.
+    private var bannerRequests: [UUID: UUID] = [:]
     /// Banners shown and held back since the last hourly health line (`takeCounts`): the gate's
     /// work, for `ht doctor`, without a log line per banner.
     private(set) var counts = (sent: 0, suppressed: 0)
@@ -46,6 +53,9 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     private static let approvalCategory = "dev.tako.approval"
     private static let allowAction = "allow"
     private static let denyAction = "deny"
+    /// For a request too long for a banner: reading it comes before allowing it.
+    private static let longApprovalCategory = "dev.tako.approval.long"
+    private static let showAction = "show"
 
     init(sink: NotificationSink? = nil) {
         self.sink = sink ?? (TestHost.isActive ? RecordingNotificationSink() : SystemNotificationSink())
@@ -58,7 +68,9 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         let allow = UNNotificationAction(identifier: Self.allowAction, title: "Allow", options: [])
         let deny = UNNotificationAction(identifier: Self.denyAction, title: "Deny", options: [.destructive])
         let category = UNNotificationCategory(identifier: Self.approvalCategory, actions: [allow, deny], intentIdentifiers: [], options: [])
-        center.setNotificationCategories([category])
+        let show = UNNotificationAction(identifier: Self.showAction, title: "Read It", options: [.foreground])
+        let long = UNNotificationCategory(identifier: Self.longApprovalCategory, actions: [show, deny], intentIdentifiers: [], options: [])
+        center.setNotificationCategories([category, long])
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
@@ -74,7 +86,9 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         let item = NotificationGate.Item(sessionID: session.id, label: session.label, kind: kind, title: title, body: body)
         switch gate.offer(item, now: now) {
         case .deliver(let delivery): show(delivery)
-        case .hold(let until): scheduleFlush(at: until)
+        case .hold(let until):
+            held[session.id] = { [weak session] in session }
+            scheduleFlush(at: until)
         case .drop: counts.suppressed += 1
         }
     }
@@ -91,7 +105,17 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// Sends what the gate held back, coalesced.
     func flushHeld(now: Date = Date()) {
         flushScheduled = false
-        if let delivery = gate.flush(now: now) { show(delivery) }
+        let sessions = held
+        held = [:]
+        let delivery = gate.flush(now: now) { item in
+            guard item.kind == .needsYou else { return true }
+            guard let session = sessions[item.sessionID]?() else { return false }
+            // A request held since then has a banner of its own.
+            let current = session.state.needsAttention && !session.hasHookApproval && self.isLooking?(session) != true
+            if !current { self.counts.suppressed += 1 }
+            return current
+        }
+        if let delivery { show(delivery) }
     }
 
     private func scheduleFlush(at date: Date) {
@@ -106,16 +130,24 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
         counts.sent += 1
         // Held ones coalesced into this banner were suppressed as banners of their own.
         counts.suppressed += max(0, delivery.count - 1)
-        deliver(identifier: UUID().uuidString, sessionID: delivery.sessionID, title: delivery.title, body: delivery.body, category: nil)
+        deliver(identifier: UUID().uuidString, session: delivery.sessionID, title: delivery.title, body: delivery.body)
     }
 
     /// An approval banner, always shown: the agent is blocked until someone answers.
-    func postApproval(session: TerminalSession, request: String, alwaysRule: String?) {
+    func postApproval(session: TerminalSession, id: UUID, tool: String, request: RequestDetail) {
         // The dialog is on screen in front of them.
         if isLooking?(session) == true { return }
-        let body = alwaysRule.map { "\(request)\n“Always” would allow \($0)" } ?? request
-        deliver(identifier: approvalIdentifier(session), sessionID: session.id, title: "@\(session.label) wants to run", body: body,
-                category: Self.approvalCategory)
+        let banner = ApprovalBanner(label: session.label, tool: tool, request: request,
+                                    question: session.pendingQuestion, plan: session.pendingPlan)
+        bannerRequests[session.id] = id
+        let category: String?
+        switch banner.answers {
+        case .allowOrDeny: category = Self.approvalCategory
+        case .readOrDeny: category = Self.longApprovalCategory
+        case .open: category = nil
+        }
+        deliver(identifier: approvalIdentifier(session), session: session.id, title: banner.title, subtitle: banner.subtitle,
+                body: banner.body, category: category, request: id)
         if !NSApp.isActive, sink is SystemNotificationSink { NSApp.requestUserAttention(.criticalRequest) }
     }
 
@@ -123,10 +155,28 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// pair request, a message waiting for the user's approval. Always shown; `identifier`
     /// replaces an earlier banner about the same thing.
     func postLink(identifier: String, title: String, body: String) {
-        deliver(identifier: "link-" + identifier, sessionID: nil, title: title, body: body, category: nil)
+        deliver(identifier: "link-" + identifier, session: nil, title: title, body: body)
+    }
+
+    /// An agent asks Tako to do something that needs the user's yes, and they are in another app.
+    func postConfirmation(id: UUID, title: String, body: String) {
+        let shown = RequestDetail(summary: body).preview(rows: ApprovalBanner.rows, columns: ApprovalBanner.columns)
+        deliver(identifier: "confirm-" + id.uuidString, session: nil, title: title,
+                subtitle: shown.isWhole ? "" : ApprovalBanner.partial, body: shown.lines.joined(separator: "\n"), confirmation: true)
+    }
+
+    func clearConfirmation(id: UUID) { sink.removeDelivered(["confirm-" + id.uuidString]) }
+
+    /// Allow or Deny was pressed on a banner about `request`. False when that request is no longer
+    /// the one waiting, so nothing was answered.
+    func answer(_ answer: PromptAnswer, session: UUID, request: UUID?) -> Bool {
+        guard let request, bannerRequests[session] == request else { return false }
+        onApprovalAction?(session, answer)
+        return true
     }
 
     func clearApproval(session: TerminalSession) {
+        bannerRequests[session.id] = nil
         sink.removeDelivered([approvalIdentifier(session)])
     }
 
@@ -137,18 +187,23 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     private func approvalIdentifier(_ session: TerminalSession) -> String { "approval-\(session.id.uuidString)" }
 
-    private func deliver(identifier: String, sessionID: UUID?, title: String, body: String, category: String?) {
+    private func deliver(identifier: String, session: UUID?, title: String, subtitle: String = "", body: String,
+                         category: String? = nil, request approval: UUID? = nil, confirmation: Bool = false) {
         let content = UNMutableNotificationContent()
         content.title = title
+        content.subtitle = subtitle
         content.body = body
         content.sound = .default
-        content.userInfo = sessionID.map { ["session": $0.uuidString] } ?? ["link": true]
-        content.threadIdentifier = sessionID?.uuidString ?? "tako-link"
+        var info: [String: Any] = session.map { ["session": $0.uuidString] } ?? [confirmation ? "confirmation" : "link": true]
+        if let approval { info["request"] = approval.uuidString }
+        content.userInfo = info
+        content.threadIdentifier = session?.uuidString ?? (confirmation ? "tako-confirmation" : "tako-link")
         if let category { content.categoryIdentifier = category }
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         sink.add(request)
         guard sink is SystemNotificationSink else { return }
-        if !NSApp.isActive && category == nil { NSApp.requestUserAttention(.informationalRequest) }
+        // Approvals and confirmations ask for attention themselves, and more insistently.
+        if !NSApp.isActive && approval == nil && !confirmation { NSApp.requestUserAttention(.informationalRequest) }
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
@@ -158,8 +213,10 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
-        let raw = response.notification.request.content.userInfo["session"] as? String
-        let isLink = response.notification.request.content.userInfo["link"] != nil
+        let info = response.notification.request.content.userInfo
+        let raw = info["session"] as? String
+        let request = (info["request"] as? String).flatMap(UUID.init(uuidString:))
+        let isLink = info["link"] != nil, isConfirmation = info["confirmation"] != nil
         let action = response.actionIdentifier
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
@@ -168,14 +225,17 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
                     self.onLinkActivate?()
                     return
                 }
-                guard let raw, let id = UUID(uuidString: raw) else { return }
-                switch action {
-                case Self.allowAction: self.onApprovalAction?(id, .approve)
-                case Self.denyAction: self.onApprovalAction?(id, .deny)
-                default:
+                if isConfirmation {
                     NSApp.activate(ignoringOtherApps: true)
-                    self.onActivate?(id)
+                    self.onConfirmationActivate?()
+                    return
                 }
+                guard let raw, let id = UUID(uuidString: raw) else { return }
+                let answer: PromptAnswer? = action == Self.allowAction ? .approve : action == Self.denyAction ? .deny : nil
+                if let answer, self.answer(answer, session: id, request: request) { return }
+                // Clicked, or about a request that is no longer the one waiting: show what is.
+                NSApp.activate(ignoringOtherApps: true)
+                self.onActivate?(id)
             }
         }
         completionHandler()

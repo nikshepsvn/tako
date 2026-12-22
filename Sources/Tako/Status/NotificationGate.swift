@@ -7,7 +7,8 @@ import Foundation
 /// UserNotifications.
 struct NotificationGate {
     enum Kind: String {
-        /// Waiting on the user: always timely, never limited to once per turn.
+        /// Waiting on the user: always timely, never limited to once per turn, and never dropped,
+        /// only held for a moment.
         case needsYou
         case finished, failed, crashed
         /// An agent's own heads-up (notify_user).
@@ -58,26 +59,35 @@ struct NotificationGate {
     }
 
     mutating func offer(_ item: Item, now: Date) -> Decision {
-        if let last = lastPosted[item.sessionID], now.timeIntervalSince(last) < Self.flapInterval { return .drop }
+        var earliest: Date?
+        if let last = lastPosted[item.sessionID], now.timeIntervalSince(last) < Self.flapInterval {
+            guard item.kind == .needsYou else { return .drop }
+            earliest = last + Self.flapInterval
+        }
         if item.kind != .needsYou, let last = told[item.sessionID]?[item.kind],
            now.timeIntervalSince(last) < Self.repeatInterval { return .drop }
         lastPosted[item.sessionID] = now
         told[item.sessionID, default: [:]][item.kind] = now
-        // A newer word from the same session replaces what it had waiting.
-        pending.removeAll { $0.sessionID == item.sessionID }
+        // A newer word from the same session replaces what it had waiting, except that a passing
+        // remark doesn't stand in for "needs you".
+        pending.removeAll { $0.sessionID == item.sessionID && !($0.kind == .needsYou && item.kind == .note) }
         if let last = lastDelivery, now.timeIntervalSince(last) < Self.burstWindow {
+            earliest = max(earliest ?? .distantPast, last + Self.burstWindow)
+        }
+        if let earliest {
             pending.append(item)
-            return .hold(until: last + Self.burstWindow)
+            return .hold(until: earliest)
         }
         lastDelivery = now
         return .deliver(Self.single(item))
     }
 
-    /// Everything held since the last banner, as one.
-    mutating func flush(now: Date) -> Delivery? {
-        guard let first = pending.first else { return nil }
-        let items = pending
+    /// Everything held since the last banner, as one, leaving out what `isCurrent` says is over:
+    /// an agent answered in the meantime no longer needs anyone.
+    mutating func flush(now: Date, isCurrent: (Item) -> Bool = { _ in true }) -> Delivery? {
+        let items = pending.filter(isCurrent)
         pending = []
+        guard let first = items.first else { return nil }
         lastDelivery = now
         guard items.count > 1 else { return Self.single(first) }
         let kinds = Set(items.map(\.kind))

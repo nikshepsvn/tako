@@ -102,10 +102,13 @@ enum RiskyRequest {
     static func reason(tool: String?, request: String, workspace: String?) -> String? {
         let range = NSRange(request.startIndex..., in: request)
         if let hit = compiled.first(where: { $0.0.firstMatch(in: request, range: range) != nil }) { return hit.1 }
-        if let tool, fileWriteTools.contains(tool), let workspace, request.hasPrefix("/") {
-            let path = (request as NSString).standardizingPath
+        if let tool, fileWriteTools.contains(tool), let workspace {
             let root = (expandTilde(workspace) as NSString).standardizingPath
-            if path != root && !path.hasPrefix(root.hasSuffix("/") ? root : root + "/") { return "a write outside its workspace" }
+            // One path a line: a Codex change can cover several files.
+            for line in request.split(separator: "\n") where line.hasPrefix("/") {
+                let path = (String(line) as NSString).standardizingPath
+                if path != root && !path.hasPrefix(root.hasSuffix("/") ? root : root + "/") { return "a write outside its workspace" }
+            }
         }
         return nil
     }
@@ -115,7 +118,9 @@ enum RiskyRequest {
     static func text(tool: String, input: [String: Any]) -> String {
         if let command = input["command"] as? String { return command }
         if let parts = input["command"] as? [String] { return parts.joined(separator: " ") }
-        if let path = (input["file_path"] ?? input["notebook_path"]) as? String { return path }
+        if let path = (input["file_path"] ?? input["notebook_path"]) as? String {
+            return ([path] + (input["also_changes"] as? [String] ?? [])).joined(separator: "\n")
+        }
         let data = (try? JSONSerialization.data(withJSONObject: input, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
         return tool + " " + String(decoding: data, as: UTF8.self)
     }
@@ -268,10 +273,11 @@ extension SessionStore {
         }
         let request = approval?.request ?? pending ?? waiting
         let summary = approval?.summary ?? waiting
+        let whole = session.pendingDetail?.forSumi
         if answer != .deny, let why = RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) {
             if phoneModeSince != nil {
                 guard userApproved else {
-                    return .failure(DelegationError("\(why): ask the user on their phone about exactly this request (\(summary)); "
+                    return .failure(DelegationError("\(why): ask the user on their phone about exactly this request (\(whole?.text ?? summary)); "
                         + "if they say yes, call answer_prompt again with user_approved true, otherwise deny"))
                 }
                 session.record(.note, "Approved from your phone: \(why) (\(summary))")
@@ -279,6 +285,14 @@ extension SessionStore {
                 escalate(session, why: "\(why) (\(summary))")
                 return .failure(DelegationError("left for the user: \(why)"))
             }
+        } else if answer != .deny, !userApproved, let whole, !whole.isWhole {
+            let why = "it's too long to show Sumi whole"
+            if phoneModeSince != nil {
+                return .failure(DelegationError("\(why): tell the user on their phone that part of it is missing and ask about this request (\(whole.text)); "
+                    + "if they say yes, call answer_prompt again with user_approved true, otherwise deny"))
+            }
+            escalate(session, why: "\(why) (\(summary))")
+            return .failure(DelegationError("left for the user: \(why), and nobody approves what they haven't read"))
         }
         let denial = answer == .deny ? (reason ?? "Sumi denied this on the user's behalf.") : nil
         // Sumi's own judgment isn't the user's to learn from; a yes it relays from their phone is.
@@ -510,7 +524,7 @@ extension SessionStore {
         let approval = approvals[session.id]
         let request = approval?.request ?? session.pendingRequest ?? waiting
         guard let why = RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) else { return nil }
-        return DelegationError("@\(session.label) is asking about \(why) (\(approval?.summary ?? waiting)): ask the user on their phone; if they say yes, call again with user_approved true")
+        return DelegationError("@\(session.label) is asking about \(why) (\(session.pendingDetail?.forSumi.text ?? approval?.summary ?? waiting)): ask the user on their phone; if they say yes, call again with user_approved true")
     }
 
     /// The normal needs-you, for a wait Sumi didn't take or left.
@@ -518,17 +532,20 @@ extension SessionStore {
         guard case .needsInput(let reason) = session.state else { return }
         if !userIsLooking(at: session) { session.unread = true }
         guard notifiesUser else { return }
-        notifier.post(session: session, title: "@\(session.label) needs you", body: reason, foreground: true, kind: .needsYou)
-        if let approval = approvals[session.id] {
-            notifier.postApproval(session: session, request: approval.summary, alwaysRule: alwaysRuleText(for: session))
+        // One wait, one banner: a held request's own says more, and has the buttons.
+        if approvals[session.id] != nil {
+            postApprovalBanner(session)
+        } else {
+            notifier.post(session: session, title: "@\(session.label) needs you", body: reason, foreground: true, kind: .needsYou)
         }
     }
 
-    /// The reason, plus the pending request when it says more, kept short for the digest.
+    /// The reason, plus the pending request when it says more: whole, since Sumi may approve it.
     func waitDescription(_ session: TerminalSession, reason: String) -> String {
         var text = reason
-        if let request = approvals[session.id]?.request ?? session.pendingRequest, !reason.contains(request) {
-            text += " · request: " + (request.count > 300 ? String(request.prefix(299)) + "…" : request)
+        if session.pendingQuestion?.mode != .options, let request = session.pendingDetail?.forSumi.text ?? session.pendingRequest,
+           !reason.contains(request) {
+            text += " · request: " + request
         }
         if let question = session.pendingQuestion, question.mode == .options {
             let item = question.items[0]

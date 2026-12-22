@@ -19,10 +19,11 @@ extension SessionStore {
             self.registerCodexApproval(approval, for: session, server: server)
         }
         server.onResolved = { [weak self, weak session] id in
-            guard let self, let session, let held = self.codexHeldRequests[session.id], held.request == id,
-                  self.approvals[session.id]?.id == held.approval else { return }
-            // Answered in the terminal: Tako's copy of the dialog goes.
-            self.dropApproval(for: session)
+            guard let self, let session,
+                  let approval = self.codexHeldRequests[session.id]?.first(where: { $0.request == id })?.approval else { return }
+            self.codexHeldRequests[session.id]?.removeAll { $0.request == id }
+            // Answered in the terminal: Tako's copy of the dialog goes, held or in line.
+            self.approvalSettledInTerminal(approval, for: session)
         }
         server.onClose = { [weak self, weak session, weak server] in
             guard let self, let session, let server, self.codexServers[session.id] === server else { return }
@@ -51,14 +52,12 @@ extension SessionStore {
     /// reply that answers over JSON-RPC. No decision leaves the request to the terminal.
     private func registerCodexApproval(_ approval: CodexAppServer.Approval, for session: TerminalSession, server: CodexAppServer) {
         guard let data = try? JSONSerialization.data(withJSONObject: approval.hookPayload) else { return }
-        registerApproval(for: session, source: CodexAppServer.source, payload: String(decoding: data, as: UTF8.self)) { [weak server] response in
+        let held = registerApproval(for: session, source: CodexAppServer.source, payload: String(decoding: data, as: UTF8.self)) { [weak server] response in
             guard let decision = approval.decision(hookOutput: response.text) else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { server?.respond(approval.id, result: ["decision": decision]) }
             }
         }
-        if let held = approvals[session.id], held.source == CodexAppServer.source {
-            codexHeldRequests[session.id] = (approval.id, held.id)
-        }
+        if let held { codexHeldRequests[session.id, default: []].append((approval.id, held)) }
     }
 }
