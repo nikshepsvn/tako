@@ -211,7 +211,9 @@ extension RiskyCommand {
             var inert = Set(args.indices.dropFirst().filter { ["--filter", "-F"].contains(args[$0 - 1]) })
             // `npm run test:deploy`, `pnpm test deploy`, `npm install deploy-lib`
             if ScriptName.isOrdinaryKind(name) || (!isRun && (Programs.packageCommands.contains(name) || name == "t")) {
-                inert.formUnion(args.indices.filter { !Secrets.isFile(args[$0], isPath: true) })
+                // A script does what its folder's project makes of it, as after `cd deploy`.
+                let folders = Programs.packageCommands.contains(name) ? [] : ["-C", "--prefix", "--dir", "--cwd"]
+                inert.formUnion(args.indices.filter { !Secrets.isFile(args[$0], isPath: true) && !($0 > 0 && folders.contains(args[$0 - 1])) })
             }
             return inert
         }
