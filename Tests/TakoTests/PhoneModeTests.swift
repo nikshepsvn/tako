@@ -198,7 +198,10 @@ final class PhoneModeTests: XCTestCase {
         request.text = "add tests"
         let before = Steward.shared.queuedLaunches
         var answer: ControlResponse?
-        ControlHandler(store: store, caller: .session(api.id.uuidString)).handle(request) { answer = $0 }
+        // It first looks whether the cloud could take the helper instead.
+        let answered = expectation(description: "answered")
+        ControlHandler(store: store, caller: .session(api.id.uuidString)).handle(request) { answer = $0; answered.fulfill() }
+        wait(for: [answered], timeout: 10)
         XCTAssertTrue(answer?.text?.hasPrefix("queued: 0 agents are already working (the cap)") == true, answer?.text ?? answer?.error ?? "no answer")
         XCTAssertEqual(Steward.shared.queuedLaunches, before + 1)
         XCTAssertEqual(store.sessions.count, 2, "nothing started")

@@ -113,6 +113,7 @@ extension SessionStore {
                   models: [SessionKind: ModelChoice] = [:],
                   completion: @escaping @MainActor (Bool) -> Void = { _ in }) {
         let specs = dispatchSpecs(task, kinds: kinds, cwd: cwd, options: options, models: models)
+        specs.forEach { CloudSessions.startedByUser($0.id) }
         guard specs.count > 1 else {
             Task { @MainActor [weak self] in
                 guard let self, let spec = specs.first else { return completion(false) }

@@ -96,6 +96,12 @@ enum AccountProbe {
     // MARK: - Codex
 
     static func codex(_ executable: String, environment: [String: String], timeout: TimeInterval = 30) -> Result<RateLimits, Problem> {
+        askCodex(executable, environment: environment, "account/rateLimits/read", timeout: timeout).map(codexLimits) ?? .failure(.noAnswer)
+    }
+
+    /// One question to Codex's app-server over stdio: its whole answer, or nil when none came.
+    static func askCodex(_ executable: String, environment: [String: String], _ method: String, params: [String: Any]? = nil,
+                         timeout: TimeInterval = 30) -> [String: Any]? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = ["app-server"]
@@ -104,7 +110,7 @@ enum AccountProbe {
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return .failure(.noAnswer) }
+        do { try process.run() } catch { return nil }
         let writer = input.fileHandleForWriting
         // A Codex that quits at once must not take the app down with it.
         _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
@@ -118,10 +124,12 @@ enum AccountProbe {
         }
         let lines = LineReader(output.fileHandleForReading, until: Date().addingTimeInterval(timeout))
         send(["id": 1, "method": "initialize", "params": ["clientInfo": ["name": "tako", "title": "Tako", "version": "1"]]])
-        guard let hello = answer(1, in: lines), hello["error"] == nil else { return .failure(.noAnswer) }
+        guard let hello = answer(1, in: lines), hello["error"] == nil else { return nil }
         send(["method": "initialized"])
-        send(["id": 2, "method": "account/rateLimits/read"])
-        return answer(2, in: lines).map(codexLimits) ?? .failure(.noAnswer)
+        var question: [String: Any] = ["id": 2, "method": method]
+        if let params { question["params"] = params }
+        send(question)
+        return answer(2, in: lines)
     }
 
     private static func answer(_ id: Int, in lines: LineReader) -> [String: Any]? {

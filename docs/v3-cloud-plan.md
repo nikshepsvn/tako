@@ -86,8 +86,7 @@ Idempotent script pushed and run on create, fork and Tako update:
 
 ### 6. Signed in without asking (`Cloud/Vault.swift`, Accounts view)
 - Claude: `claude setup-token` once. Settings › Cloud → "Connect Claude" opens a local pane running it, then a secure field takes the token into the Keychain. Tako passes `CLAUDE_CODE_OAUTH_TOKEN` in the env when it attaches. Nothing on disk.
-- Codex: copy `~/.codex/auth.json` to the golden box once (or an `OPENAI_API_KEY`); forks inherit it.
-- agy: `boat ai sign-in` on the golden box once; forks inherit it.
+- Codex and agy: see "Sign-ins as built". No sign-in is on a golden box, and none is inherited by a fork.
 - GitHub (built): `gh auth token` from the Mac, passed as `GH_TOKEN` at attach, so agents can push and open PRs. Only when "Let Cloud Agents Use My GitHub Sign-In" is on (Run menu, off by default).
 - Project secrets (`.env`): pushed per project on box create with `boat env set-file`, since dev servers need them on disk.
 - Accounts view gets a "Cloud" row per agent: signed in / not, with one button to fix it.
@@ -125,7 +124,7 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
 ## Risks
 - mosh needs UDP to the box's IPv6. If boat filters it, fall back to ssh plus the local composer, or a closer provider behind `BoxProvider`.
 - `setup-token` tokens cannot use Remote Control or claude.ai connectors.
-- Codex `auth.json` on a box: OpenAI says trusted machines only. The box is single-tenant and yours; an API key is the alternative.
+- Codex on a box runs on an access token this Mac renews. That uses `getAuthStatus`, which Codex marks as deprecated, and an `auth.json` without a refresh token, which works (0.178.0) but isn't documented. If either stops working, Codex signs in once on each box.
 - boat is a young service in Europe only; the provider protocol keeps us portable.
 - Host keys change on resume; we pin by fetching the key from `boat info` rather than disabling checks.
 
@@ -134,7 +133,7 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
 - One box per project at first, worktree per agent on the box. (As built, the Mac makes no worktree for a cloud agent.)
 - mosh first for latency; local composer only if needed.
 - Local is the default everywhere; Cloud is chosen per project or per agent.
-- Secrets live in the Mac Keychain and reach boxes as env at attach; only Codex/agy logins and project `.env` sit on box disk.
+- Secrets live in the Mac Keychain and reach boxes as env at attach; only sign-ins the user makes on a box, and project `.env`, sit on box disk.
 
 ## Phase 2 as built: bridge, status, lid closed
 
@@ -206,7 +205,7 @@ a first cloud agent without a terminal command. Opening it reads no secret, only
 - **Claude.** "Connect Claude" opens a shell pane with `claude setup-token`; agents can't read shells, and
   Tako doesn't look at the screen. The user pastes the token, which must be a plain token. It can't be
   checked for free, and the screen says so.
-- **Codex and agy.** Nothing is sent. They sign in inside their pane, once per box.
+- **Codex and agy.** Nothing to do here; see "Sign-ins as built".
 - **Limits.** Dollars a day ($0.10 to $50) and idle minutes (5 to 120, what boat's auto-stop can hold),
   with today's cost from `usage.json`. The sentence on cost and stopping is built from `BoxLimits`.
 - **Keychain.** All reads and writes go through `SecretStore`. `Vault` remembers a value for the run and
@@ -215,6 +214,48 @@ a first cloud agent without a terminal command. Opening it reads no secret, only
 - **Until it is set up** New Terminal offers "Set Up Cloud…", and an agent whose project is set to Cloud
   can't be created there; it is not started on the Mac instead. "New Cloud Agent…" on the screen brings
   back what was being filled in.
+
+## Sign-ins as built
+
+A cloud agent starts signed in as the account picked for it, on any number of boxes
+(`Cloud/CloudSignIns.swift`; the box's side is `Cloud/BoxSignIn.swift`). Tako asks once per account,
+when the user first starts a cloud agent on it and before the box starts, and says that code on a box
+can use the sign-in. A no is kept. Settings › Accounts has a line per account to share it or stop.
+Agents started by Sumi, another agent, or in Phone Mode never cause the question: without an earlier
+yes nothing is sent, and the pane says so.
+
+| | What a box gets | Lasts | Renewed by | If not shared |
+|---|---|---|---|---|
+| Codex, ChatGPT plan | the access token, never the refresh token | as the token says | this Mac, with half its life or 4 hours left | device-code sign-in, once per box |
+| Codex, API key | the key; the question says it is billed by use | until deleted at OpenAI | nobody | the same |
+| Claude | a `claude setup-token` token, one per account | up to a year | the user, with a new one | default account: its own sign-in on the box; others are refused |
+| agy | nothing: its sign-in is in the Mac's Keychain only | | | `agy login --no-browser`, once per box |
+
+- **Codex on this Mac.** Tako asks the account's own Codex (`getAuthStatus` on its app-server) and never
+  opens the sign-in file; the answer has no refresh token. Only this Mac's Codex refreshes, under its own
+  lock. Tako looks at the file's date once a minute per account in use, asks again when it changed or
+  the token is due, and sends the new token to each box once, not per agent.
+- **Codex on the box.** `CODEX_HOME` is `~/.tako/accounts/codex/<account>`: `auth.json` links to a 0600
+  file in `/dev/shm`, everything else (config, skills, conversations) to `~/.codex`. The file has the
+  access token and an empty refresh token. Codex 0.178.0 reads the file again before its token ends and
+  when one is refused, so a running agent goes on with the new one (tried with made-up tokens and a
+  stub server). An account that isn't sent and isn't the default has its own folder on the box's disk.
+- **Claude.** The token is in the agent's environment, as before, but only in Claude's, and only its own
+  account's. It can't do Remote Control or claude.ai connectors. A running Claude can't take a new one:
+  saving a token starts refused agents again on the same conversation.
+- **Where it is kept.** Per-command env to the box, then memory only. The file goes when the account's last
+  agent on the box ends. A box that boat suspends rather than stops may keep its memory. A stopped one
+  gets everything again with the next start. `BoxSignIn.scrubScript` clears a box that is to be
+  copied, and fails if a sign-in is on its disk.
+- **Moving an agent** ends it on the box and starts it on the other account; the conversation is shared on
+  the box. A Claude account without a token is refused, with the reason.
+- **Usage.** An agent on a sent sign-in shows its account's limits; Codex accounts in use are read again
+  every ten minutes on this Mac. What a box reports stays on its own card and steers nothing.
+- **On the card.** A sign-in that is missing, refused or can't be renewed shows one button: open the
+  sign-in page with its code copied, sign in on this Mac, send again, or add a token. Only pages of
+  OpenAI and Google are opened. A Mac that can't renew is said while the old token still works.
+- **Stopping.** Tako removes the token from boxes that run and sends no more. A copy already made works until it
+  ends (Codex) or is revoked at claude.ai (Claude); Tako says so.
 
 ## Limits and recovery as built
 

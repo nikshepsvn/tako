@@ -10,6 +10,8 @@ enum Vault {
     /// picks Always Allow, and boxes are polled every few seconds while they start.
     static func boatAPIKey() -> String? { cached(boatService) }
     static func claudeOAuthToken() -> String? { cached(claudeTokenService) }
+    /// Any other, by its service: each Claude account has a token of its own (CloudSignIns).
+    static func read(_ service: String) -> String? { cached(service) }
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var cache: [String: String] = [:]

@@ -57,6 +57,8 @@ jobs:
       - name: Pack
         run: |
           app=build/DerivedData/Build/Products/Release/Tako.app
+          # The build's own marker, written after signing: codesign takes it for tampering.
+          rm -f "$app/Contents/Frameworks/Chromium Embedded Framework.framework/.cef-version"
           codesign --verify --deep --strict "$app"
           /usr/libexec/PlistBuddy -c "Print :TakoCommit" "$app/Contents/Info.plist"
           # ditto keeps the framework's links and signatures; the artifact's own zip doesn't.
