@@ -17,7 +17,17 @@ struct UsageSnapshot: Equatable {
     var model: String?
     /// The model's id ("claude-opus-5-5"), which a relaunch can be given.
     var modelID: String?
+    /// The effort it runs at, where its CLI says.
+    var effort: ReasoningEffort?
     var limits: RateLimits?
+
+    /// A CLI named the model it runs on (its id, without a title). What was known of another
+    /// model's effort goes with it; a report without one leaves the same model's alone.
+    mutating func runs(on id: String, effort: ReasoningEffort? = nil) {
+        if modelID != id { (model, self.effort) = (nil, nil) }
+        modelID = id
+        if let effort { self.effort = effort }
+    }
 }
 
 /// A limit on part of an account: one model's week, or one of agy's model groups.

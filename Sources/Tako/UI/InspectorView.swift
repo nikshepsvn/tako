@@ -1106,7 +1106,7 @@ private struct InfoView: View {
                 }
                 if session.kind.isAgent {
                     section("Usage") {
-                        if let model = session.usage.model { row("Model", model) }
+                        if let model = session.modelInUse { row("Model", model) }
                         if let cost = session.usage.costUSD { row("Cost", String(format: "$%.2f", cost)) }
                         ResourceRow(steward: .shared, sessionID: session.id)
                         if let context = session.usage.contextPercent {

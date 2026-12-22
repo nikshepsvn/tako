@@ -87,10 +87,12 @@ extension SessionStore {
         case "codex":
             session.reportsTurnsByHook = true
             followCodexThread(session, json: json)
+            noteModel(inHook: json, of: session)
             handleAgentHook(session, json, source: "codex hook")
         case "agy":
             // `ht hook agy` already turned agy's events into these names and fields (AgyHooks).
             session.reportsTurnsByHook = true
+            noteModel(inHook: json, of: session)
             handleAgentHook(session, json, source: "agy hook")
             // agy's quota moves with each turn; it says so only when asked (`agy usage`).
             if json["hook_event_name"] as? String == "Stop" { refreshUsage(session) }
@@ -327,12 +329,13 @@ extension SessionStore {
         }
     }
 
-    private func applyStatusLine(session: TerminalSession, json: [String: Any]) {
+    func applyStatusLine(session: TerminalSession, json: [String: Any]) {
         var usage = session.usage
         usage.costUSD = (json["cost"] as? [String: Any])?["total_cost_usd"] as? Double
         usage.contextPercent = (json["context_window"] as? [String: Any])?["used_percentage"] as? Double
         usage.model = (json["model"] as? [String: Any])?["display_name"] as? String
         usage.modelID = (json["model"] as? [String: Any])?["id"] as? String
+        usage.effort = ((json["effort"] as? [String: Any])?["level"] as? String).map(ReasoningEffort.init(rawValue:))
         if let limits = json["rate_limits"] as? [String: Any] {
             func window(_ key: String) -> (Double?, Date?) {
                 let entry = limits[key] as? [String: Any]
@@ -347,7 +350,7 @@ extension SessionStore {
                 recordLimits(parsed.read(at: Date()), for: session)
             }
         }
-        if session.usage != usage { session.usage = usage }
+        setUsage(usage, of: session)
     }
 
     /// The word of the account `session` runs on, kept under that account and no other.
@@ -404,6 +407,8 @@ extension SessionStore {
                 session.turnLog.markLimited(stop.text())
             }
         }
-        if session.usage != usage { session.usage = usage }
+        // The log names the last turn's model; the app-server also a change made since.
+        if codexServers[session.id]?.followed.isEmpty ?? true, let model = reading.model { usage.runs(on: model, effort: reading.effort) }
+        setUsage(usage, of: session)
     }
 }

@@ -73,7 +73,7 @@ extension SessionStore {
     var recentlyClosedFile: URL { stateDirectory.appendingPathComponent("closed.json") }
 
     /// Every session that exists, in list order, whether or not it has come back yet.
-    var knownSpecs: [LaunchSpec] { restoration.merged(sessions.map(\.spec)) }
+    var knownSpecs: [LaunchSpec] { restoration.merged(sessions.map(\.relaunchSpec)) }
 
     // MARK: - Reading
 
