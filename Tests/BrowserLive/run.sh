@@ -80,9 +80,28 @@ go() { # seconds arguments...
   say < "$W/log"
   # Killed by the limit, or by itself.
   if [ $code -gt 128 ] && [ $waited -le $((limit * 2)) ]; then echo "FAIL $* ended with signal $((code - 128))" | say; fi
+  gone "$*"
   tail -c 20000 "$W/errors" | sed -e "s#$HOME#~#g" -e "s#$W#<work>#g" > "$OUT/errors-$(echo "$*" | tr ' ' '-').txt"
-  sleep 1
 }
+
+# After each one: whether its processes and folders went, and if not, what the system's log says of their end.
+gone() {
+  local left folders
+  for _ in $(seq 12); do
+    left=$(ps -axo comm= | grep -F "$APP/" | sed 's#.*/##' | sort | uniq -c | tr '\n' ' ')
+    folders=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'tako-cloud-browser-*')
+    [ -z "$left$folders" ] && return
+    sleep 0.5
+  done
+  LEFT=$((LEFT + 1))
+  echo "NOTE left after $1: processes: ${left:-none}; folders: $(echo "$folders" | grep -c .)" | say
+  if [ $LEFT -le 3 ]; then
+    log show --last 1m --style compact --predicate 'subsystem == "dev.tako.browser" OR eventMessage CONTAINS "tako-cloud-browser-" OR (eventMessage CONTAINS "Tako Browser" AND process IN {"kernel", "launchd", "runningboardd", "launchservicesd", "loginwindow"})' 2>&1 | tail -25 | cut -c1-300 | sed 's/^/NOTE log: /' | say
+  fi
+  # Counted, and out of the way of the next one.
+  [ -n "$folders" ] && echo "$folders" | tr '\n' '\0' | xargs -0 rm -rf
+}
+LEFT=0
 
 go 90 page
 go 260 death
@@ -121,21 +140,9 @@ for how in killed quit; do
   done
   if [ -z "$left" ]; then echo "PASS $how: all $(echo $pids | wc -w | tr -d ' ') processes are gone within $second s" | say
   else echo "FAIL $how: still running after 5 s: $(ps -o comm= -p "$(echo $left | tr ' ' ',')" | sed 's#.*/##' | tr '\n' ' ')" | say; kill -9 $left 2>/dev/null; fi
+  gone $how
 done
-for _ in $(seq 10); do
-  folders=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'tako-cloud-browser-*')
-  [ -z "$folders" ] && break
-  sleep 0.5
-done
-if [ -z "$folders" ]; then echo "PASS no folder of its is left" | say
-else
-  echo "FAIL $(echo "$folders" | wc -l | tr -d ' ') folders are left" | say
-  # What is in one of them says who made it again.
-  (cd "$(echo "$folders" | head -1)" && find . | head -20 | sed 's/^/NOTE left: /') | say
-fi
-# Also those that Chromium started while it was ending.
-left=$(ps -axo comm= | grep -F "$APP/" | sed 's#.*/##' | sort | uniq -c | tr '\n' ' ')
-[ -z "$left" ] && echo "PASS no process of the app is left" | say || echo "FAIL processes are left: $left" | say
+[ $LEFT = 0 ] && echo "PASS no process and no folder of its was left after any of them" | say || echo "FAIL something was left after $LEFT of them" | say
 if [ $HAD_TAKO = 0 ]; then [ ! -e "$HOME/.tako" ] && echo "PASS nothing made a .tako folder at home" | say || echo "FAIL something made a .tako folder at home" | say; fi
 
 cat <<'LIST' | say

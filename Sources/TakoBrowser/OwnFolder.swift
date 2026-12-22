@@ -27,6 +27,7 @@ enum OwnFolder {
         let words = ["/bin/sh", "-c", script, "sh", String(getpid()), path]
         var arguments: [UnsafeMutablePointer<CChar>?] = words.map { strdup($0) } + [nil]
         var environment: [UnsafeMutablePointer<CChar>?] = [strdup("PATH=/usr/bin:/bin"), nil]
-        posix_spawn(nil, "/bin/sh", &files, &attributes, &arguments, &environment)
+        let problem = posix_spawn(nil, "/bin/sh", &files, &attributes, &arguments, &environment)
+        if problem != 0 { Logger(subsystem: "dev.tako.browser", category: "folder").error("Not removed: \(problem)") }
     }
 }

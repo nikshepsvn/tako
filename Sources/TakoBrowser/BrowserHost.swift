@@ -48,7 +48,7 @@ final class BrowserHost {
 
     private func fail(_ problem: String) {
         tell(0, .failed(problem))
-        output.async { end(1) }
+        output.async { end("Chromium didn't start", code: 1) }
     }
 
     func received(_ message: BrowserWire.ToBrowser) {
