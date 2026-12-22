@@ -79,9 +79,9 @@ struct BoxSnapshot: Equatable, Sendable {
         for line in output.split(separator: "\n") {
             let fields = line.split(separator: " ").map(String.init)
             switch fields.first {
-            case "now" where fields.count == 2: now = Int(fields[1])
+            case "now" where fields.count == 2: now = Self.number(fields[1])
             case "pane" where fields.count == 5:
-                guard let activity = Int(fields[3]), let ticks = Int(fields[4]) else { continue }
+                guard let activity = Self.number(fields[3]), let ticks = Self.number(fields[4]) else { continue }
                 let pane = Pane(alive: fields[2] == "0", activity: activity, ticks: ticks)
                 // A session with several panes runs while any does.
                 if panes[fields[1]]?.alive != true { panes[fields[1]] = pane }
@@ -91,7 +91,7 @@ struct BoxSnapshot: Equatable, Sendable {
                 guard let listener = BoxListener(owner: fields[1], address: fields[2]), (listeners?.count ?? .max) < Self.maxListeners else { continue }
                 listeners?.append(listener)
             case "work" where fields.count == 3:
-                guard let ahead = Int(fields[1]), let files = Int(fields[2]) else { continue }
+                guard let ahead = Self.number(fields[1]), let files = Self.number(fields[2]) else { continue }
                 unpushed = (unpushed ?? 0) + ahead
                 changed = (changed ?? 0) + files
             default: continue
@@ -99,6 +99,12 @@ struct BoxSnapshot: Equatable, Sendable {
         }
         guard let now else { return nil }
         self.now = now
+    }
+
+    /// Anything on the box can print these lines: a number no clock or count gets to is dropped,
+    /// before a sum of such numbers could overflow and end Tako.
+    private static func number(_ text: String) -> Int? {
+        Int(text).flatMap { (0...1_000_000_000_000).contains($0) ? $0 : nil }
     }
 }
 

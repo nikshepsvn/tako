@@ -6,7 +6,8 @@ import Foundation
 /// a prepared box and a fork don't have. Codex reads it from a file: `CODEX_HOME` is a folder per
 /// account whose `auth.json` points into memory and whose conversations and config are the box's
 /// own `~/.codex`, so an agent moved to another account finds its conversation. Claude's is in the
-/// agent's environment. What isn't sent, the CLI asks for once per box, and the box keeps it.
+/// agent's environment. What isn't sent, the CLI asks for once per box, and the box keeps it; for
+/// Claude and Codex in a folder per account, so one account never runs on another's sign-in.
 ///
 /// There is no field for a refresh token: with one, a box could outlive the Mac's sign-in, and the
 /// two would sign each other out (a refresh token works once).
@@ -26,8 +27,6 @@ struct BoxSignIn: Equatable, Sendable {
     var codexWorkspace: String?
     /// The box's own sign-in was refused: ask again although there is one.
     var signInAgain = false
-    /// Why this account can't start an agent on a box. One that runs already is still shown.
-    var refusal: String?
 
     /// Also the file's name in memory, and the user-visible id of an account is a safe path part.
     var name: String { "\(kind.rawValue)-\(account)" }
@@ -39,17 +38,24 @@ struct BoxSignIn: Equatable, Sendable {
         return account == AgentAccount.defaultID ? nil : ".tako/accounts/codex-box/\(account)"
     }
 
+    /// Only where the box signs in: a token in the environment needs no folder of its own.
+    var claudeHome: String? {
+        kind == .claude && way == .box && account != AgentAccount.defaultID ? ".tako/accounts/claude-box/\(account)" : nil
+    }
+
     /// What the launcher needs to know, beside the secrets.
-    static let sessionNames = ["CODEX_HOME", "TAKO_SIGNIN", "TAKO_LOGIN"]
+    static let sessionNames = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "TAKO_SIGNIN", "TAKO_LOGIN"]
 
     /// The scripts' variables. A value that isn't a plain token is left out rather than quoted.
     var environment: [String: String] {
         guard CloudTransport.isSafePathPart(account) else { return [:] }
         var env: [String: String] = [:]
-        if let refusal { env["TAKO_REFUSE"] = refusal }
         if let codexHome { env["TAKO_CODEX_HOME"] = codexHome }
-        if kind != .claude {
-            if way == .sent { env["TAKO_SIGNIN"] = name } else { env["TAKO_LOGIN"] = kind.rawValue + (signInAgain ? "-again" : "") }
+        if let claudeHome { env["TAKO_CLAUDE_HOME"] = claudeHome }
+        if way == .box {
+            env["TAKO_LOGIN"] = kind.rawValue + (signInAgain ? "-again" : "")
+        } else if kind != .claude {
+            env["TAKO_SIGNIN"] = name
         }
         guard way == .sent, let value = secret?.value, Vault.isPlainToken(value) else { return env }
         switch (kind, codexWorkspace) {
@@ -111,7 +117,7 @@ struct BoxSignIn: Equatable, Sendable {
       CODEX_HOME="$HOME/$TAKO_CODEX_HOME"
       export CODEX_HOME
       mkdir -p "$CODEX_HOME" || fail "can't create $CODEX_HOME"
-      for item in prompts skills rules sessions archived_sessions config.toml AGENTS.md history.jsonl; do
+      for item in prompts skills rules sessions archived_sessions config.toml AGENTS.md AGENTS.override.md history.jsonl; do
         case "$item" in *.*) ;; *) mkdir -p "$HOME/.codex/$item" ;; esac
         [ -e "$CODEX_HOME/$item" ] || [ -L "$CODEX_HOME/$item" ] || ln -s "$HOME/.codex/$item" "$CODEX_HOME/$item"
       done
@@ -123,12 +129,24 @@ struct BoxSignIn: Equatable, Sendable {
       exec 7>&-
     fi
     unset TAKO_CODEX_TOKEN TAKO_CODEX_KEY
-    # With a token but no first run behind it, Claude would still show its welcome and sign-in steps.
-    if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && ! grep -q '"hasCompletedOnboarding"' "$HOME/.claude.json" 2>/dev/null; then
-      if [ ! -s "$HOME/.claude.json" ]; then
-        printf '{"hasCompletedOnboarding": true}\n' > "$HOME/.claude.json"
+    claude_state="$HOME/.claude.json"
+    if [ -n "${TAKO_CLAUDE_HOME:-}" ]; then
+      CLAUDE_CONFIG_DIR="$HOME/$TAKO_CLAUDE_HOME"
+      export CLAUDE_CONFIG_DIR
+      ( umask 077; mkdir -p "$CLAUDE_CONFIG_DIR" ) || fail "can't create $CLAUDE_CONFIG_DIR"
+      claude_state="$CLAUDE_CONFIG_DIR/.claude.json"
+      for item in projects plugins skills agents commands rules settings.json CLAUDE.md; do
+        case "$item" in *.*) ;; *) mkdir -p "$HOME/.claude/$item" ;; esac
+        [ -e "$CLAUDE_CONFIG_DIR/$item" ] || [ -L "$CLAUDE_CONFIG_DIR/$item" ] || ln -s "$HOME/.claude/$item" "$CLAUDE_CONFIG_DIR/$item"
+      done
+    fi
+    # Signed in but with no first run behind it, Claude would still show its welcome steps.
+    case "${CLAUDE_CODE_OAUTH_TOKEN:+token}${TAKO_LOGIN:-}" in token*|claude*) claude_new=1 ;; *) claude_new= ;; esac
+    if [ -n "$claude_new" ] && ! grep -q '"hasCompletedOnboarding"' "$claude_state" 2>/dev/null; then
+      if [ ! -s "$claude_state" ]; then
+        printf '{"hasCompletedOnboarding": true}\n' > "$claude_state"
       elif command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import json,os,sys; p=sys.argv[1]; c=json.load(open(p)); c["hasCompletedOnboarding"]=True; t=p+".tako-tmp"; json.dump(c,open(t,"w"),indent=2); os.replace(t,p)' "$HOME/.claude.json" 2>/dev/null
+        python3 -c 'import json,os,sys; p=sys.argv[1]; c=json.load(open(p)); c["hasCompletedOnboarding"]=True; t=p+".tako-tmp"; json.dump(c,open(t,"w"),indent=2); os.replace(t,p)' "$claude_state" 2>/dev/null
       fi
     fi
     """#)
@@ -168,7 +186,7 @@ struct BoxSignIn: Equatable, Sendable {
     #!/bin/sh
     \(prelude)
     sign_lock
-    rm -f "$sign_dir/$TAKO_SIGNIN.json"
+    rm -f "$sign_dir/$TAKO_SIGNIN.json" || exit 1
     echo forgotten
     """
 
@@ -190,9 +208,9 @@ struct BoxSignIn: Equatable, Sendable {
     static let loginMarker = "[tako] Sign in on this box"
 
     /// The agent's command with what comes before and after it: a sign-in on the box where there
-    /// is none, and its use of a sent one ended with it. Claude's needs neither.
+    /// is none, and its use of a sent one ended with it.
     static func launch(_ command: String, session: String, kind: SessionKind?) -> String {
-        guard kind == .codex || kind == .agy else { return command }
+        guard kind?.isAgent == true else { return command }
         return """
         agent() {
         \(command)
@@ -202,13 +220,27 @@ struct BoxSignIn: Equatable, Sendable {
           echo; echo "\(loginMarker)"; echo "It is asked for once: this box keeps it, also while it is stopped."; echo
           "$@" || echo "[tako] That didn't sign you in."
         }
+        # What the user's CLAUDE.md names came to the box after this account's folder was made.
+        for item in ${CLAUDE_CONFIG_DIR:+"$HOME/.claude"/*.md}; do
+          [ ! -e "$item" ] || [ -e "$CLAUDE_CONFIG_DIR/${item##*/}" ] || ln -s "$item" "$CLAUDE_CONFIG_DIR/${item##*/}"
+        done
+        # One sign-in per account and box: agents that start together wait for the first one's.
+        if [ -n "${TAKO_LOGIN:-}" ]; then
+          sign_home="${CLAUDE_CONFIG_DIR:-${CODEX_HOME:-default}}"
+          ( umask 077; mkdir -p "$sign_dir" )
+          exec 8>"$sign_dir/login-${TAKO_LOGIN%-again}-${sign_home##*/}"
+          flock -n 8 || { echo "[tako] Waiting: another agent on this box is signing in to the same account."; flock 8; }
+        fi
         # Exit 1 is "not signed in"; anything else is no answer to that question.
         case "${TAKO_LOGIN:-}" in
+          claude-again) sign_in "$HOME/.tako/bin/claude" auth login --claudeai ;;
+          claude) "$HOME/.tako/bin/claude" auth status >/dev/null 2>&1; [ $? -eq 1 ] && sign_in "$HOME/.tako/bin/claude" auth login --claudeai ;;
           codex-again) sign_in "$HOME/.tako/bin/codex" login --device-auth ;;
           codex) "$HOME/.tako/bin/codex" login status >/dev/null 2>&1; [ $? -eq 1 ] && sign_in "$HOME/.tako/bin/codex" login --device-auth ;;
           agy-again) sign_in env -u HT_SESSION_ID "$HOME/.tako/bin/agy" login --no-browser ;;
           agy) env -u HT_SESSION_ID "$HOME/.tako/bin/agy" login --status >/dev/null 2>&1; [ $? -eq 1 ] && sign_in env -u HT_SESSION_ID "$HOME/.tako/bin/agy" login --no-browser ;;
         esac
+        exec 8>&-
         [ -n "${TAKO_SIGNIN:-}" ] || agent
         trap 'sign_release \(session); exit 129' HUP TERM
         trap : INT

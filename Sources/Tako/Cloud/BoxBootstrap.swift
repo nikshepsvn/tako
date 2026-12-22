@@ -36,8 +36,6 @@ enum BoxBootstrap {
     static let version = 4
     /// The light script's exit when the box needs the full one (sysexits' "try again").
     static let notReady = 75
-    /// This agent may not start (its sign-in); the box and the agents beside it are fine.
-    static let refused = 76
     /// A fetch this recent is good enough for the next agent.
     static let fetchedSeconds = 60
     /// How long one agent waits for another's setup.
@@ -108,7 +106,6 @@ enum BoxBootstrap {
         runs() { tmux has-session -t "=$s" 2>/dev/null; }
         attached() { cat >/dev/null; echo attached; exit 0; }
         runs && attached
-        [ -z "${TAKO_REFUSE:-}" ] || { echo "$TAKO_REFUSE" >&2; exit \(refused); }
         \(light ? "[ -f \"$ready\" ] || exit \(notReady)" : "")
 
         command -v flock >/dev/null 2>&1 || fail "the box has no flock (util-linux), which Tako needs to set it up safely"

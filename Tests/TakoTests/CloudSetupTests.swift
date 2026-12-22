@@ -60,6 +60,8 @@ final class CloudSetupTests: XCTestCase {
 
     func testEachLineSaysWhetherItIsThere() {
         var facts = CloudSetupFacts()
+        XCTAssertEqual(CloudSetupRow.row(.claude, facts).state, CloudSettings.usesClaudeToken ? .optional : .onBox)
+        facts.usesClaudeToken = true
         func state(_ item: CloudSetupRow.Item) -> CloudSetupRow.State { CloudSetupRow.row(item, facts).state }
         XCTAssertEqual(state(.boatKey), .missing)
         XCTAssertEqual(state(.sshKey), .missing)
@@ -240,10 +242,10 @@ final class CloudSetupTests: XCTestCase {
         let saved = await setup.saveClaudeToken("sk-ant-oat01-abc_DEF")
         XCTAssertTrue(saved)
         XCTAssertFalse(setup.connectingClaude)
-        XCTAssertEqual(setup.row(.claude).state, .done)
+        XCTAssertEqual(setup.row(.claude).state, CloudSettings.usesClaudeToken ? .done : .onBox)
         XCTAssertEqual(Vault.claudeOAuthToken(), "sk-ant-oat01-abc_DEF")
         await setup.remove(.claude)
-        XCTAssertEqual(setup.row(.claude).state, .optional)
+        XCTAssertEqual(setup.row(.claude).state, CloudSettings.usesClaudeToken ? .optional : .onBox)
         XCTAssertNil(Vault.claudeOAuthToken())
     }
 

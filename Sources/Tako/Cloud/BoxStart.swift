@@ -31,6 +31,9 @@ struct BoxStart: Sendable {
         /// Sends what travels to the box, once it is up; the setup then puts it in place, told by
         /// the variables this returns. It never fails a start.
         var carry: @Sendable (BoxInfo) async -> [String: String] = { _ in [:] }
+        /// Asked right before the account's sign-in leaves this Mac, with the box's id: the user may
+        /// have stopped sharing it since the click.
+        var lastCheck: @Sendable (BoxSignIn?, String) async -> BoxSignIn? = { signIn, _ in signIn }
         /// Writes the ssh config and dials the bridge, so it is up when the agent's first hooks fire.
         var link: @Sendable (BoxEndpoint) async throws -> Void
         /// For this agent's pane.
@@ -95,15 +98,18 @@ struct BoxStart: Sendable {
         let record = await boxes.record(for: project)
         let known = record?.bootstrapVersion == BoxBootstrap.version
         let files = RemoteAgentConfig(port: ControlLink.boxPort, home: home).files()
-        let env = BoxBootstrap.environment(for: plan, secrets: signIns.secrets, signIn: signIns.account,
-                                           bridge: BoxBootstrap.bridgeEnvironment(for: plan, token: signIns.token, port: ControlLink.boxPort),
-                                           home: home, ended: record?.ended ?? []).merging(carried) { $1 }
+        // Made anew for each script: the wait for another agent's setup may have been long.
+        let env = { @Sendable () async -> [String: String] in
+            BoxBootstrap.environment(for: plan, secrets: signIns.secrets, signIn: await request.lastCheck(signIns.account, box),
+                                     bridge: BoxBootstrap.bridgeEnvironment(for: plan, token: signIns.token, port: ControlLink.boxPort),
+                                     home: home, ended: record?.ended ?? []).merging(carried) { $1 }
+        }
         let launcher = BoxBootstrap.launcher(for: plan)
         let setup = BoxSetup(provider: provider, boxID: box, pause: pause, onStep: { request.tellAll(.step($0)) })
         let result = try await gate.run(
             box: box, stamp: BoxBootstrap.stamp(files), known: known,
-            light: { try await setup.answer(BoxBootstrap.script(files: files, light: true), env: env, stdin: launcher, isSetUp: true) },
-            full: { try await setup.answer(BoxBootstrap.script(files: files), env: env, stdin: launcher, isSetUp: known) })
+            light: { try await setup.answer(BoxBootstrap.script(files: files, light: true), env: await env(), stdin: launcher, isSetUp: true) },
+            full: { try await setup.answer(BoxBootstrap.script(files: files), env: await env(), stdin: launcher, isSetUp: known) })
         let output = try BoxSetup.checked(result).stdout
         if !known { await boxes.markBootstrapped(project, version: BoxBootstrap.version) }
         if let ended = record?.ended { await boxes.ended(ended, project: project) }

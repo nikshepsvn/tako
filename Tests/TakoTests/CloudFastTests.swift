@@ -208,25 +208,22 @@ final class CloudFastTests: XCTestCase {
         XCTAssertEqual(trail.all, ["full", "full", "light"])
     }
 
-    /// One account that may not start agents on boxes says nothing about the box.
-    func testAnAgentRefusedForItsSignInHoldsNobodyElseBack() async throws {
-        let gate = SetupGate(), first = Door(), ready = Trail()
-        async let refused = gate.run(box: "b", stamp: "s", known: false, light: { Self.result("", BoxBootstrap.refused) }, full: {
-            await first.open()
-            try await Task.sleep(nanoseconds: 50_000_000)
-            return Self.result("", BoxBootstrap.refused)
-        })
-        await first.pass()
-        let other = try await gate.run(box: "b", stamp: "s", known: false, light: {
-            Self.result("", ready.all.isEmpty ? BoxBootstrap.notReady : 0)
-        }, full: {
-            ready.add("full")
+    /// Sharing may end between the click and the setup; what goes to the box is decided last.
+    func testASignInIsCheckedRightBeforeItIsSent() async throws {
+        let sent = Trail()
+        provider.onRun = { _, env, _ in
+            sent.add(env["TAKO_LOGIN"] ?? "sent")
             return Self.result("box-ready\ncreated\n")
-        })
-        XCTAssertTrue(other.succeeded)
-        XCTAssertEqual(ready.all, ["full"])
-        let code = try await refused.exitCode
-        XCTAssertEqual(code, BoxBootstrap.refused)
+        }
+        let start = BoxStart(boxes: manager(), provider: provider, gate: SetupGate(), pause: { _ in })
+        var one = request(1, "web")
+        one.signIns = { BoxStart.SignIns(token: "t", secrets: [:], account: BoxSignIn(kind: .codex, account: "a", way: .sent)) }
+        one.lastCheck = { signIn, box in
+            sent.add("checked \(box.hasPrefix("bx_"))")
+            return signIn.map { BoxSignIn(kind: $0.kind, account: $0.account, way: .box) }
+        }
+        _ = try await start.run(one)
+        XCTAssertEqual(sent.all, ["checked true", "codex"])
     }
 
     func testABoxThatForgotItsSetupGetsItAgain() async throws {

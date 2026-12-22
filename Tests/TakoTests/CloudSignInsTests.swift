@@ -46,6 +46,16 @@ final class CloudSignInsTests: XCTestCase {
     private var defaults: UserDefaults!
     private nonisolated let suite = "signin-tests-\(UUID().uuidString)"
     private var sent: [Sent] = []
+    /// Boxes that don't answer.
+    private var silent: Set<String> = []
+    /// Ends every wait for an answer at once when the test says so.
+    private actor Clock {
+        private var isOver = false
+        private var waiting: [CheckedContinuation<Void, Never>] = []
+        func wait() async { if !isOver { await withCheckedContinuation { waiting.append($0) } } }
+        func end() { isOver = true; waiting.forEach { $0.resume() }; waiting = [] }
+    }
+    private let clock = Clock()
     private var notes: [String] = []
     private var questions: [String] = []
 
@@ -62,12 +72,15 @@ final class CloudSignInsTests: XCTestCase {
         super.tearDown()
     }
 
-    private func make(claude tokens: [String: String] = [:]) -> CloudSignIns {
+    private func make(claude tokens: [String: String] = [:], usesClaudeToken: Bool = true) -> CloudSignIns {
         let mac = mac!
         let signIns = CloudSignIns(sources: CloudSignIns.Sources(
             codex: { mac.ask($0, $1) }, changedAt: { mac.changedAt($0) }, claudeToken: { tokens[$0.id] },
-            hasClaudeToken: { tokens[$0.id] != nil }, now: { mac.now }), grants: SignInGrants(defaults: defaults))
+            hasClaudeToken: { tokens[$0.id] != nil },
+            removeClaudeToken: { _ in throw CocoaError(.fileWriteNoPermission) }, usesClaudeToken: usesClaudeToken, now: { mac.now },
+            pause: { [clock] _ in await clock.wait() }), grants: SignInGrants(defaults: defaults))
         signIns.send = { [weak self] box, script, env in
+            guard self?.silent.contains(box) == false else { return false }
             self?.sent.append(Sent(box: box, token: env["TAKO_CODEX_TOKEN"], forgets: script == BoxSignIn.forgetScript))
             return true
         }
@@ -240,20 +253,131 @@ final class CloudSignInsTests: XCTestCase {
         XCTAssertEqual(next.way, .box)
     }
 
+    func testABoxThatDidntAnswerIsSaidAndToldLater() async throws {
+        mac.has(try access(token("a", hours: 240)), codex)
+        let signIns = make()
+        for box in ["box-1", "box-2"] { signIns.started(UUID(), await signIn(signIns, codex, answer(true)), account: codex, box: box) }
+        silent = ["box-2"]
+        let problem = await signIns.stopSharing(codex)
+        XCTAssertTrue(problem?.contains("1 box didn't answer") == true, problem ?? "nothing said")
+        // Also after Tako was started again.
+        let later = make()
+        await later.renew(reachable: ["box-1"])
+        XCTAssertEqual(sent.map(\.box), ["box-1"])
+        silent = []
+        await later.renew(reachable: ["box-1", "box-2"])
+        await later.renew(reachable: ["box-1", "box-2"])
+        XCTAssertEqual(sent, [Sent(box: "box-1", token: nil, forgets: true), Sent(box: "box-2", token: nil, forgets: true)])
+    }
+
+    func testATokenTheKeychainKeepsIsSaidAndNotSent() async {
+        let main = AgentAccount(id: "default", kind: .claude, name: "Default")
+        let signIns = make(claude: ["default": "sk-ant-oat01-main"])
+        _ = await signIn(signIns, main, answer(true))
+        let problem = await signIns.stopSharing(main)
+        XCTAssertTrue(problem?.contains(CloudSignIns.service(main)) == true, problem ?? "nothing said")
+        let next = await signIn(signIns, main, answer(true))
+        XCTAssertNil(next.secret)
+    }
+
+    func testSharingStoppedWhileABoxStartsSendsNothing() async throws {
+        mac.has(try access(token("a", hours: 240)), codex)
+        let signIns = make()
+        let read = await signIn(signIns, codex, answer(true))
+        await signIns.stopSharing(codex)
+        let checked = signIns.lastCheck(read, account: codex, box: "box-1", note: { self.notes.append($0) })
+        XCTAssertEqual(checked, BoxSignIn(kind: .codex, account: "default", way: .box))
+        XCTAssertTrue(notes.last?.contains("stopped sharing") == true)
+        XCTAssertEqual(sent, [])
+    }
+
+    /// The user says stop while the setup script, with the token, is under way.
+    func testSharingStoppedDuringTheSetupTakesTheTokenOffAgain() async throws {
+        mac.has(try access(token("a", hours: 240)), codex)
+        let signIns = make(), off = Sent(box: "box-1", token: nil, forgets: true)
+        let read = await signIn(signIns, codex, answer(true))
+        let checked = try XCTUnwrap(signIns.lastCheck(read, account: codex, box: "box-1", note: { _ in }))
+        XCTAssertEqual(checked, read)
+        let problem = await signIns.stopSharing(codex)
+        XCTAssertNil(problem)
+        XCTAssertEqual(sent, [off], "it may be there already")
+        XCTAssertEqual(signIns.grants.left[codex.key], ["box-1"], "or arrive yet")
+        signIns.started(UUID(), checked, account: codex, box: "box-1")
+        for _ in 0..<200 where signIns.grants.left[codex.key] != nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertEqual(sent, [off, off])
+        XCTAssertNil(signIns.grants.left[codex.key])
+    }
+
+    func testAStartThatFailedAfterTheTokenWentIsClearedToo() async throws {
+        mac.has(try access(token("a", hours: 240)), codex)
+        let signIns = make()
+        _ = signIns.lastCheck(await signIn(signIns, codex, answer(true)), account: codex, box: "box-1", note: { _ in })
+        await signIns.stopSharing(codex)
+        mac.now += 11 * 60
+        await signIns.renew(reachable: ["box-1"])
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertNil(signIns.grants.left[codex.key])
+    }
+
+    func testAQuestionNobodyAnswersHoldsNoBox() async throws {
+        mac.has(try access(token("a", hours: 240)), codex)
+        let signIns = make(), user = Clock()
+        let start = Task { await signIn(signIns, codex, { _, _ in await user.wait(); return true }) }
+        while !signIns.isAsking(codex) { await Task.yield() }
+        await clock.end()
+        let given = await start.value
+        XCTAssertEqual(given.way, .box)
+        XCTAssertNil(given.secret)
+        XCTAssertTrue(notes.last?.contains("Nobody has answered") == true, "\(notes)")
+        // The question is still open, and its answer counts from then on.
+        await user.end()
+        while signIns.isAsking(codex) { await Task.yield() }
+        let next = await signIn(signIns, codex, nil)
+        XCTAssertEqual(next.way, .sent)
+    }
+
     // MARK: - Claude
 
-    func testAClaudeAccountRunsOnItsOwnTokenOrNotAtAll() async {
+    func testWithoutTheTokenPathClaudeAlwaysSignsInOnTheBox() async {
+        let main = AgentAccount(id: "default", kind: .claude, name: "Default")
+        let signIns = make(claude: ["default": "sk-ant-oat01-main"], usesClaudeToken: false)
+        let own = await signIn(signIns, main, answer(true))
+        XCTAssertEqual(own.environment, ["TAKO_LOGIN": "claude"])
+        XCTAssertEqual(questions, [])
+        XCTAssertEqual(signIns.fix(for: UUID(), kind: .claude, account: main), .signInOnBox)
+        XCTAssertEqual(signIns.status(main).title, "Signs in on each box")
+    }
+
+    func testBoxesThatStartTogetherAskOneAfterAnother() {
+        let (a, b, c) = (UUID(), UUID(), UUID())
+        var queue = SignInQueue()
+        XCTAssertEqual([a, a, b, c].map { queue.add($0) }, [.first, .known, .second, .more])
+        XCTAssertEqual(queue.others(than: b), 2)
+        queue.opened(b)
+        XCTAssertNil(queue.done(c), "signed in without the button")
+        XCTAssertEqual(queue.done(b), a, "the next page follows")
+        queue.opened(a)
+        queue.drop(a)
+        XCTAssertEqual(queue.waiting, [])
+        queue.want(a)
+        XCTAssertTrue(queue.isWanted(a))
+        XCTAssertFalse(queue.isWanted(a), "opened once")
+    }
+
+    func testAClaudeAccountRunsOnItsOwnTokenOrSignsInOnTheBox() async {
         let main = AgentAccount(id: "default", kind: .claude, name: "Default"), other = AgentAccount(id: "work", kind: .claude, name: "Work")
         let signIns = make(claude: ["default": "sk-ant-oat01-main"])
         let given = await signIn(signIns, main, answer(true))
         XCTAssertEqual(given.environment["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-main")
-        let refused = await signIn(signIns, other, answer(true))
-        XCTAssertNil(refused.secret)
-        XCTAssertTrue(refused.refusal?.contains("“Work” account") == true, "never another account in its place")
-        XCTAssertTrue(signIns.decidesFirst(other, attended: false), "said before a box starts")
+        let own = await signIn(signIns, other, answer(true))
+        XCTAssertNil(own.secret, "never another account's")
+        XCTAssertEqual(own.environment, ["TAKO_CLAUDE_HOME": ".tako/accounts/claude-box/work", "TAKO_LOGIN": "claude"])
+        XCTAssertEqual(questions.count, 1, "nothing of it is sent, so nothing is asked")
+        let id = UUID()
+        signIns.started(id, own, account: other, box: "box-1")
+        XCTAssertEqual(signIns.fix(for: id, kind: .claude, account: other), .signInOnBox)
         let without = await signIn(make(), main, answer(true))
         XCTAssertEqual(without.way, .box)
-        XCTAssertNil(without.refusal)
         XCTAssertNotEqual(CloudSignIns.service(main), CloudSignIns.service(other))
     }
 
@@ -287,6 +411,9 @@ final class CloudSignInsTests: XCTestCase {
         XCTAssertEqual(BoxLogin(device)?.code, "ABCD-EF123")
         let wrapped = "\(BoxSignIn.loginMarker)\n\nhttps://accounts.google.com/o/oau\nth2/auth?client_id=1&scope=openid\n%20email\n\nPaste the code:"
         XCTAssertEqual(BoxLogin(wrapped)?.page.absoluteString, "https://accounts.google.com/o/oauth2/auth?client_id=1&scope=openid%20email")
+        let claude = "\(BoxSignIn.loginMarker)\n\nIf the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?code=true&state=x\nPaste code here if prompted > "
+        XCTAssertEqual(BoxLogin(claude)?.page.absoluteString, "https://claude.ai/oauth/authorize?code=true&state=x")
+        XCTAssertNil(BoxLogin(claude)?.code)
         XCTAssertNil(BoxLogin("\(BoxSignIn.loginMarker)\nhttps://openai.com.example.org/device"), "only the services' own pages")
         XCTAssertNil(BoxLogin("https://auth.openai.com/codex/device"), "words in a conversation aren't a sign-in")
     }

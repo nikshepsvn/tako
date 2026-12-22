@@ -52,7 +52,9 @@ struct CloudSignInRow: View {
             if isAdding {
                 Button("Cancel") { token = ""; problem = nil; signIns.addingToken = nil }.buttonStyle(.secondaryAction)
             } else {
-                Button(hasToken ? "Replace Token…" : "Add Token…") { signIns.addingToken = account.key }.buttonStyle(.secondaryAction)
+                if signIns.sources.usesClaudeToken {
+                    Button(hasToken ? "Replace Token…" : "Add Token…") { signIns.addingToken = account.key }.buttonStyle(.secondaryAction)
+                }
                 if hasToken { stopButton("Remove Token…") }
             }
         } else if account.kind == .codex {
@@ -92,7 +94,7 @@ struct CloudSignInRow: View {
         guard let store = TerminalSessionFactory.store else { return }
         Task {
             await signIns.offer(account) { await store.confirmed($0, $1) }
-            problem = signIns.grants[account] == nil ? "There is no Codex sign-in on this Mac to share. Sign in first." : nil
+            problem = signIns.grants[account] == nil && !signIns.isAsking(account) ? "There is no Codex sign-in on this Mac to share. Sign in first." : nil
         }
     }
 
@@ -125,7 +127,7 @@ struct CloudSignInRow: View {
         alert.addButton(withTitle: "Cancel")
         presentAlert(alert, in: nil) { response in
             guard response == .alertFirstButtonReturn else { return }
-            Task { await signIns.stopSharing(account) }
+            Task { problem = await signIns.stopSharing(account) }
         }
     }
 }

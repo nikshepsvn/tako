@@ -44,7 +44,7 @@ actor SetupGate {
     private static func sharedFailure(_ task: Task<BoxCommandResult, Error>) async -> Error? {
         do {
             let result = try await task.value
-            if BoxBootstrap.said("box-ready", in: result.stdout) || result.exitCode == BoxBootstrap.refused { return nil }
+            if BoxBootstrap.said("box-ready", in: result.stdout) { return nil }
             _ = try BoxSetup.checked(result)
             return nil
         } catch { return error }

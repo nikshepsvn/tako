@@ -289,7 +289,7 @@ final class CloudSessions {
             preparing[project.key] = preparing[project.key].flatMap { $0 > 1 ? $0 - 1 : nil }
             if feeds[sessionID] === feed { feeds[sessionID] = nil }
         }
-        let signingIn = try await startSignIn(plan, again: fresh, ask, feed)
+        let signingIn = await startSignIn(plan, again: fresh, ask, feed)
         let starts = plan.firstStart != false
         let attended = isAttended(plan, again: fresh, ask)
         let localState = starts && !attended ? noteLocalState(plan, feed) : nil
@@ -305,9 +305,16 @@ final class CloudSessions {
             await MainActor.run { parcels.sent = sent }
             return BoxCarry.environment(sent.parcels)
         }
+        request.lastCheck = { [signIns, account = account(plan)] signIn, box in
+            await MainActor.run {
+                let checked = signIns.lastCheck(signIn, account: account, box: box, note: say)
+                parcels.signIn = checked
+                return checked
+            }
+        }
         request.mayPrepareBase = Self.mayPrepareBase.remove(id) != nil && !isPhoneModeOn
         let started = try await BoxStart(boxes: boxes, provider: provider, gate: gate).run(request)
-        if let signIn = await signingIn.value, let account = account(plan) { signIns.started(id, signIn, account: account, box: started.endpoint.boxID) }
+        if let signIn = parcels.signIn, let account = account(plan) { signIns.started(id, signIn, account: account, box: started.endpoint.boxID) }
         isCarried = true
         carry.finish(plan, sent: parcels.sent, output: started.output, note: say)
         // The task was for the first start only, and the agent now runs with it, whether this
@@ -328,7 +335,10 @@ final class CloudSessions {
     }
 
     /// What a start sent to the box, until its setup has said what arrived.
-    @MainActor private final class Parcels { var sent: CloudCarry.Sent? }
+    @MainActor private final class Parcels {
+        var sent: CloudCarry.Sent?
+        var signIn: BoxSignIn?
+    }
 
     private func request(_ plan: CloudSessionPlan, _ ask: BoxManager.Ask, fresh: Bool, feed: PaneFeed, clock: StartClock,
                          signingIn: Task<BoxSignIn?, Never>) -> BoxStart.Request {
@@ -375,8 +385,8 @@ final class CloudSessions {
         plan.kind.map { AccountStore.shared.given(plan.account, kind: $0) }
     }
 
-    /// The agent's sign-in, read beside the box's start; a question or a refusal comes before it.
-    private func startSignIn(_ plan: CloudSessionPlan, again: Bool, _ ask: BoxManager.Ask, _ feed: PaneFeed) async throws -> Task<BoxSignIn?, Never> {
+    /// The agent's sign-in, read beside the box's start; a question comes before it.
+    private func startSignIn(_ plan: CloudSessionPlan, again: Bool, _ ask: BoxManager.Ask, _ feed: PaneFeed) async -> Task<BoxSignIn?, Never> {
         guard let account = account(plan) else { return Task { nil } }
         let store = TerminalSessionFactory.store
         let attended = isAttended(plan, again: again, ask) && store?.confirmHandler != nil
@@ -388,9 +398,7 @@ final class CloudSessions {
         let signIn = Task<BoxSignIn?, Never> { [signIns] in
             await signIns.signIn(account, session: UUID(uuidString: plan.sessionID), ask: attended ? question : nil, note: say)
         }
-        // Only an agent that may be running already is worth reaching without a sign-in.
-        if signIns.decidesFirst(account, attended: attended), let refusal = await signIn.value?.refusal,
-           ask != .attach || plan.firstStart != false || plan.replace != nil { throw BoxError.command(refusal) }
+        if signIns.decidesFirst(account, attended: attended) { _ = await signIn.value }
         return signIn
     }
 
@@ -630,7 +638,7 @@ final class CloudSessions {
             let key = plan.project.key
             byProject[key, default: []].append(session)
             settle(session, now: now)
-            signIns.look(at: session)
+            signIns.look(at: session, on: plan.project.boxName)
             let one = BoxActivity(state: session.state, lastHook: session.lastHookAt, stateChanged: session.stateChangedAt,
                                   pulse: pulses[session.id], now: now)
             activity[key] = activity[key]?.merged(with: one) ?? one

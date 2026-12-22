@@ -15,6 +15,9 @@ enum CloudSettings {
     static let envTitle = "Env Files for Cloud Agents…"
     static let githubTitle = "Let Cloud Agents Use My GitHub Sign-In"
     static let githubWarning = "Sends this Mac's gh sign-in to every cloud box, to clone private repositories and push. Any code that runs on a box can use it"
+    /// Whether Claude on boxes can run on a `claude setup-token` token kept on this Mac. Off:
+    /// Claude signs in once on each box, with its own sign-in. The screens and texts follow this.
+    static let usesClaudeToken = false
     /// Ends every message about something cloud is missing.
     static let setupHint = "Set it up in Settings › Cloud"
 
