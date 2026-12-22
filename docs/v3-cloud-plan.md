@@ -668,14 +668,15 @@ numbers). The first page shows after about 0.6 seconds, a second one after 0.07.
 
 - Killed or stuck, both tiles say why and Reload brings them back; the user's own page goes on. A stuck process is
   ended after 18 seconds.
-- A page that floods the console, its title or a frame is stopped after 0.5 to 2.1 seconds, with that process at
-  386 MB at most and Tako's main thread held up for 83 ms at most. The other cloud page goes on.
-- Dropdowns, right click, dead keys, Japanese, copy and paste, scroll, zoom and a refused download work, and a click
+- A page that floods the console, its title or a frame is stopped after 0.5 to 2.4 seconds, with that process at
+  501 MB at most and Tako's main thread held up for 87 ms at most. The other cloud page goes on.
+- Dropdowns, right click, dead keys, Japanese, the Mac's Command and Control keys, copy and paste, scroll, zoom and a refused download work, and a click
   shows after 20 ms (the middle one). The fence holds: no other port of the Mac, no file and no DevTools.
 - Its processes are gone within a second of Tako's end.
 
-**Still open**: after some runs its folder was left behind, and Command-Left and Command-Right didn't move the caret.
-The keys have a change that CI has yet to confirm; why the folder stays isn't known yet, and the next run logs it.
+**Still open**: about half the runs left the process's folder behind when what removes it was started as the process
+ended; why isn't known. A small shell now starts before Chromium does and waits for the process's end, so a killed
+one's folder goes too. CI has yet to confirm it.
 **Not checked on CI**: a trackpad's phases, momentum and pinching, the user's own keyboard layouts and input methods, and
 two screens.
 

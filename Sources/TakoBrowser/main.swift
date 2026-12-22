@@ -11,11 +11,10 @@ import os
 /// Ends this process and Chromium's helpers. Works while the main thread is stuck.
 func end(_ why: StaticString, code: Int32 = 0) -> Never {
     Logger(subsystem: "dev.tako.browser", category: "life").notice("Ending (\(code)): \(why, privacy: .public)")
-    OwnFolder.removeOnceGone()
     // The group Tako started it in, with helpers Chromium starts at this very moment. Who ended it on
     // purpose doesn't ask how; a code is for telling Tako, which then ends the group itself.
     if code == 0, getpgrp() == getpid() { kill(0, SIGKILL) }
-    for child in ProcessUsage.children(of: getpid()) { kill(child, SIGKILL) }
+    for child in ProcessUsage.children(of: getpid()) where child != OwnFolder.remover { kill(child, SIGKILL) }
     _exit(code)
 }
 
@@ -47,7 +46,7 @@ Thread.detachNewThread {
                     end("a folder that isn't Tako's", code: 2)
                 }
                 isStarted = true
-                OwnFolder.path = folder
+                OwnFolder.removeOnceGone(folder)
                 DispatchQueue.main.async { MainActor.assumeIsolated { host.start(start) } }
             } else if let message = try? decoder.decode(BrowserWire.ToBrowser.self, from: line) {
                 DispatchQueue.main.async { MainActor.assumeIsolated { host.received(message) } }

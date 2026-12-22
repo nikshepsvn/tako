@@ -95,8 +95,10 @@ gone() {
   done
   LEFT=$((LEFT + 1))
   echo "NOTE left after $1: processes: ${left:-none}; folders: $(echo "$folders" | grep -c .)" | say
+  # What was to remove them, if it is still there, and what it said.
+  ps -axo pid,ppid,stat,etime,command | grep 'tako-cloud-browser-' | grep -v grep | cut -c1-200 | sed 's/^/NOTE still there: /' | say
   if [ $LEFT -le 3 ]; then
-    log show --last 1m --style compact --predicate 'subsystem == "dev.tako.browser" OR eventMessage CONTAINS "tako-cloud-browser-" OR (eventMessage CONTAINS "Tako Browser" AND process IN {"kernel", "launchd", "runningboardd", "launchservicesd", "loginwindow"})' 2>&1 | tail -25 | cut -c1-300 | sed 's/^/NOTE log: /' | say
+    log show --last 1m --style compact --predicate 'subsystem == "dev.tako.browser" OR eventMessage CONTAINS "Not removed" OR eventMessage CONTAINS "tako-cloud-browser-" OR (eventMessage CONTAINS "Tako Browser" AND process IN {"kernel", "launchd"})' 2>&1 | tail -25 | cut -c1-300 | sed 's/^/NOTE log: /' | say
   fi
   # Counted, and out of the way of the next one.
   [ -n "$folders" ] && echo "$folders" | tr '\n' '\0' | xargs -0 rm -rf
