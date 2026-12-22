@@ -677,8 +677,9 @@ plain call of a script by its full name. With any file of the project changed, e
 and asked about: `npm run lint`, `node ./server`, `npx`, anything with `&&`. There is no list of dangerous
 ones to keep up. A program in a `bin` folder is known by its name only where no box can have put it: in the project
 (`.venv/bin/python`), or where a link leads through it, it is one more file to compare, and in the folders of agents
-that came home before it is asked about. What a script calls in turn isn't followed, nor what skills and plugins do:
-both questions say that, and the first also that code from the box will run here. The permission mode never comes home wider than the agent had
+that came home before it is asked about. What a script loads in turn isn't followed: an unchanged one of the project,
+one that is given a file of it, and git's hooks in it are named as soon as any file there differs that isn't plainly a
+text, a picture or the like (`isCode`). What skills and plugins do isn't seen: both questions say that, and the first also that code from the box will run here. The permission mode never comes home wider than the agent had
 here or the user's own new agents get, and it is always passed: a resumed conversation would otherwise take up
 the mode it had on the box.
 

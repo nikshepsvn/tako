@@ -6,8 +6,9 @@ import Foundation
 /// compared with what this Mac already has, and the user decides about the rest.
 ///
 /// It also looks at what the user's own settings run (`MoveCommands`): a command that may lead to a
-/// file the box changed is a question too. What such files call in turn it doesn't see, nor what
-/// skills and plugins do; both questions on the way back say so.
+/// file the box changed is a question too. What such files load in turn it doesn't see, so one that runs
+/// a file of the project, or is given one, is named as soon as any code there has changed. What skills
+/// and plugins do it doesn't see either, and the question says so.
 enum MoveTrust {
     /// The commits this Mac trusts such files from.
     struct Known: Sendable {
@@ -49,12 +50,15 @@ enum MoveTrust {
         var here = try loaded(in: folder, off, or: why)
         // Where agents that came home before work, and what a conversation brings along.
         let brought = [".claude/worktrees", ".tako/worktrees"].map { project + "/" + $0 } + ["projects", "file-history", "tasks"].map { account.appendingPathComponent($0).path }
-        let settings = named(by: settings(in: folder, project: project, account: account), programs, in: folder, differing: differing, brought: brought)
+        var settings = named(by: settings(in: folder, project: project, account: account), programs, in: folder, differing: differing, brought: brought)
         here.formUnion(settings.files)
         here.formUnion(instructions(from: here, in: folder))
         if let hooks {
             var seen: Set<String> = []
-            walk(hooks, in: folder, real: CloudTransport.realPath(folder), seen: &seen, into: &here)
+            var run: Set<String> = []
+            walk(hooks, in: folder, real: CloudTransport.realPath(folder), seen: &seen, into: &run)
+            here.formUnion(run)
+            if !run.isEmpty, run.isDisjoint(with: differing), differing.contains(where: isCode) { settings.commands.append("git's hooks in " + hooks) }
         }
         let before = try (known.left ?? older ?? known.main).map {
             try list(["ls-tree", "-r", "-z", "--name-only", $0], at: folder, off, or: why).filter { path in isLoaded(path) || hooks.map { path.hasPrefix($0 + "/") } == true }
@@ -86,6 +90,13 @@ enum MoveTrust {
     }
 
     // MARK: - Which files
+
+    /// Whether a program could take a file for more than something to read. By what it surely isn't:
+    /// requirements.txt and package.json are run in their way as much as a script.
+    private static func isCode(_ path: String) -> Bool {
+        !["md", "markdown", "rst", "adoc", "png", "jpg", "jpeg", "gif", "webp", "heic", "ico", "pdf", "csv", "mp3", "mp4", "mov", "wav", "woff", "woff2", "ttf", "otf"]
+            .contains((path as NSString).pathExtension.lowercased())
+    }
 
     /// By its name in git. This Mac's disk ignores case, so `.Claude` is `.claude` here.
     static func isLoaded(_ path: String) -> Bool {
@@ -211,10 +222,17 @@ enum MoveTrust {
                                   brought: brought.flatMap { [$0, CloudTransport.realPath($0)] })
         let inPath = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-/@+"))
         var files: Set<String> = [], unknown: [String] = []
+        let hasCode = differing.contains(where: isCode)
+        func note(_ command: MoveCommands.Command, trustsTools: Bool = false) {
+            let found = follow.files(of: command, trustsTools: trustsTools)
+            files.formUnion(found ?? [])
+            // A file that differs is named itself.
+            let mayLoad = found.map { hasCode && !$0.isEmpty && !follow.areChanged($0) && !follow.onlyReads(command) } ?? true
+            if mayLoad, !unknown.contains(command.text) { unknown.append(command.text) }
+        }
         // An installed program is what git was given it for, so only the project's files count.
         for text in programs.onFiles {
-            let command = MoveCommands.Command(text: text, words: MoveCommands.words(text, folder: folder, home: follow.home))
-            if let found = follow.files(of: command, trustsTools: true) { files.formUnion(found) } else if !unknown.contains(text) { unknown.append(text) }
+            note(.init(text: text, words: MoveCommands.words(text, folder: folder, home: follow.home)), trustsTools: true)
         }
         // Says from where Git LFS gets the files.
         if !programs.onFiles.isEmpty, exists(folder + "/.lfsconfig") { files.insert(".lfsconfig") }
@@ -224,9 +242,7 @@ enum MoveTrust {
                 continue
             }
             let said = MoveCommands.read(contents, folder: folder)
-            for command in said.commands {
-                if let found = follow.files(of: command) { files.formUnion(found) } else if !unknown.contains(command.text) { unknown.append(command.text) }
-            }
+            for command in said.commands { note(command) }
             for word in said.texts.flatMap({ $0.components(separatedBy: inPath.inverted) }) {
                 let path = word.replacingOccurrences(of: "CLAUDE_PROJECT_DIR/", with: "").split(separator: "/").filter { $0 != "." }.joined(separator: "/")
                 var isFolder: ObjCBool = false

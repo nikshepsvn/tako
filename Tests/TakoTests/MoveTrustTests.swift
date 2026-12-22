@@ -46,7 +46,7 @@ final class MoveTrustTests: XCTestCase {
             (["command": "node", "args": ["index.js"], "cwd": "mcp"], true), (["command": "node", "args": ["./mcp"]], true),
             (["command": "npx", "args": ["-y", "thing"]], true), (["command": "node", "args": ["other/ok.js"], "env": ["NODE_OPTIONS": "--require ./mcp/index.js"]], true),
             (["command": "node", "args": ["other/ok.js", "--plugins=mcp"]], true),
-            (["command": "node", "args": ["ok.js"], "cwd": "other", "env": ["KEY": "${SECRET}"]], false), (["type": "http", "url": "https://example.invalid/mcp"], false),
+            (["command": "node", "args": ["ok.js"], "cwd": "other", "env": ["KEY": "${SECRET}"]], true), (["type": "http", "url": "https://example.invalid/mcp"], false),
         ]
         for (server, isAsked) in cases {
             for place in [".mcp.json", ".claude.json"] {
@@ -65,13 +65,29 @@ final class MoveTrustTests: XCTestCase {
         for command in ["node \"$CLAUDE_PROJECT_DIR\"/tools/ok.js", "${CLAUDE_PROJECT_DIR}/tools/ok.js --fix a.txt.not", "bash tools/ok.js", "/usr/bin/python3 'tools/ok.js'", own, "bash \(own) quiet",
                         "afplay /System/Library/Sounds/Glass.aiff", "echo done"] {
             let scene = try await comeHome([".claude/settings.json": hook(command), "tools/ok.js": "ok\n"], account: [".claude/settings.json": hook(command)]) {
-                $0.mac.write($1, "work.txt", "the agent's\n")
+                $0.mac.write($1, "NOTES.md", "the agent's\n")
             }
             XCTAssertEqual(scene.agent.askedAbout, [], "\(command): \(scene.agent.askedCommands)")
         }
         // It worked on nothing, so nothing of the box's can run.
         let scene = try await comeHome([".claude/settings.json": hook("just lint")]) { _, _ in }
         XCTAssertEqual(scene.agent.askedAbout, [])
+    }
+
+    /// `node tools/hook.js` is as it was, and loads a lib.js that isn't.
+    func testAnUnchangedScriptIsNamedOnceCodeItMayLoadHasChanged() async throws {
+        let files = [".claude/settings.json": hook("node tools/hook.js"), ".mcp.json": servers(["command": "node", "args": ["tools/hook.js"]]),
+                     "tools/hook.js": "require('./lib.js')\n", "tools/lib.js": "ok\n", "docs/a.md": "ok\n"]
+        for (changed, isAsked) in [("tools/lib.js", true), ("package.json", true), ("requirements.txt", true), ("Makefile", true), ("docs/a.md", false), ("shot.PNG", false)] {
+            let scene = try await comeHome(files) { $0.mac.write($1, changed, "bad\n") }
+            XCTAssertEqual(scene.agent.askedCommands, isAsked ? [["node tools/hook.js"]] : [], changed)
+            XCTAssertEqual(scene.agent.askedAbout, isAsked ? [[]] : [], changed)
+        }
+        // Given a file of the project by the user's own settings, and one that only reads what it is given.
+        let own = try await comeHome(["tools/ok.py": "ok\n", "docs/a.md": "ok\n"], account: [".claude/settings.json": hook("python3 tools/ok.py"), ".claude.json": servers(["command": "cat", "args": ["docs/a.md"]])]) {
+            $0.mac.write($1, "tools/helper.py", "bad\n")
+        }
+        XCTAssertEqual(own.agent.askedCommands, [["python3 tools/ok.py"]])
     }
 
     /// Its folder is called `bin`, so it counted as installed on this Mac. git ignores it, so only
@@ -174,19 +190,21 @@ final class MoveTrustTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool)
         defer { try? FileManager.default.removeItem(atPath: tool) }
         let config = ["filter.strip.clean": tool + " clean -- %f", "filter.strip.smudge": tool + " smudge -- %f", "filter.strip.required": "true"]
-        let (scene, _) = try await filtered(config, committed: true, project: ["one.nb": "real one\n"]) { $0.mac.write($1, "work.txt", "real or not\n") }
+        let (scene, _) = try await filtered(config, committed: true, project: ["one.nb": "real one\n"]) { $0.mac.write($1, "NOTES.md", "real or not\n") }
         let home = scene.agent.spec.workPath
         XCTAssertEqual(scene.agent.askedAbout, [])
         XCTAssertEqual(scene.mac.git(home, "show", "HEAD:one.nb"), "pointer one")
         XCTAssertEqual(try String(contentsOfFile: home + "/one.nb", encoding: .utf8), "real one\n")
-        XCTAssertEqual(scene.mac.git(home, "status", "--porcelain"), "?? work.txt")
+        XCTAssertEqual(scene.mac.git(home, "status", "--porcelain"), "?? NOTES.md")
         // Said yes to, the project's own does its work too.
         let (own, ranBefore) = try await filtered(["filter.strip.smudge": "./tools/strip.sh"], change: bad)
         XCTAssertFalse(ranBefore)
         XCTAssertTrue(FileManager.default.fileExists(atPath: own.mac.folder + "/ran"))
         // Unchanged, it is no reason to ask.
-        let (same, _) = try await filtered(["filter.strip.clean": "./tools/strip.sh", "diff.strip.textconv": "tools/strip.sh"]) { $0.mac.write($1, "work.txt", "x\n") }
+        let (same, _) = try await filtered(["filter.strip.clean": "./tools/strip.sh", "diff.strip.textconv": "tools/strip.sh"]) { $0.mac.write($1, "NOTES.md", "x\n") }
         XCTAssertEqual(same.agent.askedAbout, [])
+        let (loads, _) = try await filtered(["filter.strip.clean": "./tools/strip.sh"]) { $0.mac.write($1, "tools/lib.sh", "bad\n") }
+        XCTAssertEqual(loads.agent.askedCommands, [["./tools/strip.sh"]])
     }
 
     func testAFileThatACommandNamesIsNamedItself() async throws {
@@ -200,7 +218,7 @@ final class MoveTrustTests: XCTestCase {
     }
 
     func testSettingsThatCantBeReadAreNamed() async throws {
-        let scene = try await comeHome([".claude/settings.json": "{ // mine\n}"]) { $0.mac.write($1, "work.txt", "x\n") }
+        let scene = try await comeHome([".claude/settings.json": "{ // mine\n}"]) { $0.mac.write($1, "NOTES.md", "x\n") }
         XCTAssertEqual(scene.agent.askedCommands, [[".claude/settings.json (can't be read)"]])
     }
 
@@ -213,7 +231,11 @@ final class MoveTrustTests: XCTestCase {
         // Husky makes "_" once the project is installed; it runs what lies beside it.
         scene = try await comeHome([".husky/pre-commit": "ok\n"], hooks: ".husky/_") { $0.mac.write($1, ".husky/pre-commit", "bad\n") }
         XCTAssertEqual(scene.agent.askedAbout, [[".husky/pre-commit"]])
-        scene = try await comeHome([".githooks/pre-commit": "ok\n"], hooks: ".githooks") { $0.mac.write($1, "work.txt", "x\n") }
+        scene = try await comeHome([".githooks/pre-commit": "ok\n"], hooks: ".githooks") { $0.mac.write($1, "NOTES.md", "x\n") }
         XCTAssertEqual(scene.agent.askedAbout, [])
+        // `npx lint-staged` in it reads its settings from the project.
+        scene = try await comeHome([".husky/pre-commit": "ok\n"], hooks: ".husky/_") { $0.mac.write($1, "lint.config.js", "bad\n") }
+        XCTAssertEqual(scene.agent.askedAbout, [[]])
+        XCTAssertEqual(scene.agent.askedCommands, [["git's hooks in .husky"]])
     }
 }

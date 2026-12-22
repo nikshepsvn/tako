@@ -64,6 +64,18 @@ struct MoveCommands {
         return found
     }
 
+    func areChanged(_ files: [String]) -> Bool {
+        let files = Set(files.map(Self.key))
+        return differing.contains { files.contains(Self.key($0)) }
+    }
+
+    /// Whether it does no more with a file it is given than read it. A script osascript is given can run others.
+    func onlyReads(_ command: Command) -> Bool {
+        guard let program = command.words?.first, !program.contains("/") || program.hasPrefix("/usr/bin/") || program.hasPrefix("/bin/") else { return false }
+        let name = (program as NSString).lastPathComponent
+        return Self.plain.contains(name) && name != "osascript"
+    }
+
     /// Whether its name says what it does. That says nothing of where it came from: see `program`.
     private func isTool(_ program: String) -> Bool {
         guard program.contains("/") else { return true }
