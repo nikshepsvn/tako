@@ -8,6 +8,49 @@ enum MoveScripts {
     /// conversations in it are the box's own, whatever the account.
     private static let claude = #"claude="$HOME/${TAKO_CLAUDE_HOME:-.claude}"; [ -d "$claude" ] || claude="$HOME/.claude""#
 
+    /// What a move can't take, asked in the agent's checkout on either machine by this same script:
+    /// a move takes all of the work or says by name why not. `scratch` is a folder it may write to.
+    static let refusals = #"""
+    records() { tr '\n\0' '?\n'; }
+    common=$(git rev-parse --path-format=absolute --git-common-dir)
+    is_own_worktree() { [ "$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" = "$common" ]; }
+    # The first submodule in $1, at any depth, with commits that only this machine has. What the
+    # project on GitHub points at counts as pushed, also where no branch leads to it any more.
+    unpushed() (
+      cd "$1" || exit 0
+      base=$(git rev-list --boundary HEAD --not --remotes=origin 2>/dev/null | sed -n 's/^-//p' | head -n 1)
+      git ls-files -s -z | records | sed -n 's/^160000 [0-9a-f]* [0-9]	//p' | while IFS= read -r sub; do
+        [ -e "$sub/.git" ] || continue
+        known=$(git rev-parse -q --verify "${base:-HEAD}:$sub" 2>/dev/null)
+        [ -n "$known" ] && git -C "$sub" cat-file -e "$known" 2>/dev/null || known=
+        # The pattern stands for the stash: --glob adds "/*" to a name without one.
+        [ -z "$(git -C "$sub" rev-list -n 1 HEAD --branches --glob='refs/stas[h]' --not --remotes $known 2>&1)" ] || { echo "$2$sub"; exit; }
+        unpushed "$sub" "$2$sub/"
+      done | head -n 1
+    )
+    refuse() {
+      export LC_ALL=C
+      git -c core.fsmonitor=false status --porcelain=v1 -z --untracked-files=all --no-renames --ignore-submodules=none > "$scratch/status" 2> "$scratch/said" \
+        || fail "git couldn't read the agent's folder: $(tail -n 1 "$scratch/said")"
+      records < "$scratch/status" > "$scratch/changes"
+      while IFS= read -r line; do
+        path=${line#???}
+        case "$line" in
+          *"/") is_own_worktree "$path" || fail "$path is a repository of its own, which Tako can't move yet. Push it and take it out of the project first" ;;
+          [!D][!D]*) [ -d "$path" ] && [ ! -L "$path" ] && fail "submodule $path has changes, which Tako can't move yet. Commit and push it first" ;;
+        esac
+      done < "$scratch/changes"
+      path=$(unpushed . "")
+      [ -z "$path" ] || fail "submodule $path has commits or stashes that aren't pushed, which Tako can't move yet. Push it first"
+      # In git such a file is only a pointer; what it leads to would stay behind.
+      { sed 's/^...//' "$scratch/changes"; git log --format= --name-only --no-renames -c -z HEAD --not --remotes=origin | records; } | sed '/^$/d' | tr '\n' '\0' \
+        | git check-attr -z --stdin filter | records | awk 'NR % 3 == 1 { path = $0 } NR % 3 == 0 && $0 != "unspecified" && $0 != "unset" { print path; exit }' > "$scratch/filtered"
+      IFS= read -r path < "$scratch/filtered" && fail "$path goes through a git filter such as LFS, which Tako can't move yet. Commit and push it first"
+      unset LC_ALL
+    }
+
+    """#
+
     /// Shared: where things are, and the id git gives the folder as it is on the disk right now.
     /// That id is worked out in an index and an object folder of its own, so the agent's stay as
     /// they are.
@@ -25,11 +68,15 @@ enum MoveScripts {
     scratch=$(mktemp -d) || fail "the box has no room for a temporary folder"
     trap 'rm -rf "$scratch"' EXIT
     mkdir "$scratch/objects"
+    \#(refusals)
     objects=$(git rev-parse --path-format=absolute --git-path objects)
     aside() { GIT_INDEX_FILE="$scratch/index" GIT_OBJECT_DIRECTORY="$scratch/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects" git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
     look() {
       commit=$(git rev-parse -q --verify 'HEAD^{commit}') || fail "the agent's folder on the box has no commit"
       aside read-tree "$commit" && aside add -A . 2>/dev/null || fail "git on the box couldn't read the agent's folder"
+      # A worktree of the same project in here, such as a helper's, is no part of this agent.
+      aside diff-index --cached --no-renames -z --diff-filter=A "$commit" | records | awk 'NR % 2 { new = /^:[0-7]* 160000/ } NR % 2 == 0 && new' > "$scratch/links"
+      while IFS= read -r path; do is_own_worktree "$path" && aside update-index --force-remove -- "$path"; done < "$scratch/links"
       tree=$(aside write-tree) || fail "git on the box couldn't read the agent's folder"
       echo "at $commit $tree"
     }
@@ -58,13 +105,13 @@ enum MoveScripts {
     static let receive = common + #"""
     # What the Mac sent counts, whatever this box's own ignore list says of it.
     aside() { GIT_INDEX_FILE="$scratch/index" GIT_OBJECT_DIRECTORY="$scratch/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objects" git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.excludesFile=/dev/null "$@"; }
-    look
     [ "$(sum "$move/parcel")" = "$TAKO_SUM" ] || fail "the conversation arrived incomplete"
     mkdir "$scratch/x" && tar -xzf "$move/parcel" -C "$scratch/x" || fail "the conversation couldn't be unpacked"
     if [ -s "$scratch/x/staged" ]; then
       git apply --cached --binary --whitespace=nowarn "$scratch/x/staged" 2>/dev/null || fail "what was staged didn't apply on the box"
     fi
     echo "staged $(git write-tree)"
+    look
     id="$TAKO_TALK"
     place="$claude/projects/$(pwd -P | sed 's/[^a-zA-Z0-9]/-/g' | cut -c1-200)"
     mkdir -p "$place" || fail "the box couldn't store the conversation"
@@ -85,6 +132,7 @@ enum MoveScripts {
     for unfinished in MERGE_HEAD rebase-merge rebase-apply CHERRY_PICK_HEAD REVERT_HEAD; do
       [ -e "$(git rev-parse --git-path "$unfinished")" ] && fail "a merge or rebase is in progress on the box"
     done
+    refuse
     look
     rm -rf "$move" && mkdir -p "$move/x/talk" || fail "the box has no room to pack the agent"
     changes() { aside diff-tree -r -p --binary --full-index --no-renames --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ "$1" "$2"; }

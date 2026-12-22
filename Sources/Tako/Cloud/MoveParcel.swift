@@ -26,16 +26,10 @@ struct MoveParcel: Sendable {
 
     /// The folder's commits and changes, or why they can't go. A move takes all of it or nothing.
     static func work(_ folder: String, limits: LocalWork.Limits = .init()) throws -> LocalWork {
-        if let path = MoveGit.filtered(folder) {
-            throw MoveFailure("\(path) goes through a git filter such as LFS, which Tako can't move yet. Commit and push it first")
-        }
+        try MoveGit.refuse(folder)
         // No branch is called "", so the work always comes with its commit and tree.
         switch LocalWork.pack(folder, base: "", limits: limits) {
-        case .work(let work):
-            if let module = work.leftOut.first(where: { $0.why == "a submodule" }) {
-                throw MoveFailure("submodule \(module.path) has changes, which Tako can't move yet. Commit and push it first")
-            }
-            return work
+        case .work(let work): return work
         case .refused(let why): throw MoveFailure(why)
         case .nothing: throw MoveFailure("git couldn't describe the agent's folder")
         }
@@ -97,14 +91,22 @@ enum MoveGit {
         return (try run(diff + [work.commit, tree], at: root, environment: aside, or: why), tree)
     }
 
-    /// A changed file whose contents in git aren't what is on the disk (LFS and the like).
-    static func filtered(_ folder: String) -> String? {
-        guard let status = Git.run(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], at: folder, trim: false) else { return nil }
-        let paths = status.split(separator: "\0").map { String($0.dropFirst(3)) }
-        guard !paths.isEmpty, let root = Git.run(["rev-parse", "--show-toplevel"], at: folder),
-              let said = try? run(["check-attr", "-z", "--stdin", "filter"], at: root, input: Data(paths.map { $0 + "\0" }.joined().utf8), or: "") else { return nil }
-        let fields = said.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
-        return stride(from: 0, to: fields.count - 2, by: 3).first { !["unspecified", "unset"].contains(fields[$0 + 2]) }.map { fields[$0] }
+    /// Throws when something in the folder can't go (`MoveScripts.refusals`). Blocking.
+    static func refuse(_ folder: String) throws {
+        let root = try line(["rev-parse", "--show-toplevel"], at: folder, or: "git couldn't find the agent's checkout")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "fail() { echo \"$*\" >&2; exit 1; }\nscratch=$(mktemp -d) || fail \"there is no room for a temporary folder\"\ntrap 'rm -rf \"$scratch\"' EXIT\n"
+            + MoveScripts.refusals + "refuse\n"]
+        process.currentDirectoryURL = URL(fileURLWithPath: root)
+        let environment = ProcessInfo.processInfo.environment
+        process.environment = environment.merging([
+            "PATH": (Git.executable as NSString).deletingLastPathComponent + ":" + (environment["PATH"] ?? "") + ":/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"]) { $1 }
+        let result = try ChildProcess.run(process, capturesErrors: true, timeout: 120)
+        guard result.succeeded else {
+            let said = String(decoding: result.errors, as: UTF8.self).split(separator: "\n").last.map(String.init)
+            throw MoveFailure(BoxText.printable(said ?? "git took too long to read the agent's folder"))
+        }
     }
 
     /// Marks the folder an agent moved out of. Git then refuses to remove it, and Tako's own

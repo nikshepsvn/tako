@@ -584,6 +584,8 @@ final class MoveScene {
     }
     func boxTalks() -> [String] { talks(box.home.path + "/.claude/projects").map { box.home.path + "/.claude/projects/\($0)/\(Self.id).jsonl" } }
     func macTalks() -> [String] { talks(home.path + "/projects") }
+    /// What moves left on the box.
+    func parcels() -> [String] { (try? FileManager.default.subpathsOfDirectory(atPath: box.home.path + "/.tako/moves")) ?? [] }
 
     /// Every file by content; without what must stay on this Mac.
     func files(_ root: String, git: Bool = false) -> [String: String] {
