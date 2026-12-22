@@ -641,8 +641,8 @@ the user can watch and use (`Cloud/Browser/`, `IPC/Bridge+Browser.swift`).
   (`ht mcp browser`). The list is the local one less uploads, traces, dialogs and every argument that names a
   file: about 10 KB. Listing starts nothing; the first call opens the browser. Off for everyone:
   `defaults write <bundle id> cloudBrowser -bool NO`.
-- **Behind a fence.** One empty profile per box, in memory only: none of the user's logins, gone when the box's
-  last cloud browser closes. Everything it connects to goes through a proxy in Tako (`CloudBrowserProxy`) that looks
+- **Behind a fence.** One empty profile per box, in memory only: none of the user's logins, gone with the
+  last agent there that has a browser (below). Everything it connects to goes through a proxy in Tako (`CloudBrowserProxy`) that looks
   the name up, judges the address and dials that address (`CloudBrowserReach`). So a redirect, a subresource or a
   name that changes its answer is judged as a typed address is. Refused: this Mac, private, link-local,
   carrier, multicast and metadata addresses, those inside IPv6 ones (also in a network's own NAT64 prefix), this
@@ -676,8 +676,16 @@ have another one: `Tako Browser.app` inside Tako.app (`Sources/TakoBrowser`), wh
 that Tako shows in the tiles (`CloudChromium`, `CloudTile`). A page that ends it takes the other cloud browsers
 along, with what was signed in to there. Tako, the user's own browsers and all agents go on.
 
-- **Its life.** It starts with the first cloud browser and ends 10 seconds after the last; who has none pays
-  nothing. It ends when Tako quits or is killed: its input closes, and it watches Tako's process too. While a page
+- **Sign-ins last as long as their agents.** What is signed in to in a cloud browser is in this process's memory only.
+  A page nobody uses closes after ten minutes; the process stays for the sign-ins, with no page, while an agent on that
+  box with a browser still runs. They end when the last such agent exits, sleeps, is closed or is on another box, when
+  the box stops, or when the user closes those agents' browsers (`CloudBrowsers.endSignIns`, with every process poll).
+  With no page it costs 114 to 136 MB and 0.1 to 0.3% of a core (measured on a Mac with the real process, after a still
+  page, a canvas, a video and four canvases at once).
+  An open page then closes and says so. The empty tile says the same before anybody signs in. A site that keeps its
+  sign-in with the page itself (`sessionStorage`) still forgets it when the page closes.
+- **Its life.** It starts with the first cloud browser and ends 10 seconds after the last page closed and the last box's
+  sign-ins ended; who has none pays nothing. It ends when Tako quits or is killed: its input closes, and it watches Tako's process too. While a page
   is looked at or used it is asked every 5 seconds whether it is there, and ended after three asks without an answer.
 - **When it dies** each of its tiles says so and why (it crashed, didn't answer, had grown to so many GB, or was ended
   by something on this Mac) and has Reload. A tile doesn't come back just by being shown, since

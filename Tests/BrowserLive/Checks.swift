@@ -21,6 +21,7 @@ final class Checks {
     func run(_ arguments: [String]) async {
         switch arguments.first {
         case "page": await page()
+        case "keep": await keep()
         case "death": await death()
         case "cost": await cost(arguments.dropFirst().first ?? "none", arguments.dropFirst(2).first ?? "still")
         case "input": await input()
@@ -102,6 +103,47 @@ final class Checks {
         let picture = view.pictureSize ?? .zero, scale = stage.window.backingScaleFactor
         check(picture == CGSize(width: 400 * scale, height: 558 * scale) && isGreen(view), "and so does its picture", "\(Int(picture.width))x\(Int(picture.height))")
         stage.shoot("1-resized")
+    }
+
+    // MARK: 1. Sign-ins
+
+    /// What was signed in to outlives its page, and goes when its box's agents have.
+    func keep() async {
+        let stage = Stage(out: out), tile = browser("video.html", in: whole, on: stage)
+        guard await isUp(tile, "ready") != nil, let page = tile.cloudPage, let first = await wire(tile), let pid = CloudChromium.shared.pid else {
+            return check(false, "sign-ins: a page opens", tile.cloudPage?.problem ?? tile.model.title)
+        }
+        await first.run("document.cookie='in=yes';1")
+        check(await first.run("document.cookie") == "in=yes", "sign-ins: a page has one, for as long as the browser runs")
+        tile.goDormant()
+        await rest(CloudChromium.shared.lingers + 5)
+        check(page.tile == nil && CloudChromium.shared.pid == pid, "sign-ins: the page is closed and the browser stays")
+        let before = Load.now()
+        await rest(12)
+        let load = Load.now(), size = load.memory.filter { $0.key != getpid() }.values.reduce(0, +) / 1_048_576
+        check(size < 150, "sign-ins: keeping them costs less than 150 MB", "\(size) MB, \(load.since(before))")
+        tile.goLive()
+        check(await cookie(of: tile) == "in=yes" && CloudChromium.shared.pid == pid, "sign-ins: the page comes back signed in")
+        // As CloudBrowsers.endSignIns does.
+        page.signInsEnded()
+        CloudChromium.shared.keep(only: [])
+        check(page.tile == nil && page.problem == CloudBrowserPage.signInsEnded, "sign-ins ended: the tile says so", page.problem ?? "nothing")
+        stage.shoot("1-ended")
+        let gone = await until(CloudChromium.shared.lingers + 5) { !ProcessUsage.children(of: getpid()).contains(pid) }
+        check(gone != nil, "sign-ins ended: the browser goes", String(format: "%.0f s", gone ?? -1))
+        page.reload()
+        let left = await cookie(of: tile)
+        check(left == "", "sign-ins ended: Reload opens the page without them", left ?? "it didn't open")
+    }
+
+    /// Once its page is there; nil when it doesn't come.
+    private func cookie(of tile: BrowserSurfaceView) async -> String? {
+        guard await until(30, { tile.cloudPage?.tab != nil }) != nil, let wire = await wire(tile) else { return nil }
+        for _ in 0..<100 {
+            if await wire.run("location.pathname+document.readyState") == "/video.htmlcomplete" { return await wire.run("document.cookie") }
+            await rest(0.1)
+        }
+        return nil
     }
 
     // MARK: 2. Killed, stuck, flooded

@@ -4,7 +4,7 @@ import CefSwiftUI
 import IOSurface
 
 /// The cloud browsers' own Chromium (Sources/TakoBrowser): a process that starts with the first of
-/// them and ends some seconds after the last. A page that ends it takes the other cloud browsers
+/// them and ends some seconds after the last page closed and the last box's sign-ins ended. A page that ends it takes the other cloud browsers
 /// along, but not Tako, the user's browsers or anybody's agent.
 ///
 /// It has nothing of the user's: no environment, no Keychain, a folder of its own that goes with it.
@@ -15,7 +15,7 @@ final class CloudChromium {
     static let shared = CloudChromium(program: Bundle.main.privateFrameworksURL?.appendingPathComponent("Tako Browser.app/Contents/MacOS/Tako Browser"),
                                       app: Bundle.main.bundleURL)
 
-    /// How long it stays after its last page closed.
+    /// How long it stays once nothing needs it.
     let lingers: TimeInterval
     /// How long Chromium gets to start.
     static let startSeconds: TimeInterval = 20
@@ -31,6 +31,10 @@ final class CloudChromium {
     /// Told once how the start went: nil, or the problem.
     private var onStarted: ((String?) -> Void)?
     private var tiles: [Int: CloudTile] = [:]
+    /// The boxes' profiles it holds, by their proxy's port. They are in its memory only, so it stays for them.
+    private var profiles: Set<UInt16> = []
+    /// It ended by itself, and with it what was signed in to: for the browsers without a page.
+    var onLostSignIns: ((String) -> Void)?
     private var lastNumber = 0
     private var ending: DispatchWorkItem?
     private var asking: Timer?
@@ -73,6 +77,7 @@ final class CloudChromium {
         lastNumber += 1
         let number = lastNumber
         tiles[number] = tile
+        profiles.insert(proxyPort)
         tile.connect { [weak self, weak running] command in
             guard let self, let running, self.running === running else { return }
             running.send(.init(page: number, command: command))
@@ -84,8 +89,14 @@ final class CloudChromium {
         return nil
     }
 
-    /// The last browser of a box closed: its profile goes, with what was signed in to there.
-    func forget(proxyPort: UInt16) { running?.send(.init(command: .forget(proxyPort: proxyPort))) }
+    /// The other profiles go, with what was signed in to there.
+    func keep(only wanted: Set<UInt16>) {
+        for port in profiles.subtracting(wanted) {
+            profiles.remove(port)
+            running?.send(.init(command: .forget(proxyPort: port)))
+        }
+        endSoon()
+    }
 
     /// Closes a page Tako lost its hold on, which is also the first sign of Chromium's end. Its tile stays
     /// until one or the other is certain, and then says which.
@@ -100,12 +111,13 @@ final class CloudChromium {
     }
 
     private func endSoon() {
-        guard tiles.isEmpty, starting == nil, ending == nil, running != nil else { return }
+        guard tiles.isEmpty, starting == nil else { return }
         asking?.invalidate()
         asking = nil
+        guard profiles.isEmpty, ending == nil, running != nil else { return }
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.tiles.isEmpty, self.starting == nil else { return }
+                guard let self, self.tiles.isEmpty, self.profiles.isEmpty, self.starting == nil else { return }
                 self.ending = nil
                 self.running?.end()
                 self.running = nil
@@ -185,8 +197,10 @@ final class CloudChromium {
         asking = nil
         started("it stopped at once")
         let left = tiles.values
-        tiles = [:]
+        let hadSignIns = !profiles.isEmpty
+        (tiles, profiles) = ([:], [])
         let why = isStuck ? "it didn't answer for \(Int(askInterval) * Self.mostUnanswered) seconds, so Tako ended it" : end.why(lastFootprint: footprint)
+        if hadSignIns { onLostSignIns?(Self.stopped(why)) }
         for tile in left { tile.lost(Self.stopped(why)) }
     }
 

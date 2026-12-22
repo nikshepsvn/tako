@@ -33,7 +33,9 @@ final class CloudBrowsers {
 
     private var fences: [String: Fence] = [:]
     @ObservationIgnored private var preparing: [String: Task<Fence?, Never>] = [:]
-    @ObservationIgnored weak var store: SessionStore?
+    @ObservationIgnored weak var store: SessionStore? {
+        didSet { CloudChromium.shared.onLostSignIns = { [weak self] in self?.lostSignIns($0) } }
+    }
 
     /// The box an agent runs on. Agents on one box share its browsers' profile: whatever one has
     /// there, the others can take anyway.
@@ -76,8 +78,8 @@ final class CloudBrowsers {
         return Fence(proxy: proxy, port: port, grants: grants)
     }
 
-    /// A cloud browser closed. A closed agent's helper goes too, and with a box's last
-    /// one its sign-ins and what the user had opened to it.
+    /// A cloud browser closed. A closed agent's helper goes too, and with the last one of a
+    /// box's agents its sign-ins (`endSignIns`).
     func browserClosed() {
         // The session leaves the store after its surface.
         DispatchQueue.main.async { MainActor.assumeIsolated { self.tidy() } }
@@ -87,12 +89,47 @@ final class CloudBrowsers {
         guard let sessions = store?.sessions else { return }
         let agents = Set(sessions.map(\.id))
         Task { await CloudBrowserServer.shared.tidy(open: agents) }
-        let used = Set(sessions.compactMap { $0.cloudPage?.box })
-        for (key, fence) in fences where !used.contains(key) {
+        endSignIns()
+    }
+
+    // MARK: - Sign-ins
+
+    /// Whether an agent can still use what was signed in to in its browser, and where.
+    struct Use: Equatable {
+        /// The box its browser opened for.
+        var box: String?
+        /// The box it runs on now, if that runs.
+        var agentsBox: String?
+        /// It exited, sleeps or was closed.
+        var isOver: Bool
+    }
+
+    /// The boxes whose sign-ins stay: those where an agent with a browser still runs. Its page may
+    /// be closed meanwhile, to save memory.
+    nonisolated static func kept(_ uses: [Use]) -> Set<String> {
+        Set(uses.compactMap { $0.isOver || $0.box != $0.agentsBox ? nil : $0.box })
+    }
+
+    /// Ends a box's sign-ins, and what the user had opened to it, with the last agent there that has
+    /// a browser. Looked at with every process poll, as an agent can end in many ways.
+    func endSignIns() {
+        guard !fences.isEmpty || CloudChromium.shared.isRunning, let sessions = store?.sessions else { return }
+        let agents = Dictionary(sessions.filter { $0.kind.isAgent }.map { ($0.id, $0) }) { first, _ in first }
+        let pages = sessions.compactMap(\.cloudPage)
+        let kept = Self.kept(pages.map { page in
+            Use(box: page.box, agentsBox: box(of: page.owner), isOver: page.owner.flatMap { agents[$0] }?.isOver ?? true)
+        })
+        for page in pages { if let box = page.box, !kept.contains(box) { page.signInsEnded() } }
+        for (key, fence) in fences where !kept.contains(key) {
             fence.proxy.stop()
-            CloudChromium.shared.forget(proxyPort: fence.port)
             fences[key] = nil
         }
+        CloudChromium.shared.keep(only: Set(fences.values.map(\.port)))
+    }
+
+    /// Chromium ended while these browsers had no page that could say so.
+    private func lostSignIns(_ text: String) {
+        for page in store?.sessions.compactMap(\.cloudPage) ?? [] where page.box != nil && page.tile == nil && page.problem == nil { page.onNote?(text) }
     }
 
     // MARK: - What the user may open
@@ -114,12 +151,16 @@ final class CloudBrowsers {
         guard let fence = fences[key], let grant = fence.proxy.reach.grant(for: refusal) else { return }
         let alert = NSAlert()
         alert.messageText = "Let the agents on this box open \(refusal.address)?"
-        alert.informativeText = "Everything that runs on the box can then read it and act on it through this browser, until the last browser of its agents closes."
+        alert.informativeText = "Everything that runs on the box can then read it and act on it through this browser, for as long as an agent there has one."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Allow")
         guard alert.runModal() == .alertSecondButtonReturn else { return }
         fence.grants.add(grant)
     }
+}
+
+private extension TerminalSession {
+    var isOver: Bool { if case .exited = state { true } else { isAsleep } }
 }
 
 /// The ports Tako listens on: its bridge, the DevTools of both its Chromiums, the proxies.

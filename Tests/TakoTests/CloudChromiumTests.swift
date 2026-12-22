@@ -15,7 +15,10 @@ final class CloudChromiumTests: XCTestCase {
     }
 
     private func chromium(_ program: URL, askInterval: TimeInterval = 5) -> CloudChromium {
-        CloudChromium(program: program, app: URL(fileURLWithPath: "/"), lingers: 0.3, askInterval: askInterval)
+        let chromium = CloudChromium(program: program, app: URL(fileURLWithPath: "/"), lingers: 0.3, askInterval: askInterval)
+        // It stays for its profiles, which few tests end.
+        addTeardownBlock { @MainActor in if let pid = chromium.pid { kill(pid, SIGKILL) } }
+        return chromium
     }
 
     private func tile() -> CloudTile { CloudTile(model: CefWebViewModel(), size: CGSize(width: 100, height: 100), scale: 2) }
@@ -27,7 +30,7 @@ final class CloudChromiumTests: XCTestCase {
 
     private func isGone(_ pid: pid_t) -> Bool { kill(pid, 0) != 0 && errno == ESRCH }
 
-    func testItStartsWithTheFirstPageAndEndsAfterTheLast() async throws {
+    func testItStartsWithTheFirstPageAndEndsAfterTheLastPageAndProfile() async throws {
         let chromium = chromium(try program()), first = tile(), second = tile()
         XCTAssertFalse(chromium.isRunning, "nobody without a cloud browser pays for it")
         async let one = chromium.open(first, at: address, proxyPort: 1)
@@ -39,6 +42,9 @@ final class CloudChromiumTests: XCTestCase {
         try await Task.sleep(for: .seconds(0.6))
         XCTAssertEqual(chromium.pid, pid, "one page is still open")
         second.close()
+        try await Task.sleep(for: .seconds(0.6))
+        XCTAssertEqual(chromium.pid, pid, "what was signed in to is in its memory only")
+        chromium.keep(only: [])
         await wait { self.isGone(pid) }
         XCTAssertTrue(isGone(pid))
         XCTAssertFalse(chromium.isRunning)
@@ -49,10 +55,61 @@ final class CloudChromiumTests: XCTestCase {
         _ = await chromium.open(first, at: address, proxyPort: 1)
         let pid = chromium.pid
         first.close()
+        chromium.keep(only: [])
         _ = await chromium.open(second, at: address, proxyPort: 1)
         try await Task.sleep(for: .seconds(0.6))
         XCTAssertEqual(chromium.pid, pid)
         second.close()
+        chromium.keep(only: [])
+    }
+
+    func testItStaysForTheSignInsOfOneBoxWhenAnothersEnd() async throws {
+        let told = FileManager.default.temporaryDirectory.appendingPathComponent("cloud-chromium-told-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: told) }
+        let chromium = chromium(try program(#"echo "$line" >> "\#(told.path)""#)), first = tile(), second = tile(), third = tile()
+        _ = await chromium.open(first, at: address, proxyPort: 1)
+        _ = await chromium.open(second, at: address, proxyPort: 2)
+        let pid = try XCTUnwrap(chromium.pid)
+        first.close()
+        second.close()
+        chromium.keep(only: [2])
+        chromium.keep(only: [2])
+        try await Task.sleep(for: .seconds(0.6))
+        XCTAssertEqual(chromium.pid, pid)
+        let forgotten = try String(contentsOf: told, encoding: .utf8).split(separator: "\n").filter { $0.contains("forget") }
+        XCTAssertEqual(forgotten.count, 1, "once, and only the other box's")
+        XCTAssertTrue(forgotten.first?.contains(#""proxyPort":1"#) == true, "\(forgotten)")
+        _ = await chromium.open(third, at: address, proxyPort: 2)
+        XCTAssertEqual(chromium.pid, pid, "the page comes back to where it was signed in")
+        chromium.keep(only: [])
+        try await Task.sleep(for: .seconds(0.6))
+        XCTAssertEqual(chromium.pid, pid, "a page is open")
+        third.close()
+        await wait { self.isGone(pid) }
+        XCTAssertTrue(isGone(pid))
+    }
+
+    func testSignInsThatGoWithNoPageOpenAreSaid() async throws {
+        let chromium = chromium(try program()), page = tile()
+        var said: [String] = []
+        chromium.onLostSignIns = { said.append($0) }
+        _ = await chromium.open(page, at: address, proxyPort: 1)
+        page.close()
+        kill(try XCTUnwrap(chromium.pid), SIGKILL)
+        await wait { !said.isEmpty }
+        XCTAssertEqual(said, [CloudChromium.stopped("something on this Mac ended it")])
+        XCTAssertFalse(chromium.isRunning)
+    }
+
+    func testABoxsSignInsStayWhileAnAgentThereWithABrowserRuns() {
+        func use(_ box: String?, on now: String?, isOver: Bool = false) -> CloudBrowsers.Use { .init(box: box, agentsBox: now, isOver: isOver) }
+        XCTAssertEqual(CloudBrowsers.kept([]), [], "the browsers were closed")
+        XCTAssertEqual(CloudBrowsers.kept([use("a", on: "a")]), ["a"])
+        XCTAssertEqual(CloudBrowsers.kept([use("a", on: "a", isOver: true)]), [], "it ended or sleeps")
+        XCTAssertEqual(CloudBrowsers.kept([use("a", on: nil)]), [], "its box stopped")
+        XCTAssertEqual(CloudBrowsers.kept([use("a", on: "b")]), [], "it moved; its new box has nothing of the old one's")
+        XCTAssertEqual(CloudBrowsers.kept([use("a", on: "a", isOver: true), use("a", on: "a"), use("b", on: nil)]), ["a"], "one of a box is enough")
+        XCTAssertEqual(CloudBrowsers.kept([use(nil, on: nil), use(nil, on: "a")]), [], "never opened")
     }
 
     func testWhenItDiesEveryPageSaysSoAndTheNextOneStartsItAgain() async throws {

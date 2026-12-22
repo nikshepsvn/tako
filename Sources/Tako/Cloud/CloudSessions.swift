@@ -200,7 +200,8 @@ final class CloudSessions {
     }
 
     /// The box an agent runs on, once Tako has connected to it.
-    func boxID(of id: UUID) -> String? { plan(id).flatMap { boxIDs[$0.project.key] } }
+    /// Nil also once that box stopped, until it runs again.
+    func boxID(of id: UUID) -> String? { plan(id).flatMap { boxIDs[$0.project.key] }.flatMap { links[$0] == nil ? nil : $0 } }
 
     // MARK: - Attach requests
 

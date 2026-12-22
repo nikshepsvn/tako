@@ -308,7 +308,8 @@ private struct BrowserStartPage: View {
     let open: (URL) -> Void
 
     private static let cloudText = "A cloud agent drives this browser on your Mac. It has none of your logins, and can't open this Mac or its network, "
-        + "only the internet and its own box. What you sign in to here, every agent on that box can use until the last of their browsers closes."
+        + "only the internet and its own box. What you sign in to here, every agent on that box can use. Tako forgets it when it quits, when the box stops, "
+        + "and once no agent there has a browser: they ended, sleep or moved, or you closed their browsers."
 
     var body: some View {
         VStack(spacing: 18) {

@@ -9,7 +9,7 @@ import Observation
 final class CloudBrowserPage {
     /// The cloud agent it belongs to.
     let owner: UUID?
-    /// The box whose agents share the profile, once it has opened.
+    /// The box whose agents share the profile, once it has opened and until its sign-ins end.
     private(set) var box: String?
     let tag: String
     /// The page while there is one.
@@ -77,6 +77,8 @@ final class CloudBrowserPage {
         guard let proxyPort = await CloudBrowsers.shared.proxyPort(for: box) else {
             return fail("Tako couldn't set up a browser that is kept apart from this Mac, so it stays closed.")
         }
+        // Its agent ended meanwhile.
+        guard self.box == box else { return false }
         let nonce = UUID().uuidString, address = CloudPageGuard.address(nonce: nonce)
         let tile = CloudTile(model: surface.model, size: surface.pageArea, scale: surface.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
         tile.onLost = { [weak self, weak tile] problem in
@@ -132,6 +134,14 @@ final class CloudBrowserPage {
         waitsForReload = true
         _ = fail(text)
         onNote?(text)
+    }
+
+    static let signInsEnded = "No agent with a browser runs on its cloud box any more, so Tako closed the page. What was signed in to there is gone."
+
+    /// The profile goes, and a page can't stay without it.
+    func signInsEnded() {
+        box = nil
+        lost(Self.signInsEnded)
     }
 
     /// The page went: closed to save memory, or its session did. It reopens where it was.
