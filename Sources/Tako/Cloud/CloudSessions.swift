@@ -300,6 +300,12 @@ final class CloudSessions {
         link.start()
     }
 
+    /// The open link to the box a session runs on.
+    func openLink(of id: UUID) -> (ControlLink, CloudSessionPlan)? {
+        guard let plan = plan(id), let link = boxIDs[plan.project.key].flatMap({ links[$0] }), link.connected else { return nil }
+        return (link, plan)
+    }
+
     private func stopLink(project key: String) {
         guard let id = boxIDs[key] else { return }
         links.removeValue(forKey: id)?.stop()

@@ -93,8 +93,11 @@ final class ControlLink {
 
     /// The poll's command (`BoxSnapshot`), through the master.
     nonisolated static func pollArguments(configPath: String, socketPath: String, alias: String, work: Bool = false) -> [String] {
-        ["-F", configPath, "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=\(socketPath)", alias,
-         BoxSnapshot.script(work: work)]
+        askArguments(configPath: configPath, socketPath: socketPath, alias: alias, script: BoxSnapshot.script(work: work))
+    }
+
+    nonisolated static func askArguments(configPath: String, socketPath: String, alias: String, script: String) -> [String] {
+        ["-F", configPath, "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=\(socketPath)", alias, script]
     }
 
     /// Dials, unless the link is up and answers. An ssh whose network went away can look alive for
@@ -245,6 +248,14 @@ final class ControlLink {
     /// The box command that ends whatever holds the bridge port: only Tako's tunnels use it.
     nonisolated static let freePortCommand = "pids=$(sudo -n ss -ltnpH 'sport = :\(boxPort)' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); "
         + "[ -z \"$pids\" ] || sudo -n kill $pids"
+
+    /// What one short command on the box prints, over this connection; nil when the link is down or
+    /// it failed. Never dials.
+    func ask(_ script: String, within seconds: Double) async -> String? {
+        guard connected else { return nil }
+        let args = Self.askArguments(configPath: configPath, socketPath: socketPath, alias: alias, script: script), ssh = ssh
+        return await Task.detached { Self.output(of: ssh, args, within: seconds) }.value
+    }
 
     /// A look at the box, or nil when the link is down or gave no answer in ten seconds. Two
     /// misses in a row end the connection and dial again.

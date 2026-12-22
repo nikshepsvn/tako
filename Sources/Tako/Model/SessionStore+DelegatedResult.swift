@@ -52,6 +52,11 @@ struct WorkFacts: Equatable {
     var files: [String]?
     /// On the project's cloud box: other agents get at it through GitHub.
     var isOnBox = false
+    /// On a box: commits no remote has, and files not committed; nil when it couldn't be asked.
+    var unpushed: Int?
+    var uncommitted: Int?
+    /// When `files` is cut short, how many there are.
+    var fileCount: Int?
 
     static let listed = 30
 
@@ -63,14 +68,23 @@ struct WorkFacts: Equatable {
 
     var line: String {
         var parts: [String] = []
-        if let branch { parts.append("Branch: \(branch)" + (isOnBox ? " (on its cloud box; on GitHub only once it is pushed)" : "")) }
+        if let branch { parts.append("Branch: \(branch)" + (isOnBox ? " (\(onGitHub))" : "")) }
         if let folder { parts.append("Folder: \(folder)") }
         if let files {
             let shown = files.prefix(Self.listed).joined(separator: ", ")
-            let more = files.count > Self.listed ? " and \(files.count - Self.listed) more (agent_changes lists them)" : ""
-            parts.append(files.isEmpty ? "Changed files: none" : "Changed files (\(files.count)): \(shown)\(more)")
+            let count = fileCount ?? files.count
+            let more = count > Self.listed ? " and \(count - Self.listed) more" + (isOnBox ? "" : " (agent_changes lists them)") : ""
+            parts.append(files.isEmpty ? "Changed files: none" : "Changed files (\(count)): \(shown)\(more)")
         }
         return parts.joined(separator: ". ")
+    }
+
+    /// What of a cloud agent's branch others can fetch.
+    private var onGitHub: String {
+        guard let unpushed else { return "on its cloud box; on GitHub only once it is pushed" }
+        let left = [unpushed > 0 ? "\(unpushed) commit\(unpushed == 1 ? "" : "s") not pushed" : nil,
+                    uncommitted.flatMap { $0 > 0 ? "\($0) file\($0 == 1 ? "" : "s") not committed" : nil }].compactMap { $0 }
+        return left.isEmpty ? "all of it is on GitHub" : "only on its cloud box: " + left.joined(separator: ", ")
     }
 }
 
@@ -132,10 +146,15 @@ extension SessionStore {
         guard restsOn(turn, child), let result = child.turnLog.last, isWorthReporting(result.status, of: child) else {
             return delegatedReportOff(child)
         }
-        let path = child.spec.workPath, base = child.spec.baseBranch, isCloud = child.spec.isCloud, branch = child.spec.worktreeBranch
+        let path = child.spec.workPath, base = child.spec.baseBranch, isCloud = child.spec.isCloud, spec = child.spec
         Task { @MainActor [weak self, weak child] in
             // A cloud agent's files are on its box, not at this path here.
-            let facts = isCloud ? WorkFacts(branch: branch, isOnBox: true) : await Task.detached(priority: .userInitiated) { WorkFacts.read(at: path, base: base) }.value
+            let facts: WorkFacts
+            if isCloud {
+                facts = await CloudSessions.active?.workFacts(for: spec) ?? WorkFacts(branch: spec.worktreeBranch, isOnBox: true)
+            } else {
+                facts = await Task.detached(priority: .userInitiated) { WorkFacts.read(at: path, base: base) }.value
+            }
             guard let self, let child else { return }
             // The latest word on the turn: a limit can come to light while Git ran.
             guard self.restsOn(turn, child), let result = child.turnLog.last, self.isWorthReporting(result.status, of: child) else {
