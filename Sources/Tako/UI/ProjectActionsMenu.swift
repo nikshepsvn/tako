@@ -69,6 +69,7 @@ final class ProjectActionsMenu: NSObject, NSMenuDelegate {
         github.state = CloudSettings.sharesGitHub ? .on : .off
         github.toolTip = "Sends this Mac's gh sign-in to every cloud box, to clone private repositories and push. Any code that runs on a box can use it"
         menu.addItem(github)
+        CloudMenu.items(projectRoot: root).forEach(menu.addItem)
     }
 
     @objc private func toggleGitHub(_ sender: NSMenuItem) {
