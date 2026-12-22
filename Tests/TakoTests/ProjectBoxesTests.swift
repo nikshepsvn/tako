@@ -138,6 +138,11 @@ final class ProjectBoxesTests: XCTestCase {
         let third = await places.place(project, atMost: 5)
         XCTAssertEqual(third, .unavailable("your boat plan runs 2 boxes at once, and 2 are in use. Stop one, or change the plan at boat"),
                        "the second one counts though it hasn't started yet")
+        let refusal = await places.refusal()
+        XCTAssertEqual(refusal, "your boat plan runs 2 boxes at once, and 2 are in use. Stop one, or change the plan at boat", "known before the user is asked")
+        account = BoxAccountLimits(mostBoxes: 100, activeBoxes: 1)
+        let none = await places.refusal()
+        XCTAssertNil(none)
     }
 
     func testAPlaceNobodyTookIsFreeAgain() async {

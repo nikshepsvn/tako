@@ -554,7 +554,12 @@ final class Scenario {
         let spread = byBox.sorted { $0.key < $1.key }.map { "box \($0.key): \($0.value.map(\.name).joined(separator: " "))" }.joined(separator: "; ")
         say("     " + spread)
         let room = BoxMachine().room
-        check("they are on \(mode.boxes) boxes, at most \(room) on each", byBox.count == mode.boxes && byBox.values.allSatisfy { $0.count <= room }, spread)
+        // boat's trial runs two boxes at once; the agents that find no place then share, and say why.
+        let most = min(mode.boxes, try await sessions.provider.limits()?.mostBoxes ?? mode.boxes)
+        if most < mode.boxes { say("     boat runs \(most) boxes at once for this account, so some agents have to share") }
+        check("they are on \(most) boxes, at most \(room) on each unless boat allows no more",
+              byBox.count == most && (most < mode.boxes || byBox.values.allSatisfy { $0.count <= room }), spread)
+        check("each question about another box led to one", questions.count == most - 1, "\(questions.count) questions, \(most) boxes")
         var folders: Set<String> = []
         for (number, agents) in byBox.sorted(by: { $0.key < $1.key }) {
             let box = try await boxID(number)
