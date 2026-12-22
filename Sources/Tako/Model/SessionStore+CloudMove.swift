@@ -163,7 +163,11 @@ final class SessionMover: MovingAgent {
         if case .exited = session.state { throw MoveFailure("it has exited. Restart it first") }
         // Its CLI has quit, so nothing writes to the conversation.
         if session.isAsleep { return true }
-        guard session.reachable, !session.isWaking, !session.submitInFlight, store.channelInbox[session.id]?.isEmpty != false,
+        guard session.reachable else {
+            show("Moving once its box answers. Press Return in its pane if the box has stopped", holdsKeys: false)
+            return false
+        }
+        guard !session.isWaking, !session.submitInFlight, store.channelInbox[session.id]?.isEmpty != false,
               !store.channelUnconfirmed.values.contains(where: { $0.session == session.id }) else { return false }
         switch session.state {
         case .idle, .failed: break
