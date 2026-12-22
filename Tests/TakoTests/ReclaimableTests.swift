@@ -21,7 +21,10 @@ final class ReclaimableTests: XCTestCase {
         let clean = try worktree("clean", in: root), dirty = try worktree("dirty", in: root), ahead = try worktree("ahead", in: root)
         let busy = try worktree("busy", in: root), users = try worktree("users", in: root)
         try "work".write(toFile: dirty + "/work.txt", atomically: true, encoding: .utf8)
-        _ = try XCTUnwrap(Git.run(["commit", "-q", "--allow-empty", "-m", "only here"], at: ahead, environment: Git.identity))
+        try "done".write(toFile: ahead + "/done.txt", atomically: true, encoding: .utf8)
+        for arguments in [["add", "-A"], ["commit", "-q", "-m", "only here"]] {
+            _ = try XCTUnwrap(Git.run(arguments, at: ahead, environment: Git.identity))
+        }
         try FileManager.default.createDirectory(atPath: busy + "/src", withIntermediateDirectories: true)
 
         let records = [clean, dirty, ahead, busy].map { WorktreeRecord(path: $0, session: $0, root: root, base: "main", created: Date()) }
