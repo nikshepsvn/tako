@@ -82,8 +82,13 @@ enum MainMenu {
         return menu
     }
 
-    private static func editMenu(_ target: AppDelegate) -> NSMenu {
+    static func editMenu(_ target: AppDelegate) -> NSMenu {
         let menu = NSMenu(title: "Edit")
+        // Undo and Redo are answered by the text field or editor in focus; no class declares them.
+        menu.addItem(item("Undo", Selector(("undo:")), "z"))
+        menu.addItem(item("Redo", Selector(("redo:")), "z", [.command, .shift]))
+        menu.addItem(.separator())
+        menu.addItem(item("Cut", #selector(NSText.cut(_:)), "x"))
         menu.addItem(item("Copy", #selector(TerminalSurfaceView.copy(_:)), "c"))
         menu.addItem(item("Paste", #selector(TerminalSurfaceView.paste(_:)), "v"))
         menu.addItem(item("Select All", #selector(NSResponder.selectAll(_:)), "a"))

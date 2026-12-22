@@ -10,6 +10,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var sheetWindow: NSWindow?
     private lazy var sumiDock = SumiDock(store: store)
     private let detachedTiles = DetachedTiles()
+    private lazy var agentConfirmations = AgentConfirmations(notifier: store.notifier) { [weak self] in self?.window }
     private lazy var projectActionsMenu = ProjectActionsMenu(store: store)
 
     private var sidebarItem: NSSplitViewItem?
@@ -98,7 +99,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             review: { [weak self] in self?.showInspector(for: $0) },
             showPlan: { [weak self] in self?.showInspector(for: $0, tab: .plan) },
             pickWinner: { [weak self] in self?.confirmPickWinner($0) },
-            dispatch: { [weak self] task, kinds, cwd, options in self?.store.dispatch(task, kinds: kinds, cwd: cwd, options: options) },
+            dispatch: { [weak self] task, kinds, cwd, options, started in
+                self?.store.dispatch(task, kinds: kinds, cwd: cwd, options: options, completion: started)
+            },
             toggleSidebar: { [weak self] in self?.toggleSidebar() },
             toggleInspector: { [weak self] in self?.toggleInspector() },
             showProjectActions: { [weak self] in self?.projectActionsMenu.popUp() })
@@ -285,14 +288,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         store.onArrangeTiles = { [weak self] root in self?.terminalArea.setTree(root, for: .grid) }
         store.onStatusChange = { [weak self] in self?.arrange(takeFocus: false) }
         store.confirmHandler = { [weak self] title, message, completion in
-            guard let window = self?.windowForSheet() else { completion(false); return }
-            let alert = NSAlert()
-            alert.messageText = title
-            alert.informativeText = message
-            alert.addButton(withTitle: "Allow")
-            alert.addButton(withTitle: "Don't Allow")
-            NSApp.activate(ignoringOtherApps: true)
-            alert.beginSheetModal(for: window) { completion($0 == .alertFirstButtonReturn) }
+            guard let self else { completion(false); return }
+            self.agentConfirmations.ask(title, message, completion: completion)
+        }
+        store.notifier.onConfirmationActivate = { [weak self] in
+            guard let self else { return }
+            _ = self.windowForSheet()
+            self.agentConfirmations.bringForward()
         }
         terminalArea.onSelectTile = { [weak self] id in
             guard let self, let session = self.store.sessions.first(where: { $0.id == id }) else { return }
@@ -389,7 +391,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let context = WorktreeContext(closed: knowledge.closed,
                                       users: Dictionary(store.sessions.map { ($0.spec.workPath, $0.label) }, uniquingKeysWith: { first, _ in first }),
                                       bases: knowledge.bases)
-        let view = WorktreeCleanupView(repoRoots: roots, inUse: inUse, sessionIDs: closedIDs, context: context) { [weak self] in self?.dismissSheet() }
+        let view = WorktreeCleanupView(repoRoots: roots, closed: store.recentlyClosed, inUse: inUse, sessionIDs: closedIDs, context: context) { [weak self] in self?.dismissSheet() }
         let sheet = NSWindow(contentViewController: NSHostingController(rootView: view))
         sheetWindow = sheet
         window.beginSheet(sheet)
@@ -828,6 +830,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     func windowDidBecomeKey(_ notification: Notification) {
         // Hiding the window drops its child windows; bring Sumi's button back with it.
         if let window { sumiDock.install(in: window) }
+        agentConfirmations.showIfHidden()
         // Coming back from a detached tile's window: the main window takes a session it holds.
         if let session = store.selected, session.isDetached,
            let fallback = store.visibleIDs.first.flatMap({ id in store.sessions.first { $0.id == id } }) {
