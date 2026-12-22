@@ -68,7 +68,7 @@ extension SessionStore {
         question.again = again
         let answer = await withCheckedContinuation { done in CloudMoveQuestion.ask(question, label: session.label) { done.resume(returning: $0) } }
         guard let answer else {
-            if question.toBox { BoxPlaces.shared.givenUp(on: question.project.key) }
+            if question.toBox { BoxPlaces.shared.givenUp(by: session.id) }
             return nil
         }
         return (question, answer, MoveYes(cost: question.cost, at: Date(), placed: placed))
@@ -100,7 +100,7 @@ extension SessionStore {
                         + (move.renamed.map { "Names of branches that were in use here changed: \($0). " } ?? "") + "Its mode here is \(new.options?.mode?.title ?? "the CLI's own")")
                 if toBox {
                     // Counted by itself from here on, no longer by the place kept for it.
-                    if let box = new.cloudBox { BoxPlaces.shared.arrived(on: box) }
+                    if let box = new.cloudBox { BoxPlaces.shared.arrived(on: box, agent: session.id) }
                 } else {
                     self.chromeHelpers.stop(session.id, why: "it moved to this Mac")
                     self.recordWorktree(session.spec)
@@ -108,7 +108,7 @@ extension SessionStore {
                 }
             } catch {
                 let why = "\(error)", place = toBox ? "on this Mac" : "in the cloud"
-                if toBox { BoxPlaces.shared.givenUp(on: move.record.project.key) }
+                if toBox { BoxPlaces.shared.givenUp(by: session.id) }
                 session.record(.note, "Not moved, it goes on \(place): \(why)")
                 if (error as? MoveFailure)?.isCancel != true {
                     self.report(UserFacingError(headline: "@\(session.label) is still \(place).", detail: MoveFailure.sentence(why)))
@@ -227,7 +227,7 @@ final class SessionMover: MovingAgent {
             self.yes = yes
             return MoveSettled(project: project)
         }
-        if toBox { BoxPlaces.shared.givenUp(on: project.key) }
+        if toBox { BoxPlaces.shared.givenUp(by: session.id) }
         guard !store.isPhoneModeOn else {
             throw MoveFailure("\(why), and in Phone Mode nobody is at the Mac to say it again. Move it again when you are back")
         }

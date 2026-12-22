@@ -45,6 +45,8 @@ final class BoxPlaces {
     private struct Claim {
         var box: String
         var at: Date
+        /// Whose it is. Nil for a helper, which has no id yet when its box is chosen.
+        var agent: UUID?
         /// The agent is among the sessions now; the claim only says that its box is about to start.
         var isTaken = false
     }
@@ -72,28 +74,30 @@ final class BoxPlaces {
     }
 
     /// Keeps a place for one agent. With `atMost` 0 only on a box that runs. One at a time, so ten
-    /// agents started together don't all take the last place.
-    func place(_ project: CloudProject, atMost boxes: Int) async -> Answer {
+    /// agents started together don't all take the last place. `agent` has one place at a time: asked
+    /// again for it, this gives up the one from before.
+    func place(_ project: CloudProject, atMost boxes: Int, for agent: UUID? = nil) async -> Answer {
         let before = last
         let task = Task { @MainActor in
             _ = await before?.value
-            return await self.choose(project.projectKey, atMost: boxes)
+            if let agent { self.givenUp(by: agent) }
+            return await self.choose(project.projectKey, atMost: boxes, for: agent)
         }
         last = task
         return await task.value
     }
 
-    private func choose(_ project: String, atMost: Int) async -> Answer {
+    private func choose(_ project: String, atMost: Int, for agent: UUID?) async -> Answer {
         let machines = await machines()
         claims.removeAll { now().timeIntervalSince($0.at) >= Self.claimLasts || ($0.isTaken && machines[$0.box]?.runs == true) }
         let boxes = spots(project, machines)
-        if let spot = boxes.first(where: { ($0.runs || ($0.isClaimed && atMost > 0)) && $0.hasRoom }) { return claim(spot) }
+        if let spot = boxes.first(where: { ($0.runs || ($0.isClaimed && atMost > 0)) && $0.hasRoom }) { return claim(spot, for: agent) }
         let inUse = boxes.filter(\.isInUse).count
         guard inUse < min(atMost, CloudProject.mostBoxes) else { return .full(inUse) }
         guard let spot = boxes.first(where: { !$0.isInUse && $0.hasRoom && (!$0.isGone || inUse == 0) }) else { return .full(inUse) }
         // The project's first box finds out by itself, with boat's own words in the pane.
         if inUse > 0, let refusal = await accountRefusal(machines) { return .unavailable(refusal) }
-        return claim(spot)
+        return claim(spot, for: agent)
     }
 
     private struct Spot {
@@ -116,8 +120,8 @@ final class BoxPlaces {
         }
     }
 
-    private func claim(_ spot: Spot) -> Answer {
-        claims.append(Claim(box: spot.key, at: now()))
+    private func claim(_ spot: Spot, for agent: UUID?) -> Answer {
+        claims.append(Claim(box: spot.key, at: now(), agent: agent))
         return .box(BoxSlot(key: spot.key, isRunning: spot.runs))
     }
 
@@ -142,26 +146,24 @@ final class BoxPlaces {
     }
 
     /// With no place left and no box to add: the running box with the fewest agents, or the first.
-    func crowd(_ project: CloudProject) async -> BoxSlot {
+    func crowd(_ project: CloudProject, for agent: UUID? = nil) async -> BoxSlot {
         let machines = await machines(), key = project.projectKey, agents = agents(key)
         let running = (1...CloudProject.mostBoxes).map { CloudProject.key(key, box: $0) }.filter { machines[$0]?.runs == true }
         let count = { (box: String) in agents[box, default: 0] + self.claims.filter { $0.box == box && !$0.isTaken }.count }
         let slot = running.min { count($0) < count($1) }.map { BoxSlot(key: $0, isRunning: true) } ?? BoxSlot(key: key, isRunning: false)
-        claims.append(Claim(box: slot.key, at: now()))
+        claims.append(Claim(box: slot.key, at: now(), agent: agent))
         return slot
     }
 
-    /// An agent that was given a place on `box` is among the sessions from here on.
-    func arrived(on box: String) {
-        guard let index = claims.firstIndex(where: { $0.box == box && !$0.isTaken }) else { return }
+    /// `agent`, which was given a place on `box`, is among the sessions from here on.
+    func arrived(on box: String, agent: UUID? = nil) {
+        let open = claims.indices.filter { claims[$0].box == box && !claims[$0].isTaken }
+        guard let index = open.first(where: { agent != nil && claims[$0].agent == agent }) ?? open.first(where: { claims[$0].agent == nil }) else { return }
         claims[index].isTaken = true
     }
 
-    /// The agent that was given a place on `box` isn't coming.
-    func givenUp(on box: String) {
-        guard let index = claims.lastIndex(where: { $0.box == box && !$0.isTaken }) else { return }
-        claims.remove(at: index)
-    }
+    /// That agent isn't coming. Said twice, or after its place ran out, this takes nobody else's.
+    func givenUp(by agent: UUID) { claims.removeAll { $0.agent == agent && !$0.isTaken } }
 
     // MARK: - The user's own agents
 
