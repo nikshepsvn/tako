@@ -77,6 +77,8 @@ struct BridgeScope {
             info.conflicts = nil
             info.claims = nil
             info.delegation = nil
+            // Its own numbers, not those they have on the Mac.
+            info.ports = info.ports.map { ForwardedPorts.entry($0)?.remote ?? $0 }
             return info
         }
         // The reason names whoever holds the label, which may be a session it can't see.

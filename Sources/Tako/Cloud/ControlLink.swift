@@ -35,7 +35,11 @@ final class ControlLink {
     /// Polls in a row that got no answer from a link that looks up.
     private var missed = 0
     private let ssh: String
-    private(set) var connected = false
+    private(set) var connected = false {
+        didSet { if oldValue, !connected { onDrop() } }
+    }
+    /// The connection ended, and with it every port forwarded over it.
+    var onDrop: () -> Void = {}
 
     init(endpoint: BoxEndpoint, configPath: String, socketPath: String,
          localPort: @escaping () -> UInt16? = { Bridge.port }, freePort: @escaping () async -> Void = {},
@@ -95,6 +99,12 @@ final class ControlLink {
     nonisolated static func pollArguments(configPath: String, socketPath: String, alias: String, work: Bool = false) -> [String] {
         ["-F", configPath, "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=\(socketPath)", alias,
          BoxSnapshot.script(work: work)]
+    }
+
+    /// Opens or closes one of the box's ports on this Mac, by asking the master for it.
+    nonisolated static func forwardArguments(configPath: String, socketPath: String, alias: String,
+                                             _ action: PortForward.Action, _ forward: PortForward) -> [String] {
+        ["-F", configPath, "-o", "BatchMode=yes", "-o", "ControlPath=\(socketPath)", "-O", action.rawValue, "-L", forward.spec, alias]
     }
 
     /// Dials, unless the link is up and answers. An ssh whose network went away can look alive for
@@ -261,6 +271,14 @@ final class ControlLink {
         }
         missed = 0
         return snapshot
+    }
+
+    /// Whether ssh did it. It answers at once: the box isn't asked, only the ssh on this Mac.
+    func forward(_ action: PortForward.Action, _ forward: PortForward) async -> Bool {
+        guard connected else { return false }
+        let args = Self.forwardArguments(configPath: configPath, socketPath: socketPath, alias: alias, action, forward)
+        let ssh = ssh
+        return await Task.detached { Self.output(of: ssh, args, within: 5) }.value != nil
     }
 
     /// Standard output of a command that ended well in time, else nil.

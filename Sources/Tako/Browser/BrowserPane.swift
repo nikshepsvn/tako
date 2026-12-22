@@ -180,7 +180,7 @@ private struct AddressSummary: View {
     private var symbol: String {
         guard let url else { return "magnifyingglass" }
         if url.scheme == "https" { return "lock.fill" }
-        if url.host() == "localhost" || url.host() == "127.0.0.1" { return "server.rack" }
+        if url.host() == "localhost" || url.host() == "127.0.0.1" || url.host()?.hasSuffix(".localhost") == true { return "server.rack" }
         return "globe"
     }
 
@@ -285,14 +285,15 @@ private struct BrowserStartPage: View {
             }
             if error == nil && !servers.isEmpty {
                 VStack(spacing: 8) {
-                    Text("Running locally")
+                    Text(servers.contains { DevServer(port: $0.port).box != nil } ? "Dev servers" : "Running locally")
                         .font(Typeface.caption.weight(.semibold))
                         .foregroundStyle(Tone.muted)
                     FlowLayout(spacing: 6) {
                         ForEach(servers, id: \.port) { server in
-                            Button { if let url = URL(string: "http://localhost:\(server.port)") { open(url) } } label: {
+                            let address = DevServer(port: server.port)
+                            Button { if let url = address.url { open(url) } } label: {
                                 HStack(spacing: 5) {
-                                    Text(":" + String(server.port)).font(Typeface.codeSmall.weight(.semibold))
+                                    Text(address.label).font(Typeface.codeSmall.weight(.semibold))
                                         .foregroundStyle(Palette.running)
                                     Text(server.label).font(Typeface.caption).foregroundStyle(.secondary)
                                 }
@@ -301,6 +302,7 @@ private struct BrowserStartPage: View {
                                 .background(Capsule().fill(Color.primary.opacity(0.06)))
                             }
                             .buttonStyle(.plain)
+                            .help(address.help)
                         }
                     }
                     .frame(maxWidth: 340)
