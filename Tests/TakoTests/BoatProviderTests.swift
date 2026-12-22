@@ -133,6 +133,17 @@ final class BoatProviderTests: XCTestCase {
         XCTAssertEqual(BoatStubProtocol.seen.last?.url.path, "/api/v1/sandboxes/bx_abcd2345/commands/4021")
     }
 
+    func testOnlyADocumentedStopIsAStop() throws {
+        func box(_ fields: [String: Any]) throws -> BoxInfo {
+            try BoatProvider.parseSandbox((["id": "bx_abcd2345"] as [String: Any]).merging(fields) { $1 })
+        }
+        for state in ["archived", "cancelled"] { XCTAssertTrue(try box(["state": state]).hasStopped, state) }
+        for state in ["ready", "archiving", "error", "hibernating"] { XCTAssertFalse(try box(["state": state]).hasStopped, state) }
+        XCTAssertEqual(try box(["state": "hibernating"]).state, .unknown)
+        XCTAssertTrue(try box(["state": "error", "stoppedAt": "2026-12-01T10:00:00Z"]).hasStopped)
+        XCTAssertFalse(try box(["state": "ready", "stoppedAt": "2026-12-01T10:00:00Z"]).hasStopped)
+    }
+
     func testABoxIdThatIsNotOneIsRefused() {
         XCTAssertThrowsError(try BoatProvider.parseSandbox(["id": "../../x", "state": "ready"]))
     }

@@ -314,7 +314,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastBrowserTidy = Date()
             store.tidyBrowsers()
         }
-        CloudSessions.tickIfNeeded(store.sessions)
+        CloudSessions.tickIfNeeded(store.sessions, coming: Array(store.restoration.waiting.keys),
+                                   settled: oldCopies != nil && !store.restoration.isUnderWay)
         for session in store.sessions {
             correctStaleWorking(session)
             // Before the queue, so a message is never typed into the trust prompt.

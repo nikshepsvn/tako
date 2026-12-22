@@ -105,6 +105,8 @@ actor BoxManager {
     /// How long a box outlives its last pane.
     static let noPaneGrace: TimeInterval = 120
     static let sweepEvery: TimeInterval = 600
+    /// Today's limit stops boxes a minute early: the next heartbeat would be past it.
+    static let limitMargin: TimeInterval = 60
 
     private let provider: BoxProvider
     private let storeURL: URL
@@ -142,8 +144,8 @@ actor BoxManager {
          publicKey: @escaping @Sendable () -> String? = { CloudTransport.publicKey() },
          upTimeout: TimeInterval = 300, macID: String = CloudSettings.macID) {
         self.provider = provider
-        self.storeURL = directory.appendingPathComponent("boxes.json")
-        self.ledgerURL = directory.appendingPathComponent("usage.json")
+        self.storeURL = directory.appendingPathComponent(CloudFile.boxes)
+        self.ledgerURL = directory.appendingPathComponent(CloudFile.usage)
         self.knownHostsURL = directory.appendingPathComponent("known_hosts")
         self.now = now
         self.pause = pause
@@ -153,10 +155,11 @@ actor BoxManager {
         self.macID = macID
         var broken: [String] = []
         func load<T: Decodable>(_ url: URL, empty: T) -> T {
-            guard let data = FileManager.default.contents(atPath: url.path) else { return empty }
-            if let value = try? JSONDecoder().decode(T.self, from: data) { return value }
-            broken.append(abbreviateHome(url.path))
-            return empty
+            do { return try CloudFile.read(url, empty: empty) } catch {
+                NSLog("Tako cloud: can't read \(url.path): \(error)")
+                broken.append(abbreviateHome(url.path))
+                return empty
+            }
         }
         let records = load(storeURL, empty: [String: BoxRecord]())
         let ledger = load(ledgerURL, empty: BoxLedger())
@@ -169,8 +172,7 @@ actor BoxManager {
 
     /// Whether the last run of Tako left boxes that may still cost money. Reads one small file.
     static func hasOpenRuns(in directory: URL, now: Date = Date()) -> Bool {
-        guard let data = FileManager.default.contents(atPath: directory.appendingPathComponent("usage.json").path) else { return false }
-        return (try? JSONDecoder().decode(BoxLedger.self, from: data))?.hasOpenRun(at: now) ?? true
+        (try? CloudFile.read(directory.appendingPathComponent(CloudFile.usage), empty: BoxLedger()))?.hasOpenRun(at: now) ?? true
     }
 
     var ttlSeconds: Int { max(Self.minTTL, min(Self.maxTTL, limits().idleMinutes * 60)) }
@@ -222,6 +224,8 @@ actor BoxManager {
     /// Returns how to reach the project's box. Asked only to attach, a stopped or missing box
     /// throws `BoxError.stopped`. Concurrent calls of one kind share an attempt.
     func ensureRunning(_ project: CloudProject, _ ask: Ask) async throws -> BoxEndpoint {
+        // Someone who may start it is doing so: joining that costs nothing more.
+        if !ask.mayStart, let starting = inFlight[project.key + "+start"] { return try await starting.value }
         let attempt = project.key + (ask.mayStart ? "+start" : "")
         if let task = inFlight[attempt] { return try await task.value }
         let task = Task { try await self.bringUp(project, ask) }
@@ -497,7 +501,8 @@ actor BoxManager {
     func isUp(_ project: CloudProject) async -> Bool? {
         guard let id = records[project.key]?.boxID else { return false }
         do {
-            return try await provider.info(id).state.isUp
+            let state = try await provider.info(id).state
+            return state == .unknown ? nil : state.isUp
         } catch {
             return (error as? BoxError)?.isNotFound == true ? false : nil
         }
@@ -507,7 +512,12 @@ actor BoxManager {
 
     /// Called about once a minute with what each project's agents are doing. Extends boxes in use,
     /// stops the others, and says what it stopped and what it is about to stop.
-    func heartbeat(_ activity: [String: BoxActivity]) async -> BoxReport {
+    ///
+    /// Not `settled`: Tako is still bringing back the last run's sessions, so a box without panes
+    /// may have agents at work. Only today's limit counts then; the rest starts from the first
+    /// settled call.
+    func heartbeat(_ activity: [String: BoxActivity], settled: Bool = true) async -> BoxReport {
+        guard settled else { return await holdDailyLimit() }
         var report = BoxReport()
         await sweep(panes: !activity.isEmpty)
         for key in running.sorted() where !isStarting(key) && stopping[key] == nil {
@@ -531,6 +541,16 @@ actor BoxManager {
         return report
     }
 
+    private func holdDailyLimit() async -> BoxReport {
+        var report = BoxReport()
+        let limit = limits().dailyDollars
+        for key in running.sorted() where !isStarting(key) && stopping[key] == nil {
+            guard let id = records[key]?.boxID, secondsUntilLimit(limit) <= Self.limitMargin else { continue }
+            if await stop(key, box: id) { report.stopped[key] = .dailyLimit(dollars: limit) }
+        }
+        return report
+    }
+
     private func note(_ state: BoxActivity, key: String) {
         if let sign = state.lastSign, sign > lastActive[key] ?? .distantPast { lastActive[key] = min(sign, now()) }
         if lastActive[key] == nil { lastActive[key] = now() }
@@ -544,8 +564,7 @@ actor BoxManager {
         var candidates: [(BoxStop, TimeInterval)] = [
             state.working ? (.silent(minutes: limits.silentMinutes), Double(limits.silentMinutes) * 60 - quiet)
                 : (.idle(minutes: limits.idleMinutes), Double(limits.idleMinutes) * 60 - quiet),
-            // A minute early: the next heartbeat would be past it.
-            (.dailyLimit(dollars: limits.dailyDollars), secondsUntilLimit(limits.dailyDollars) - 60),
+            (.dailyLimit(dollars: limits.dailyDollars), secondsUntilLimit(limits.dailyDollars) - Self.limitMargin),
         ]
         if let since = paneless[key] { candidates.append((.noPanes, Self.noPaneGrace - now().timeIntervalSince(since))) }
         return candidates.min { $0.1 < $1.1 }!
@@ -571,12 +590,17 @@ actor BoxManager {
         return BoxWarning(reason: reason, minutesLeft: Int((left / 60).rounded(.up)))
     }
 
-    /// Whether boat says the box is no longer up. No answer is not a stop.
+    /// Whether boat says the box is stopped. No answer is not a stop, and neither is a state that
+    /// isn't documented as one: the box may still cost money, so it stays watched and counted.
     private func foundStopped(_ key: String, box: String) async -> Bool {
         do {
             let info = try await provider.info(box)
-            if info.state.isUp || info.state.isStarting {
-                try? watch(info, project: key)
+            if !info.hasStopped {
+                if !info.state.isUp, !info.state.isStarting {
+                    NSLog("Tako cloud: box \(box) is in state \(info.state.rawValue), which isn't a stop; still watching it")
+                }
+                // boat doesn't bill a box it is archiving.
+                if info.state != .archiving { try? watch(info, project: key) }
                 return false
             }
         } catch {
@@ -667,7 +691,7 @@ actor BoxManager {
         // A box being created meanwhile is not a stray.
         guard inFlight.isEmpty else { return }
         let known = Dictionary(records.map { ($0.value.boxID, $0.key) }, uniquingKeysWith: { first, _ in first })
-        for box in boxes where box.labels[Self.macKey] == macID && (box.state.isUp || box.state.isStarting) {
+        for box in boxes where box.labels[Self.macKey] == macID && !box.hasStopped && box.state != .archiving {
             if let key = known[box.id] {
                 if !running.contains(key) { try? watch(box, project: key) }
             } else {
@@ -688,7 +712,9 @@ actor BoxManager {
 
     // MARK: - Files
 
+    /// Nothing is written over a file that couldn't be read: its contents may still be right.
     private func saveRecords() {
+        guard unreadable == nil else { return }
         do { try write(records, to: storeURL) } catch { NSLog("Tako cloud: couldn't save \(storeURL.path): \(error)") }
     }
 
@@ -697,6 +723,7 @@ actor BoxManager {
     }
 
     private func persistLedger() throws {
+        if let unreadable { throw BoxError.command("Tako can't read \(unreadable), so it writes nothing there") }
         ledger.prune(now: now())
         do { try write(ledger, to: ledgerURL) } catch {
             throw BoxError.command("Tako couldn't write down what the box costs (\(error.localizedDescription)), so it won't keep one running")

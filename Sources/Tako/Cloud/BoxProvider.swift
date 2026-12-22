@@ -66,6 +66,13 @@ struct BoxInfo: Equatable {
     var billingMultiplier: Double?
     /// Why the box is in the `error` state.
     var failure: String?
+    /// Set while the box is stopped, by whatever stopped it.
+    var stoppedAt: Date?
+
+    /// Stopped as boat documents it: archived, removed for good, or not up and saying since when.
+    var hasStopped: Bool {
+        state == .archived || state == .cancelled || (stoppedAt != nil && !state.isUp && !state.isStarting)
+    }
 }
 
 struct BoxAccess: Equatable {

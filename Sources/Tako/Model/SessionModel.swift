@@ -195,8 +195,10 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     }
     var createdAt: Date
 
+    /// The session has a worktree of its own, on this Mac or on its box.
+    var hasOwnWorktree: Bool { worktreeBranch != nil || worktreeName != nil }
     /// Tako or Claude made a dedicated worktree for this session, on this Mac.
-    var isWorktree: Bool { !isCloud && (worktreeBranch != nil || worktreeName != nil) }
+    var isWorktree: Bool { !isCloud && hasOwnWorktree }
 
     var agentMayRename: Bool { (labelSource ?? .user) != .user }
 
