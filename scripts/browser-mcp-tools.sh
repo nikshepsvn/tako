@@ -1,6 +1,7 @@
 #!/bin/sh
 # Regenerates Sources/Shared/BrowserMCPTools.swift: chrome-devtools-mcp's initialize and tools/list
-# replies, which `ht browser-mcp` serves without starting the server. Run after bumping the
+# replies, which `ht browser-mcp` serves without starting the server; and in BrowserToolList.swift the
+# hash of the package's files, without which no cloud agent's browser runs them. Run after bumping the
 # chrome-devtools-mcp version in BrowserToolList.swift.
 set -e
 cd "$(dirname "$0")/.."
@@ -9,6 +10,11 @@ package=$(sed -n 's/^let chromeDevtoolsMCP = "\(.*\)"$/\1/p' Sources/Shared/Brow
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 out=Sources/Shared/BrowserMCPTools.swift
+
+# From npm's own archive, not from a copy that has already run here.
+(cd "$scratch" && npm pack --silent "$package" > /dev/null && tar xzf ./*.tgz)
+hash=$(cd "$scratch/package" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256 | cut -d ' ' -f 1)
+sed -i '' "s/^let chromeDevtoolsMCPHash = .*/let chromeDevtoolsMCPHash = \"$hash\"/" Sources/Shared/BrowserToolList.swift
 
 CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1 PACKAGE="$package" OUT="$out" node -e '
 const { spawn } = require("child_process");

@@ -415,6 +415,47 @@ final class CloudBrowserToolTests: XCTestCase {
         XCTAssertEqual(written, "0", "bytes on the disk")
     }
 
+    /// The package npx fetches runs with what a box sends it, on this Mac.
+    func testTheBrowserToolsRunOnlyAsTheFilesTakoKnows() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tako-npx-" + UUID().uuidString), bin = root.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = root.appendingPathComponent("npm/_npx"), package = cache.appendingPathComponent("abc/node_modules/chrome-devtools-mcp")
+        func program(_ name: String, _ body: String) throws {
+            try Data(("#!/bin/sh\n" + body + "\n").utf8).write(to: bin.appendingPathComponent(name))
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.appendingPathComponent(name).path)
+        }
+        try program("node", "echo /bin/sh")
+        // npx as far as Tako uses it: it puts the package where it belongs.
+        try program("npx", """
+        /usr/bin/env > "\(root.path)/environment"; echo "$@" > "\(root.path)/arguments"
+        /bin/mkdir -p "\(package.path)/build"
+        echo '{"version":"\(chromeDevtoolsMCP.split(separator: "@").last ?? "")","bin":"build/server.js"}' > "\(package.path)/package.json"
+        echo '// server' > "\(package.path)/build/server.js"
+        """)
+        setenv("TAKO_TEST_TOKEN", "secret", 1)
+        defer { unsetenv("TAKO_TEST_TOKEN") }
+        func locate(_ hash: String) -> String? {
+            guard case .success(let found) = CloudBrowserProgram.locate(node: nil, folders: [bin.path], cache: cache, hash: hash) else { return nil }
+            return found.script
+        }
+        XCTAssertNil(locate("0"), "another package under the same name")
+        let environment = try String(contentsOf: root.appendingPathComponent("environment"), encoding: .utf8)
+        XCTAssertFalse(environment.contains("TAKO_TEST_TOKEN"), environment)
+        let arguments = try String(contentsOf: root.appendingPathComponent("arguments"), encoding: .utf8)
+        XCTAssertTrue(arguments.hasSuffix(" -- true\n"), "npx fetches it and runs nothing of it: \(arguments)")
+
+        let hash = try XCTUnwrap(CloudBrowserProgram.digest(of: package.path))
+        XCTAssertEqual(locate(hash), package.appendingPathComponent("build/server.js").path)
+        let extra = package.appendingPathComponent("build/extra.js")
+        try Data().write(to: extra)
+        XCTAssertNil(locate(hash), "a file more")
+        try FileManager.default.removeItem(at: extra)
+        XCTAssertNotNil(locate(hash))
+        try Data("// other".utf8).write(to: package.appendingPathComponent("build/server.js"))
+        XCTAssertNil(locate(hash), "changed after it was found")
+    }
+
     // MARK: - The route
 
     func testListingToolsStartsNothing() async throws {

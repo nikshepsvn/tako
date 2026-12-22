@@ -3,6 +3,8 @@ import Foundation
 /// The pinned server. scripts/browser-mcp-tools.sh captures its handshake and tools into
 /// BrowserMCPTools.swift; rerun it after changing this.
 let chromeDevtoolsMCP = "chrome-devtools-mcp@1.10.1"
+/// Of its files as npm has them (CloudBrowserProgram.digest). The same script writes it.
+let chromeDevtoolsMCPHash = "b39f3465742e5f87386e25e1728ee984b6d4428f89538bf45a9ed2d2b0712aa8"
 
 /// chrome-devtools-mcp's tools as Tako's agents are offered them. Every agent carries this list,
 /// so it says each thing once, leaves out what the schema already shows, and folds the profiling

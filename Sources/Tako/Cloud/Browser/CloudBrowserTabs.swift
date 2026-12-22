@@ -90,46 +90,6 @@ extension CloudBrowserServer {
     static let shared = CloudBrowserServer { CloudBrowserTabs(agent: $0) }
 }
 
-/// Where node and the pinned chrome-devtools-mcp are on this Mac, looked up once.
-actor CloudBrowserProgram {
-    static let shared = CloudBrowserProgram()
-    private var found: CloudBrowserHelper.Program?
-
-    func find() async -> Result<CloudBrowserHelper.Program, MCPToolError> {
-        if let found, FileManager.default.isReadableFile(atPath: found.script), FileManager.default.isExecutableFile(atPath: found.node) { return .success(found) }
-        let package = chromeDevtoolsMCP
-        let result = await Task.detached(priority: .userInitiated) { () -> Result<CloudBrowserHelper.Program, MCPToolError> in
-            let folders = (InstalledAgents.loginPATH() ?? "/opt/homebrew/bin:/usr/local/bin").split(separator: ":").map(String.init)
-            func program(_ name: String) -> String? {
-                folders.map { ($0 as NSString).appendingPathComponent(name) }.first { FileManager.default.isExecutableFile(atPath: $0) }
-            }
-            // A version manager's `node` may be a script that finds the real one; ask it.
-            guard let node = program("node").flatMap({ Self.output(of: $0, ["-p", "process.execPath"], folders, seconds: 20) }), !node.isEmpty else {
-                return .failure(MCPToolError(message: "the browser needs Node.js on the user's Mac, which Tako didn't find there"))
-            }
-            let version = package.split(separator: "@").last.map(String.init) ?? ""
-            func script() -> String? { NpxCache.cachedBin(name: "chrome-devtools-mcp", version: version, cache: NpxCache.directory) }
-            // As for local agents, npx downloads it the first time.
-            if script() == nil, let npx = program("npx") { _ = Self.output(of: npx, ["-y", package, "--version"], folders, seconds: 75) }
-            guard let script = script() else {
-                return .failure(MCPToolError(message: "the user's Mac couldn't download \(package), which drives the browser. Try again once it is online"))
-            }
-            return .success(CloudBrowserHelper.Program(node: node, script: script))
-        }.value
-        if case .success(let program) = result { found = program }
-        return result
-    }
-
-    private static func output(of program: String, _ arguments: [String], _ folders: [String], seconds: TimeInterval) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: program)
-        process.arguments = arguments
-        process.environment = ProcessInfo.processInfo.environment.merging(["PATH": folders.joined(separator: ":")]) { $1 }
-        guard let result = try? ChildProcess.run(process, timeout: seconds), result.succeeded else { return nil }
-        return String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}
-
 extension TerminalSession {
     /// Set for the browsers of cloud agents.
     var cloudPage: CloudBrowserPage? { (surface as? BrowserSurfaceView)?.cloudPage }
