@@ -307,13 +307,13 @@ final class CloudMove {
         let left = journal.left(of: record.session), known = await Task.detached { MoveTrust.known(root: project.root, left: left?.commit) }.value
         let mode = PermissionMode.home(from: agent.mode ?? old.options?.mode, left: left?.mode, usual: usualMode)
         let new = await Task.detached { Self.onMac(old, root: project.root, mode: mode) }.value
-        let history = await places.history(new)
-        let landing = MoveLanding(root: project.root, path: new.workPath, branch: new.worktreeBranch ?? "", commit: at[0], tree: at[1], staged: staged)
+        let history = await places.history(new), found = try MoveExtra.read(packed)
+        let extras = await Task.detached { MoveExtra.placed(found, root: project.root, agent: new) }.value
+        let landing = MoveLanding(root: project.root, path: new.workPath, branch: new.worktreeBranch ?? "", commit: at[0], tree: at[1], staged: staged, extras: extras)
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("tako-move-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: scratch) }
         record.new = new
-        record.notice = Self.notice(toMac: MoveScripts.answers("ignored", in: packed), from: "~/work/\(project.name)/" + (plan.worktreePath ?? ""), to: new,
-                                    continues: wasInterrupted)
+        record.notice = Self.notice(toMac: packed, extras: extras, from: "~/work/\(project.name)/" + (plan.worktreePath ?? ""), to: new, continues: wasInterrupted)
         try await Task.detached { try MoveArchive.unpack(data, into: scratch); try landing.land(scratch) }.value
         var isOut = false
         do {
@@ -413,16 +413,33 @@ final class CloudMove {
                      "Your folder is now ~/work/\(plan.projectName)/\(plan.worktreePath ?? "") on branch \(plan.worktreeBranch ?? "") (it was \(folder)). "
                          + "Commits, staged and unstaged changes and new files came along and were checked. Paths from before the move don't exist here."]
         if !parcel.work.leftOut.isEmpty { lines.append("Left on the Mac: \(LeftOut.list(parcel.work.leftOut, limit: 20)).") }
-        lines.append("Also not here: files git ignores (node_modules, build output), commands and dev servers you had running, and subagents that hadn't finished. "
+        lines.append("Also not here: files git ignores (node_modules, build output), stashes and other branches, commands and dev servers you had running, and subagents that hadn't finished. "
             + "Install and start again what you need.")
         return (lines + [ending(continues)]).joined(separator: " ")
     }
 
-    static func notice(toMac ignored: [String], from folder: String, to new: LaunchSpec, continues: Bool) -> String {
+    /// `packed`: what the box said of it.
+    static func notice(toMac packed: String, extras: [MoveExtra], from folder: String, to new: LaunchSpec, continues: Bool) -> String {
         var lines = ["Tako moved you from the cloud box back to the user's Mac, with this whole conversation.",
                      "Your folder is now \(new.workPath) on the new branch \(new.worktreeBranch ?? "") (it was \(folder) on the box). "
                          + "Commits, staged and unstaged changes and new files came along and were checked. Paths from the box don't exist here."]
-        if !ignored.isEmpty { lines.append("Left on the box, because git ignores them: \(BoxText.printable(ignored.prefix(20).joined(separator: ", "))).") }
+        func list(_ names: [String], of count: Int? = nil) -> String {
+            let more = (count ?? names.count) - min(names.count, 20)
+            return BoxText.printable(names.prefix(20).joined(separator: ", ")) + (more > 0 ? " and \(more) more" : "")
+        }
+        let branches = extras.filter { !$0.isStash }, stashes = extras.filter(\.isStash)
+        if !branches.isEmpty {
+            lines.append("Your other branches with unpushed commits came along: \(list(branches.map { $0.title == $0.branch ? $0.title : "\($0.title) (here \($0.branch))" })).")
+        }
+        if !stashes.isEmpty {
+            lines.append("Your stashes are branches here, to put back with `git stash apply <branch>`: \(list(stashes.map { "\($0.branch) (\($0.title))" })). "
+                + "`git stash list` shows the user's own; leave those alone.")
+        }
+        let stay = MoveScripts.answers("stays", in: packed), ignored = MoveScripts.answers("ignored", in: packed)
+        if !stay.isEmpty { lines.append("Left on the box, because other folders there have them checked out: \(list(stay)).") }
+        if !ignored.isEmpty {
+            lines.append("Left on the box, because git ignores them: \(list(ignored, of: MoveScripts.answer("count-ignored", in: packed)?.first.flatMap { Int($0) })).")
+        }
         lines.append("Commands and dev servers you had running, and subagents that hadn't finished, ended.")
         if let mode = new.options?.mode { lines.append("Your permission mode here is \(mode.title), whatever it was on the box: \(mode.detail.prefix(1).lowercased() + mode.detail.dropFirst())") }
         return (lines + [ending(continues)]).joined(separator: " ")

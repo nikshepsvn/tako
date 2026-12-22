@@ -174,7 +174,7 @@ final class MoveBoxes {
     /// the agent starts there again (BoxBootstrap). Starts no box.
     func clear(_ id: UUID, on project: CloudProject) async {
         guard let box = await boxes.record(for: project)?.boxID, await boxes.running.contains(project.key) else { return }
-        _ = try? await provider.run(box, command: MoveScripts.clear, env: ["TAKO_SESSION": CloudTransport.tmuxSession(for: id)], stdin: nil, timeoutSeconds: 20)
+        _ = try? await provider.run(box, command: MoveScripts.clear, env: ["TAKO_SESSION": CloudTransport.tmuxSession(for: id), "TAKO_REPO_NAME": project.name], stdin: nil, timeoutSeconds: 20)
     }
 
     /// Ends the box's copy of an agent that lives on this Mac. Written down first: a box that is

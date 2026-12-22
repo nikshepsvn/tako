@@ -208,6 +208,59 @@ enum MoveArchive {
     }
 }
 
+/// A branch or stash an agent had on its box besides the branch it was on. It becomes a branch here:
+/// in the list of stashes it would be the first one the user's own next `git stash pop` takes.
+struct MoveExtra: Equatable, Sendable {
+    var isStash: Bool
+    var number: Int
+    var id: String
+    /// The branch's name or the stash's message, as the box has it.
+    var title: String
+    /// The branch here.
+    var branch = ""
+    /// This Mac had it in that branch already.
+    var isHere = false
+
+    static func read(_ output: String) throws -> [MoveExtra] {
+        try ["branch", "stash"].flatMap { kind in
+            try MoveScripts.answers(kind, in: output).map { line in
+                let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
+                guard parts.count == 3, let number = Int(parts[0]), parts[1].range(of: "^[0-9a-f]{40,64}$", options: .regularExpression) != nil else {
+                    throw MoveFailure("the box described a branch in a way Tako doesn't know")
+                }
+                return MoveExtra(isStash: kind == "stash", number: number, id: parts[1], title: parts[2])
+            }
+        }
+    }
+
+    /// Gives each a branch that is free here: its own name if it can have it. Blocking: asks git.
+    static func placed(_ extras: [MoveExtra], root: String, agent: LaunchSpec) -> [MoveExtra] {
+        guard !extras.isEmpty else { return [] }
+        let refs = Git.run(["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"], at: root)?.split(separator: "\n").map(String.init) ?? []
+        var taken = Set((refs + [agent.worktreeBranch].compactMap { $0 }).map { $0.lowercased() })
+        // "a/b" can't be beside "a", and this Mac's disk ignores case.
+        func isFree(_ name: String) -> Bool {
+            let name = name.lowercased()
+            return !taken.contains { $0 == name || $0.hasPrefix(name + "/") || name.hasPrefix($0 + "/") }
+        }
+        var stashes = 0
+        return extras.map { extra in
+            var extra = extra
+            if extra.isStash { stashes += 1 }
+            if let branch = Git.run(["for-each-ref", "--count=1", "--format=%(refname:lstrip=2)", "--contains", extra.id, "refs/heads"], at: root), !branch.isEmpty {
+                (extra.branch, extra.isHere) = (branch, true)
+                return extra
+            }
+            let folder = agent.worktreeName ?? "agent"
+            let name = extra.isStash ? "\(folder)-stash-\(stashes)" : CloudTransport.isSafeRef(extra.title) ? extra.title : "\(folder)-branch-\(extra.number)"
+            let flat = name.replacingOccurrences(of: "/", with: "-") + "-box"
+            extra.branch = isFree(name) ? name : ([flat] + (2...999).map { "\(flat)-\($0)" }).first(where: isFree) ?? flat
+            taken.insert(extra.branch.lowercased())
+            return extra
+        }
+    }
+}
+
 /// Puts what a box packed into a new worktree on a new branch here, and proves it is the same. The
 /// agent's old folder and every other one stay as they are.
 struct MoveLanding: Sendable {
@@ -218,6 +271,7 @@ struct MoveLanding: Sendable {
     var commit: String
     var tree: String
     var staged: String
+    var extras: [MoveExtra] = []
 
     /// Blocking. Undone again when anything differs.
     func land(_ folder: URL) throws {
@@ -233,21 +287,32 @@ struct MoveLanding: Sendable {
         }
     }
 
-    private var ref: String { "refs/tako/move/" + (path as NSString).lastPathComponent }
+    private var refs: String { "refs/tako/move/" + (path as NSString).lastPathComponent }
+    private var ref: String { refs + "/head" }
 
     private func fill(_ folder: URL) throws {
         let bundle = folder.appendingPathComponent("commits").path
         func has(_ id: String) -> Bool { Git.run(["cat-file", "-e", id + "^{commit}"], at: root) != nil }
-        if !has(commit) {
+        let new = extras.filter { !$0.isHere }
+        if !has(commit) || !new.isEmpty {
+            let sent = FileManager.default.fileExists(atPath: bundle)
+                ? try MoveGit.line(["bundle", "list-heads", bundle], at: root, or: "git couldn't read the commits from the box").split(separator: "\n") : []
             let needs = ((try? String(contentsOf: folder.appendingPathComponent("needs"), encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
-            if needs.contains(where: { !has($0) }) || !FileManager.default.fileExists(atPath: bundle) {
+            let holdsHead = sent.contains { $0.hasSuffix(" HEAD") }
+            if needs.contains(where: { !has($0) }) || (!holdsHead && !has(commit)) {
                 _ = try MoveGit.run(["fetch", "-q", "--no-tags", "origin"], at: root, or: "git couldn't fetch from GitHub")
             }
-            if FileManager.default.fileExists(atPath: bundle) {
-                _ = try MoveGit.run(["fetch", "-q", "--no-tags", bundle, "HEAD:" + ref], at: root, or: "git couldn't read the commits from the box")
+            let wanted = (holdsHead ? ["HEAD:" + ref] : []) + new.map { extra in
+                (sent.first { $0.hasPrefix(extra.id + " refs/tako/move/") && $0.hasSuffix("/\(extra.number)") }.map { String($0.dropFirst(extra.id.count + 1)) } ?? extra.id) + ":\(refs)/\(extra.number)"
             }
+            if !wanted.isEmpty { _ = try MoveGit.run(["fetch", "-q", "--no-tags", bundle] + wanted, at: root, or: "git couldn't read the commits from the box") }
         }
         guard has(commit) else { throw MoveFailure("commit \(commit.prefix(8)) didn't arrive") }
+        for extra in new {
+            guard try MoveGit.line(["rev-parse", "\(refs)/\(extra.number)"], at: root, or: "\(extra.title) didn't arrive") == extra.id else { throw MoveFailure("\(extra.title) didn't arrive") }
+            // The zeros: only where there is none of that name.
+            _ = try MoveGit.run(["update-ref", "refs/heads/" + extra.branch, extra.id, String(repeating: "0", count: extra.id.count)], at: root, or: "git couldn't make branch \(extra.branch)")
+        }
         _ = try MoveGit.run(["worktree", "add", "-q", "-b", branch, path, commit], at: root, or: "git couldn't make a folder for the agent")
         let why = "the uncommitted changes didn't apply"
         try apply(folder.appendingPathComponent("changes"), ["--index"], or: why)
@@ -256,7 +321,11 @@ struct MoveLanding: Sendable {
         _ = try MoveGit.run(["reset", "-q"], at: path, or: why)
         try apply(folder.appendingPathComponent("staged"), ["--cached"], or: "what was staged didn't apply")
         guard try MoveGit.line(["write-tree"], at: path, or: why) == staged else { throw MoveFailure("what is staged isn't what the box has staged") }
-        _ = Git.run(["update-ref", "-d", ref], at: root)
+        dropRefs()
+    }
+
+    private func dropRefs() {
+        for ref in [ref] + extras.map({ "\(refs)/\($0.number)" }) { _ = Git.run(["update-ref", "-d", ref], at: root) }
     }
 
     private func apply(_ patch: URL, _ options: [String], or why: String) throws {
@@ -268,6 +337,8 @@ struct MoveLanding: Sendable {
     func undo() {
         _ = Git.run(["worktree", "remove", "--force", path], at: root)
         _ = Git.run(["branch", "-D", branch], at: root)
-        _ = Git.run(["update-ref", "-d", ref], at: root)
+        // Each only while it is what this put there.
+        for extra in extras where !extra.isHere { _ = Git.run(["update-ref", "-d", "refs/heads/" + extra.branch, extra.id], at: root) }
+        dropRefs()
     }
 }

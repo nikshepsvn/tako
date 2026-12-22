@@ -304,9 +304,9 @@ struct CloudMoveQuestion: Sendable {
             let parts = [count(work.commits, "unpushed commit"), count(work.changed, "changed file"), count(work.added, "new file")].compactMap { $0 }
             lines.append("Goes along: " + (work.branch.map { "branch \($0)" } ?? "its commit") + (parts.isEmpty ? "" : " with " + parts.joined(separator: ", "))
                 + ", and the whole conversation, which can hold secrets the agent has read.")
-            lines.append("Stays here: files git ignores" + (work.leftOut.isEmpty ? "" : ", and \(LeftOut.list(work.leftOut))") + ".")
+            lines.append("Stays here: stashes, other branches and files git ignores" + (work.leftOut.isEmpty ? "" : ", and \(LeftOut.list(work.leftOut))") + ".")
         } else {
-            lines.append("Its commits, uncommitted changes and whole conversation come along, into a new folder and branch here. Files git ignores stay on the box.")
+            lines.append("Its commits, uncommitted changes and whole conversation come along, into a new folder and branch here, and so do its stashes and other unpushed branches, as branches. Files git ignores stay on the box.")
             lines.append("Code and a conversation from the box will then run on this Mac, with your files and sign-ins in reach. "
                 + "It may do no more without asking than it could here before, or than your own new agents can.")
             lines.append("Tako asks again if files that Claude loads or runs by itself aren't what this Mac has. \(Self.notFollowed)")

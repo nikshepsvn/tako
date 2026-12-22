@@ -130,8 +130,42 @@ enum MoveScripts {
     rm -rf "$move"
     """#
 
+    /// The box's clone keeps one list of branches and one of stashes for all its agents. Those with
+    /// commits GitHub lacks come along under `$refs`, one line each: "branch <number> <id> <name>",
+    /// "stash <number> <id> <message>". What belongs to a branch that another folder there has checked
+    /// out is another agent's, and only named: "stays <name>".
+    private static let others = #"""
+    refs="refs/tako/move/$TAKO_SESSION"
+    drop() { git for-each-ref --format='%(refname)' "$refs" | while IFS= read -r ref; do git update-ref -d "$ref"; done; }
+    others() {
+      drop
+      own=$(git symbolic-ref -q HEAD)
+      git worktree list --porcelain | sed -n 's/^branch //p' | grep -vxF "${own:-none}" > "$scratch/elsewhere"
+      git for-each-ref --format='%(objectname) %(refname)' refs/heads > "$scratch/branches"
+      git stash list --format='%H %gs' > "$scratch/stashes" 2>/dev/null
+      number=0
+      bring() { # the kind, the id, its name
+        number=$((number + 1))
+        [ "$number" -le 100 ] || fail "the box has more than 100 stashes and branches with commits that aren't pushed. Push or delete some there first"
+        git update-ref "$refs/$number" "$2" || fail "git on the box couldn't pack $1 $3"
+        echo "$1 $number $2 $3"
+      }
+      while read -r id ref; do
+        [ "$ref" = "$own" ] && continue
+        [ -n "$(git rev-list -n 1 "$id" --not --remotes=origin)" ] || continue
+        if grep -qxF "$ref" "$scratch/elsewhere"; then echo "stays ${ref#refs/heads/}"; else bring branch "$id" "${ref#refs/heads/}"; fi
+      done < "$scratch/branches"
+      while read -r id said; do
+        on=${said#*[Oo]n }
+        if grep -qxF "refs/heads/${on%%:*}" "$scratch/elsewhere"; then echo "stays stash \"$said\""; else bring stash "$id" "$said"; fi
+      done < "$scratch/stashes"
+    }
+
+    """#
+
     /// Packs the agent's folder and conversation for the way back into `$move/parcel`.
-    static let pack = common + #"""
+    static let pack = common + others + #"""
+    trap 'drop; rm -rf "$scratch"' EXIT
     for unfinished in MERGE_HEAD rebase-merge rebase-apply CHERRY_PICK_HEAD REVERT_HEAD; do
       [ -e "$(git rev-parse --git-path "$unfinished")" ] && fail "a merge or rebase is in progress on the box"
     done
@@ -142,9 +176,11 @@ enum MoveScripts {
     index=$(git write-tree) || fail "git on the box couldn't read what is staged"
     changes "$commit" "$tree" > "$move/x/changes" && changes "$commit" "$index" > "$move/x/staged" || fail "git on the box couldn't pack the changes"
     echo "staged $index"
-    if [ "$(git rev-list --count "$commit" --not --remotes=origin)" != 0 ]; then
-      git bundle create --quiet "$move/x/commits" HEAD --not --remotes=origin || fail "git on the box couldn't pack the commits"
-      git rev-list --boundary "$commit" --not --remotes=origin | sed -n 's/^-//p' > "$move/x/needs"
+    others
+    if [ -n "$(git rev-list -n 1 HEAD --glob="$refs" --not --remotes=origin)" ]; then
+      # Without commits of its own HEAD isn't in it, and git says so.
+      git bundle create --quiet "$move/x/commits" HEAD --glob="$refs" --not --remotes=origin 2>/dev/null || fail "git on the box couldn't pack the commits"
+      git rev-list --boundary HEAD --glob="$refs" --not --remotes=origin | sed -n 's/^-//p' > "$move/x/needs"
     fi
     id="$TAKO_TALK"
     talk=$(ls -t "$claude"/projects/*/"$id.jsonl" 2>/dev/null | head -n 1)
@@ -157,7 +193,9 @@ enum MoveScripts {
     echo "talk $(sum "$move/x/talk/$id.jsonl")"
     tar -czf "$move/parcel" -C "$move/x" . && rm -rf "$move/x" || fail "the box has no room to pack the agent"
     echo "parcel $(sum "$move/parcel")"
-    git status --porcelain --ignored | sed -n 's/^!! //p' | head -n 40 | sed 's/^/ignored /'
+    git status --porcelain --ignored | sed -n 's/^!! //p' > "$scratch/ignored"
+    head -n 40 "$scratch/ignored" | sed 's/^/ignored /'
+    echo "count-ignored $(($(wc -l < "$scratch/ignored")))"
     """#
 
     /// Takes back what a move that failed put on the box: the folder and branch it had made there,
@@ -180,6 +218,8 @@ enum MoveScripts {
     static let clear = #"""
     #!/bin/sh
     rm -rf "$HOME/.tako/moves/$TAKO_SESSION"
+    cd "$HOME/work/$TAKO_REPO_NAME" 2>/dev/null || exit 0
+    git for-each-ref --format='%(refname)' "refs/tako/move/$TAKO_SESSION" | while IFS= read -r ref; do git update-ref -d "$ref"; done
     """#
 
     /// Whether the agent's account is signed in on the box: "signed 0", or 1 when it isn't, as

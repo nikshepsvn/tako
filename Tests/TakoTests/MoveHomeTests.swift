@@ -134,6 +134,45 @@ final class MoveHomeTests: XCTestCase {
         check(home.workPath, "there")
     }
 
+    // MARK: - Stashes and other branches
+
+    func testStashesAndOtherBranchesComeHome() async throws {
+        let scene = try MoveScene()
+        let (cloud, place) = try await moved(scene), own = scene.mac.git(place, "rev-parse", "--abbrev-ref", "HEAD")
+        scene.mac.write(place, "a.txt", "set aside\n")
+        scene.mac.git(place, "stash", "push", "-q", "-m", "half done")
+        scene.mac.git(place, "checkout", "-q", "-b", "idea")
+        scene.mac.commit(place, "idea.txt")
+        scene.mac.git(place, "checkout", "-q", "-b", "main-too", own)
+        scene.mac.commit(place, "second.txt")
+        scene.mac.git(place, "checkout", "-q", own)
+        // Another agent's, in a folder of its own there.
+        scene.mac.git(place, "worktree", "add", "-q", "-b", "neighbour", scene.box.home.path + "/neighbour")
+        scene.mac.commit(scene.box.home.path + "/neighbour", "theirs.txt")
+        // This Mac has a branch of that name, with something else in it.
+        scene.mac.git(scene.root, "branch", "idea")
+
+        scene.agent.did = []
+        scene.agent.allows = false
+        scene.mac.write(place, ".mcp.json", "{}")
+        let branches = scene.mac.git(scene.root, "for-each-ref")
+        do { _ = try await scene.move(from: cloud); XCTFail("it moved") } catch {}
+        XCTAssertEqual(scene.mac.git(scene.root, "for-each-ref"), branches, "after a no nothing of it stays")
+        try FileManager.default.removeItem(atPath: place + "/.mcp.json")
+
+        let home = try await scene.move(from: cloud), notice = try XCTUnwrap(scene.agent.saved.last ?? nil)
+        XCTAssertEqual(scene.mac.git(scene.root, "show", "main-too:second.txt"), "second.txt")
+        XCTAssertEqual(scene.mac.git(scene.root, "show", "idea-box:idea.txt"), "idea.txt")
+        XCTAssertEqual(scene.mac.git(scene.root, "rev-parse", "idea"), scene.mac.git(scene.root, "rev-parse", "main"), "the user's own is as it was")
+        XCTAssertEqual(scene.mac.git(scene.root, "stash", "list"), "", "the user's stashes stay theirs")
+        let stash = home.workPath.split(separator: "/").last.map { $0 + "-stash-1" } ?? "?"
+        for name in ["main-too", "idea-box", stash, "half done", "neighbour"] { XCTAssertTrue(notice.contains(name), "\(name): \(notice)") }
+        scene.mac.git(home.workPath, "stash", "apply", "-q", stash)
+        XCTAssertEqual(try String(contentsOfFile: home.workPath + "/a.txt", encoding: .utf8), "set aside\n")
+        XCTAssertEqual(scene.mac.git(scene.root, "for-each-ref", "refs/tako"), "")
+        XCTAssertEqual(scene.mac.git(place, "for-each-ref", "refs/tako/move"), "")
+    }
+
     // MARK: - Nothing stays on the box
 
     func testTheParcelIsGoneFromTheBoxAfterEveryMove() async throws {
