@@ -26,19 +26,15 @@ final class BoxWorkTests: XCTestCase {
     @discardableResult
     private func run(_ script: String, shell: String = "/bin/sh", file: StaticString = #filePath, line: UInt = #line) -> String {
         try? FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
-        let task = Process(), out = Pipe()
+        let task = Process()
         task.executableURL = URL(fileURLWithPath: shell)
         task.arguments = ["-c", script]
-        task.environment = ["PATH": "/usr/bin:/bin", "HOME": home, "TAKO_PROC_DIR": home, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        task.environment = ["PATH": home + "/bin:/usr/bin:/bin", "HOME": home, "TAKO_PROC_DIR": home, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"]
-        // In a terminal, rm asks before it removes git's read-only files, and nobody would answer.
-        task.standardInput = FileHandle.nullDevice
-        task.standardOutput = out
-        task.standardError = FileHandle.nullDevice
-        do { try task.run() } catch { XCTFail("\(error)", file: file, line: line); return "" }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
-        return String(decoding: data, as: UTF8.self)
+        // Without input: in a terminal, rm asks before it removes git's read-only files.
+        guard let result = try? ChildProcess.run(task, timeout: 20) else { XCTFail("couldn't start \(shell)", file: file, line: line); return "" }
+        XCTAssertFalse(result.timedOut, "\(shell) hangs in: \(script.prefix(300))", file: file, line: line)
+        return String(decoding: result.output, as: UTF8.self)
     }
 
     /// One look at the box, by both shells it may have: dash on Linux, bash on some images.
@@ -109,6 +105,20 @@ final class BoxWorkTests: XCTestCase {
         let work = try look()
         XCTAssertEqual(work.summary, "1 unpushed commit and work Tako can't read")
         XCTAssertTrue(loss(work).sentence(now: Date()).contains("It has 1 unpushed commit that") && loss(work).sentence(now: Date()).contains("couldn't look"))
+    }
+
+    /// A pipe where git expects a file makes it wait for ever, and a box runs whatever it likes. Linux has
+    /// `timeout`; here a stand-in ends git after a second.
+    func testAGitThatHangsIsEndedAndNotTakenForNothing() throws {
+        run("""
+            mkdir "$HOME/bin" && printf '%s\\n' '#!/usr/bin/perl' 'splice @ARGV, 0, 3; alarm 1; exec @ARGV;' > "$HOME/bin/timeout" && chmod +x "$HOME/bin/timeout"
+            cd "$HOME/work/web" && git worktree add -q -b tako/w .tako/worktrees/w && rm -f .git/worktrees/w/index && mkfifo .git/worktrees/w/index
+            """)
+        let one = try look()
+        XCTAssertEqual(loss(one), .unknown)
+        run("cd \"$HOME/work/web\" && rm -f .git/HEAD && mkfifo .git/HEAD")
+        let all = try look()
+        XCTAssertEqual(loss(all), .unknown)
     }
 
     /// Agents delete worktree folders by hand all the time: the files are gone, the commits are not.

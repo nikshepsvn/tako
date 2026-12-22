@@ -537,6 +537,16 @@ final class CloudFastTests: XCTestCase {
             XCTAssertTrue(found.contains(part), "\(part) in \(found)")
         }
         XCTAssertFalse(found.contains(token), "names only")
+
+        // RAM outlives a stop, so a sign-in nobody took off is still there when the box is looked at.
+        let signIns = shm.appendingPathComponent("tako-signin")
+        try FileManager.default.createDirectory(at: signIns, withIntermediateDirectories: true)
+        XCTAssertFalse(try look().stdout.contains("sign-ins"), "an empty folder holds none")
+        try token.write(to: signIns.appendingPathComponent("codex-a.json"), atomically: true, encoding: .utf8)
+        let left = try look()
+        XCTAssertTrue(left.stdout.contains("found sign-ins in \(signIns.path)"), left.stdout)
+        XCTAssertFalse(left.stdout.contains(token), "names only")
+        XCTAssertNotNil(GoldenBox.problem(in: left))
         XCTAssertFalse(GoldenBox.install(files: []).contains("TOKEN"), "and nothing brings one")
     }
 
@@ -834,6 +844,12 @@ final class CloudFastTests: XCTestCase {
         let id = UUID().uuidString, process = Process(), input = Pipe(), out = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = [script.path, id, "start"]
+        // Keeps what the pane waits for.
+        let bin = directory.appendingPathComponent("bin"), waits = directory.appendingPathComponent("waits")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        try "#!/bin/sh\necho \"$1\" >> '\(waits.path)'\nexec /bin/sleep \"$1\"\n".write(to: bin.appendingPathComponent("sleep"), atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.appendingPathComponent("sleep").path)
+        process.environment = ["PATH": bin.path + ":/usr/bin:/bin"]
         process.standardInput = input
         process.standardOutput = out
         process.standardError = out
@@ -853,6 +869,8 @@ final class CloudFastTests: XCTestCase {
         try await Task.sleep(nanoseconds: 1_000_000_000)
         let mark = directory.appendingPathComponent("attached-at").path
         let ready = "TAKO_BOX='b'\nTAKO_MOSH=''\nTAKO_SSH=\(shellQuote("touch '\(mark)'"))\n"
+        // What was sent is said at the very end of most starts.
+        feed.note("Sent to the box: two env files.")
         try ready.write(to: sessions.appendingPathComponent("\(id).ready.\(nonce)"), atomically: true, encoding: .utf8)
         let answered = Date()
         while !FileManager.default.fileExists(atPath: mark), Date().timeIntervalSince(answered) < 10 { try await Task.sleep(nanoseconds: 20_000_000) }
@@ -860,7 +878,8 @@ final class CloudFastTests: XCTestCase {
         try input.fileHandleForWriting.close()
         process.waitUntilExit()
         let output = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        XCTAssertTrue(output.contains("Two files stay on this Mac."), output)
+        XCTAssertTrue(output.contains("Two files stay on this Mac.") && output.contains("Sent to the box: two env files."), output)
+        XCTAssertEqual(Set(try String(contentsOf: waits, encoding: .utf8).split(separator: "\n")), ["0.1"], "a note holds nobody up")
         XCTAssertTrue(output.contains("Starting the box... 1 s") && output.contains("Setting up the agent on the box... "), output)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: sessions.path).filter { $0.contains(".step.") }, [])
     }

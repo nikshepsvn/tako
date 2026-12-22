@@ -338,6 +338,11 @@ final class Scenario {
               let pane = (session.surface as? PaneSurface)?.pty, pane.pid > 0 else { throw Stop("\(name) has no plan or no pane") }
         plan.command = StandIn.install(before: plan.command)
         try JSONEncoder().encode(plan).write(to: file, options: .atomic)
+        // Tako's own shells say when they are at their prompt, and this plain one doesn't: without
+        // this, Tako types only after 2.5 s. The app begins the start before the shell is up.
+        _ = try await wait(5) { !pane.text().isEmpty }
+        session.surfacePwdChanged(clone.path)
+        say("     \(name): Tako took \(seconds(clicked, Date())) from the click to the pane's first line")
         let agent = Agent(session: session, pane: pane, clicked: clicked)
         agents.append(agent)
         return agent
@@ -549,7 +554,12 @@ final class Scenario {
         let spread = byBox.sorted { $0.key < $1.key }.map { "box \($0.key): \($0.value.map(\.name).joined(separator: " "))" }.joined(separator: "; ")
         say("     " + spread)
         let room = BoxMachine().room
-        check("they are on \(mode.boxes) boxes, at most \(room) on each", byBox.count == mode.boxes && byBox.values.allSatisfy { $0.count <= room }, spread)
+        // boat's trial runs two boxes at once; the agents that find no place then share, and say why.
+        let most = min(mode.boxes, try await sessions.provider.limits()?.mostBoxes ?? mode.boxes)
+        if most < mode.boxes { say("     boat runs \(most) boxes at once for this account, so some agents have to share") }
+        check("they are on \(most) boxes, at most \(room) on each unless boat allows no more",
+              byBox.count == most && (most < mode.boxes || byBox.values.allSatisfy { $0.count <= room }), spread)
+        check("each question about another box led to one", questions.count == most - 1, "\(questions.count) questions, \(most) boxes")
         var folders: Set<String> = []
         for (number, agents) in byBox.sorted(by: { $0.key < $1.key }) {
             let box = try await boxID(number)
@@ -671,6 +681,14 @@ final class Scenario {
         let held = try await onBox(box, Self.tokens)
         check("before the stop, the agents' hook tokens are in RAM", held.contains("/tako-hooks/\(a.id)/auth"))
         try await sendSignIn(a, box)
+        // Where Claude and Codex keep a sign-in made on the box; made up here.
+        let logins = "for f in .claude/.credentials.json .codex/auth.json; do echo \"$f $(sha256sum < \"$HOME/$f\" | cut -c1-64) $(stat -c %a \"$HOME/$f\")\"; done"
+        let kept = try await onBox(box, "umask 077; for f in .claude .codex; do mkdir -p \"$HOME/$f\"; done\n"
+            + "for f in .claude/.credentials.json .codex/auth.json; do [ -e \"$HOME/$f\" ] || echo '{\"live\":\"\(random())\"}' > \"$HOME/$f\"; done\n" + logins)
+        let lines = { (text: String) in text.split(separator: "\n").map(String.init) }
+        let programs = lines(try await onBox(box, StandIn.which))
+        say("     claude before: " + programs.joined(separator: "; "))
+        let standIns = programs.filter { $0.contains(": stand-in,") }.compactMap { $0.components(separatedBy: " -> ").first }
         let old = try await life(a, box), mark = a.pane.mark
         guard old["agent"]?.range(of: #"^\d+ since \d+$"#, options: .regularExpression) != nil else { throw Stop("A's process isn't found: \(old["agent"] ?? "none")") }
         try await sessions.stopBox(project.key)
@@ -700,6 +718,16 @@ final class Scenario {
         let gone = runsOn ? oldValues.suffix(1) : secrets[...]
         let hits = try await onBox(box, "grep -rlF -f - /dev/shm 2>/dev/null", stdin: gone.joined(separator: "\n"))
         check("and every value of them", hits.isEmpty, hits.split(separator: "\n").joined(separator: " "))
+
+        let there = try await onBox(box, logins)
+        check("a sign-in made on the box is still on its disk, for its user only", there == kept && there.components(separatedBy: " 600").count == 3, there)
+        let programsNow = lines(try await onBox(box, StandIn.which))
+        say("     claude after: " + programsNow.joined(separator: "; "))
+        if programsNow != programs, !standIns.isEmpty {
+            // The box has its own Claude again, which would wait for a real person to sign in.
+            _ = try await onBox(box, StandIn.restore(standIns))
+            say("     the stand-in was put back: " + lines(try await onBox(box, StandIn.which)).joined(separator: "; "))
+        }
 
         let pressed = Date(), again = a.pane.mark, how = runsOn ? "new" : "resume"
         a.pane.write("\r")

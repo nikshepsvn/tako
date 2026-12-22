@@ -36,15 +36,22 @@ extension SessionStore {
             switch await places.place(project, atMost: agreed ?? places.allowance(project)) {
             case .box(let slot): return (slot, nil)
             case .unavailable(let why):
-                return (await places.crowd(project), "It shares a box that is already full: " + why + ".")
+                return (await places.crowd(project), Self.shares(because: why))
             case .full(let count):
-                guard agreed == nil, !isPhoneModeOn, count < CloudProject.mostBoxes, await userWantsBox(project, beside: count, for: spec.id) else {
+                let mayAsk = agreed == nil && !isPhoneModeOn && count < CloudProject.mostBoxes
+                // Not when another agent got its yes meanwhile: the box that is in use now is one to go to.
+                if mayAsk, let why = await places.refusal(), !places.isAllowed(more: count, project) {
+                    return (await places.crowd(project), Self.shares(because: why))
+                }
+                guard mayAsk, await userWantsBox(project, beside: count, for: spec.id) else {
                     return (await places.crowd(project), count > 0 ? "It shares a box that is already full, so it may be slow." : nil)
                 }
                 places.allow(count + 1, project)
             }
         }
     }
+
+    private static func shares(because why: String) -> String { "It shares a box that is already full: " + why + "." }
 
     /// Agents that wait for the same answer share one question.
     private func userWantsBox(_ project: CloudProject, beside count: Int, for agent: UUID) async -> Bool {
