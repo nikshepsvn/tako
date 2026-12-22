@@ -74,6 +74,58 @@ final class CloudChromiumTests: XCTestCase {
         third.close()
     }
 
+    /// Its folder can't be removed here, so clearing it away takes the longest it may: a second.
+    func testClearingAwayDoesntHoldUpTheMainThread() async throws {
+        let notes = FileManager.default.temporaryDirectory.appendingPathComponent("cloud-chromium-folder-\(UUID().uuidString)")
+        let first = #"folder=$(echo "$start" | sed -e 's/\\\//\//g' -e 's/.*"folder":"//' -e 's/".*//'); mkdir -p "$folder/a/b"; chmod 500 "$folder/a"; echo "$folder" > "\#(notes.path)"; echo '{"page":0,"event":{"ready":{}}}'"#
+        let chromium = chromium(try program(first: first)), page = tile()
+        var isLost = false, longest = 0.0, last = Date()
+        page.onLost = { _ in isLost = true }
+        let problem = await chromium.open(page, at: address, proxyPort: 1)
+        XCTAssertNil(problem)
+        let folder = try String(contentsOf: notes, encoding: .utf8).trimmingCharacters(in: .newlines)
+        XCTAssertNotNil(BrowserFolder.checked(folder), folder)
+        let ticker = Timer(timeInterval: 0.005, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                longest = max(longest, Date().timeIntervalSince(last))
+                last = Date()
+            }
+        }
+        RunLoop.main.add(ticker, forMode: .common)
+        last = Date()
+        kill(try XCTUnwrap(chromium.pid), SIGKILL)
+        try await Task.sleep(for: .seconds(1.5))
+        ticker.invalidate()
+        XCTAssertTrue(isLost)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder), "or this showed nothing")
+        XCTAssertLessThan(longest, 0.3, "the main thread was held for \(Int(longest * 1000)) ms")
+        chmod(folder + "/a", 0o700)
+        try FileManager.default.removeItem(atPath: folder)
+        try FileManager.default.removeItem(at: notes)
+    }
+
+    /// The process removes it with all that is in it, so nothing else may pass for it.
+    func testOnlyAFolderOfTakosIsRemoved() throws {
+        let files = FileManager.default, mine = BrowserFolder.new(), inside = mine.appendingPathComponent(BrowserFolder.new().lastPathComponent)
+        try files.createDirectory(at: inside, withIntermediateDirectories: true)
+        let link = BrowserFolder.new(), temporary = mine.deletingLastPathComponent().path, plain = temporary + "/some-folder-\(UUID().uuidString)"
+        try files.createSymbolicLink(at: link, withDestinationURL: mine)
+        try files.createDirectory(atPath: plain, withIntermediateDirectories: false)
+        let file = BrowserFolder.new()
+        try Data().write(to: file)
+        defer { for path in [link.path, file.path, plain, mine.path] { try? files.removeItem(atPath: path) } }
+
+        let real = try XCTUnwrap(BrowserFolder.checked(mine.path))
+        XCTAssertTrue(real.hasSuffix("/" + mine.lastPathComponent))
+        XCTAssertEqual(BrowserFolder.checked(real), real)
+        let name = mine.lastPathComponent
+        for path in ["", "/", ".", "..", "/..", NSHomeDirectory(), temporary, temporary + "/", mine.path + "/", mine.path + "/..", mine.path + "/../" + name, name, "./" + name,
+                     link.path, file.path, plain, inside.path, link.path + "/" + inside.lastPathComponent, BrowserFolder.new().path, NSHomeDirectory() + "/" + name] {
+            XCTAssertNil(BrowserFolder.checked(path), path)
+        }
+        XCTAssertNil(BrowserFolder.checked(mine.path, temporary: "/"))
+    }
+
     /// Tako's own connection to a page ends a moment before Chromium does.
     func testAPageTakoLostItsHoldOnSaysWhatHappened() async throws {
         let closes = #"case $line in *close*) echo '{"page":1,"event":{"closed":{}}}';; esac"#

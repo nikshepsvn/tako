@@ -250,7 +250,7 @@ final class CloudChromiumProcess: @unchecked Sendable {
         let name = "dev.tako.pictures." + UUID().uuidString, port = surface_port_listen(name)
         guard port != MACH_PORT_NULL else { return nil }
         self.devToolsPort = devToolsPort
-        folder = FileManager.default.temporaryDirectory.appendingPathComponent("tako-cloud-browser-" + UUID().uuidString)
+        folder = BrowserFolder.new()
         pictures = DispatchSource.makeMachReceiveSource(port: port, queue: DispatchQueue(label: "dev.tako.cloud-chromium.pictures", qos: .userInteractive))
         pictures.setCancelHandler { mach_port_mod_refs(mach_task_self_, port, MACH_PORT_RIGHT_RECEIVE, -1) }
 
@@ -279,7 +279,8 @@ final class CloudChromiumProcess: @unchecked Sendable {
             DispatchQueue.main.async { MainActor.assumeIsolated { messages.forEach { self?.onLine?($0) } } }
         }
         // Holds this until the process ended, so that what is left of it is always cleared away.
-        process.terminationHandler = { [self] _ in ended() }
+        // Foundation doesn't promise a thread, and clearing away can wait for a helper's last writes.
+        process.terminationHandler = { [self] _ in DispatchQueue.global(qos: .userInitiated).async { ended() } }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try process.run()
@@ -330,14 +331,15 @@ final class CloudChromiumProcess: @unchecked Sendable {
         OwnPorts.no(longer: pid)
         pictures.cancel()
         output.fileHandleForReading.readabilityHandler = nil
+        let end = CloudChromiumEnd(status: process.terminationStatus, isSignal: process.terminationReason == .uncaughtSignal)
+        DispatchQueue.main.async { [self] in MainActor.assumeIsolated { onEnd?(end) } }
         // A helper may still be writing its last.
+        dispatchPrecondition(condition: .notOnQueue(.main))
         for _ in 0..<20 {
             try? FileManager.default.removeItem(at: folder)
             guard FileManager.default.fileExists(atPath: folder.path) else { break }
             usleep(50_000)
         }
-        let end = CloudChromiumEnd(status: process.terminationStatus, isSignal: process.terminationReason == .uncaughtSignal)
-        DispatchQueue.main.async { [self] in MainActor.assumeIsolated { onEnd?(end) } }
     }
 
     // MARK: - Pictures

@@ -1,6 +1,7 @@
 import AppKit
 import CCefAppKit
 import CefKit
+import os
 
 // The Chromium of cloud agents' browsers, in a process of its own: what a box's page does to it, up to
 // ending it, reaches neither Tako nor the user's own browsers. Tako starts it with the first cloud
@@ -39,8 +40,13 @@ Thread.detachNewThread {
             guard let line else { continue }
             if !isStarted {
                 guard let start = try? decoder.decode(BrowserWire.Start.self, from: line) else { end(2) }
+                guard let folder = BrowserFolder.checked(start.folder) else {
+                    Logger(subsystem: "dev.tako.browser", category: "folder").error("Refused to start in \(start.folder, privacy: .private)")
+                    try? FileHandle.standardOutput.write(contentsOf: BrowserWire.line(BrowserWire.FromBrowser(event: .failed("it was given a folder that isn't Tako's"))))
+                    end(2)
+                }
                 isStarted = true
-                OwnFolder.path = start.folder
+                OwnFolder.path = folder
                 DispatchQueue.main.async { MainActor.assumeIsolated { host.start(start) } }
             } else if let message = try? decoder.decode(BrowserWire.ToBrowser.self, from: line) {
                 DispatchQueue.main.async { MainActor.assumeIsolated { host.received(message) } }
