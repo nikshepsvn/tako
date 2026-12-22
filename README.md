@@ -371,7 +371,7 @@ Tako types into terminals on your behalf, so who may ask for what matters. The c
 
 Only you can press keys, answer prompts, type raw text, open shells, or close terminals. That stops one agent from approving another's permission prompt or running commands outside its own checks. Session IDs and tasks typed into shells are validated and shell-quoted, peer messages are stripped of control and escape sequences, and git runs with repo hooks and fsmonitor disabled.
 
-**Browsers.** Agents drive Chromium over its DevTools protocol on `127.0.0.1` only. Scoping each agent to its own browser is a default and a guardrail, not isolation: `chrome-devtools-mcp` sees every Tako browser, and while Chromium runs, any process on your Mac can connect to that port. Every Tako browser shares one profile (`~/.tako/browser`), so a login in one is a login in all, including logins imported from Chrome. Only sign in where you're happy for your agents to act.
+**Browsers.** Agents drive Chromium over its DevTools protocol on `127.0.0.1` only. Scoping each agent to its own browser is a default and a guardrail, not isolation: `chrome-devtools-mcp` sees every Tako browser, and while Chromium runs, any process on your Mac can connect to that port. Every Tako browser shares one profile (`~/.tako/browser`), so a login in one is a login in all, including logins imported from Chrome. Only sign in where you're happy for your agents to act. Agents on cloud boxes are the exception: their browsers share none of your logins and can't open your Mac or its network.
 
 **Limit:** this is a boundary between agents and Tako, not an OS sandbox. An agent you allow to drive other apps (for example via `osascript`) could act outside it. Claude's sandbox mode closes that gap.
 

@@ -268,6 +268,36 @@ renamed, binary, executable, symlinked and untracked files; a transfer cut off a
 changed during packing. Then one signed-in resume each way on a real box. Open: submodules and Git LFS
 (refuse, in words, at first).
 
+## An agent's browser on the Mac (built, tried in real Chromium, not yet with a real box)
+A cloud agent has the browser tools a local agent has. Its browser is a tile under it on the Mac, which
+the user can watch and use (`Cloud/Browser/`, `IPC/Bridge+Browser.swift`).
+- **Tools**: `POST /browser` on the bridge, an MCP server named `browser`, for Claude, Codex and agy
+  (`ht mcp browser`). The list is the local one less uploads, traces, dialogs and every argument that names a
+  file: about 10 KB. Listing starts nothing; the first call opens the browser. Off for everyone:
+  `defaults write <bundle id> cloudBrowser -bool NO`.
+- **Behind a fence.** One empty profile per box, in memory only: none of the user's logins, gone when the box's
+  last cloud browser closes. Everything it connects to goes through a proxy in Tako (`CloudBrowserProxy`) that looks
+  the name up, judges the address and dials that address (`CloudBrowserReach`). So a redirect, a subresource or a
+  name that changes its answer is judged as a typed address is. Refused: this Mac, private, link-local,
+  carrier, multicast and metadata addresses, those inside IPv6 ones, and this Mac's own networks. If the fence
+  can't be set up, no browser opens.
+- **`localhost` is the agent's box**, through the ports Tako forwards from that box and no other
+  (`CloudBrowserPorts.lookup`, set by the code that forwards them).
+- **Its own pages only.** chrome-devtools-mcp runs on the Mac, in a sandbox that reaches one port: a filter on the
+  DevTools protocol (`DevToolsGate`) that knows the agent's tabs by Chromium's ids. Other pages don't exist behind
+  it, and commands for cookies, files, downloads or the whole browser are refused.
+- **Pages can't** open files, download, read or write the clipboard, use WebRTC or hold the app up with a dialog.
+- **Sizes**: text 100 KB, pictures 500 KB (scaled down off the main thread), zipped on the way. Four tabs an
+  agent, twelve helpers at once; one unused for five minutes stops.
+- **The user can open one refused address** to the agents on a box: "Allow …" in the browser's menu, after a
+  question. Never Tako's own ports or a cloud's metadata address.
+- **The box's Claude runs with `--no-chrome`**, so it doesn't look for the user's own Chrome.
+
+What code on a box can still do with it: open any public site from this Mac's address (so anything that
+trusts that address, or a VPN's public names); act in whatever the user signs in to in one of these browsers;
+use the Mac's processor and network within the limits above; show the user a misleading page in the tile; and try a
+hole in Chromium itself. Copying is stopped by a script in the page, not by Chromium.
+
 ## What a box may do
 
 A box runs whatever its repository and packages bring along, so Tako trusts it less than an agent on
