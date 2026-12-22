@@ -235,7 +235,7 @@ final class AccountMoveTests: XCTestCase {
             .write(to: cli, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
         let work = AgentAccount(id: "work", kind: .claude, name: "Work")
-        XCTAssertEqual(SignInCheck.run(work, executable: cli.path)?.endsAt, Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertEqual(SignInCheck.run(work, executable: cli.path, path: "/usr/bin:/bin")?.endsAt, Date(timeIntervalSince1970: 1_800_000_000))
         XCTAssertEqual(read("seen", in: base)?.contains(try XCTUnwrap(work.directory).path), true)
         XCTAssertTrue(ClaudeAdapter.wrapperScript().contains(#"[ "$1" = "auth" ] && exec claude "$@""#), "signing in takes no launch flags")
     }
