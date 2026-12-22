@@ -173,9 +173,9 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
   to the 2 h ceiling. On every link reconnect (wake, new network, restart) Tako extends it again.
   The boat API key never leaves the Mac.
 
-- **Live check.** `TAKO_TEST_BOX=<box> Tests/CloudHarness/run.sh bridge <repo>` runs all of this against a real box
-  with the generated `ht` standing in for an agent: hooks (Claude's and agy's), an approval, MCP
-  calls, the sleep TTL, a killed link, a taken port, and a crash and relaunch of Tako. Not yet seen
+- **Checked on a real box** once, with the generated `ht` standing in for an agent: hooks (Claude's and agy's),
+  an approval, MCP calls, the sleep TTL, a killed link, a taken port, and a crash and relaunch of Tako. The
+  features live check (below) repeats only the hooks. Not yet seen
   with a signed-in Claude, Codex or agy on the box (phase 3 signs them in). boat's `default` box
   checked here had no `agy` installed.
 
@@ -577,7 +577,10 @@ the box's number in `CloudProject`. Tests: `ProjectBoxesTests`.
   a web server opened on the Mac, and a box stopped and started again. boat may keep a stopped box's memory:
   the check says whether it did, expects the same process and conversation then and a resumed one
   otherwise, types a line into the pane and waits for its hook, and wants a sent sign-in gone from RAM in
-  both cases. It refuses any box it isn't about, deletes
+  both cases. `LIVE_COLD=1` runs only that part, with one agent and 11 minutes between stop and start, so that
+  the agent has to resume. `LIVE_TEN=1` starts ten agents at once instead, and checks the boxes they went to,
+  one env upload for each box, a folder for each agent and the questions asked, and prints the time until all
+  were ready and each box's free memory (with small programs in Claude's place). It refuses any box it isn't about, deletes
   the ones it made, also after a failure or Ctrl-C, and asks boat about each. Not covered: Claude,
   Codex and agy themselves, their sign-ins, and Tako's real terminal. CI builds the driver (`cloud-harness` in app.yml); nothing runs it by itself.
 
