@@ -326,8 +326,10 @@ them that boat may delete within five days.
 
 ## Fast starts as built
 
-Targets: click to prompt in about 5 s on a running box and 20 s or less from a prepared one. Neither
-has been measured on a real box yet.
+Targets: click to prompt in about 5 s on a running box and 20 s or less from a prepared one. Measured on
+real boxes on 2026-12-22, click to an attached pane: 13 to 15 s on a new box and 6.5 to 7 s for three at once on a
+running one. 2.5 s of each were the live check's own (its plain shell never says that it is ready) and 1 s was the pane
+waiting for its notes to be read. Both are gone since, which hasn't been measured. A prepared box hasn't been either.
 
 **Order** (`BoxStart`). A start begins at the click, not when the pane's shell is ready; what it has to
 say is kept until the pane asks (`PaneFeed`). Steps that don't need each other overlap:
@@ -339,6 +341,7 @@ say is kept until the pane asks (`PaneFeed`). Steps that don't need each other o
 - The files (`CloudCarry`) are read and asked about from the click on, sent once the box is up, and put in place
   after the agent's worktree is there and before it starts. A question about a sign-in comes before the box.
 - Waits poll quickly at first, then back off. A box that answered in the last 30 s isn't asked for again.
+- Notes don't hold the pane up: the agent's timeline keeps them.
 - The pane shows the step it is on, with seconds. It opens over ssh as soon as ssh answers. Mosh is
   installed by its own job on the box, and the pane uses it from its next connect.
 - A box with the current setup (`BoxBootstrap.stamp`) runs a short script: only the agent's worktree and

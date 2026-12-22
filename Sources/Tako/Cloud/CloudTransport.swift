@@ -176,14 +176,13 @@ enum CloudTransport {
       read -r _ || exit 1
       may="${2:-start}"
     }
-    # Notes from Tako, each shown once.
-    noted=0
+    # Notes from Tako, each shown once. The agent's screen covers them soon after; its timeline
+    # in Tako keeps them, so nobody waits here for them to be read.
     notes() {
       for f in "$st/$id.note.$nonce".*; do
         [ -f "$f" ] || continue
         say "$(cat "$f")"
         rm -f "$f"
-        noted=$(date +%s)
       done
     }
     attach() {
@@ -201,7 +200,6 @@ enum CloudTransport {
       n=$((n + 1))
       nonce="$$-$n"
       rm -f "$st/$id".ready.* "$st/$id".error.* "$st/$id".lost.* "$st/$id".note.* "$st/$id".step.* "$st/$id.stopped"
-      noted=0
       began=${SECONDS:-0}
       printf '%s %s %s\n' "$nonce" "$use_ssh" "$may" > "$req/$id.tmp" && mv "$req/$id.tmp" "$req/$id"
       if [ "$may" = replace ]; then say "Starting a new cloud box for this project..."; elif [ "$n" -gt 1 ]; then say "Reattaching..."; elif [ "$may" = start ]; then say "Starting this project's cloud box..."; else say "Connecting to this project's cloud box..."; fi
@@ -242,8 +240,6 @@ enum CloudTransport {
       TAKO_MOSH=""
       TAKO_SSH=""
       . "$st/$id.ready.$nonce"
-      # The agent's screen is about to cover the notes.
-      [ "$noted" -gt 0 ] && [ $(($(date +%s) - noted)) -lt 2 ] && sleep 1
       started=$(date +%s)
       if [ "$use_ssh" -eq 0 ] && [ -n "$TAKO_MOSH" ]; then
         attach "$TAKO_MOSH"
