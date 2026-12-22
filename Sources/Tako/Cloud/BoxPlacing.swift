@@ -8,6 +8,9 @@ struct BoxSlot: Codable, Equatable, Sendable {
 
 enum BoxPlacement: Equatable, Sendable {
     case box(BoxSlot)
+    /// So many boxes are in use and full, and one more is possible: that takes the user's yes.
+    /// In words as well, for when nobody can be asked.
+    case full(Int, String)
     /// No box can take it, in words for the agent that asked.
     case refused(String)
 }
