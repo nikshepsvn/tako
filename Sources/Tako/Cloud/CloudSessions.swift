@@ -69,6 +69,7 @@ final class CloudSessions {
     /// Box id per box key (`CloudProject.key`), from the last attach.
     private var boxIDs: [String: String] = [:]
     private var links: [String: ControlLink] = [:]
+    private let routes = BoxRoutes()
     /// The agents' dev servers: what listens, and what was opened on this Mac.
     private(set) lazy var ports = CloudPorts(isReserved: CloudSessions.isPortReserved) { [weak self] box, action, forward in
         await self?.links[box]?.forward(action, forward) ?? false
@@ -356,8 +357,14 @@ final class CloudSessions {
         await localState?.value
         // Reattaching to an agent that runs is no start.
         if BoxBootstrap.said("created", in: started.output) { finishing[id] = (clock, started.kind, Date()) }
+        var forceSSH = CloudSettings.sshOnly || BoxBootstrap.said("no-mosh", in: started.output)
+        // mosh needs IPv6. Looked up since the box was reached (`connect`), so this is known by now.
+        if !forceSSH, await routes.find(started.endpoint) == .ipv4 {
+            forceSSH = true
+            note("this Mac can't reach the box over IPv6 right now, which mosh needs, so this pane uses ssh: typing will feel slower.", feed)
+        }
         return CloudTransport.readyFile(endpoint: started.endpoint, session: plan.tmuxSession, configPath: configURL(started.endpoint).path,
-                                        forceSSH: CloudSettings.sshOnly || BoxBootstrap.said("no-mosh", in: started.output))
+                                        forceSSH: forceSSH)
     }
 
     /// What a start sent to the box, until its setup has said what arrived.
@@ -399,6 +406,7 @@ final class CloudSessions {
         let config = configURL(endpoint)
         try CloudTransport.sshConfig(for: endpoint).write(to: config, atomically: true, encoding: .utf8)
         boxIDs[project.key] = endpoint.boxID
+        Task { [routes] in _ = await routes.find(endpoint) }
         await leftoversEnded.value
         startLink(endpoint, configPath: config.path, project: project)
     }
@@ -501,6 +509,7 @@ final class CloudSessions {
 
     private func startLink(_ endpoint: BoxEndpoint, configPath: String, project: CloudProject) {
         if let link = links[endpoint.boxID], link.configPath == configPath {
+            link.endpoint = endpoint
             link.start()
             return
         }
@@ -510,7 +519,7 @@ final class CloudSessions {
         let boxID = endpoint.boxID
         let link = ControlLink(endpoint: endpoint, configPath: configPath, socketPath: socket, freePort: {
             _ = try? await provider.run(boxID, command: ControlLink.freePortCommand, env: [:], stdin: nil, timeoutSeconds: 20)
-        }, boxIsUp: { [boxes] in await boxes.isUp(project) }) { [weak self] in
+        }, boxIsUp: { [boxes] in await boxes.isUp(project) }, routes: routes) { [weak self] in
             // Back in touch (a restart, a wake, a new network): the box's clock restarts.
             guard let self else { return }
             Task { await self.boxes.extend([project.key], ttlSeconds: nil) }
@@ -852,6 +861,7 @@ final class CloudSessions {
     private func observeSleep() {
         guard !observingSleep else { return }
         observingSleep = true
+        routes.watchNetwork()
         // Quitting ends the tunnels; otherwise they outlive Tako and hold the boxes' ports.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.links.values.forEach { $0.stop() } }
@@ -860,7 +870,10 @@ final class CloudSessions {
             MainActor.assumeIsolated { self?.willSleep() }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.links.values.forEach { $0.reconnect() } }
+            MainActor.assumeIsolated {
+                self?.routes.forgetAll()
+                self?.links.values.forEach { $0.reconnect() }
+            }
         }
     }
 
