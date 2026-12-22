@@ -610,7 +610,8 @@ code is `CloudMove` (the order), `MoveRecord` (what a crash finds), `MoveParcel`
 Mac's side), `MoveScripts` (the box's) and `SessionStore+CloudMove` (card, question, restart).
 
 1. **Ask.** The sheet names the branch, unpushed commits, changed and new files, what stays because it
-   looks like a secret or is too big, that the conversation can hold secrets the agent has read, what
+   looks like a secret, is too big, or is an edit git is told to ignore (`--assume-unchanged`,
+   `--skip-worktree`; on the way back those come along), that the conversation can hold secrets the agent has read, what
    the move ends, who shares the folder, and the price. The place on a box is settled first, so the
    price is that box's.
 2. **Rest.** Waits for the turn to end, or presses Esc if the user picks that. Messages queue from the

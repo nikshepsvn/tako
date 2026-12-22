@@ -263,6 +263,42 @@ final class MoveHomeTests: XCTestCase {
         }
     }
 
+    // MARK: - Files git is told not to look at
+
+    func testEditsGitIsToldNotToSeeAreNamedOrComeAlong() async throws {
+        let scene = try MoveScene(), names = ["assumed", "skipped", "same", "staged", "odd\nname", "gone", "sparse"]
+        for name in names { scene.mac.write(scene.folder, "conf/" + name, "ok\n") }
+        scene.mac.git(scene.folder, "add", "-A")
+        scene.mac.git(scene.folder, "commit", "-q", "-m", "conf")
+        func hide(_ place: String) {
+            scene.mac.write(place, "conf/staged", "staged\n")
+            scene.mac.git(place, "add", "conf/staged")
+            for name in ["assumed", "same", "staged", "odd\nname", "gone"] { scene.mac.git(place, "update-index", "--assume-unchanged", "conf/" + name) }
+            for name in ["skipped", "sparse"] { scene.mac.git(place, "update-index", "--skip-worktree", "conf/" + name) }
+            for name in ["assumed", "skipped", "odd\nname"] { scene.mac.write(place, "conf/" + name, "local\n") }
+            for name in ["gone", "sparse"] { try? FileManager.default.removeItem(atPath: place + "/conf/" + name) }
+        }
+        hide(scene.folder)
+        let flags = scene.mac.git(scene.folder, "ls-files", "-v", "conf")
+        guard case .work(let work) = LocalWork.pack(scene.folder, base: nil) else { return XCTFail("nothing to send") }
+        let hidden = work.leftOut.filter { $0.path.hasPrefix("conf/") }
+        XCTAssertEqual(hidden.map(\.path).sorted(), ["conf/assumed", "conf/gone", "conf/odd\nname", "conf/skipped"])
+        XCTAssertEqual(Set(hidden.map(\.why)), ["git is told to ignore changes to it"])
+        let cloud = try await scene.move(), place = scene.onBox(cloud)
+        XCTAssertEqual(scene.mac.git(scene.folder, "ls-files", "-v", "conf"), flags, "the user's own list is as it was")
+        XCTAssertEqual(try String(contentsOfFile: place + "/conf/skipped", encoding: .utf8), "ok\n")
+        XCTAssertEqual(scene.agent.saved.last??.contains("conf/assumed"), true, "the agent is told as well")
+
+        // The box is given up one day, so from there they come along.
+        scene.mac.git(place, "reset", "-q", "--hard")
+        for name in ["assumed", "skipped"] {
+            scene.mac.git(place, "update-index", name == "skipped" ? "--skip-worktree" : "--assume-unchanged", "conf/" + name)
+            scene.mac.write(place, "conf/" + name, "from the box\n")
+        }
+        let home = try await scene.move(from: cloud)
+        for name in ["assumed", "skipped"] { XCTAssertEqual(try String(contentsOfFile: home.workPath + "/conf/" + name, encoding: .utf8), "from the box\n", name) }
+    }
+
     // MARK: - Nobody there
 
     /// The box is paid for by the minute, and stayed up for as long as the question did.

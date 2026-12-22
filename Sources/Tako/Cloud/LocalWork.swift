@@ -246,12 +246,37 @@ private struct Packer {
         var old: String?
     }
 
-    /// The user's own index and ignore rules say what changed; only the paths are taken from it.
-    private func status() throws -> [Change] {
+    /// With the repository's own objects, and its own index or the one at `index`.
+    private func withIndex(_ index: String?) -> Packer {
         var own = self
-        own.environment["GIT_INDEX_FILE"] = nil
+        own.environment["GIT_INDEX_FILE"] = index
         own.environment["GIT_OBJECT_DIRECTORY"] = nil
         own.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = nil
+        return own
+    }
+
+    /// Changed files that git was told not to look at, with `--assume-unchanged` or `--skip-worktree`, so
+    /// that `status` says nothing of them. Asked in a copy of the index without those marks.
+    private func hidden() throws -> [String] {
+        // "H" is an ordinary file, "S" one to skip; a small letter is one assumed unchanged.
+        let marked = records(try withIndex(nil).git(["ls-files", "-v", "-z"])).filter { $0.hasPrefix("S ") || $0.first?.isLowercase == true }
+        guard !marked.isEmpty else { return [] }
+        let paths = marked.map { String($0.dropFirst(2)) }
+        let index = try withIndex(nil).text(["rev-parse", "--path-format=absolute", "--git-path", "index"]), copy = scratch.appendingPathComponent("unmarked")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: index), to: copy)
+        let bare = withIndex(copy.path), list = Data(paths.flatMap { Array($0.utf8) + [0] })
+        for mark in ["--no-assume-unchanged", "--no-skip-worktree"] { _ = try bare.git(["update-index", mark, "-z", "--stdin"], input: list) }
+        let changed = Set(records(try bare.git(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"])))
+        // A sparse checkout leaves files out on purpose.
+        let sparse = Set(marked.filter { $0.lowercased().hasPrefix("s ") }.map { String($0.dropFirst(2)) })
+        return paths.filter { path in
+            changed.contains(path) && (!sparse.contains(path) || (try? FileManager.default.attributesOfItem(atPath: (root as NSString).appendingPathComponent(path))) != nil)
+        }
+    }
+
+    /// The user's own index and ignore rules say what changed; only the paths are taken from it.
+    private func status() throws -> [Change] {
+        let own = withIndex(nil)
         let said = try own.git(["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none"])
         return try records(said).map { record in
             if record.hasPrefix("? ") { return Change(path: String(record.dropFirst(2)), isNew: true, isDeleted: false) }
@@ -270,7 +295,9 @@ private struct Packer {
     /// The paths to stage. Looks at names and sizes only, and no further than the limits.
     private func changedPaths(_ leftOut: inout [LeftOut]) throws -> [String] {
         var paths: [String] = [], deleted: [String] = [], total = 0
-        for change in try status() {
+        let changes = try status(), seen = Set(changes.map(\.path))
+        leftOut += try hidden().filter { !seen.contains($0) }.map { LeftOut(path: $0, why: "git is told to ignore changes to it") }
+        for change in changes {
             let path = change.path
             let attributes = try? FileManager.default.attributesOfItem(atPath: (root as NSString).appendingPathComponent(path))
             if path.hasSuffix("/") { leftOut.append(LeftOut(path: path, why: "a repository of its own")); continue }
