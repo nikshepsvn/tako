@@ -28,16 +28,25 @@ struct CloudSessionPlan: Codable, Equatable {
     var firstStart: Bool?
     /// The user started it, here: they can be asked, and their uncommitted work goes along.
     var byUser: Bool?
+    /// Whose sign-in it runs on (BoxSignIn); nil for the CLI's default account.
+    var kind: SessionKind?
+    var account: String?
+    /// Set when the agent on the box must be ended and started again, on another account or
+    /// sign-in; cleared once it has been.
+    var replace: String?
 
     var project: CloudProject { CloudProject(root: projectRoot, name: projectName) }
 
     /// The plan for setting the session up again. Codex and agy name their conversation only once
     /// they run, so a command written before the first start would begin a new one; `spec` is the
-    /// session as it is now.
+    /// session as it is now. Whose sign-in it runs on is always the session's: it may have been
+    /// moved, or its plan be from before plans said so.
     func again(for spec: LaunchSpec?) -> CloudSessionPlan {
-        guard firstStart == false, let spec else { return self }
+        guard let spec else { return self }
         var plan = self
-        plan.command = RemoteAgentCommand.line(for: spec, resume: true, task: nil)
+        plan.kind = spec.kind
+        plan.account = spec.account
+        if firstStart == false { plan.command = RemoteAgentCommand.line(for: spec, resume: true, task: nil) }
         return plan
     }
 }
@@ -261,6 +270,8 @@ enum CloudTransport {
         if let task, !task.isEmpty { plan.firstCommand = RemoteAgentCommand.line(for: spec, resume: resume, task: task) }
         if resume { plan.firstStart = false }
         plan.label = spec.label
+        plan.kind = spec.kind
+        plan.account = spec.account
         plan.channels = spec.kind == .claude && SessionStore.channelsEnabled
         let cwd = expandTilde(spec.cwd)
         if spec.worktreeName == nil, let branch = spec.worktreeBranch {

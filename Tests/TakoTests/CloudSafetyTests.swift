@@ -379,9 +379,9 @@ final class CloudSafetyTests: XCTestCase {
 
     func testTheGitHubSignInIsSentOnlyWhenTurnedOn() {
         XCTAssertFalse(CloudSettings.sharesGitHub)
-        XCTAssertEqual(CloudSessions.secrets(claude: { "c" }, github: { XCTFail("not even read"); return "g" }), ["CLAUDE_CODE_OAUTH_TOKEN": "c"])
+        XCTAssertEqual(CloudSessions.secrets(github: { XCTFail("not even read"); return "g" }), [:])
         CloudSettings.sharesGitHub = true
-        XCTAssertEqual(CloudSessions.secrets(claude: { nil }, github: { "g" }), ["GH_TOKEN": "g"])
+        XCTAssertEqual(CloudSessions.secrets(github: { "g" }), ["GH_TOKEN": "g"])
     }
 
     // MARK: - Local or Cloud, per agent

@@ -267,7 +267,9 @@ struct RemoteAgentConfig: Equatable {
     /// app-server: Tako follows Codex's app-server only on the Mac; here approvals come through
     /// the PermissionRequest hook.
     func codexWrapper(credentials: Credentials = .environment) -> String {
+        // The config that came along may say "keyring", which a box doesn't have.
         let overrides = CodexAdapter.hookOverrides(ht: htPath)
+            + ["-c", "cli_auth_credentials_store=\"file\""]
             + ["-c", "notify=[\(LazyMCP.tomlString(htPath)),\"hook\",\"codex-notify\"]"]
             + codexMCPOverrides(credentials: credentials)
             + ["-c", "tui.notification_method=\"osc9\"", "-c", "tui.notification_condition=\"always\""]

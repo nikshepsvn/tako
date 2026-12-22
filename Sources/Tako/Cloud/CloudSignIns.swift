@@ -1,0 +1,406 @@
+import Foundation
+
+/// Signs cloud agents in as the account they were given, on any number of boxes: asks the user
+/// once per account, sends what a box needs with each start, and renews it from this Mac before it
+/// ends or when it changes here. Nothing goes to a box for an account the user hasn't agreed to;
+/// its CLI then signs in on the box itself.
+@MainActor
+final class CloudSignIns: ObservableObject {
+    static let shared = CloudSignIns()
+
+    /// Where sign-ins come from. Blocking, so read off the main thread.
+    struct Sources: Sendable {
+        var codex: @Sendable (AgentAccount, _ refresh: Bool) -> CodexSignIn.Answer = { CodexSignIn.read($0, refresh: $1) }
+        var changedAt: @Sendable (AgentAccount) -> Date? = { CodexSignIn.changedAt($0) }
+        var claudeToken: @Sendable (AgentAccount) -> String? = { Vault.read(CloudSignIns.service($0)) }
+        var hasClaudeToken: @Sendable (AgentAccount) -> Bool = { Vault.has(CloudSignIns.service($0)) }
+        var now: @Sendable () -> Date = { Date() }
+    }
+
+    typealias Ask = @MainActor (_ title: String, _ message: String) async -> Bool
+    typealias Note = @MainActor (String) -> Void
+    /// Runs a script on a running box with these variables; whether it went well.
+    typealias Send = @MainActor (_ box: String, _ script: String, _ env: [String: String]) async -> Bool
+
+    /// One agent on a box, and the sign-in it was given.
+    struct Use: Equatable {
+        var account: AgentAccount
+        var box: String
+        var way: BoxSignIn.Way
+        var secret: Secret?
+    }
+
+    /// What is wrong with an account's sign-in on this Mac, by account key.
+    @Published private(set) var trouble: [String: String] = [:]
+    /// Claude accounts with a token in the Keychain, as of the last `refresh`.
+    @Published private(set) var claudeTokens: Set<String> = []
+    /// Sign-ins waiting for the user on a box, by session.
+    @Published var logins: [UUID: BoxLogin] = [:]
+    /// The account whose token field is open in Settings › Accounts.
+    @Published var addingToken: String?
+
+    var send: Send = { _, _, _ in false }
+    let sources: Sources
+    let grants: SignInGrants
+    private(set) var uses: [UUID: Use] = [:]
+    /// Why each agent's card shows a sign-in problem, where `look` found one.
+    var flagged: [UUID: Problem] = [:]
+    enum Problem: Equatable { case onMac, refused, waiting }
+    /// The state change each agent's screen was last read for.
+    var looked: [UUID: Date] = [:]
+    /// Agents whose box asks for a new sign-in at their next start.
+    var signingInAgain: Set<UUID> = []
+    private var held: [String: Held] = [:]
+    private var reading: [String: Task<Held, Never>] = [:]
+    private var asking: [String: Task<Bool, Never>] = [:]
+    private var renewing = false
+    private var usageAsked: [String: Date] = [:]
+
+    init(sources: Sources = Sources(), grants: SignInGrants = SignInGrants()) {
+        self.sources = sources
+        self.grants = grants
+    }
+
+    /// The Keychain service of a Claude account's token; the default account's is the one Tako always had.
+    nonisolated static func service(_ account: AgentAccount) -> String {
+        account.isDefault ? Vault.claudeTokenService : Vault.claudeTokenService + "." + account.id
+    }
+
+    // MARK: - An agent starts
+
+    /// Whether `signIn` may end in a question or a refusal, which should come before a box starts.
+    func decidesFirst(_ account: AgentAccount, attended: Bool) -> Bool {
+        (attended && grants[account] == nil) || (account.kind == .claude && !account.isDefault)
+    }
+
+    /// How an agent on `account` signs in on its box. `ask` is nil when the user isn't there: then
+    /// nothing is sent that they haven't agreed to before.
+    func signIn(_ account: AgentAccount, session: UUID? = nil, ask: Ask?, note: Note) async -> BoxSignIn {
+        let again = session.map { signingInAgain.contains($0) } ?? false
+        let onBox = BoxSignIn(kind: account.kind, account: account.id, way: .box, signInAgain: again)
+        if again { return onBox }
+        switch account.kind {
+        case .codex: return await codex(account, ask: ask, note: note) ?? onBox
+        case .claude: return await claude(account, ask: ask, note: note) ?? onBox
+        default: return onBox
+        }
+    }
+
+    /// Nil when Codex signs in on the box instead.
+    private func codex(_ account: AgentAccount, ask: Ask?, note: Note) async -> BoxSignIn? {
+        let choice = grants[account]
+        if choice == .declined { return nil }
+        if choice == nil, ask == nil {
+            note("Codex signs in on the box itself: Tako sends this Mac's sign-in only once you have agreed to it, in Settings › Accounts.")
+            return nil
+        }
+        let answer = await current(account).answer
+        guard let found = Self.sendable(account, answer) else {
+            guard choice != nil else {
+                note("\(Self.problem(answer, account)) Codex signs in on the box itself.")
+                return nil
+            }
+            // Agreed to, so the fix is on this Mac, once for all boxes; the card offers it.
+            trouble[account.key] = Self.problem(answer, account)
+            note(Self.problem(answer, account))
+            return BoxSignIn(kind: .codex, account: account.id, way: .sent)
+        }
+        guard await agreed(account, owner: found.owner, question: found.question, ask: ask, note: note) else { return nil }
+        trouble[account.key] = nil
+        return found.signIn
+    }
+
+    /// Nil when Claude signs in on the box instead: only the default account, whose sign-in the
+    /// box may have. Another account would silently run on that one, so it is refused.
+    private func claude(_ account: AgentAccount, ask: Ask?, note: Note) async -> BoxSignIn? {
+        let sources = sources
+        let has = await Task.detached { sources.hasClaudeToken(account) }.value
+        if has { claudeTokens.insert(account.key) } else { claudeTokens.remove(account.key) }
+        var why = "it has no token for cloud boxes"
+        if has {
+            let owner = CodexSignIn.owner(account.key)
+            if await agreed(account, owner: owner, question: SignInWords.claude(account), ask: ask, note: note) {
+                if let token = await Task.detached(operation: { sources.claudeToken(account) }).value, Vault.isPlainToken(token) {
+                    return BoxSignIn(kind: .claude, account: account.id, way: .sent, secret: Secret(token))
+                }
+                why = "macOS didn't let Tako read its token"
+            } else {
+                why = "you haven't agreed to send its token to boxes"
+            }
+        }
+        guard account.isDefault else {
+            let refusal = "Claude's “\(account.name)” account can't be used on a box: \(why). See Settings › Accounts, then press Return here"
+            return BoxSignIn(kind: .claude, account: account.id, way: .box, refusal: refusal)
+        }
+        note("Claude signs in on the box itself: \(why). See Settings › Accounts.")
+        return nil
+    }
+
+    private func agreed(_ account: AgentAccount, owner: String, question: String, ask: Ask?, note: Note) async -> Bool {
+        switch grants[account] {
+        case .shared(owner)?: return true
+        case .declined?: return false
+        case .shared?: note(Self.somebodyElse(account))
+        case nil: break
+        }
+        guard let ask else { return false }
+        // One question, however many agents start together.
+        if let open = asking[account.key] { return await open.value }
+        let asked = Task { await ask(SignInWords.title, question) }
+        asking[account.key] = asked
+        let yes = await asked.value
+        asking[account.key] = nil
+        objectWillChange.send()
+        grants[account] = yes ? .shared(owner: owner) : .declined
+        return yes
+    }
+
+    func started(_ id: UUID, _ signIn: BoxSignIn, account: AgentAccount, box: String) {
+        uses[id] = Use(account: account, box: box, way: signIn.way, secret: signIn.secret)
+        signingInAgain.remove(id)
+    }
+
+    func ended(_ id: UUID) {
+        uses[id] = nil
+        logins[id] = nil
+        looked[id] = nil
+        flagged[id] = nil
+        signingInAgain.remove(id)
+    }
+
+    /// With the next renewal, also when nothing changed here.
+    func sendAgainSoon(_ id: UUID) { uses[id]?.secret = nil }
+
+    /// The agent runs on this Mac's sign-in, so what this Mac knows of the account holds for it.
+    func isOnAccount(_ id: UUID) -> Bool { uses[id]?.way == .sent }
+
+    // MARK: - Codex's token on this Mac
+
+    private struct Held: Sendable {
+        var answer: CodexSignIn.Answer
+        var changedAt: Date?
+        var readAt: Date
+        /// Codex was asked for a new token and gave none; the old one works until it ends.
+        var couldNotRenew = false
+
+        /// Codex is a process: not asked again without a reason, nor every minute with one.
+        func isCurrent(changedAt: Date?, now: Date) -> Bool {
+            guard changedAt == self.changedAt else { return false }
+            if case .access(let access) = answer, now < access.renewAt { return true }
+            return now.timeIntervalSince(readAt) < 5 * 60
+        }
+    }
+
+    private func current(_ account: AgentAccount, force: Bool = false) async -> Held {
+        if let open = reading[account.key] { return await open.value }
+        let known = force ? nil : held[account.key]
+        let sources = sources
+        let look = Task.detached { Self.look(account, known: known, sources: sources) }
+        reading[account.key] = look
+        let found = await look.value
+        reading[account.key] = nil
+        held[account.key] = found
+        return found
+    }
+
+    private nonisolated static func look(_ account: AgentAccount, known: Held?, sources: Sources) -> Held {
+        let now = sources.now()
+        if let known, known.isCurrent(changedAt: sources.changedAt(account), now: now) { return known }
+        var held = Held(answer: sources.codex(account, false), readAt: now)
+        if case .access(let access) = held.answer, access.renewAt <= now {
+            let newer = sources.codex(account, true)
+            if case .access(let next) = newer, next.expires > access.expires {
+                held.answer = newer
+            } else {
+                held.couldNotRenew = true
+                if access.expires <= now { held.answer = newer == held.answer ? .signedOut : newer }
+            }
+        }
+        // A Codex too busy to answer says nothing about the token it gave before.
+        if var known, held.answer == .noAnswer, case .access(let access) = known.answer, access.expires > now {
+            known.couldNotRenew = access.renewAt <= now
+            known.readAt = now
+            return known
+        }
+        // After the refresh, which changes the file itself.
+        held.changedAt = sources.changedAt(account)
+        return held
+    }
+
+    private static func sendable(_ account: AgentAccount, _ answer: CodexSignIn.Answer) -> (signIn: BoxSignIn, owner: String, question: String)? {
+        switch answer {
+        case .access(let access):
+            return (BoxSignIn(kind: .codex, account: account.id, way: .sent, secret: access.token, codexWorkspace: access.workspace),
+                    CodexSignIn.owner(access.workspace + (access.email ?? "")), SignInWords.codex(account, access))
+        case .apiKey(let key):
+            return (BoxSignIn(kind: .codex, account: account.id, way: .sent, secret: key), CodexSignIn.owner(key.value), SignInWords.codexKey(account))
+        case .signedOut, .notShareable, .notInstalled, .noAnswer: return nil
+        }
+    }
+
+    private static func problem(_ answer: CodexSignIn.Answer, _ account: AgentAccount) -> String {
+        switch answer {
+        case .notShareable: return "Codex doesn't hand out the kind of sign-in “\(account.name)” has."
+        case .notInstalled: return "Codex isn't installed on this Mac, so there is no sign-in to send."
+        case .noAnswer: return "This Mac's Codex didn't answer, so there was no sign-in to send."
+        case .signedOut, .access, .apiKey: return "Codex's “\(account.name)” account is signed out on this Mac."
+        }
+    }
+
+    private static func somebodyElse(_ account: AgentAccount) -> String {
+        "\(account.kind.displayName)'s “\(account.name)” account is signed in as somebody else since you agreed to send it."
+    }
+
+    // MARK: - Renewing
+
+    /// Once a minute while boxes run. A look at a file's date per account in use; Codex is asked,
+    /// and boxes are written to, only when there is something new.
+    func renew(reachable: Set<String>) async {
+        guard !renewing else { return }
+        renewing = true
+        defer { renewing = false }
+        let sent = uses.values.filter { $0.account.kind == .codex && $0.way == .sent && reachable.contains($0.box) }
+        for account in Set(sent.map(\.account)) { await renew(account, reachable: reachable) }
+    }
+
+    /// Sends what the account has now to every box that has something older. False when there was
+    /// nothing to send, or a box didn't take it.
+    @discardableResult
+    func renew(_ account: AgentAccount, reachable: Set<String>? = nil, force: Bool = false) async -> Bool {
+        let now = await current(account, force: force)
+        guard case .shared(let owner)? = grants[account] else { return false }
+        guard let found = Self.sendable(account, now.answer) else {
+            note(trouble: Self.problem(now.answer, account), of: account)
+            return false
+        }
+        guard owner == found.owner else {
+            note(trouble: Self.somebodyElse(account), of: account)
+            return false
+        }
+        if now.couldNotRenew, case .access(let access) = now.answer {
+            note(trouble: "This Mac's Codex can't renew its sign-in. Agents on boxes stop at \(SignInWords.date(access.expires)).", of: account)
+        } else if trouble[account.key] != nil {
+            trouble[account.key] = nil
+        }
+        let boxes = Set(uses.values.filter { $0.account == account && $0.way == .sent && (force || $0.secret != found.signIn.secret) }.map(\.box))
+        var allTook = true
+        for box in boxes where reachable?.contains(box) ?? true {
+            guard await send(box, BoxSignIn.renewScript, found.signIn.environment) else { allTook = false; continue }
+            for (id, use) in uses where use.box == box && use.account == account && use.way == .sent { uses[id]?.secret = found.signIn.secret }
+        }
+        return allTook
+    }
+
+    private func note(trouble text: String, of account: AgentAccount) {
+        if trouble[account.key] != text { trouble[account.key] = text }
+    }
+
+    // MARK: - Sharing, by the user's click
+
+    /// The user agreed in so many words, on a screen that says what a box can do with it.
+    func share(_ account: AgentAccount) async {
+        let owner: String?
+        if account.kind == .claude {
+            owner = CodexSignIn.owner(account.key)
+        } else {
+            owner = Self.sendable(account, await current(account, force: true).answer)?.owner
+        }
+        if let owner { grants[account] = .shared(owner: owner) }
+        await refresh()
+    }
+
+    /// From Settings: asks what a cloud agent's first start would.
+    func offer(_ account: AgentAccount, ask: @escaping Ask) async {
+        grants[account] = nil
+        _ = await signIn(account, ask: ask, note: { _ in })
+        await refresh()
+    }
+
+    func stopSharing(_ account: AgentAccount) async {
+        if account.kind == .claude {
+            let service = Self.service(account)
+            try? await Task.detached { try Vault.remove(service) }.value
+            grants[account] = nil
+        } else {
+            grants[account] = .declined
+            let env = BoxSignIn(kind: account.kind, account: account.id, way: .sent).environment
+            for box in Set(uses.values.filter { $0.account == account && $0.way == .sent }.map(\.box)) { _ = await send(box, BoxSignIn.forgetScript, env) }
+        }
+        trouble[account.key] = nil
+        held[account.key] = nil
+        await refresh()
+    }
+
+    /// The account was removed from Tako: another by its name must not find its sign-in here.
+    func accountRemoved(_ account: AgentAccount) async {
+        await stopSharing(account)
+        grants[account] = nil
+    }
+
+    /// Its token went from the Keychain: the next one is agreed to when it is saved.
+    func tokenRemoved(_ account: AgentAccount) async {
+        grants[account] = nil
+        await refresh()
+    }
+
+    func saveClaudeToken(_ token: String, for account: AgentAccount) async throws {
+        let service = Self.service(account)
+        try await Task.detached { try Vault.save(token, service: service) }.value
+        await share(account)
+    }
+
+    /// When a token that was sent ends, for the words about stopping.
+    func ends(_ account: AgentAccount) -> Date? {
+        if case .access(let access)? = held[account.key]?.answer { return access.expires }
+        return nil
+    }
+
+    // MARK: - Status
+
+    func refresh() async {
+        let accounts = AccountStore.shared.accounts(for: .claude), sources = sources
+        let found = await Task.detached { Set(accounts.filter(sources.hasClaudeToken).map(\.key)) }.value
+        objectWillChange.send()
+        claudeTokens = found
+    }
+
+    func status(_ account: AgentAccount) -> CloudSignInStatus {
+        let name = account.kind.displayName
+        guard account.kind != .agy else {
+            return CloudSignInStatus(title: "Signs in on each box", detail: "agy keeps its sign-in in the Mac's Keychain and has no way to pass it on. A box asks once, and keeps it.")
+        }
+        if account.kind == .claude, !claudeTokens.contains(account.key) {
+            return CloudSignInStatus(title: "Needs a token", detail: "Claude's own sign-in can't be on two machines. A token from claude setup-token can, for up to a year; it takes a Claude subscription.")
+        }
+        if let trouble = trouble[account.key] { return CloudSignInStatus(title: "Needs a sign-in on this Mac", detail: trouble, isTrouble: true) }
+        switch grants[account] {
+        case .shared?:
+            let detail = account.kind == .codex ? "Boxes get a short-lived access token, never the sign-in itself. This Mac renews it." : "Its token goes to each cloud agent as it starts. Code on a box can use it."
+            return CloudSignInStatus(title: "Signed in on your boxes", detail: detail, isReady: true)
+        case .declined?: return CloudSignInStatus(title: "Not sent", detail: "\(name) signs in on each box itself, once.")
+        case nil: return CloudSignInStatus(title: "Asks at the first start", detail: "Nothing has been sent. Tako asks when you first start a cloud agent on this account.")
+        }
+    }
+
+    // MARK: - Usage
+
+    /// Codex says how much of the plan is used only where it runs, so this Mac asks for the
+    /// accounts cloud agents work on: at most every ten minutes, and not again for a silent CLI.
+    func accountsToMeter(working: [UUID], readAt: (AgentAccount) -> Date?) -> [AgentAccount] {
+        let now = sources.now()
+        let accounts = Set(working.compactMap { uses[$0] }.filter { $0.way == .sent && $0.account.kind == .codex }.map(\.account))
+        let due = accounts.filter {
+            now.timeIntervalSince(max(readAt($0) ?? .distantPast, usageAsked[$0.key] ?? .distantPast)) > 10 * 60
+        }
+        for account in due { usageAsked[account.key] = now }
+        return due.sorted { $0.key < $1.key }
+    }
+}
+
+/// How an account's sign-in stands with cloud boxes, for Settings.
+struct CloudSignInStatus: Equatable {
+    var title: String
+    var detail: String
+    var isReady = false
+    var isTrouble = false
+}

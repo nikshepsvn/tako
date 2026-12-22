@@ -28,10 +28,12 @@ extension SessionStore {
     private static var usageFile: URL { ControlPaths.supportDirectory.appendingPathComponent("usage.json") }
 
     /// The limits of the account `session` runs on; nil until that account has reported. Another
-    /// account's numbers are never shown for it. A box has its own sign-in, which may not be this
-    /// Mac's, so a cloud agent has only what it said itself.
+    /// account's numbers are never shown for it. A cloud agent has what it said itself, or else its
+    /// account's when it runs on this Mac's sign-in: the box's own may be anybody's.
     func limits(for session: TerminalSession) -> RateLimits? {
-        session.spec.isCloud ? session.usage.limits : reading(of: AccountStore.shared.given(session.spec.account, kind: session.kind))
+        let account = AccountStore.shared.given(session.spec.account, kind: session.kind)
+        guard session.spec.isCloud else { return reading(of: account) }
+        return session.usage.limits ?? (CloudSessions.active?.signIns.isOnAccount(session.id) == true ? reading(of: account) : nil)
     }
 
     /// An account's last reading, its own only.

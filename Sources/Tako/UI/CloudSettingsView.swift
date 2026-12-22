@@ -278,9 +278,10 @@ private struct LimitField: View {
 
 extension SessionStore {
     /// A shell on this Mac: agents can't read it, and neither does Tako. The user copies the token.
-    func openClaudeTokenPane() {
+    func openClaudeTokenPane(for account: AgentAccount? = nil) {
         var spec = LaunchSpec(label: "claude-token", kind: .shell, cwd: NSHomeDirectory(), command: "claude setup-token")
         spec.labelSource = .auto
+        if let account, !account.isDefault { (spec.account, spec.accountKind) = (account.id, account.kind) }
         create(spec)
     }
 }
