@@ -106,8 +106,9 @@ enum LocalPorts {
 /// poll after a reconnect puts them back, on the same numbers where those are still free.
 @MainActor
 final class PortForwarder {
-    /// A box can open as many ports as it likes; it doesn't get this Mac's.
-    nonisolated static let limit = 12
+    /// Room for a dozen agents with a page and an API each. A box can open as many ports as it
+    /// likes; it doesn't get all of this Mac's.
+    nonisolated static let limit = 32
     /// Linux hands these out by itself: test runners and helpers, seldom a dev server.
     nonisolated static let firstEphemeral: UInt16 = 32_768
 

@@ -11,10 +11,38 @@ enum ForwardedPorts {
     }
 
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var boxes: [String: [Int: Entry]] = [:]
+    private struct Box {
+        var entries: [Int: Entry]
+        var project: String
+        var agents: Set<UUID>
+    }
+    nonisolated(unsafe) private static var boxes: [String: Box] = [:]
 
-    static func set(_ entries: [Int: Entry], box: String) { lock.withLock { boxes[box] = entries.isEmpty ? nil : entries } }
-    static func entry(_ port: Int) -> Entry? { lock.withLock { boxes.values.lazy.compactMap { $0[port] }.first } }
+    /// `box`'s forwards by this Mac's port, its project's key and the agents on it.
+    static func set(_ entries: [Int: Entry], box: String, project: String = "", agents: Set<UUID> = []) {
+        lock.withLock { boxes[box] = entries.isEmpty ? nil : Box(entries: entries, project: project, agents: agents) }
+    }
+
+    static func entry(_ port: Int) -> Entry? { lock.withLock { boxes.values.lazy.compactMap { $0.entries[port] }.first } }
+
+    /// This Mac's port that leads to `remote` on that box.
+    static func local(for remote: Int, box: String) -> Int? {
+        lock.withLock { boxes[box]?.entries.first { $0.value.remote == remote }?.key }
+    }
+
+    /// Whether this Mac's port is a forward of that box, and not of another one or of nobody.
+    static func leads(_ local: Int, to box: String) -> Bool { lock.withLock { boxes[box]?.entries[local] != nil } }
+
+    /// The box an agent runs on, while any of that box's ports is open here.
+    static func box(agent id: UUID) -> String? { lock.withLock { boxes.first { $0.value.agents.contains(id) }?.key } }
+
+    /// The project's box, the same way; nil when it has several, where only the agent tells which.
+    static func box(project key: String) -> String? {
+        lock.withLock {
+            let found = boxes.filter { $0.value.project == key }
+            return found.count == 1 ? found.first?.key : nil
+        }
+    }
 
     /// Pages from a box get a name of their own. Browsers keep cookies by host and not by port, so
     /// under `localhost` a box's server would be sent the cookies of every dev server on this Mac.

@@ -194,10 +194,10 @@ final class BoxPortsTests: XCTestCase {
     @MainActor
     func testABoxGetsAtMostSoManyPorts() async {
         let mac = Mac()
-        let many: [UInt16] = Array(40_000..<40_020) + Array(3000..<3005)
+        let many: [UInt16] = Array(40_000..<40_040) + Array(3000..<3005)
         let open = await mac.poll(many)
         XCTAssertEqual(open.count, PortForwarder.limit)
-        XCTAssertEqual(mac.forwarder.leftOut, 25 - PortForwarder.limit)
+        XCTAssertEqual(mac.forwarder.leftOut, 45 - PortForwarder.limit)
         XCTAssertTrue((UInt16(3000)..<3005).allSatisfy { open[$0] != nil }, "dev servers come before a test runner's own ports")
     }
 
@@ -261,7 +261,7 @@ final class BoxPortsTests: XCTestCase {
         var card: [Int] = [], other: [Int] = []
         let agents = [CloudPorts.Agent(id: UUID(), names: ["tako-a"], show: { card = $0 }), .init(id: UUID(), names: ["tako-b", "B"], show: { other = $0 })]
         let listeners = [BoxListener(owner: "tako-a", port: web), .init(owner: "B", port: api, ipv6Only: true), .init(owner: "someone", port: 3000)]
-        func look() { ports.look(listeners, box: box, project: "Web Shop", agents: agents) }
+        func look() { ports.look(listeners, box: box, project: "/r/web", name: "Web Shop", agents: agents) }
         func until(_ what: () -> Bool) async throws { for _ in 0..<150 where !what() { try await Task.sleep(nanoseconds: 100_000_000) } }
 
         link.start()
@@ -290,7 +290,7 @@ final class BoxPortsTests: XCTestCase {
         ports.closed(agents[1].id)
         try await until { log().count == 5 }
         XCTAssertEqual(log().last, line("cancel", api, "[::1]"))
-        ports.look(listeners, box: box, project: "Web Shop", agents: [])
+        ports.look(listeners, box: box, project: "/r/web", name: "Web Shop", agents: [])
         XCTAssertEqual(card, [], "its agent ended")
         try await until { log().count == 6 }
         XCTAssertEqual(log().last, line("cancel", web, "127.0.0.1"))
@@ -317,6 +317,19 @@ final class BoxPortsTests: XCTestCase {
         XCTAssertEqual(DevServer(port: 5174).url?.absoluteString, "http://web-box.localhost:5174")
         XCTAssertTrue(DevServer(port: 5174).help.hasSuffix("5173 on the box, 5174 here"))
         XCTAssertEqual(DevServer(port: 3000).label, ":3000")
+        // What a box agent's browser may reach here: its own box's forwards.
+        let agent = UUID()
+        ForwardedPorts.set([5174: .init(remote: 5173, host: "web-box.localhost")], box: box, project: "/r/web", agents: [agent])
+        ForwardedPorts.set([5175: .init(remote: 5173, host: "api-box.localhost")], box: "bx_other", project: "/r/api")
+        XCTAssertEqual(ForwardedPorts.box(agent: agent), box)
+        XCTAssertEqual(ForwardedPorts.box(project: "/r/web"), box)
+        XCTAssertEqual(ForwardedPorts.local(for: 5173, box: box), 5174)
+        XCTAssertNil(ForwardedPorts.local(for: 5174, box: box))
+        XCTAssertTrue(ForwardedPorts.leads(5174, to: box))
+        XCTAssertFalse(ForwardedPorts.leads(5175, to: box), "another box's")
+        ForwardedPorts.set([5176: .init(remote: 80, host: "x")], box: "bx_other", project: "/r/web")
+        XCTAssertNil(ForwardedPorts.box(project: "/r/web"), "two boxes: only the agent tells which")
+        ForwardedPorts.set([:], box: "bx_other")
         XCTAssertEqual(DevServer(port: 4000).url?.absoluteString, "http://localhost:4000", "one of this Mac's is as before")
         XCTAssertEqual(DevServer(port: 4000).help, "Open http://localhost:4000")
     }
