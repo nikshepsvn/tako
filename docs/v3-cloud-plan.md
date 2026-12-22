@@ -7,7 +7,7 @@ Status, 2026-12-22: **phases 1 and 2 are built, with limits on cost and loss (se
 | 1 | Boxes, panes, reconnect, idle stop | Built |
 | 2 | Bridge: hooks, status, approvals, messages, Tako's tools | Built |
 | 3 | Signing agents in, golden box, syncing skills and `.env` | The setup screen is built (see "Setting cloud up as built"); Codex and agy sign in on each box |
-| 4 | Dev ports in the browser, machine popover, `ht doctor` | `ht doctor` built, the rest not (agy's hooks and wrapper came with phase 2) |
+| 4 | Dev ports in the browser, machine popover, `ht doctor` | Dev ports and `ht doctor` built, the machine popover not (agy's hooks and wrapper came with phase 2) |
 | 5 | Local composer, cost in the sidebar | Not built |
 | 6 | Move an agent to the cloud and back | Not built; design under "Moving an agent" |
 
@@ -93,7 +93,7 @@ Idempotent script pushed and run on create, fork and Tako update:
 - Accounts view gets a "Cloud" row per agent: signed in / not, with one button to fix it.
 
 ### 7. Browser, ports, tools
-- Dev servers run on the box. Tako forwards each listening port (`ss -ltn` over the control link) with `-L`, so `http://localhost:5173` in Tako's browser works as today, as do the portless `*.localhost` URLs.
+- Dev servers run on the box. Tako forwards each listening port (`ss -ltn` over the control link) with `-L`, so `http://localhost:5173` in Tako's browser works as today, as do the portless `*.localhost` URLs. (As built, box pages open under a name of their own: see "Dev servers as built".)
 - Tako's browser MCP works for remote agents through the bridge (the browser itself stays on the Mac).
 - Not available to remote agents: Claude in Chrome (it talks to the Mac's Chrome over native messaging) and computer use (Mac apps). Remote agents use Tako's browser tools or headless Playwright on the box instead.
 - User MCP servers: HTTP ones carry over; `npx` stdio ones run on the box (the lazy-MCP config already lists them); Mac-only ones are left out and named in `ht doctor`.
@@ -112,7 +112,7 @@ Unchanged: UI layout, design system, libghostty, sidebar, status reducer, approv
 1. (Built) Boxes and panes: open a project, its box resumes, panes attach through mosh/tmux, reconnect after sleep, idle stop. Agents run but Tako tools are not wired yet.
 2. (Built) Bridge: hooks, status, approvals, `send_message`, Tako MCP tools for Claude and Codex on the box.
 3. (Not built) Signed in and synced: vault, golden box, skills/CLAUDE.md sync, `GH_TOKEN`, project `.env`.
-4. (`ht doctor` built, the rest not) agy on cloud (merge `feat/agy`), dev ports into the browser, machine popover, `ht doctor` checks.
+4. (Dev ports and `ht doctor` built, the machine popover not) agy on cloud (merge `feat/agy`), dev ports into the browser, machine popover, `ht doctor` checks.
 5. (Not built) Polish: local composer if still needed, cost in the sidebar, tests for token auth and remote launch, README.
 
 Each phase is built by Opus subagents from a brief, reviewed and checked by the lead session.
@@ -261,6 +261,36 @@ have, since it clones from GitHub. A cloud agent makes no worktree on the Mac, a
 **`ht doctor`** reports, without asking boat or opening the Keychain's items: what is missing for a box
 to start, which sign-ins boxes get, today's cost against the limit, and stopped boxes with work on
 them that boat may delete within five days.
+
+## Dev servers as built
+
+An agent on a box starts a dev server; within one poll (15 s) its port is on the agent's card, and a
+click opens it like a local one. Nothing is public: the forward listens on this Mac's 127.0.0.1.
+
+- **Found** in the poll that already runs (`BoxSnapshot`, `ss -ltnp`). A port counts when its process is
+  in an agent's tree, or carries the agent's `HT_SESSION_ID` after leaving it (`nohup`). `ss` names only
+  the box user's processes, so sshd, DNS, Docker's published ports and the bridge are left out. Only
+  plain numbers from 1024 up, on an address the box's `localhost` reaches, are taken from the box.
+- **Opened** by asking the bridge link's ssh (`ssh -O forward -L 127.0.0.1:<here>:127.0.0.1:<there>`, or
+  `[::1]` for a server on IPv6 only), and closed (`-O cancel`) when the port closes, the agent ends or its
+  pane does. They end with the link; the poll after a reconnect puts them back on the same numbers. At
+  most 12 per box, usual dev ports before 32768 and up; the timeline says when some are left out.
+- **The number** is the box's own when nothing on this Mac holds it, else the next free one, and the chip
+  says ":5173 → 5174". Tako looks at 127.0.0.1, 0.0.0.0, ::1 and :: itself, since ssh takes 127.0.0.1
+  beside a server on 0.0.0.0 and answers in its place. A local server that arrives later gets the
+  number: the forward moves at the next poll. Ports given to local agents and the DevTools ports of
+  Tako's browser are never used.
+- **Less trust than a local page.** Pages open as `http://<project>-box.localhost:<port>`, because
+  browsers keep cookies by host and not by port: as `localhost` a box would be sent the cookies of every
+  dev server here. The preview window keeps `localhost` with a cookie store per project instead. The
+  hook listener refuses requests from a forwarded page. Cloud agents see their own port numbers.
+- **Cost.** A listening port is not work: the idle rules never see it.
+
+Known gaps: an address typed as `localhost:<port>`, or opened that way by an agent, works but shares
+`localhost`'s cookies. A page from a box can send requests to other servers on this Mac, as any page on
+`localhost` can. The rule for risky commands takes a forwarded `localhost` port for this Mac, so an agent
+here can post data to a box without a question. A server that works all the time (a polling file
+watcher) counts as CPU use, as before.
 
 ## Moving an agent (design, not built)
 

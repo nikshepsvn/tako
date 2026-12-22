@@ -51,6 +51,10 @@ final class CloudSessions {
     /// Box id per project key, from the last attach.
     private var boxIDs: [String: String] = [:]
     private var links: [String: ControlLink] = [:]
+    /// The agents' dev servers, opened on this Mac.
+    private lazy var ports = CloudPorts(isReserved: CloudSessions.isPortReserved) { [weak self] box, action, forward in
+        await self?.links[box]?.forward(action, forward) ?? false
+    }
     /// Live tmux sessions per box, from the last poll.
     private var panes: [String: (sessions: Set<String>, at: Date)] = [:]
     private var pulses: [UUID: AgentPulse] = [:]
@@ -283,6 +287,7 @@ final class CloudSessions {
             Task { await self.boxes.extend([project.key], ttlSeconds: nil) }
             self.pollPanes()
         }
+        link.onDrop = { [weak self] in self?.ports.dropped(box: boxID) }
         links[endpoint.boxID] = link
         link.start()
     }
@@ -312,8 +317,32 @@ final class CloudSessions {
             guard let plan = plan(id), boxIDs[plan.project.key] == box, let pane = snapshot.panes[plan.tmuxSession] else { continue }
             pulses[id, default: AgentPulse()].note(pane, boxNow: snapshot.now, at: now)
         }
+        openPorts(snapshot, box: box)
         guard let unpushed = snapshot.unpushed, let changed = snapshot.changed, let key = boxIDs.first(where: { $0.value == box })?.key else { return }
         Task { await boxes.note(BoxWork(unpushed: unpushed, changed: changed, checkedAt: now), project: key) }
+    }
+
+    /// Opens on this Mac what the box's running agents listen on. Only a link that is up can.
+    private func openPorts(_ snapshot: BoxSnapshot, box: String) {
+        guard links[box]?.connected == true, let name = plans.values.first(where: { boxIDs[$0.project.key] == box })?.project.name else { return }
+        let agents = cloudIDs.compactMap { id -> CloudPorts.Agent? in
+            guard let plan = plan(id), boxIDs[plan.project.key] == box, snapshot.panes[plan.tmuxSession]?.alive == true,
+                  let session = known[id]?.session else { return nil }
+            return .init(id: id, names: [plan.tmuxSession, plan.sessionID],
+                         show: { [weak session] ports in if let session, session.ports != ports { session.ports = ports } },
+                         note: { [weak session] in session?.record(.note, $0) })
+        }
+        ports.look(snapshot.listeners, box: box, project: name, agents: agents)
+    }
+
+    /// Ports of this Mac that belong to someone who may not listen yet: Tako's own browser, whose
+    /// DevTools port agents connect to by number, and the ranges given to agents on this Mac.
+    private static func isPortReserved(_ port: UInt16) -> Bool {
+        let port = Int(port)
+        if (AgentBrowser.preferredPort..<AgentBrowser.preferredPort + AgentBrowser.portTries).contains(port) { return true }
+        return TerminalSessionFactory.store?.knownSpecs.contains {
+            $0.cloud != true && ($0.port == port || $0.portSlot.map { PortSlots.range($0).contains(port) } == true)
+        } ?? false
     }
 
     // MARK: - Process tracking
@@ -505,6 +534,7 @@ final class CloudSessions {
         seenOnBox.remove(spec.id)
         pulses[spec.id] = nil
         known[spec.id] = nil
+        ports.closed(spec.id)
         if let key = plan?.project.key, !cloudIDs.contains(where: { self.plan($0)?.project.key == key }) { stopLink(project: key) }
         for suffix in [".json", ".stopped"] {
             try? FileManager.default.removeItem(at: sessionsDir.appendingPathComponent(spec.id.uuidString + suffix))

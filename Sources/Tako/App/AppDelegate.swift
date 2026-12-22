@@ -323,7 +323,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             session.retryPendingMessages()
             if session.kind.isAgent { trackAgentProcess(session, snapshots[session.id.uuidString]) }
             guard let snapshot = snapshots[session.id.uuidString] else { continue }
-            if session.ports != snapshot.ports { session.ports = snapshot.ports }
+            // A cloud agent's ports are its box's (CloudPorts); its processes here have none.
+            if session.spec.cloud != true, session.ports != snapshot.ports { session.ports = snapshot.ports }
             session.portsSeen.looked(at: snapshot.takenAt)
             if session.foregroundProcess != snapshot.foreground { session.foregroundProcess = snapshot.foreground }
             session.backgroundShells = snapshot.backgroundShells

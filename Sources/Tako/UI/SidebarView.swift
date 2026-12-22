@@ -1258,17 +1258,14 @@ struct PortChips: View {
     var body: some View {
         HStack(spacing: Space.xs) {
             ForEach(ports.prefix(compact ? 2 : 4), id: \.self) { port in
-                Button {
-                    if let url = URL(string: "http://localhost:" + String(port)) { NSWorkspace.shared.open(url) }
-                } label: {
-                    Tag(text: ":" + String(port), tint: Palette.running, mono: true)
+                let server = DevServer(port: port)
+                Button { server.openOutside() } label: {
+                    Tag(text: server.label, tint: Palette.running, mono: true)
                 }
                 .buttonStyle(.plain)
-                .help("Open http://localhost:" + String(port))
+                .help(server.help)
                 .contextMenu {
-                    Button("Open in Browser") {
-                        if let url = URL(string: "http://localhost:" + String(port)) { NSWorkspace.shared.open(url) }
-                    }
+                    Button("Open in Browser") { server.openOutside() }
                     Button("Open in Tako") {
                         NSApp.sendAction(#selector(AppDelegate.openPreview(_:)), to: nil, from: PortSender(port: port))
                     }
