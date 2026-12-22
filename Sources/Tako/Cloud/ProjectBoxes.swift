@@ -121,6 +121,9 @@ final class BoxPlaces {
         return .box(BoxSlot(key: spot.key, isRunning: spot.runs))
     }
 
+    /// Asked before the user is: a yes to a box that boat won't start would be for nothing.
+    func refusal() async -> String? { await accountRefusal(await machines()) }
+
     /// Why boat wouldn't start one more, counting those Tako is about to start for any project.
     private func accountRefusal(_ machines: [String: BoxMachine]) async -> String? {
         let limits: BoxAccountLimits?
