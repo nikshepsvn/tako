@@ -998,14 +998,20 @@ struct ControlHandler {
 
     /// Nil when the user, knowing these risks, said to close it anyway.
     private func closeRefusal(_ target: TerminalSession, _ risk: CloseRisk, force: Bool) -> DelegationError? {
-        // A yes covers the kinds of risk it was told of: one that appears since is asked about again.
-        let keys = risk.kinds.map { "\(target.id)|close|\($0.rawValue)" }
+        // A yes covers what it was told of, in this turn of the agent's, and one close. Anything
+        // else at risk by now is asked about, and what is no longer at risk is forgotten.
+        let prefix = "\(target.id)|close|"
+        let keys = risk.things.map { "\(prefix)\(target.turnLog.number)|\($0)" }
+        store.sumiConsent.forget(prefix: prefix, except: Set(keys))
         let ask = SumiAsk(key: keys[0], alsoNeeds: Array(keys.dropFirst()),
                           what: "closing it anyway (\(risk.text))",
                           question: "Close @\(target.label) anyway? \(risk.text.prefix(1).uppercased() + risk.text.dropFirst()).",
                           then: "close_terminal again with user_requested and force true")
-        return store.consentRefusal(ask, userApproved: force, session: target)
-            .map { DelegationError("@\(target.label) left open: \(risk.text). \($0.description)") }
+        if let refusal = store.consentRefusal(ask, userApproved: force, session: target) {
+            return DelegationError("@\(target.label) left open: \(risk.text). \(refusal.description)")
+        }
+        store.sumiConsent.forget(prefix: prefix)
+        return nil
     }
 
     private func close(_ target: TerminalSession, _ request: ControlRequest, completion: @escaping (Result<String, DelegationError>) -> Void) {

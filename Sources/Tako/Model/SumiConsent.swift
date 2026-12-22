@@ -36,8 +36,9 @@ struct SumiConsent {
     }
 
     /// The request is over (answered or withdrawn): the same one asked again needs a new yes.
-    mutating func forget(prefix: String) {
-        told = told.filter { !$0.key.hasPrefix(prefix) }
+    /// `except`: the ones still open.
+    mutating func forget(prefix: String, except open: Set<String> = []) {
+        told = told.filter { !$0.key.hasPrefix(prefix) || open.contains($0.key) }
     }
 
     /// The user pressed Return on text they typed in Sumi's own terminal.

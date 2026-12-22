@@ -554,6 +554,8 @@ final class SessionStore: ObservableObject {
         forgetOverlaps(with: session)
         agentToolsSessionClosed(session)
         startupHealth.forget(session.id)
+        // Reopened, it comes back under the same id: nothing said about it before holds then.
+        sumiConsent.forget(prefix: "\(session.id)|")
         sumiHeard[session.id] = nil
         interrupted.remove(session.id)
         childCancellables[session.id] = nil
