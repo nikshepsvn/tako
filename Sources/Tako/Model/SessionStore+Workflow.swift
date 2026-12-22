@@ -56,7 +56,7 @@ extension SessionStore {
     /// `fromTurn`: revert only the files this agent changed from that turn on, so other agents'
     /// edits in the same folder survive. Nil undoes the last restore, touching only what it changed.
     func restoreCheckpoint(_ session: TerminalSession, to commit: String, label: String, fromTurn: Int?,
-                           completion: @escaping @MainActor (Result<String, CheckpointError>) -> Void) {
+                           completion: @escaping @MainActor (Result<Checkpoints.Restored, CheckpointError>) -> Void) {
         let path = session.spec.workPath, id = session.id.uuidString
         checkpointQueue(for: session).async { [weak self, weak session] in
             let scope = fromTurn.map { Checkpoints.touched(at: path, session: id, from: $0) }
@@ -65,10 +65,11 @@ extension SessionStore {
             DispatchQueue.main.async { [weak self, weak session] in
                 MainActor.assumeIsolated {
                     guard let session else { return }
-                    if case .success = result {
-                        session.record(.note, "Files restored to \(label)")
+                    if case .success(let restored) = result {
+                        let left = Checkpoints.describe(restored.left).map { " " + $0 } ?? ""
+                        session.record(.note, "Files restored to \(label).\(left)")
                         if session.state == .idle {
-                            _ = session.deliver("Note: I restored the workspace files to \(label). Re-read any file before editing it.", from: nil)
+                            _ = session.deliver("Note: I restored the workspace files to \(label). Re-read any file before editing it.\(left)", from: nil)
                         }
                         self?.refreshReview(session)
                     }

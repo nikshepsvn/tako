@@ -443,7 +443,8 @@ private struct ChangesView: View {
                     .font(Typeface.caption)
                     .foregroundStyle(Tone.muted)
                     .textSelection(.enabled)
-                    .lineLimit(3)
+                    .lineLimit(6)
+                    .help(result)
             }
         }
         .font(Typeface.callout)
@@ -518,7 +519,10 @@ private struct ChangesView: View {
         store.restoreCheckpoint(session, to: commit, label: label, fromTurn: fromTurn) { outcome in
             working = false
             switch outcome {
-            case .success: result = "Files restored to \(label). Undo it from More."
+            case .success(let restored):
+                // The first few by name; the Activity tab's note names them all.
+                result = (["Files restored to \(label). Undo it from More."] + [Checkpoints.describe(restored.left, limit: 3)].compactMap { $0 })
+                    .joined(separator: " ")
             case .failure(let error):
                 result = nil
                 failure = ("Couldn't restore the files: " + error.description, { revert(to: commit, label: label, fromTurn: fromTurn) })

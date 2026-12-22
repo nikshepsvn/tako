@@ -85,17 +85,18 @@ final class CheckpointTests: XCTestCase {
         try write("secret.env", "TOKEN=1\n")
         let turn = try XCTUnwrap(Checkpoints.turns(at: repo, session: session).first)
 
-        guard case .success(let undo) = Checkpoints.restore(at: repo, to: turn.start, session: session) else {
+        guard case .success(let restored) = Checkpoints.restore(at: repo, to: turn.start, session: session) else {
             return XCTFail("restore failed")
         }
         XCTAssertEqual(read("README.md"), "hello\n")
         XCTAssertFalse(exists("src/deep/new.swift"))
         XCTAssertFalse(exists("src"), "empty folders the agent created go too")
         XCTAssertEqual(read("secret.env"), "TOKEN=1\n", "ignored files are never touched")
-        XCTAssertEqual(Checkpoints.undoPoint(at: repo, session: session), undo)
+        XCTAssertEqual(restored.left, [])
+        XCTAssertEqual(Checkpoints.undoPoint(at: repo, session: session), restored.undo)
 
         // The restore itself can be undone.
-        _ = Checkpoints.restore(at: repo, to: undo, session: session)
+        _ = Checkpoints.restore(at: repo, to: restored.undo, session: session)
         XCTAssertEqual(read("README.md"), "agent rewrote this\n")
         XCTAssertEqual(read("src/deep/new.swift"), "new\n")
     }

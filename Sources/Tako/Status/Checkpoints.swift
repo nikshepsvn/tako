@@ -2,7 +2,8 @@ import Foundation
 
 /// Snapshots of an agent's workspace at each turn boundary, kept as hidden Git commits under
 /// `refs/kuronami/<session>/`. A snapshot is built in a throwaway index, so the user's index,
-/// HEAD, branches and stash are never touched, and .gitignored files are left out.
+/// HEAD, branches and stash are never touched, and .gitignored files are left out. So are large
+/// files Git doesn't track (CheckpointSkips.swift), which each snapshot lists instead.
 ///
 /// That gives three things the agent CLIs don't: the diff of exactly one turn, reverting files to
 /// how they were before any turn, and undoing that revert (every restore snapshots first).
@@ -37,9 +38,18 @@ enum Checkpoints {
     /// Snapshots the working tree (tracked and untracked, minus ignored files) as a commit whose
     /// parent is HEAD. Returns its hash, or nil outside a repository. `excluding` adds pathspecs.
     static func snapshot(at path: String, message: String, environment extra: [String: String] = [:], excluding: [String] = []) -> String? {
-        guard let gitDir = Git.run(["rev-parse", "--absolute-git-dir"], at: path) else { return nil }
+        take(at: path, message: message, environment: extra, excluding: excluding)?.commit
+    }
+
+    /// `snapshot`, with the large untracked files it left out.
+    static func take(at path: String, message: String, environment extra: [String: String] = [:], excluding: [String] = []) -> Snapshot? {
+        guard let place = Git.run(["rev-parse", "--absolute-git-dir", "--show-toplevel"], at: path)?.split(separator: "\n").map(String.init),
+              place.count == 2 else { return nil }
+        let (gitDir, root) = (place[0], place[1])
         let index = (gitDir as NSString).appendingPathComponent("kuronami-index-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(atPath: index) }
+        // A long list of files to leave out, or their record, wouldn't fit on a command line.
+        let list = index + ".list"
+        defer { for file in [index, list] { try? FileManager.default.removeItem(atPath: file) } }
         let environment = extra.merging(["GIT_INDEX_FILE": index]) { _, new in new }
         let head = Git.run(["rev-parse", "--verify", "-q", "HEAD"], at: path)
         // Start from a copy of the real index: its stat cache lets `add -A` hash only files that
@@ -47,8 +57,18 @@ enum Checkpoints {
         let realIndex = (gitDir as NSString).appendingPathComponent("index")
         let seeded = (try? FileManager.default.copyItem(atPath: realIndex, toPath: index)) != nil
         if !seeded, head != nil { _ = Git.run(["read-tree", "HEAD"], at: path, environment: environment) }
+        var skipped: [Skipped] = []
         func addAndWriteTree() -> String? {
-            guard Git.run(["add", "-A", "--", ":/"] + excluding, at: path, environment: environment) != nil else { return nil }
+            // Listed against the index in use: starting again from HEAD makes more files untracked.
+            guard let large = largeUntracked(at: path, root: root, environment: environment, excluding: excluding) else { return nil }
+            skipped = large
+            var add = ["add", "-A", "--", ":/"] + excluding
+            if !large.isEmpty {
+                let specs = [":/"] + excluding + large.map { ":(top,exclude,literal)" + $0.path }
+                guard FileManager.default.createFile(atPath: list, contents: Data(specs.joined(separator: "\0").utf8)) else { return nil }
+                add = ["add", "-A", "--pathspec-from-file=" + list, "--pathspec-file-nul"]
+            }
+            guard Git.run(add, at: path, environment: environment) != nil else { return nil }
             return Git.run(["write-tree"], at: path, environment: environment)
         }
         var written = addAndWriteTree()
@@ -60,9 +80,15 @@ enum Checkpoints {
             written = addAndWriteTree()
         }
         guard let tree = written else { return nil }
-        var args = ["commit-tree", tree, "-m", message.isEmpty ? "Tako checkpoint" : message]
+        let subject = message.isEmpty ? "Tako checkpoint" : message
+        var args = ["commit-tree", tree, "-m", subject]
+        if !skipped.isEmpty {
+            guard FileManager.default.createFile(atPath: list, contents: Data(self.message(subject, skipped: skipped).utf8)) else { return nil }
+            args = ["commit-tree", tree, "-F", list]
+        }
         if let head { args += ["-p", head] }
-        return Git.run(args, at: path, environment: extra.merging(Git.identity) { _, new in new })
+        guard let commit = Git.run(args, at: path, environment: extra.merging(Git.identity) { _, new in new }) else { return nil }
+        return Snapshot(commit: commit, root: root, skipped: skipped)
     }
 
     /// Runs `body` with Git writing new objects to a scratch store layered over the repository's
@@ -118,20 +144,29 @@ enum Checkpoints {
 
     /// Files changed between two snapshots, or between a snapshot and the live workspace.
     static func changedFiles(at path: String, from: String, to: String?) -> [String] {
-        if let to { return paths(at: path, from: from, to: to, filter: nil) }
+        func changed(to other: String, _ environment: [String: String]) -> [String] {
+            let found = changes(at: path, from: from, to: other, environment: environment)
+            return found.files + found.large
+        }
+        if let to { return changed(to: to, [:]) }
         return withScratchObjects(at: path) { environment in
             guard let live = snapshot(at: path, message: "Tako: compare", environment: environment) else { return [] }
-            return paths(at: path, from: from, to: live, filter: nil, environment: environment)
+            return changed(to: live, environment)
         }
     }
 
     /// A unified diff between two snapshots, or between a snapshot and the live workspace.
     static func diff(at path: String, from: String, to: String?, ignoreWhitespace: Bool = false) -> String {
         let args = ["-c", "core.quotePath=false", "diff", "--no-renames"] + (ignoreWhitespace ? ["-w"] : [])
-        if let to { return Git.run(args + [from, to], at: path, trim: false) ?? "" }
+        func text(to other: String, _ environment: [String: String]) -> String {
+            let found = changes(at: path, from: from, to: other, environment: environment)
+            let without = found.unsaved.isEmpty ? [] : ["--", ":/"] + found.unsaved.map { ":(top,exclude,literal)" + $0 }
+            return (Git.run(args + [from, other] + without, at: path, environment: environment, trim: false) ?? "") + largePatch(found.large)
+        }
+        if let to { return text(to: to, [:]) }
         return withScratchObjects(at: path) { environment in
             guard let live = snapshot(at: path, message: "Tako: compare", environment: environment) else { return "" }
-            return Git.run(args + [from, live], at: path, environment: environment, trim: false) ?? ""
+            return text(to: live, environment)
         }
     }
 
@@ -140,29 +175,64 @@ enum Checkpoints {
     /// Puts the workspace's files back the way they were in `commit`. Files that didn't exist
     /// then are removed; ignored files are left alone. The index, HEAD and branches aren't
     /// touched. Returns a snapshot of the workspace from just before, so the restore can itself
-    /// be undone.
+    /// be undone, and the files it had no copy of: nothing is deleted or overwritten unless one
+    /// of the two snapshots holds what is there now.
     /// `only` limits the restore to those repository-relative paths, so files other agents in the
     /// same folder changed are left alone; nil restores everything that differs.
-    static func restore(at path: String, to commit: String, session: String, only: Set<String>? = nil) -> Result<String, CheckpointError> {
-        guard let before = snapshot(at: path, message: "Before restoring a checkpoint") else {
+    static func restore(at path: String, to commit: String, session: String, only: Set<String>? = nil) -> Result<Restored, CheckpointError> {
+        guard let before = take(at: path, message: "Before restoring a checkpoint") else {
             return .failure(.notARepository)
         }
-        _ = Git.run(["update-ref", prefix(session: session) + "undo", before], at: path)
-        func scoped(_ list: [String]) -> [String] { only.map { allowed in list.filter(allowed.contains) } ?? list }
-        let added = scoped(paths(at: path, from: commit, to: before, filter: "A"))
+        guard let skippedThen = skipped(in: commit, at: path) else {
+            return .failure(.git("couldn't read which large files the checkpoint left out, so nothing was changed"))
+        }
+        _ = Git.run(["update-ref", prefix(session: session) + "undo", before.commit], at: path)
+        let root = before.root
+        func full(_ file: String) -> String { (root as NSString).appendingPathComponent(file) }
+        func differing(_ filter: String) -> [String] {
+            let list = paths(at: path, from: commit, to: before.commit, filter: filter)
+            return only.map { allowed in list.filter(allowed.contains) } ?? list
+        }
         guard let gitDir = Git.run(["rev-parse", "--absolute-git-dir"], at: path) else { return .failure(.notARepository) }
         let index = (gitDir as NSString).appendingPathComponent("kuronami-restore-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(atPath: index) }
         let environment = ["GIT_INDEX_FILE": index]
+        // Not in the checkpoint: made since, unless it was there and too large to save.
+        let tooLarge = Set(skippedThen.map { diskName($0.path) })
+        let made = differing("A").filter { !tooLarge.contains(diskName($0)) }
+        let added = made.filter { !isFolder(full($0)) }
+        var left = made.filter { isFolder(full($0)) }.map { LeftFile(path: $0, reason: .repository) }
         // Only files that differ are written, so untouched files keep their modification times
         // and file watchers (dev servers, test runners) don't rebuild everything.
-        let changed = scoped(paths(at: path, from: commit, to: before, filter: "DMT"))
+        let edited = differing("MT"), missing = differing("D")
         // Undoing this restore touches exactly these files.
-        saveUndoScope(Set(changed + added), gitDir: gitDir, session: session)
+        saveUndoScope(Set(edited + missing + added), gitDir: gitDir, session: session)
         guard Git.run(["read-tree", commit], at: path, environment: environment) != nil else {
             return .failure(.git("couldn't read the checkpoint"))
         }
-        let root = Git.run(["rev-parse", "--show-toplevel"], at: path) ?? path
+        // Removed before anything is written: a new "Notes.md" is the same file as an old
+        // "notes.md" on most Macs, and a new file can sit where an old folder was.
+        for file in added {
+            try? FileManager.default.removeItem(atPath: full(file))
+            removeEmptyParents(of: full(file), upTo: root)
+        }
+        var changed: [String] = []
+        for file in missing {
+            // An empty folder holds nothing to lose; one with anything in it stays.
+            if isFolder(full(file)) { rmdir(full(file)) }
+            guard fileInfo(full(file)) != nil else { changed.append(file); continue }
+            // Something is there that the snapshot from just before doesn't hold (it grew too
+            // large, or is ignored now), so overwriting it couldn't be undone.
+            if isFolder(full(file)) || !matches(file, commit: commit, root: root) {
+                let large = before.skipped.contains { diskName($0.path) == diskName(file) }
+                left.append(LeftFile(path: file, reason: large ? .changed : .unsaved))
+            }
+        }
+        for file in edited + changed where isBlocked(file, root: root) {
+            left.append(LeftFile(path: file, reason: edited.contains(file) ? .repository : .unsaved))
+        }
+        let blocked = Set(left.map(\.path))
+        changed = (edited + changed).filter { !blocked.contains($0) }
         var start = 0
         while start < changed.count {
             let batch = Array(changed[start..<min(start + 200, changed.count)])
@@ -171,12 +241,8 @@ enum Checkpoints {
             }
             start += 200
         }
-        for file in added {
-            let full = (root as NSString).appendingPathComponent(file)
-            try? FileManager.default.removeItem(atPath: full)
-            removeEmptyParents(of: full, upTo: root)
-        }
-        return .success(before)
+        left += leftLarge(then: skippedThen, now: before.skipped, root: root, handled: Set(missing), scope: only)
+        return .success(Restored(undo: before.commit, left: left.sorted { $0.path < $1.path }))
     }
 
     /// Files a session's turns changed from turn `from` on: what reverting to before that turn
@@ -188,7 +254,8 @@ enum Checkpoints {
             for entry in turns(at: path, session: session) where entry.index >= turn {
                 if entry.end == nil, live == nil { live = snapshot(at: path, message: "Tako: compare", environment: environment) }
                 guard let end = entry.end ?? live else { continue }
-                result.formUnion(paths(at: path, from: entry.start, to: end, filter: nil, environment: environment))
+                let found = changes(at: path, from: entry.start, to: end, environment: environment)
+                result.formUnion(found.files + found.large)
             }
             return result
         }
@@ -230,7 +297,7 @@ enum Checkpoints {
 
     /// Paths (from the repository root) that differ between two commits. NUL-separated, so Git
     /// never quotes a name ("\303\251.txt" for "é.txt") into one that doesn't exist.
-    private static func paths(at path: String, from: String, to: String, filter: String?,
+    static func paths(at path: String, from: String, to: String, filter: String?,
                               environment: [String: String] = [:]) -> [String] {
         var args = ["diff", "--name-only", "-z", "--no-renames"]
         if let filter { args.append("--diff-filter=" + filter) }
