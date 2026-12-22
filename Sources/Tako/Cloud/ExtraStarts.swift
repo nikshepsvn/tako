@@ -58,6 +58,12 @@ extension BoxAccountLimits {
         return minute.isFull && hour.hasRoom && day.hasRoom ? .waitAMinute : .costs(dollars)
     }
 
+    /// Whether a start is surely included, by an answer a few minutes old: boat named no price, and
+    /// every stretch has more left than Tako has started since. What boat doesn't say is no room.
+    func hasClearRoom(taken: Int) -> Bool {
+        nextStartDollars.map { $0 <= 0 } == true && [minute, hour, day].allSatisfy { ($0.remaining ?? 0) > taken }
+    }
+
     /// The longest full stretch, which takes longest to have room again.
     var usedUp: String {
         for (window, name) in [(day, "a day"), (hour, "an hour"), (minute, "a minute")] where window.isFull {

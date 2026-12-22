@@ -72,7 +72,7 @@ struct BoxStart: Sendable {
         let signIns = Task { await clock.time(.signIns) { await request.signIns() } }
         request.tell(.step(request.ask.mayStart ? "Starting the box" : "Finding the box"))
         try await check(request)
-        let box = try await clock.time(.box) { try await boxes.up(project, request.ask, fresh: request.fresh) }
+        let box = try await clock.time(.box) { try await boxes.up(project, request.ask, by: UUID(uuidString: request.plan.sessionID), fresh: request.fresh) }
         let kind = await boxes.startKind(project)
         request.tell(.step("Setting up the agent on the box"))
         async let reached = clock.time(.connection) { () -> BoxEndpoint in
