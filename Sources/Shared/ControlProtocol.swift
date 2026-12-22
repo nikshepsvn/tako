@@ -81,13 +81,20 @@ struct ControlRequest: Codable {
     var tiles: TileSpec?
     /// For `new` from Sumi: how many agents take the same task.
     var count: Int?
+    /// For `new` from an agent: where the helper runs, mac or cloud (default: as its project is set).
+    var place: String?
+    /// For `new` in the cloud: what one yes is asked for, that is helpers in all for this task, the
+    /// boxes they may use, and dollars today. From a worker only `helpers`, as a suggestion.
+    var helpers: Int?
+    var boxes: Int?
+    var dollars: Double?
     /// For `history` reopen: labels or ids of closed sessions. For `wait`: several terminals.
     var targets: [String]?
     /// For `heavy`: the process holding the slot; it is released when that process exits.
     var pid: Int32?
     /// For `delegate` handle: the user's instructions for Sumi.
     var note: String?
-    /// For `approve` from Sumi in Phone Mode: the user said yes to this request on their phone.
+    /// From Sumi in Phone Mode: the user said yes to this (a request, a risky server) on their phone.
     var userApproved: Bool?
     /// For `approve` from Sumi: which of the agent's requests the answer is for.
     var requestID: String?

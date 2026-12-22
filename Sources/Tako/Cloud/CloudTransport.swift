@@ -26,20 +26,31 @@ struct CloudSessionPlan: Codable, Equatable {
     /// The agent hasn't run on the box yet; false once it has. A plan from before this was kept
     /// has none, and counts as new at worst: one more look at this Mac's git state.
     var firstStart: Bool?
+    /// Which of the project's boxes it is on; nil for the first.
+    var box: Int?
     /// The checkout on this Mac the agent was started in, whose work goes along (LocalWork).
     var localRoot: String?
     /// The user started it, here: they can be asked, and their uncommitted work goes along.
     var byUser: Bool?
+    /// Whose sign-in it runs on (BoxSignIn); nil for the CLI's default account.
+    var kind: SessionKind?
+    var account: String?
+    /// Set when the agent on the box must be ended and started again, on another account or
+    /// sign-in; cleared once it has been.
+    var replace: String?
 
-    var project: CloudProject { CloudProject(root: projectRoot, name: projectName) }
+    var project: CloudProject { CloudProject(root: projectRoot, name: projectName, box: box ?? 1) }
 
     /// The plan for setting the session up again. Codex and agy name their conversation only once
     /// they run, so a command written before the first start would begin a new one; `spec` is the
-    /// session as it is now.
+    /// session as it is now. Whose sign-in it runs on is always the session's: it may have been
+    /// moved, or its plan be from before plans said so.
     func again(for spec: LaunchSpec?) -> CloudSessionPlan {
-        guard firstStart == false, let spec else { return self }
+        guard let spec else { return self }
         var plan = self
-        plan.command = RemoteAgentCommand.line(for: spec, resume: true, task: nil)
+        plan.kind = spec.kind
+        plan.account = spec.account
+        if firstStart == false { plan.command = RemoteAgentCommand.line(for: spec, resume: true, task: nil) }
         return plan
     }
 }
@@ -49,10 +60,6 @@ struct CloudSessionPlan: Codable, Equatable {
 enum CloudTransport {
     static var keyPath: String { expandTilde("~/.ssh/ascii_box_ed25519") }
     static let moshPorts = BoxBootstrap.moshPorts
-
-    static func publicKey() -> String? {
-        (try? String(contentsOfFile: keyPath + ".pub", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
 
     // MARK: - ssh config
 
@@ -266,8 +273,11 @@ enum CloudTransport {
                                     command: RemoteAgentCommand.line(for: spec, resume: resume, task: nil))
         if let task, !task.isEmpty { plan.firstCommand = RemoteAgentCommand.line(for: spec, resume: resume, task: task) }
         if resume { plan.firstStart = false }
+        plan.box = spec.cloudBox.map(CloudProject.number(of:)).flatMap { $0 > 1 ? $0 : nil }
         plan.localRoot = info.root
         plan.label = spec.label
+        plan.kind = spec.kind
+        plan.account = spec.account
         plan.channels = spec.kind == .claude && SessionStore.channelsEnabled
         let cwd = expandTilde(spec.cwd)
         if let name = spec.worktreeName, let branch = spec.worktreeBranch, isSafePathPart(name), isSafeRef(branch) {

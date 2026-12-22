@@ -8,6 +8,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     let store: SessionStore
     private let terminalArea = TerminalAreaView()
     private var sheetWindow: NSWindow?
+    /// New Terminal as it was left for Settings › Cloud.
+    private var draftBeforeCloudSetup: NewSessionDraft?
     private lazy var sumiDock = SumiDock(store: store)
     private let detachedTiles = DetachedTiles()
     private lazy var agentConfirmations = AgentConfirmations(notifier: store.notifier) { [weak self] in self?.window }
@@ -295,7 +297,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         store.confirmHandler = { [weak self] title, message, completion in
             guard let self else { completion(false); return }
             // Taken back when the agent that asked gives up (SessionStore+HeldQuestion).
-            self.store.agentTools.dismissQuestion = self.agentConfirmations.ask(title, message, completion: completion)
+            self.store.agentTools.dismissQuestion = self.agentConfirmations.ask(title, message, offer: self.store.agentTools.swarmBeingAsked,
+                                                                                          completion: completion)
         }
         store.notifier.onConfirmationActivate = { [weak self] in
             guard let self else { return }
@@ -401,6 +404,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                                       bases: knowledge.bases)
         let view = WorktreeCleanupView(repoRoots: roots, closed: store.recentlyClosed, inUse: inUse, sessionIDs: closedIDs, context: context) { [weak self] in self?.dismissSheet() }
         let sheet = NSWindow(contentViewController: NSHostingController(rootView: view))
+        sheetWindow = sheet
+        window.beginSheet(sheet)
+    }
+
+    func presentCloudBoxes() {
+        guard sheetWindow == nil, let window = windowForSheet() else { return }
+        window.makeKeyAndOrderFront(nil)
+        let sheet = NSWindow(contentViewController: NSHostingController(rootView: BoxListView { [weak self] in self?.dismissSheet() }))
         sheetWindow = sheet
         window.beginSheet(sheet)
     }
@@ -527,8 +538,24 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - Sheets
 
+    /// New Terminal for an agent on a box: what was being filled in when cloud had to be set up
+    /// first, else a fresh one.
+    func presentNewCloudSession() {
+        window?.makeKeyAndOrderFront(nil)
+        guard sheetWindow == nil else { return }
+        var draft = draftBeforeCloudSetup ?? newDraft(kind: nil)
+        draftBeforeCloudSetup = nil
+        if !draft.kind.isAgent { draft.kind = .claude }
+        draft.cloud = true
+        presentNewSession(draft)
+    }
+
     func presentNewSession(kind: SessionKind? = nil) {
-        guard sheetWindow == nil, let window = windowForSheet() else { return }
+        draftBeforeCloudSetup = nil
+        presentNewSession(newDraft(kind: kind))
+    }
+
+    private func newDraft(kind: SessionKind?) -> NewSessionDraft {
         var draft = NewSessionDraft()
         if let current = store.selected { draft.cwd = current.spec.cwd }
         if let kind { draft.kind = kind }
@@ -537,6 +564,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         draft.worktree = currentRoot != nil && store.sessions.contains {
             $0.kind.isAgent && $0.git.map(GitInfo.mainRoot) == currentRoot
         }
+        return draft
+    }
+
+    private func presentNewSession(_ draft: NewSessionDraft) {
+        guard sheetWindow == nil, let window = windowForSheet() else { return }
         let recents = Array(NSOrderedSet(array: store.sessions.map(\.spec.cwd).reversed()).array as? [String] ?? [])
         let view = NewSessionView(draft: draft, recentDirectories: recents, defaultName: store.nextPhoneticLabel(),
             onCreate: { [weak self] draft in
@@ -547,6 +579,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             onSignIn: { [weak self] account in
                 self?.dismissSheet()
                 self?.store.signIn(account)
+            },
+            onSetUpCloud: { [weak self] draft in
+                // The sheet would cover the pane that setting up opens.
+                self?.dismissSheet()
+                self?.draftBeforeCloudSetup = draft
+                AccountsController.shared.show(.cloud)
             })
         let sheet = NSWindow(contentViewController: NSHostingController(rootView: view))
         sheetWindow = sheet

@@ -124,6 +124,11 @@ final class CloudTransportTests: XCTestCase {
             var plan = try CloudTransport.plan(for: spec, resume: false, task: "go").get()
             spec.agentSessionId = "thread-1"
             XCTAssertEqual(plan.again(for: spec), plan, "a first start that failed half way is still the first")
+            var moved = spec, old = plan
+            moved.account = "work"
+            XCTAssertEqual(plan.again(for: moved).account, "work", "moved before it ever ran")
+            old.kind = nil
+            XCTAssertEqual(old.again(for: spec).kind, kind, "saved before plans named the kind")
             // What `prepare` saves once the agent has run.
             plan.firstCommand = nil
             plan.firstStart = false
@@ -154,7 +159,7 @@ final class CloudTransportTests: XCTestCase {
             XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: repo).sorted(), before)
             XCTAssertEqual(runGit(["-C", repo, "worktree", "list"])?.split(separator: "\n").count, 1)
 
-            let name = "site-" + spec.id.uuidString.lowercased().prefix(4)
+            let name = "site-" + spec.id.uuidString.lowercased().prefix(8)
             let plan = try CloudTransport.plan(for: prepared.spec, resume: false, task: nil).get()
             XCTAssertEqual(plan.worktreeBase, branch)
             XCTAssertEqual(plan.localRoot, info.root)

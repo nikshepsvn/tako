@@ -318,7 +318,7 @@ final class CloudBridgeTests: XCTestCase {
         link.start()
         let missed = await link.poll()
         XCTAssertNil(missed)
-        try FileManager.default.removeItem(at: root.appendingPathComponent("dead"))
+        // It stays dead until dialed again: the check start() makes may run only now, and would find it well.
         try await until { connections == 2 }
         XCTAssertEqual(connections, 2)
         XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("ssh.log"), encoding: .utf8), "dial\ndial\n")

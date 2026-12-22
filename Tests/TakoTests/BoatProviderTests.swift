@@ -246,6 +246,32 @@ final class BoatProviderTests: XCTestCase {
         await assertThrows(.noAPIKey) { _ = try await bare.info("bx_23456789") }
     }
 
+    /// Settings asks this of a key before saving it: only reads, and a key that may not see the
+    /// account still counts.
+    func testCheckingAKeyOnlyReads() async throws {
+        BoatStubProtocol.handler = { request in
+            request.url!.path.hasSuffix("/limits")
+                ? (200, #"{"ok":true,"canStart":false,"startBlockedReason":"no plan"}"#) : (200, #"{"ok":true,"sandboxes":[]}"#)
+        }
+        let blocked = try await provider.checkKey()
+        XCTAssertEqual(blocked, BoatProvider.KeyCheck(canStart: false, reason: "no plan"))
+        XCTAssertEqual(BoatStubProtocol.seen.map(\.method), ["GET", "GET"])
+        XCTAssertTrue(BoatStubProtocol.seen.allSatisfy { $0.headers["Authorization"] == "Bearer boat_test" })
+
+        BoatStubProtocol.handler = { request in
+            request.url!.path.hasSuffix("/limits")
+                ? (403, #"{"ok":false,"code":"api_key_action_forbidden","message":"no"}"#) : (200, #"{"ok":true,"sandboxes":[]}"#)
+        }
+        let narrow = try await provider.checkKey()
+        XCTAssertEqual(narrow, BoatProvider.KeyCheck())
+
+        BoatStubProtocol.handler = { _ in (401, #"{"ok":false,"code":"unauthorized","message":"bad key"}"#) }
+        await assertThrows(.unauthorized("bad key")) { _ = try await self.provider.checkKey() }
+        // A sign-in page of some network answers 200 too.
+        BoatStubProtocol.handler = { _ in (200, "<html>") }
+        await assertThrows(.badResponse("no sandboxes list")) { _ = try await self.provider.checkKey() }
+    }
+
     private func assertThrows(_ expected: BoxError, _ body: () async throws -> Void, line: UInt = #line) async {
         do {
             try await body()

@@ -71,6 +71,22 @@ final class CarryEnvTests: XCTestCase {
         for agent in [nil, "one", "two", "three"] { XCTAssertEqual(scene.onBox(".env", in: agent), "A=2\n") }
     }
 
+    func testOneAnswerHoldsForAllOfTheProjectsBoxes() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        var asked = 0, notes: [String] = []
+        scene.carry.ask = { asked += 1; return $0.ticked }
+        for number in 1...3 {
+            var plan = scene.plan("agent\(number)")
+            plan.box = number
+            let load = await scene.carry.gather(plan, attended: number == 1) { notes.append($0) }
+            let sent = await scene.carry.send(load, plan: plan, to: "bx_\(number)") { notes.append($0) }
+            scene.carry.finish(plan, sent: nil, output: nil) { notes.append($0) }
+            XCTAssertNotNil(sent.digests[.env], "box \(number) has none yet: \(notes)")
+        }
+        XCTAssertEqual(asked, 1)
+    }
+
     func testWithNobodyThereTheAgentStartsWithoutAndSaysSo() async throws {
         let scene = try CarryScene()
         scene.mac.write(scene.root, ".env", "A=1\n")
@@ -153,6 +169,25 @@ final class CarryEnvTests: XCTestCase {
         try XCTUnwrap(answer).resume(returning: [".env"])
         for _ in 0..<200 where !scene.notes.contains(where: { $0.hasPrefix("Env files sent") }) { try await Task.sleep(nanoseconds: 50_000_000) }
         XCTAssertEqual(scene.onBox(".env", in: "one"), "A=1\n", "\(scene.notes)")
+    }
+
+    func testALateYesReachesEveryBoxThatStartedWithout() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        var answer: CheckedContinuation<Set<String>?, Never>?
+        scene.carry.ask = { _ in await withCheckedContinuation { answer = $0 } }
+        scene.carry.pause = { _ in }
+        var second = scene.plan("two")
+        second.box = 2
+        try await scene.start(scene.plan("one"))
+        try await scene.start(second, on: "bx2")
+        try XCTUnwrap(answer).resume(returning: [".env"])
+        let there = scene.box.home(of: "bx2").path + "/work/repo/.tako/worktrees/two/.env"
+        for _ in 0..<200 where scene.onBox(".env", in: "one") == nil || !FileManager.default.fileExists(atPath: there) {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(scene.onBox(".env", in: "one"), "A=1\n", "\(scene.notes)")
+        XCTAssertEqual(try String(contentsOfFile: there, encoding: .utf8), "A=1\n", "\(scene.notes)")
     }
 
     func testANewFileIsAskedAboutWithoutHoldingTheStart() async throws {

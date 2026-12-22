@@ -79,6 +79,47 @@ final class AgentServerToolTests: XCTestCase {
         XCTAssertTrue(fixture.store.agentTools.questions.isEmpty)
     }
 
+    // MARK: - Phone Mode
+
+    /// Nobody is at the Mac to read the question, so what a shell would ask about isn't run unasked.
+    func testInPhoneModeARiskyCommandIsNotRunAsAServer() {
+        let done = AgentToolFixture.session("ship", .server, folder: folder, command: "railway up", state: .exited(0))
+        let fixture = AgentToolFixture(folder: folder, extra: [done])
+        fixture.store.confirmHandler = { _, _, _ in XCTFail("nobody is there to answer") }
+        fixture.store.phoneModeSince = Date()
+        for command in ["gh pr merge 5", "railway up", "npm run build && git push"] {
+            var request = start(command)
+            // A worker can't bring the user's yes.
+            request.userApproved = true
+            let error = fixture.reply(to: request)?.error ?? ""
+            XCTAssertTrue(error.contains("your own shell") && error.contains("ask Sumi"), "\(command): \(error)")
+        }
+        var restart = ControlRequest(cmd: .restart)
+        restart.target = "ship"
+        XCTAssertTrue(fixture.reply(to: restart)?.error?.contains("a deploy") == true, "a restart deploys again")
+        XCTAssertEqual(fixture.store.sessions.count, 3, "nothing started")
+        XCTAssertEqual(done.state, .exited(0))
+    }
+
+    func testSumiRunsARiskyServerCommandOnceOnTheUsersYes() {
+        var spec = LaunchSpec(label: "sumi", kind: .claude, cwd: folder)
+        spec.sumi = true
+        let sumi = TerminalSession(spec: spec, resume: false)
+        let store = SessionStore(previewSessions: [sumi], previewLayout: .grid)
+        sumi.store = store
+        store.phoneModeSince = Date()
+        func ask(_ command: String, approved: Bool) -> String? {
+            ControlHandler(store: store, caller: .session(sumi.id.uuidString))
+                .awayRefusal(sumi, command: command, folder: folder, tool: "start_server", userApproved: approved)
+        }
+        XCTAssertTrue(ask("railway up", approved: true)?.contains("doesn't count yet") == true)
+        store.sumiConsent.userTyped()
+        XCTAssertNotNil(ask("railway up --service api", approved: true), "a yes to one command isn't one to another")
+        XCTAssertNil(ask("railway up", approved: true))
+        XCTAssertNotNil(ask("railway up", approved: true), "one yes, one run")
+        XCTAssertNil(ask("npm run dev", approved: false), "an ordinary server needs no yes")
+    }
+
     private func delegate(_ task: String, call: String? = nil) -> ControlRequest {
         var request = ControlRequest(cmd: .new)
         request.kind = "claude"

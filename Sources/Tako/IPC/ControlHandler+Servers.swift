@@ -22,6 +22,8 @@ extension ControlHandler {
         if let running = store.runningServer(command, in: folder) {
             return store.reportServer(running, did: "already runs that command", limit: 0, reply: reply)
         }
+        if let refusal = awayRefusal(agent, command: command, folder: folder, tool: "start_server",
+                                     userApproved: request.userApproved == true) { return reply(.failure(refusal)) }
         let label = normalizeLabel(request.label ?? "")
         store.askUser(
             "@\(agent.label) wants to start a server",
@@ -36,6 +38,24 @@ extension ControlHandler {
         }
     }
 
+    /// Phone Mode answers the server question itself, and a server's command skips the agent's own
+    /// permission checks. So one that would need the user's yes in a shell doesn't run on Tako's:
+    /// a worker is sent back to its shell, and Sumi asks the user. One yes, one run.
+    func awayRefusal(_ agent: TerminalSession, command: String, folder: String, tool: String, userApproved: Bool) -> String? {
+        guard store.isPhoneModeOn,
+              let why = RiskyRequest.reason(tool: "Bash", request: command, workspace: agent.spec.workPath) else { return nil }
+        guard agent.isSumi else {
+            return "not run: this is \(why), which needs the user's yes, and they are away from the Mac. "
+                + "Run it in your own shell, where the normal approval applies, or ask Sumi to ask the user"
+        }
+        let ask = SumiAsk(key: "server|\(folder)|\(command)", what: "\(why) as a server (\(command))",
+                          question: "Run this in \(abbreviateHome(folder))? It is \(why): \(command)",
+                          then: "\(tool) again with user_approved true")
+        if let refusal = store.consentRefusal(ask, userApproved: userApproved) { return "not run. " + refusal.description }
+        store.sumiConsent.forget(prefix: ask.key)
+        return nil
+    }
+
     /// The folder a server runs in: the agent's own by default, which for one in a worktree is the
     /// worktree. From the main checkout it would serve code the agent isn't changing.
     static func serverFolder(_ given: String?, of agent: TerminalSession) -> String {
@@ -48,6 +68,12 @@ extension ControlHandler {
     func restartServerForAgent(_ request: ControlRequest, reply: @escaping ControlServer.Reply) {
         guard let target = resolve(request.target) else { return reply(notFound(request.target)) }
         guard target.kind == .server else { return reply(.failure("agents can only restart servers")) }
+        // A restart runs the whole command again: a finished deploy would deploy once more.
+        if let agent = callerAgent, let command = target.spec.command,
+           let refusal = awayRefusal(agent, command: command, folder: target.spec.workPath, tool: "restart_server",
+                                       userApproved: request.userApproved == true) {
+            return reply(.failure(refusal))
+        }
         target.restart()
         store.reportServer(target, did: "restarted", reply: reply)
     }
