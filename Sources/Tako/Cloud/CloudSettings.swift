@@ -10,6 +10,9 @@ enum CloudSettings {
     static let githubKey = "cloudGitHubSignIn"
     static let dailyKey = "cloudDailyDollars"
     static let silentKey = "cloudSilentMinutes"
+    static let setupKey = "cloudAgentSetup"
+    static let setupTitle = "Send My Agent Setup to Cloud Boxes"
+    static let envTitle = "Env Files for Cloud Agents…"
     static let githubTitle = "Let Cloud Agents Use My GitHub Sign-In"
     static let githubWarning = "Sends this Mac's gh sign-in to every cloud box, to clone private repositories and push. Any code that runs on a box can use it"
     /// Ends every message about something cloud is missing.
@@ -43,6 +46,13 @@ enum CloudSettings {
     static var sharesGitHub: Bool {
         get { UserDefaults.standard.bool(forKey: githubKey) }
         set { UserDefaults.standard.set(newValue, forKey: githubKey) }
+    }
+
+    /// Whether boxes get the user's own CLAUDE.md, skills and the like (AgentSetup). On until
+    /// turned off: it holds instructions, not secrets, and the pane says so the first time.
+    static var sendsSetup: Bool {
+        get { UserDefaults.standard.object(forKey: setupKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: setupKey) }
     }
 
     static func setCloud(_ on: Bool, projectRoot: String) {

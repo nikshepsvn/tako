@@ -271,7 +271,9 @@ extension SessionStore {
 extension CloudStart {
     /// Said when the project isn't set to Cloud, so this may be the first the user hears of it.
     static var sent: String {
-        "The box clones the project from GitHub. Each agent there gets its account's sign-in, if you let boxes have that one"
+        "The box clones the project from GitHub, and gets the env files you agreed to for it"
+            + (CloudSettings.sendsSetup ? " and your own agent setup (CLAUDE.md, skills)" : "")
+            + ". Each agent there gets its account's sign-in, if you let boxes have that one"
             + (CloudSettings.sharesGitHub ? ", and your GitHub sign-in." : ".")
     }
 
