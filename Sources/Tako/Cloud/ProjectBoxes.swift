@@ -130,10 +130,12 @@ final class BoxPlaces {
         do { limits = try await self.limits() } catch { return "boat couldn't be asked whether another box may start: \(error)" }
         guard let limits else { return nil }
         if let most = limits.mostBoxes, let active = limits.activeBoxes {
-            let coming = Set(claims.map(\.box)).filter { machines[$0]?.runs != true }.count
-            if active + coming >= most {
-                return "your boat plan runs \(most) box\(most == 1 ? "" : "es") at once, and \(active + coming) "
-                    + (active + coming == 1 ? "is" : "are") + " in use. Stop one, or change the plan at boat"
+            let claimed = Set(claims.map(\.box)), ours = Set(machines.filter(\.value.runs).keys).union(claimed)
+            // boat doesn't count a box yet that Tako has only just asked for.
+            let inUse = max(active + claimed.filter { machines[$0]?.runs != true }.count, ours.count)
+            if inUse >= most {
+                return "your boat plan runs \(most) box\(most == 1 ? "" : "es") at once, and \(inUse) "
+                    + (inUse == 1 ? "is" : "are") + " in use. Stop one, or change the plan at boat"
             }
         }
         return limits.canStart == false ? "boat starts no more boxes for this account now" + (limits.reason.map { ": \($0)" } ?? "") : nil

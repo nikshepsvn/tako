@@ -166,6 +166,8 @@ actor BoxManager {
     private let tell: @Sendable (String, BoxProgress) -> Void
     /// Whether a pane still waits for the box with that key.
     private let isWanted: @Sendable (String) async -> Bool
+    /// Asks the user whether a start may cost extra. Nil: nobody is there who could say so.
+    private let mayPay: @Sendable (CloudProject, ExtraStartOffer) async -> Bool?
     let macID: String
 
     private var records: [String: BoxRecord]
@@ -201,6 +203,11 @@ actor BoxManager {
     /// Projects whose box got less time than asked, because of today's limit.
     private var cut: Set<String> = []
     private var lastSweep = Date.distantPast
+    /// Starts sent to boat and not answered yet, and all that were sent.
+    private var startsUnderWay = 0
+    private var startsSent = 0
+    /// boat's numbers, asked for while the box is looked up, by box key.
+    private var looks: [String: AccountLook] = [:]
 
     init(provider: BoxProvider, directory: URL,
          now: @escaping @Sendable () -> Date = { Date() },
@@ -209,6 +216,7 @@ actor BoxManager {
          publicKey: @escaping @Sendable () -> String? = { BoxSSHKey().publicKey },
          upTimeout: TimeInterval = 300, macID: String = CloudSettings.macID,
          isWanted: @escaping @Sendable (String) async -> Bool = { _ in true },
+         mayPay: @escaping @Sendable (CloudProject, ExtraStartOffer) async -> Bool? = { _, _ in nil },
          tell: @escaping @Sendable (String, BoxProgress) -> Void = { _, _ in },
          beforeStop: @escaping @Sendable (String) async -> Void = { _ in }) {
         self.beforeStop = beforeStop
@@ -223,6 +231,7 @@ actor BoxManager {
         self.upTimeout = upTimeout
         self.macID = macID
         self.isWanted = isWanted
+        self.mayPay = mayPay
         self.tell = tell
         var broken: [String] = []
         func load<T: Decodable>(_ url: URL, empty: T) -> T {
@@ -377,10 +386,18 @@ actor BoxManager {
         // An idle stop already on its way must finish: a box told to stop is not one to attach to.
         _ = await stopping[project.key]?.value
         kinds[project.key] = .running
+        // Read beside the look for the box, so that a start doesn't wait for it.
+        if ask.mayStart { looks[project.key] = look() }
+        defer { looks[project.key] = nil }
         var info = try await existingBox(for: project, ask)
         if info == nil {
             guard ask.mayStart else { throw BoxError.stopped }
-            info = try await paced(project) { try await self.create(for: project) }
+            do {
+                info = try await paced(project) { try await self.create(for: project) }
+            } catch is CopyGivenUp {
+                // Another start, with a look of its own at what it costs.
+                info = try await paced(project) { try await self.create(for: project, copying: false) }
+            }
         }
         guard let found = info else { throw BoxError.badResponse("no box") }
         let box = try await settle(found, project: project, ask)
@@ -515,7 +532,7 @@ actor BoxManager {
             // What the lost request may have cost stays counted, until its auto-stop.
             ledger.creating[project.key] = nil
             saveLedger()
-            return try await create(for: project, copying: false)
+            throw CopyGivenUp(isUncertain: uncertain)
         }
         ledger.creating[project.key] = nil
         ledger.rename(request.idempotencyKey, to: box.id)
@@ -606,7 +623,7 @@ actor BoxManager {
     /// reached, it couldn't.
     private static func isAboutTheCopy(_ error: BoxError) -> Bool {
         switch error {
-        case .transport, .noAPIKey, .unauthorized, .limit, .startRate, .dailyLimit, .stopped: return false
+        case .transport, .noAPIKey, .unauthorized, .limit, .startRate, .dailyLimit, .extraStart, .stopped: return false
         default: return true
         }
     }
@@ -725,21 +742,126 @@ actor BoxManager {
     /// Longer than this nobody sits in front of a pane, and the hour's and day's limits take longer.
     static let longestPace = 180
 
-    /// Waits as long as boat says when it refuses a start because there were too many, and says so
-    /// in the panes. A refused start costs nothing and isn't on the ledger while it waits.
-    private func paced<T: Sendable>(_ project: CloudProject, _ start: () async throws -> T) async throws -> T {
+    /// Between two looks at a minute that is used up.
+    static let minuteStep = 10
+
+    /// The prepared box couldn't be copied, so the project's box is made from nothing.
+    private struct CopyGivenUp: Error { var isUncertain: Bool }
+
+    /// boat's numbers, and which of Tako's own starts they may not count.
+    private struct AccountLook {
+        var account: Task<BoxAccountLimits?, Never>
+        var at: Date
+        var underWay: Int
+        var sent: Int
+    }
+
+    /// How long one start has waited, and the extra price the user agreed to for it.
+    private struct Pace {
         var waited = 0
+        var agreed = 0.0
+    }
+
+    /// Every create, copy and resume goes through here. Waits as long as boat says when it refuses
+    /// a start because there were too many, and says so in the panes. A refused start costs nothing
+    /// and isn't on the ledger while it waits.
+    private func paced<T: Sendable>(_ project: CloudProject, _ start: () async throws -> T) async throws -> T {
+        var pace = Pace()
         while true {
-            do { return try await start() } catch let error as BoxError {
-                guard case .startRate(_, _, let after) = error, let rule = error.startRule, project.key != GoldenBox.project.key,
-                      waited + max(1, after) <= Self.longestPace else { throw error }
-                tell(project.key, .step("\(rule); next try in \(max(1, after)) s"))
-                await pause(Double(max(1, after)))
-                waited += max(1, after)
-                guard await isWanted(project.key) else { throw StartAbandoned() }
-                tell(project.key, .step("Starting the box"))
+            let extra: ExtraStart?
+            (extra, pace) = try await admit(project, pace)
+            do {
+                let started = try await start()
+                startsUnderWay -= 1
+                return started
+            } catch {
+                startsUnderWay -= 1
+                // One that may have reached boat stays paid for.
+                if let extra, (error as? BoxError)?.isUncertain == false || (error as? CopyGivenUp)?.isUncertain == false {
+                    ledger.extraStarts?.removeAll { $0.id == extra.id }
+                    saveLedger()
+                }
+                guard case BoxError.startRate(_, _, let after) = error else { throw error }
+                try await wait(after, project, &pace, for: error)
             }
         }
+    }
+
+    /// Returns once the next start is included in boat's plan, or the user agreed to its price and
+    /// that is written down. It then counts as under way. Without boat's numbers it goes ahead:
+    /// they are no reason to start nothing.
+    private func admit(_ project: CloudProject, _ before: Pace) async throws -> (ExtraStart?, Pace) {
+        var pace = before
+        while true {
+            var seen = looks.removeValue(forKey: project.key) ?? look()
+            if now().timeIntervalSince(seen.at) > 10 { seen = look() }
+            let account = await seen.account.value
+            // From here to the end of a branch that goes ahead nothing else runs in between.
+            switch account?.nextStart(taken: seen.underWay + startsSent - seen.sent) ?? .go {
+            case .go:
+                return (goAhead(nil), pace)
+            case .lookAgain:
+                try await wait(1, project, &pace, for: BoxError.startRate(limit: nil, window: nil, retryAfter: 1), isQuiet: true)
+            case .waitAMinute:
+                let full = BoxError.startRate(limit: account?.minute.limit, window: "minute", retryAfter: Self.minuteStep)
+                try await wait(Self.minuteStep, project, &pace, for: full)
+            case .costs(let dollars):
+                if isPaid(project.key) { return (goAhead(nil), pace) }
+                let reason = account?.usedUp ?? "", limit = limits().dailyDollars, spent = ledger.spentToday(now: now())
+                guard project.key != GoldenBox.project.key else { throw BoxError.extraStart(dollars: dollars, reason: reason, declined: false) }
+                // Not a question whose yes would then be refused.
+                guard ledger.secondsLeft(for: records[project.key]?.boxID, multiplier: size(for: project)?.multiplier, limit: limit - dollars, now: now()) >= Double(Self.minTTL) else {
+                    throw BoxError.dailyLimit(spent: spent, limit: limit)
+                }
+                if dollars <= pace.agreed + 0.0001 {
+                    let extra = ExtraStart(key: project.key, at: now(), dollars: dollars)
+                    ledger.extraStarts = (ledger.extraStarts ?? []) + [extra]
+                    do { try persistLedger() } catch {
+                        ledger.extraStarts?.removeAll { $0.id == extra.id }
+                        throw error
+                    }
+                    return (goAhead(extra), pace)
+                }
+                let answer = await mayPay(project, ExtraStartOffer(dollars: dollars, reason: reason, spent: spent, limit: limit))
+                guard answer == true else { throw BoxError.extraStart(dollars: dollars, reason: reason, declined: answer == false) }
+                guard await isWanted(project.key) else { throw StartAbandoned() }
+                // The question may have been open for long: the price is looked at once more.
+                pace.agreed = dollars
+            }
+        }
+    }
+
+    private func goAhead(_ extra: ExtraStart?) -> ExtraStart? {
+        startsUnderWay += 1
+        startsSent += 1
+        return extra
+    }
+
+    private func look() -> AccountLook {
+        let task = Task { [provider] () -> BoxAccountLimits? in
+            do {
+                if let account = try await provider.limits() { return account }
+                NSLog("Tako cloud: this boat key can't read the account's limits, so extra starts aren't counted")
+            } catch { NSLog("Tako cloud: boat's limits couldn't be read, so this start's price isn't known: \(error)") }
+            return nil
+        }
+        return AccountLook(account: task, at: now(), underWay: startsUnderWay, sent: startsSent)
+    }
+
+    /// A create that is repeated because its answer was lost was agreed to and written down then.
+    private func isPaid(_ key: String) -> Bool {
+        guard let pending = openRequest(key) else { return false }
+        return (ledger.extraStarts ?? []).contains { $0.key == key && abs($0.at.timeIntervalSince(pending.at)) < 60 }
+    }
+
+    private func wait(_ seconds: Int, _ project: CloudProject, _ pace: inout Pace, for error: Error, isQuiet: Bool = false) async throws {
+        let seconds = max(1, seconds)
+        guard let rule = (error as? BoxError)?.startRule, isQuiet || project.key != GoldenBox.project.key, pace.waited + seconds <= Self.longestPace else { throw error }
+        if !isQuiet { tell(project.key, .step("\(rule); next try in \(seconds) s")) }
+        await pause(Double(seconds))
+        pace.waited += seconds
+        guard await isWanted(project.key) else { throw StartAbandoned() }
+        if !isQuiet { tell(project.key, .step("Starting the box")) }
     }
 
     // MARK: - Agents whose panes were closed

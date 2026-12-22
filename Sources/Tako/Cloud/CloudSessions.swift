@@ -82,6 +82,8 @@ final class CloudSessions {
     private var preparing: [String: Int] = [:]
     /// Starts under way, by agent: until they are over, one may still appear on its box.
     private var starting: [UUID: Int] = [:]
+    /// Those among them whose user is there to be asked.
+    private var attended: Set<UUID> = []
     private var limitReached = LimitReached.Said()
     private static var lookedForLeftovers = false
     private let gate = SetupGate()
@@ -115,6 +117,8 @@ final class CloudSessions {
         _ = SwarmBook.shared
         self.boxes = BoxManager(provider: provider, directory: Self.directory, isWanted: { key in
             await MainActor.run { CloudSessions.active?.hasAgents(on: key) ?? true }
+        }, mayPay: { project, offer in
+            await CloudSessions.active?.mayPay(project, offer)
         }, tell: { key, progress in
             Task { @MainActor in CloudSessions.active?.tellAll(key, progress) }
         }, beforeStop: { await CloudSignIns.shared.beforeStop($0) })
@@ -300,6 +304,7 @@ final class CloudSessions {
         starting[id, default: 0] += 1
         defer {
             starting[id] = starting[id].flatMap { $0 > 1 ? $0 - 1 : nil }
+            if starting[id] == nil { self.attended.remove(id) }
             // Closed meanwhile: an agent that has started, or may yet, is nobody's.
             if !cloudIDs.contains(id) { endOnBox(plan, mayStillStart: parcels.isSetUpSent && !isOver) }
             if feeds[sessionID] === feed { feeds[sessionID] = nil }
@@ -309,6 +314,7 @@ final class CloudSessions {
         guard cloudIDs.contains(id) else { throw StartAbandoned() }
         let starts = plan.firstStart != false
         let attended = isAttended(plan, again: fresh, ask)
+        if attended { self.attended.insert(id) }
         let localState = starts && !attended ? noteLocalState(plan, feed) : nil
         let say: CloudCarry.Note = { [weak self] in self?.note($0, feed) }
         let gathering = Task { [carry, plan] in await carry.gather(plan, attended: attended, note: say) }
@@ -441,6 +447,15 @@ final class CloudSessions {
     /// pane, which every start after a pane's first request is (`again`).
     private func isAttended(_ plan: CloudSessionPlan, again: Bool, _ ask: BoxManager.Ask) -> Bool {
         ask != .attach && !isPhoneModeOn && (plan.byUser == true || again)
+    }
+
+    /// The user's own click on the price of a start above boat's included ones. Nil when the box is
+    /// only wanted by agents nobody started by hand, or in Phone Mode.
+    private func mayPay(_ project: CloudProject, _ offer: ExtraStartOffer) async -> Bool? {
+        guard !isPhoneModeOn, let store = TerminalSessionFactory.store, store.confirmHandler != nil,
+              attended.contains(where: { plan($0)?.project.key == project.key }) else { return nil }
+        guard await store.confirmed(offer.title(project.name), offer.question) else { return false }
+        return isPhoneModeOn ? nil : true
     }
 
     /// Also before the first tick: a start begins with the click.

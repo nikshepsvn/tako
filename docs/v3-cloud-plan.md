@@ -357,8 +357,17 @@ box's sshd takes 40 sessions per connection instead of 10.
 **boat's limit on starts.** When boat refuses a start because there were too many (12 a minute on the $20
 plan), Tako waits as long as boat says and the panes show it: "boat allows 12 starts a minute; next try in
 20 s". It waits 3 minutes at most, so an hour's or a day's limit ends the start with that sentence. By default
-boat doesn't refuse at 12: it takes $0.03 or more per extra start from the account's wallet. Tako doesn't
-count that.
+boat doesn't refuse at 12: it takes $0.03 or more per extra start from the account's wallet. So Tako reads
+`GET /limits` before every create, copy and resume (`ExtraStarts.swift`), beside the look for the box:
+
+- Only the minute is used up: it waits as above, and pays nothing.
+- The hour or the day is used up: the user is asked, with the price. After the yes the price is written to today's
+  spend, then boat is asked, so today's limit and the numbers shown cover it. A start by an agent or Sumi, or
+  in Phone Mode, is refused in words, and the base box is never paid for this way.
+- Starts of Tako's own that boat may not have counted yet are waited for when they could use up what is left.
+- When the numbers can't be read (a key for boxes only, or an error) boxes start as before and the log says so.
+  The price is then not counted. `boat billing extra-starts fail` makes boat refuse extra starts instead.
+- Between Tako's look and its start, a start made elsewhere can take the last included one. Tako doesn't see that price.
 
 **A pane closed while its agent starts.** Tako looks before the box, the files, the link and each setup
 script, and starts or sends nothing more for it. A setup that is already on its way runs to its end, and its agent is
