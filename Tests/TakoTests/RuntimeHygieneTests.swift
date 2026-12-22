@@ -166,6 +166,12 @@ final class RuntimeHygieneTests: XCTestCase {
 
     private final class Kept: @unchecked Sendable { var connections: [NWConnection] = [] }
 
+    func testImportedLoginsNameTheUsersProfile() {
+        XCTAssertEqual(DevTools.usersProfile(in: #"{"id":0,"result":{"browserContextIds":["B"],"defaultBrowserContextId":"A"}}"#), "A")
+        XCTAssertNil(DevTools.usersProfile(in: #"{"id":0,"result":{"browserContextIds":["B"]}}"#), "none named: nothing is imported")
+        XCTAssertNil(DevTools.usersProfile(in: #"{"id":0,"error":{"message":"no"}}"#))
+    }
+
     // MARK: - Chromium profile
 
     @MainActor
