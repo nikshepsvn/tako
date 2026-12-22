@@ -1290,6 +1290,12 @@ struct SessionMenu: View {
                 Button("Fork Conversation") { _ = session.store?.fork(session) }
                     .disabled(session.spec.agentSessionId == nil)
             }
+            Button("Change Model…") {
+                session.store?.select(session)
+                if !session.openModelPicker() { NSSound.beep() }
+            }
+            .disabled(!session.atRest)
+            .help("Opens the agent's own model picker, when its prompt is empty")
             if session.store?.rateLimitReset(for: session) != nil {
                 Button("Continue When the Limit Resets") { session.store?.continueAtReset(session) }
             }
