@@ -95,6 +95,27 @@ final class SumiDeskTests: XCTestCase {
         XCTAssertTrue(after.sumiDigest.events.last?.line.contains("1 agent you watched or handled did not come back") == true)
     }
 
+    func testAnAgentHeldBackByItsOldCopyKeepsItsWatchUntilItReturns() {
+        let api = agent("api"), sumi = agent("sumi", sumi: true)
+        let before = store([api, sumi])
+        before.sumiWatches[api.id] = "next"
+        before.saveDesk(waiting: true)
+
+        let after = store([sumi])
+        after.restoration.load([api.spec], unreadable: [])
+        after.restoration.isUnderWay = false
+        after.returnToDesk(sumi)
+        after.settleDesk()
+        XCTAssertTrue(after.sumiDigest.isEmpty, "it isn't lost, so there is nothing to say yet")
+
+        after.restoration.arrived(api.id)
+        after.returnToDesk(api)
+        after.settleDesk()
+        XCTAssertEqual(after.sumiWatches[api.id], "next")
+        XCTAssertTrue(after.sumiDigest.events.last?.line.contains("you still watch @api") == true)
+        XCTAssertNil(after.sumiBrain.returning)
+    }
+
     // MARK: - Digest
 
     func testUrgentNewsIsNeverDroppedForOrdinaryNews() {

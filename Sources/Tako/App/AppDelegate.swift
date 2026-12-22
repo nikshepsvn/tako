@@ -9,7 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let inspector = ProcessInspector.shared
     private let gitInspector = GitInspector()
     private var statusBar: StatusBarController?
-    private var pollCount = 0
+    private var diffPace = DiffPace()
     private var lastBrowserTidy = Date()
     /// When the steward last measured; it runs on the poll, but at most once a minute.
     private var lastStewardUpdate: Date?
@@ -17,11 +17,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var diffStatsInFlight = false
     private var gitInFlight = false
     private var quickAskHotKey: GlobalHotKey?
-
-    private struct DiffTarget: Hashable, Sendable {
-        let directory: String
-        let base: String?
-    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // As a unit-test host, don't spawn terminals or take over the live control socket.
@@ -40,8 +35,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         FirstRun.settle(existingInstall: SessionStore.hasSavedState)
         // Marks each run in events.jsonl, so `ht doctor` can count sweeps per launch.
         EventLog.record("launch", "Tako started", fields: ["pid": Int(getpid())])
-        // Sessions restore once both the sweep and the rest of launch are done.
-        SessionReaper.sweepLeftovers { [weak self] in self?.restoreWhenReady() }
+        // Read before anything can start a session or save the list; see SessionStore+Restore.
+        store.loadSavedState()
+        sweepLastRun()
         TerminalSessionFactory.store = store
         startHookServer()
         AgentIntegration.install()
@@ -52,6 +48,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windowController = controller
         controller.showWindow(nil)
         LaunchTiming.watchWindow(controller.window)
+        whenDrawn(controller.window) { [weak self] in
+            self?.windowDrawn = true
+            self?.restoreWhenReady()
+        }
 
         statusBar = StatusBarController(store: store)
         startControlServer()
@@ -63,6 +63,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return $0.isAsleep
         }
         startInspector()
+        store.onAgentStarting = { [weak self] in self?.startupWatch.begin() }
+        store.onQuit = { [weak self] in
+            self?.quitConfirmed = true
+            NSApp.terminate(nil)
+        }
         store.notifier.onActivate = { [weak self] id in
             guard let self, let session = self.store.sessions.first(where: { $0.id == id }) else { return }
             self.windowController?.showWindow(nil)
@@ -87,23 +92,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Off by default: nothing listens or browses until the user turns Link on.
         store.startLink()
         NSApp.activate(ignoringOtherApps: true)
-        restoreWhenReady()
         LaunchTiming.mark(.didFinish)
     }
 
-    /// The launch sweep and the rest of launch, each of which calls `restoreWhenReady`.
-    private var stepsBeforeRestore = 2
+    private var windowDrawn = false
+    /// What the last run started and the sweep couldn't stop; nil until the sweep is done.
+    private var oldCopies: OldCopies?
+    private var restoring = false
 
-    /// Restores after the sweep has stopped what the last run left, so a resumed agent or server
-    /// never overlaps its old copy (same conversation, same worktree lock, same port). Then
-    /// collects what closed sessions left behind.
-    private func restoreWhenReady() {
-        stepsBeforeRestore -= 1
-        guard stepsBeforeRestore == 0 else { return }
-        _ = store.restore()
-        LaunchTiming.watchRestore(store.sessions)
-        store.collectLeftoverWork()
+    /// Stops what the last run left. A Tako that is still quitting gets a moment to finish; one
+    /// that stays keeps its agents, so the user decides and nothing is restored beside them.
+    private func sweepLastRun(again ledger: ProcessLedger? = nil) {
+        SessionReaper.sweepLeftovers(again: ledger) { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .done(let copies):
+                self.oldCopies = copies
+                self.restoreWhenReady()
+            case .ownerRunning(let ledger):
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "The last Tako is still running"
+                alert.informativeText = "Its agents are still at work, so yours stay closed: two copies would write to the same conversations. Quit it (process \(ledger.ownerPID)), then try again."
+                alert.addButton(withTitle: "Try Again")
+                alert.addButton(withTitle: "Quit")
+                if alert.runModal() == .alertFirstButtonReturn { self.sweepLastRun(again: ledger) } else { NSApp.terminate(nil) }
+            }
+        }
     }
+
+    /// Restores once the window is on screen and the sweep has stopped what the last run left, so
+    /// a resumed agent or server never overlaps its old copy (same conversation, same worktree
+    /// lock, same port). Then collects what closed sessions left behind.
+    private func restoreWhenReady() {
+        guard windowDrawn, let oldCopies, !restoring else { return }
+        restoring = true
+        let store = self.store
+        Task { @MainActor in
+            await store.restoreSessions(oldCopies: oldCopies)
+            store.rearmContinues()
+            // Once restoring has settled: it runs the CLI once per account.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { store.watchSignIns() }
+            LaunchTiming.watchRestore(store.sessions)
+            // Git over every repository: not while the agents are coming up.
+            try? await Task.sleep(for: .seconds(10))
+            store.collectLeftoverWork()
+        }
+    }
+
+    /// Runs `body` once `window`'s first contents are on screen: before the run loop sleeps, and
+    /// after Core Animation's observer (order 2,000,000) and LaunchTiming's. A window that never
+    /// shows (Tako launched hidden, or behind a full-screen app) isn't waited for past a second.
+    private func whenDrawn(_ window: NSWindow?, _ body: @escaping @MainActor () -> Void) {
+        let giveUp = Date().addingTimeInterval(1)
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 2_000_002) { observer, _ in
+            MainActor.assumeIsolated {
+                guard window?.occlusionState.contains(.visible) == true || Date() >= giveUp else { return }
+                CFRunLoopObserverInvalidate(observer)
+                body()
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        // Wakes the loop, so the observer looks again even when nothing else happens.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {}
+    }
+
+    /// Codex and agy report nothing when they come up: their screens are watched closely while
+    /// they start, instead of once per poll.
+    private lazy var startupWatch = StartupWatch(
+        sessions: { [weak store] in store?.sessions ?? [] },
+        processes: { [inspector] reply in inspector.look { snapshots in DispatchQueue.main.async { MainActor.assumeIsolated { reply(snapshots) } } } },
+        found: { [weak self] in self?.trackAgentProcess($0, $1) })
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         confirmQuit() ? .terminateNow : .terminateCancel
@@ -164,9 +223,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// One Tako owns the socket and the session list. A second copy (another build, a
-    /// double launch) activates the first and quits instead of stealing them.
+    /// double launch) activates the first and quits instead of stealing them. One that holds the
+    /// socket without answering is asked about: taking the socket would cut its agents off.
     private func handOffToRunningInstance() -> Bool {
-        guard (try? sendControlRequest(ControlRequest(cmd: .list)))?.ok == true else { return false }
+        while true {
+            switch RunningInstance.probe() {
+            case .none: return false
+            case .answering: break
+            case .silent:
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "Another Tako isn't responding"
+                alert.informativeText = "It's open but didn't answer, and it may still be running your agents. Wait a moment and try again, or quit it in Activity Monitor first."
+                alert.addButton(withTitle: "Try Again")
+                alert.addButton(withTitle: "Quit")
+                if alert.runModal() == .alertFirstButtonReturn { continue }
+                NSApp.terminate(nil)
+                return true
+            }
+            break
+        }
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
             .filter { $0.processIdentifier != getpid() }
         others.first?.activate()
@@ -178,7 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let store = self.store
         let inspector = self.inspector
         let server = ControlServer(path: ControlPaths.socketPath, identify: { inspector.identify(pid: $0) }) { request, caller, peer, reply in
-            if request.cmd == .heavy { Steward.shared.handleHeavy(request, peer: peer, reply: reply); return }
+            if request.cmd == .heavy { Steward.shared.handleHeavy(request, caller: caller, peer: peer, reply: reply); return }
             ControlHandler(store: store, caller: caller).handle(request, reply: reply)
         }
         do {
@@ -210,30 +286,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startInspector() {
-        inspector.start(interval: Self.activePollInterval) { [weak self] snapshots in
+        inspector.start { [weak self] snapshots in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self?.apply(snapshots) }
             }
         }
-        // In the background, ports and foreground commands go unseen and "needs you" arrives
-        // through hooks, so the poll can halve its rate and save battery.
-        let center = NotificationCenter.default
-        let inspector = self.inspector
-        center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
-            inspector.setInterval(Self.activePollInterval)
-        }
-        center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
-            inspector.setInterval(Self.backgroundPollInterval)
-        }
+        inspectorPace = InspectorPace(inspector: inspector, store: store)
     }
 
-    nonisolated private static let activePollInterval: TimeInterval = 2.5
-    nonisolated private static let backgroundPollInterval: TimeInterval = 5
+    private var inspectorPace: InspectorPace?
     /// Focus and layout changes, thermal state and memory pressure still rebalance at once.
     private static let stewardInterval: TimeInterval = 60
 
     private func apply(_ snapshots: [String: ProcessSnapshot]) {
-        pollCount += 1
         if lastStewardUpdate.map({ Date().timeIntervalSince($0) >= Self.stewardInterval }) ?? true {
             lastStewardUpdate = Date()
             Steward.shared.update(snapshots)
@@ -242,9 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if Steward.shared.queuedLaunches > 0 { Steward.shared.drainLaunches() }
         }
         refreshGit()
-        // Working agents and the one on screen every ~10s; everything else once a minute (idle
-        // agents also refresh on their Stop hook).
-        if pollCount % 4 == 0 { refreshDiffStats(all: pollCount % 24 == 0) }
+        refreshDiffStats()
         if Date().timeIntervalSince(lastBrowserTidy) > 120 {
             lastBrowserTidy = Date()
             store.tidyBrowsers()
@@ -276,6 +339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if !session.kind.isAgent, session.state == .starting { session.apply(.processStarted, source: "process") }
         }
+        inspectorPace?.refresh()
     }
 
     /// Claude fires no Stop hook when the user interrupts with Esc; the registry's "idle" then
@@ -287,35 +351,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if lastRegistryStatus[session.id] == "idle" { session.apply(.processStarted, source: "claude registry", force: .idle) }
     }
 
-    private func refreshDiffStats(all: Bool) {
-        guard !diffStatsInFlight else { return }
+    private func refreshDiffStats() {
+        // In this order: a turn that can't be taken now stays due.
+        guard !diffStatsInFlight, let turn = diffPace.next(at: ProcessInfo.processInfo.systemUptime) else { return }
+        let all = turn == .everyAgent
         let agents = store.sessions.filter { session in
             session.kind.isAgent && (all || session.state == .working || session.id == store.selectedID)
         }
         guard !agents.isEmpty else { return }
         diffStatsInFlight = true
-        let jobs = agents.map { ($0.id, DiffTarget(directory: $0.spec.workPath, base: $0.spec.baseBranch)) }
+        let jobs = agents.map { ($0.id, WorkspaceStats.Target($0.spec)) }
         let targets = Set(jobs.map { $0.1 })
-        let worktrees = Set(agents.filter { $0.spec.isWorktree }.map { DiffTarget(directory: $0.spec.workPath, base: $0.spec.baseBranch) })
         DispatchQueue.global(qos: .utility).async {
-            let stats = Dictionary(uniqueKeysWithValues: targets.map {
-                ($0, Review.diffStat(at: $0.directory, base: $0.base))
-            })
-            let risks = Dictionary(uniqueKeysWithValues: worktrees.map {
-                ($0, WorkAtRisk.evaluate(at: $0.directory, base: $0.base))
-            })
+            // Runs no git for a workspace where nothing changed.
+            let readings = Dictionary(uniqueKeysWithValues: targets.map { ($0, WorkspaceStats.shared.reading($0)) })
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self.diffStatsInFlight = false
                     for (id, target) in jobs {
-                        guard let session = self.store.sessions.first(where: { $0.id == id }),
-                              session.spec.workPath == target.directory, session.spec.baseBranch == target.base else { continue }
-                        let stat = stats[target] ?? nil
-                        if session.diffStat != stat { session.diffStat = stat }
-                        if worktrees.contains(target) {
-                            let risk = (risks[target] ?? nil).flatMap { $0.isEmpty ? nil : $0 }
-                            if session.atRisk != risk { session.atRisk = risk }
-                        }
+                        guard let session = self.store.sessions.first(where: { $0.id == id }), WorkspaceStats.Target(session.spec) == target,
+                              let reading = readings[target] else { continue }
+                        if session.diffStat != reading.diff { session.diffStat = reading.diff }
+                        // Git failing says nothing about the work: a warning already up stays up.
+                        guard target.isWorktree, reading.risk != nil || !reading.folderExists else { continue }
+                        let risk = reading.risk.flatMap { $0.isEmpty ? nil : $0 }
+                        if session.atRisk != risk { session.atRisk = risk }
                     }
                 }
             }
@@ -387,6 +447,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func newSessionOfKind(_ sender: Any?) {
         guard let kind = (sender as? KindSender)?.kind else { return }
         if kind == .server { windowController?.presentNewSession(kind: .server) } else { windowController?.quickCreate(kind) }
+    }
+
+    @objc func showAbout(_ sender: Any?) {
+        let build = BuildInfo.current
+        NSApp.orderFrontStandardAboutPanel(options: [.applicationVersion: build.version, .version: build.detail])
+    }
+
+    /// The agents the last quit cut off mid-turn; the sidebar offers the same.
+    @objc func continueInterrupted(_ sender: Any?) {
+        guard !store.interruptedSessions.isEmpty else { NSSound.beep(); return }
+        store.continueInterrupted()
     }
 
     @objc func find(_ sender: Any?) { windowController?.showSearch() }
@@ -518,9 +589,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The focused agent if it's waiting, otherwise the one that has waited longest.
     private func answerNext(_ answer: PromptAnswer) {
-        let waiting = store.sessions.filter { $0.state.needsAttention }.sorted { $0.stateChangedAt < $1.stateChangedAt }
-        guard let target = store.selected.flatMap({ $0.state.needsAttention ? $0 : nil }) ?? waiting.first else { NSSound.beep(); return }
-        if case .failure = store.answer(target, answer) { NSSound.beep(); store.select(target) }
+        // A key held down is one press, however often it repeats.
+        if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat { return }
+        guard let target = store.answerTarget else { NSSound.beep(); return }
+        switch store.pressAnswer(target, answer) {
+        case .success(.answered): break
+        case .success(.readFirst):
+            // The request is open on its card now, so the card has to be in sight.
+            store.select(target)
+            windowController?.showSidebar()
+        case .failure:
+            NSSound.beep()
+            store.select(target)
+        }
     }
     @objc func nextSession(_ sender: Any?) { store.selectRelative(1) }
     @objc func previousSession(_ sender: Any?) { store.selectRelative(-1) }

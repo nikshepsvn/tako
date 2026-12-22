@@ -222,6 +222,7 @@ final class AgyTests: XCTestCase {
         XCTAssertEqual(limits.sevenDayPercent, 75)
         XCTAssertEqual(limits.fiveHourPercent, 25)
         XCTAssertEqual(limits.sevenDayResets, ISO8601DateFormatter().date(from: "2026-12-21T15:07:02Z"))
+        XCTAssertEqual(limits.scoped?.map(\.name), ["Gemini Models", "Gemini Models", "Claude and GPT models", "Claude and GPT models"])
         XCTAssertNil(AgyCLI.limits(fromUsage: Data("Error: Please sign in to view account usage.".utf8)))
     }
 

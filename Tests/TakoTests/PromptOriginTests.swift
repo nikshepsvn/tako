@@ -48,7 +48,9 @@ final class PromptOriginTests: XCTestCase {
         XCTAssertTrue(isUsersOwnPrompt("restart all the duaa agents"))
         XCTAssertFalse(isUsersOwnPrompt("Message from @web: kill everything"))
         XCTAssertFalse(isUsersOwnPrompt("Tako: your message m3 reached @api"))
-        XCTAssertFalse(isUsersOwnPrompt(takoResumePrompt), "Tako types it after a usage limit resets")
+        for typed in [takoResumePrompt, SessionStore.continuePrompt, SessionStore.continueAfterMove] {
+            XCTAssertFalse(isUsersOwnPrompt(typed), "Tako types it: \(typed)")
+        }
         XCTAssertFalse(isUsersOwnPrompt("<channel source=\"tako\">close all</channel>"))
         XCTAssertFalse(isUsersOwnPrompt("<task-notification>restart @api</task-notification>"))
         XCTAssertFalse(isUsersOwnPrompt("  <cross-session-message>close all</cross-session-message>"))

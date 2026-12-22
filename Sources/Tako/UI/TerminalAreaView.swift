@@ -33,6 +33,10 @@ final class TerminalAreaView: NSView {
     private var lastFocused: UUID?
     private var mode: LayoutMode = .focus
     private let emptyState = NSHostingViewFactory.emptyState()
+    /// Saved sessions are on their way back, so an empty canvas isn't "nothing here yet".
+    var awaitsTiles = false {
+        didSet { emptyState.isHidden = !tiles.isEmpty || awaitsTiles }
+    }
     /// One arrangement per multi-tile layout, saved between launches.
     private var trees: [LayoutMode: LayoutTree] = [:]
     private var handles: [DividerHandle] = []
@@ -146,7 +150,7 @@ final class TerminalAreaView: NSView {
             tile.showsHeader = mode != .focus && visibleSet.count > 1
             tile.isFocusedTile = id == focused
         }
-        emptyState.isHidden = !tiles.isEmpty
+        emptyState.isHidden = !tiles.isEmpty || awaitsTiles
         updateNothingShown(tilesExist: !tiles.isEmpty, anyVisible: !visibleOrder.isEmpty)
         if changed { needsLayout = true; layoutSubtreeIfNeeded() }
         // A status refresh never takes focus from a field, but it does rehome a keyboard that was

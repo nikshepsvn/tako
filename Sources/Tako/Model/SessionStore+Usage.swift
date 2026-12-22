@@ -17,15 +17,48 @@ extension SessionStore {
         "\(session.kind.rawValue)/\(session.spec.account ?? AgentAccount.defaultID)"
     }
 
-    /// The limits of the account `session` runs on; the CLI's last reading from any account
-    /// until that account has reported.
+    /// The limits of the account `session` runs on; nil until that account has reported. Another
+    /// account's numbers are never shown for it.
     func limits(for session: TerminalSession) -> RateLimits? {
-        if let limits = accountLimits[limitsKey(for: session)] { return limits }
-        switch session.kind {
+        reading(of: AccountStore.shared.given(session.spec.account, kind: session.kind))
+    }
+
+    /// An account's last reading, its own only.
+    func reading(of account: AgentAccount) -> RateLimits? {
+        accountLimits[account.key] ?? (account.isDefault ? onlyAccountsLimits(account.kind) : nil)
+    }
+
+    /// Another person's sign-in replaced the one these numbers were for.
+    func forgetLimits(of account: AgentAccount) {
+        accountLimits[account.key] = nil
+        switch account.kind {
+        case .claude: rateLimits = nil
+        case .codex: codexRateLimits = nil
+        case .agy: agyRateLimits = nil
+        case .shell, .server, .browser: break
+        }
+        saveUsage()
+    }
+
+    /// The CLI's last reading, when it has one account, so there is no question whose it is.
+    private func onlyAccountsLimits(_ kind: SessionKind) -> RateLimits? {
+        guard AccountStore.shared.accounts(for: kind).count == 1 else { return nil }
+        switch kind {
         case .claude: return rateLimits
         case .codex: return codexRateLimits
         case .agy: return agyRateLimits
-        default: return nil
+        case .shell, .server, .browser: return nil
+        }
+    }
+
+    /// The sidebar's meters: per CLI, the account new agents start on, named when there are several.
+    var usageMeters: [(name: String, limits: RateLimits)] {
+        FirstRun.agentKinds.compactMap { kind in
+            let accounts = AccountStore.shared
+            let account = accounts.given(accounts.preferredID(for: kind), kind: kind)
+            guard let limits = reading(of: account) else { return nil }
+            let name = kind == .agy ? "Antigravity" : kind == .codex ? "Codex" : "Claude"
+            return (accounts.accounts(for: kind).count > 1 ? "\(name) · \(account.name)" : name, limits)
         }
     }
 
@@ -41,31 +74,33 @@ extension SessionStore {
         }
     }
 
-    /// The saved reading, aged to now, then each Codex account's newest session log, which is
+    /// The saved reading as it was, with its age, then each Codex account's newest session log, which is
     /// usually fresher and needs no turn.
     func loadUsage() {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         if let data = try? Data(contentsOf: Self.usageFile), let saved = try? decoder.decode(SavedUsage.self, from: data) {
-            if rateLimits == nil { rateLimits = saved.claude?.current() }
-            if codexRateLimits == nil { codexRateLimits = saved.codex?.current() }
-            if agyRateLimits == nil { agyRateLimits = saved.agy?.current() }
-            for (key, limits) in saved.accounts where accountLimits[key] == nil { accountLimits[key] = limits.current() }
+            if rateLimits == nil { rateLimits = saved.claude }
+            if codexRateLimits == nil { codexRateLimits = saved.codex }
+            if agyRateLimits == nil { agyRateLimits = saved.agy }
+            for (key, limits) in saved.accounts where accountLimits[key] == nil { accountLimits[key] = limits }
         }
         let accounts = AccountStore.shared.accounts(for: .codex)
         DispatchQueue.global(qos: .utility).async {
             let readings: [(String, RateLimits)] = accounts.compactMap { account in
                 guard let log = CodexUsage.newestLog(in: account.homeDirectory),
                       let limits = CodexUsage.tail(of: log).flatMap({ CodexUsage.latest(in: $0) })?.limits else { return nil }
-                return ("codex/\(account.id)", limits.current())
+                let written = (try? FileManager.default.attributesOfItem(atPath: log.path))?[.modificationDate] as? Date
+                return ("codex/\(account.id)", written.map(limits.read(at:)) ?? limits)
             }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
                     guard let self, !readings.isEmpty else { return }
-                    for (key, limits) in readings { self.accountLimits[key] = limits }
-                    // The sidebar meter follows the account new Codex agents use.
+                    // An agent may have asked its app-server meanwhile, which is newer than any log.
+                    for (key, limits) in readings
+                    where (self.accountLimits[key]?.readAt ?? .distantPast) < (limits.readAt ?? .distantPast) { self.accountLimits[key] = limits }
                     let preferred = "codex/\(AccountStore.shared.preferredID(for: .codex))"
-                    if let limits = self.accountLimits[preferred] ?? readings.first?.1 { self.codexRateLimits = limits }
+                    if let limits = self.accountLimits[preferred] { self.codexRateLimits = limits }
                     self.saveUsage()
                 }
             }

@@ -114,7 +114,7 @@ extension SessionStore {
             session.delegation = seat.delegation
             if seat.watch != nil || seat.repeatWatch != nil { back.watched.append(session.label) }
             if let delegation = seat.delegation, delegation.scope != .phoneMode { back.handled.append(session.label) }
-            if seat.working == true, seat.isHeld || desk.phoneModeSince != nil || planRuns(on: session) { back.cutOff.append(session.label) }
+            if seat.working == true, seat.isHeld || isPhoneModeOn || planRuns(on: session) { back.cutOff.append(session.label) }
         }
         sumiBrain.returning = desk
         sumiBrain.back = back
@@ -123,17 +123,25 @@ extension SessionStore {
         let count = back.count
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.deskSettlesAfter) { [weak self] in
             guard let self, self.sumiBrain.back?.count == count else { return }
-            self.settleDesk()
+            self.settleDeskOnceAllAreBack()
         }
+    }
+
+    /// Terminals come back one at a time, and a slow one can take longer than the quiet spell.
+    private func settleDeskOnceAllAreBack() {
+        guard restoration.isUnderWay else { return settleDesk() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.deskSettlesAfter) { [weak self] in self?.settleDeskOnceAllAreBack() }
     }
 
     /// Everyone who was coming back is: Sumi hears once what was restored and what was lost.
     func settleDesk(now: Date = Date()) {
         guard var back = sumiBrain.back else { return }
-        back.lost = sumiBrain.returning?.seats?.values.filter(\.isHeld).count ?? 0
+        // One still held back (its old copy is running) keeps its seat until it returns.
+        let later = (sumiBrain.returning?.seats ?? [:]).filter { id, _ in UUID(uuidString: id).map { restoration.waiting[$0] != nil } ?? false }
+        back.lost = (sumiBrain.returning?.seats ?? [:]).filter { $0.value.isHeld && later[$0.key] == nil }.count
         back.plan = settlePlan()
         back.undelivered = sumiDigest.entries.count
-        sumiBrain.returning = nil
+        sumiBrain.returning = later.isEmpty ? nil : SumiDesk(seats: later)
         sumiBrain.back = nil
         if back.phoneModeSince != nil, isPhoneModeOn { resumePhoneMode() }
         if let note = back.note(now: now), sumi != nil || isPhoneModeOn {

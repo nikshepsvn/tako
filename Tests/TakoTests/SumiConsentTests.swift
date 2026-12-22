@@ -112,6 +112,100 @@ final class SumiConsentTests: XCTestCase {
         XCTAssertNil(store.sumiConsent.userAnswered(key), "the next push is a new question")
     }
 
+    // MARK: - One answer, one request
+
+    func testALateAnswerNeverLandsOnTheAgentsNextRequest() throws {
+        let (store, sumi) = fixture()
+        let api = store.sessions[0]
+        _ = store.delegate(api, scope: .count(5), note: nil)
+        var first: String?, second: String?
+        store.registerApproval(for: api, source: "claude", payload: payload("Bash", ["command": "pnpm lint"])) { first = $0.text }
+        let asked = try XCTUnwrap(store.requestID(api))
+        XCTAssertTrue(store.waitDescription(api, reason: "Bash: pnpm lint").contains("[request \(asked)]"), "Sumi is shown the id")
+        // Time ran out on it, or it was answered on the Mac; the next one is held at once.
+        store.dropApproval(for: api)
+        first = nil
+        store.registerApproval(for: api, source: "claude", payload: payload("Bash", ["command": "pnpm build"])) { second = $0.text }
+
+        for (answer, id) in [("approve", asked), ("deny", asked), ("approve", nil)] as [(String, String?)] {
+            let refused = respond(store, sumi, answer, request: id)
+            XCTAssertFalse(refused.ok)
+            XCTAssertTrue(refused.error?.contains("Bash: pnpm build") == true, "it names what is waiting now: \(refused.error ?? "")")
+            XCTAssertNil(second, "\(answer) meant for another request")
+        }
+        XCTAssertTrue(respond(store, sumi, "approve", request: asked).error?.contains("request \(asked) is over") == true)
+
+        let current = try XCTUnwrap(store.requestID(api))
+        XCTAssertNotEqual(current, asked)
+        XCTAssertTrue(respond(store, sumi, "approve", request: current).ok)
+        XCTAssertTrue(second?.contains("\"allow\"") == true)
+        XCTAssertNil(first)
+    }
+
+    func testARequestKeepsItsIDWhenTheHookIsLetGoAndTheSameWordsAgainGetAnother() {
+        let (store, _) = fixture()
+        let api = store.sessions[0]
+        store.registerApproval(for: api, source: "claude", payload: payload("Bash", ["command": "pnpm lint"])) { _ in }
+        let id = store.requestID(api)
+        XCTAssertNotNil(id)
+        store.dropApproval(for: api)
+        XCTAssertEqual(store.requestID(api), id, "the agent's own dialog asks the same thing")
+        store.registerApproval(for: api, source: "claude", payload: payload("Bash", ["command": "pnpm lint"])) { _ in }
+        XCTAssertNotEqual(store.requestID(api), id, "asked again is another request")
+        api.apply(.processStarted, source: "test", force: .working)
+        XCTAssertNil(store.requestID(api))
+    }
+
+    func testARequestTooLongToShowNeedsAYesGivenAfterSumiKnewOfIt() {
+        let (store, sumi) = fixture()
+        let api = store.sessions[0]
+        _ = store.delegate(api, scope: .count(5), note: nil)
+        let start = String(repeating: "a", count: 9000)
+        func edit(_ end: String) -> String {
+            payload("Edit", ["file_path": "/workspace/atlas/notes.txt", "old_string": "x", "new_string": start + end])
+        }
+        var first: String?, second: String?
+        store.registerApproval(for: api, source: "claude", payload: edit("one")) { first = $0.text }
+        store.phoneModeSince = Date()
+
+        guard case .failure(let early) = store.answerForSumi(api, .approve, reason: nil, userApproved: true) else {
+            return XCTFail("approved unread on a yes nobody gave")
+        }
+        XCTAssertTrue(early.description.contains("doesn't count yet"), early.description)
+        XCTAssertTrue(early.description.contains("too long to show Sumi whole"), early.description)
+        XCTAssertNil(first)
+        hook(store, sumi, "yes")
+
+        // Another change to the same file, alike as far as it can be shown, is waiting by now.
+        store.dropApproval(for: api)
+        first = nil
+        store.registerApproval(for: api, source: "claude", payload: edit("two")) { second = $0.text }
+        guard case .failure = store.answerForSumi(api, .approve, reason: nil, userApproved: true) else {
+            return XCTFail("a yes to one text covered another")
+        }
+        XCTAssertNil(second)
+        store.sumiConsent.userTyped()
+        guard case .success = store.answerForSumi(api, .approve, reason: nil, userApproved: true) else {
+            return XCTFail("told, then the user said yes")
+        }
+        XCTAssertTrue(second?.contains("\"allow\"") == true)
+    }
+
+    private func respond(_ store: SessionStore, _ sumi: TerminalSession, _ answer: String, request id: String?) -> ControlResponse {
+        var request = ControlRequest(cmd: .approve)
+        request.target = "api"
+        request.text = answer
+        request.requestID = id
+        var response = ControlResponse.failure("no reply")
+        ControlHandler(store: store, caller: .session(sumi.id.uuidString)).handle(request) { response = $0 }
+        return response
+    }
+
+    private func payload(_ tool: String, _ input: [String: Any]) -> String {
+        let payload: [String: Any] = ["hook_event_name": "PermissionRequest", "tool_name": tool, "tool_input": input, "cwd": "/workspace/atlas"]
+        return String(decoding: (try? JSONSerialization.data(withJSONObject: payload)) ?? Data(), as: UTF8.self)
+    }
+
     private func hook(_ store: SessionStore, _ sumi: TerminalSession, _ prompt: String) {
         store.applyHook(source: "claude", session: sumi, json: ["hook_event_name": "UserPromptSubmit", "prompt": prompt], sentAt: nil)
     }

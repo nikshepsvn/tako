@@ -48,4 +48,62 @@ final class CheckpointJanitorTests: XCTestCase {
         XCTAssertEqual(Checkpoints.turns(at: root, session: "kept").count, 1)
         XCTAssertEqual(lines.count, 1)
     }
+
+    /// Closed agents Tako can reopen used to keep theirs for good.
+    func testAClosedAgentKeepsItsCheckpointsAWeekFromClosing() throws {
+        let root = try makeRepository()
+        for session in ["old", "recent", "open"] {
+            Checkpoints.capture(at: root, session: session, turn: 1, phase: .start, prompt: "task")
+        }
+        let later = now.addingTimeInterval(week * 2)
+        CheckpointJanitor.collect(roots: [root], keep: ["open"], closed: ["old": now, "recent": later.addingTimeInterval(-week + 60)],
+                                  now: later) { _, _ in }
+        XCTAssertTrue(Checkpoints.turns(at: root, session: "old").isEmpty)
+        XCTAssertEqual(Checkpoints.turns(at: root, session: "recent").count, 1)
+        XCTAssertEqual(Checkpoints.turns(at: root, session: "open").count, 1, "open or asleep, however long it has been quiet")
+    }
+
+    func testTheOldestClosedAgentsGoFirstWhenTheyHoldTooMuch() throws {
+        let root = try makeRepository()
+        let file = URL(fileURLWithPath: root).appendingPathComponent("noise.bin")
+        for session in ["a", "b", "c", "open", "stranger"] {
+            // Random, so it can't be compressed away: about 200 KB each.
+            try Data((0..<200_000).map { _ in UInt8.random(in: 0...255) }).write(to: file)
+            Checkpoints.capture(at: root, session: session, turn: 1, phase: .start, prompt: "task")
+        }
+        let head = Git.run(["rev-parse", "HEAD"], at: root)
+        let each = try XCTUnwrap(CheckpointJanitor.usage(of: ["a"], besides: ["b", "c", "open", "stranger"], at: root))
+        XCTAssertGreaterThan(each, 190_000)
+        XCTAssertLessThan(each, 230_000)
+        XCTAssertEqual(CheckpointJanitor.usage(of: ["a"], besides: ["a"], at: root), 0, "shared bytes aren't counted")
+
+        let closed = ["a": now.addingTimeInterval(100), "b": now.addingTimeInterval(200), "c": now.addingTimeInterval(300)]
+        var lines: [String] = []
+        func collect(stillOpen: (() -> Set<String>?)? = nil) {
+            CheckpointJanitor.collect(roots: [root], keep: ["open"], closed: closed, now: now.addingTimeInterval(400), maxBytes: 450_000,
+                                      stillOpen: stillOpen) { line, _ in lines.append(line) }
+        }
+        // Reopened while it was being measured, or nobody left to ask: nothing goes.
+        collect { ["open", "a"] }
+        collect { nil }
+        XCTAssertEqual(Checkpoints.turns(at: root, session: "a").count, 1)
+        XCTAssertTrue(lines.isEmpty)
+
+        collect()
+        XCTAssertTrue(Checkpoints.turns(at: root, session: "a").isEmpty)
+        for session in ["b", "c", "open", "stranger"] {
+            XCTAssertEqual(Checkpoints.turns(at: root, session: session).count, 1, session)
+        }
+        XCTAssertEqual(lines.count, 1)
+        XCTAssertEqual(Git.run(["rev-parse", "HEAD"], at: root), head)
+    }
+
+    func testKeepCountFindsTheMostThatFit() {
+        let sessions = (0..<9).map(String.init)
+        for fits in 0...9 {
+            XCTAssertEqual(CheckpointJanitor.keepCount(sessions, cap: Int64(fits * 10 + 5)) { Int64($0.count * 10) }, fits)
+        }
+        XCTAssertEqual(CheckpointJanitor.keepCount([], cap: 1) { _ in nil }, 0)
+        XCTAssertNil(CheckpointJanitor.keepCount(sessions, cap: 1) { _ in nil }, "not measured isn't the same as too much")
+    }
 }

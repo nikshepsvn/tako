@@ -27,16 +27,16 @@ enum Overlaps {
         let workspaces = workspaces.filter { seen.insert($0).inserted }
         guard let first = workspaces.first else { return [] }
         return Checkpoints.withScratchObjects(at: first) { environment in
-            var snapshots: [String: String] = [:]
+            var snapshots: [String: Checkpoints.Snapshot] = [:]
             for path in workspaces {
-                snapshots[path] = Checkpoints.snapshot(at: path, message: "Tako: overlap", environment: environment, excluding: generated)
+                snapshots[path] = Checkpoints.take(at: path, message: "Tako: overlap", environment: environment, excluding: generated)
             }
             var pairs: [Pair] = []
             for (index, a) in workspaces.enumerated() {
                 for b in workspaces[(index + 1)...] where focus.contains(a) || focus.contains(b) {
                     guard let left = snapshots[a], let right = snapshots[b],
-                          let files = conflicts(left, right, at: a, environment: environment) else { continue }
-                    pairs.append(Pair(a: a, b: b, files: files))
+                          let files = conflicts(left.commit, right.commit, at: a, environment: environment) else { continue }
+                    pairs.append(Pair(a: a, b: b, files: files + Checkpoints.largeConflicts(left, right)))
                 }
             }
             return pairs
@@ -55,18 +55,14 @@ enum Overlaps {
         environment["GIT_OPTIONAL_LOCKS"] = "0"
         environment.merge(extra) { _, new in new }
         process.environment = environment
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        switch process.terminationStatus {
-        case 0: return []
-        case 1:
+        guard let result = try? ChildProcess.run(process, timeout: 30) else { return nil }
+        switch result.exitCode {
+        case 0?: return []
+        case 1?:
             // The merged tree's id, then one conflicted path per line.
-            let lines = String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
+            let lines = String(decoding: result.output, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: false)
+            // It also exits 1, printing no tree, when it can't read one of the two.
+            guard let tree = lines.first, !tree.isEmpty else { return nil }
             return lines.dropFirst().prefix { !$0.isEmpty }.map(String.init)
         default: return nil
         }

@@ -2,7 +2,7 @@ import Foundation
 
 /// What agents leave behind once they're gone: worktrees and checkpoint refs. A clean close in
 /// the window archives its own worktree, but `ht close`, a shell that exits, "leave work in
-/// folder" and crashes don't, so leftovers are collected at launch and after each close.
+/// folder" and crashes don't, so leftovers are collected at launch and after each close, and old checkpoints daily.
 extension SessionStore {
     /// How long after a close its worktree is looked at again: the reaper has stopped the agent
     /// by then (releasing Claude's lock), and a clean close in the window has archived it itself.
@@ -10,24 +10,70 @@ extension SessionStore {
 
     /// At launch, once sessions are restored: worktrees and checkpoints nobody can use any more.
     func collectLeftoverWork() {
-        guard persists else { return }
+        // A saved session that couldn't be read still needs its worktree and checkpoints.
+        guard persists, !restoration.hidesSessions else { return }
         let known = leftoverKnowledge()
-        let specs = sessions.map(\.spec) + recentlyClosed
-        let keep = Set(specs.map(\.id.uuidString))
+        let specs = knownSpecs + recentlyClosed
+        let (keep, closed) = (openSessionIDs, closedSessionDates)
         WorktreeJanitor.queue.async {
             var records = WorktreeLedger.load()
             for spec in specs where spec.isWorktree { records = WorktreeLedger.adding(Self.worktreeRecord(spec), to: records) }
-            var roots = Set(records.compactMap(\.root))
-            for spec in specs where !roots.contains(expandTilde(spec.cwd)) {
-                if let root = Self.repositoryRoot(of: spec) { roots.insert(root) }
-            }
+            let roots = Self.repositoryRoots(records: records, specs: specs)
             if let known = known.withProcessDirectories() {
                 records = WorktreeJanitor.collect(records: records, known: known)
             } else {
                 EventLog.record("gc", "skipped worktrees: couldn't list processes' folders")
             }
             WorktreeLedger.save(records)
-            CheckpointJanitor.collect(roots: roots, keep: keep)
+            CheckpointJanitor.collect(roots: roots, keep: keep, closed: closed, stillOpen: { [weak self] in self?.openSessionIDsNow() })
+        }
+    }
+
+    /// Once a day while Tako runs (the steward's tick): closed agents' old checkpoints.
+    func pruneOldCheckpoints() {
+        // Before the saved sessions are read, every open agent would look closed.
+        guard persists, restoration.isLoaded, !restoration.hidesSessions else { return }
+        let specs = knownSpecs + recentlyClosed
+        let (keep, closed) = (openSessionIDs, closedSessionDates)
+        WorktreeJanitor.queue.async { [weak self] in
+            let roots = Self.repositoryRoots(records: WorktreeLedger.load(), specs: specs)
+            CheckpointJanitor.collect(roots: roots, keep: keep, closed: closed, stillOpen: { self?.openSessionIDsNow() })
+        }
+    }
+
+    /// Sleeping agents are open: their CLI has quit, but they resume in the same tile. So are
+    /// sessions still waiting to be restored after a launch.
+    private var openSessionIDs: Set<String> { Set(knownSpecs.map(\.id.uuidString)) }
+
+    private var closedSessionDates: [String: Date] {
+        Dictionary(recentlyClosed.map { ($0.id.uuidString, $0.memory?.closedAt ?? $0.createdAt) }, uniquingKeysWith: max)
+    }
+
+    /// The same, asked from a background queue. The main thread never waits on the janitor's.
+    nonisolated private func openSessionIDsNow() -> Set<String> {
+        DispatchQueue.main.sync { MainActor.assumeIsolated { openSessionIDs } }
+    }
+
+    /// The repositories agents worked in: what the ledger knows, and open and closed sessions'.
+    nonisolated static func repositoryRoots(records: [WorktreeRecord], specs: [LaunchSpec]) -> Set<String> {
+        var roots = Set(records.compactMap(\.root))
+        for spec in specs where !roots.contains(expandTilde(spec.cwd)) {
+            if let root = repositoryRoot(of: spec) { roots.insert(root) }
+        }
+        return roots
+    }
+
+    /// What Tako could free now, for the disk warning. Only looks: nothing is removed.
+    func measureReclaimable(_ completion: @escaping @MainActor (Reclaimable) -> Void) {
+        let known = leftoverKnowledge()
+        let specs = knownSpecs + recentlyClosed
+        let (open, closed) = (openSessionIDs, closedSessionDates)
+        WorktreeJanitor.queue.async {
+            let records = WorktreeLedger.load()
+            let found = Reclaimable.measure(records: records, known: known, inUse: known.withProcessDirectories()?.live,
+                                            roots: Self.repositoryRoots(records: records, specs: specs),
+                                            closed: Set(closed.keys).subtracting(open))
+            DispatchQueue.main.async { MainActor.assumeIsolated { completion(found) } }
         }
     }
 
@@ -44,7 +90,7 @@ extension SessionStore {
     /// After an agent with its own worktree closes, however it closed: archives the worktree if
     /// nothing in it is left to lose (unmerged work stays for `WorktreeJanitor.keepFor`).
     func collectWorktree(afterClosing spec: LaunchSpec) {
-        guard persists, spec.isWorktree else { return }
+        guard persists, spec.isWorktree, !restoration.hidesSessions else { return }
         let path = spec.workPath
         SessionReaper.whenStopped(session: spec.id.uuidString) { [weak self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.closeCollectionDelay) { [weak self] in
@@ -66,9 +112,10 @@ extension SessionStore {
         let worktrees = recentlyClosed.filter(\.isWorktree)
         var closed: [String: Date] = [:]
         for spec in worktrees { closed[spec.workPath] = max(closed[spec.workPath] ?? .distantPast, spec.memory?.closedAt ?? spec.createdAt) }
-        let all = sessions.map(\.spec) + recentlyClosed
+        let open = knownSpecs
+        let all = open + recentlyClosed
         return WorktreeJanitor.Known(
-            live: Set(sessions.map(\.spec.workPath)),
+            live: Set(open.map(\.workPath)),
             closed: closed,
             sessions: Dictionary(grouping: all.filter(\.isWorktree), by: \.workPath).mapValues { $0.map(\.id.uuidString) },
             bases: Dictionary(all.compactMap { spec in spec.baseBranch.map { (spec.workPath, $0) } }, uniquingKeysWith: { first, _ in first }))

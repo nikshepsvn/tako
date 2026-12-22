@@ -172,7 +172,7 @@ final class PhoneModeTests: XCTestCase {
         let (store, api, sumi) = fixture()
         store.setPhoneMode(true)
         var answered: String?
-        store.registerApproval(for: api, source: "claude", payload: request("rm -rf build")) { answered = $0.text }
+        store.registerApproval(for: api, source: "claude", payload: request("make\nrm -rf build")) { answered = $0.text }
         XCTAssertNil(answered, "risky: held for Sumi and the user")
         XCTAssertTrue(api.hasHookApproval)
 
@@ -180,6 +180,7 @@ final class PhoneModeTests: XCTestCase {
             return XCTFail("approved a risky request without the user's yes")
         }
         XCTAssertTrue(refused.description.contains("Ask the user: \"@api wants to do a recursive delete"), refused.description)
+        XCTAssertTrue(refused.description.contains("rm -rf build"), "every line reaches the phone: \(refused.description)")
         XCTAssertTrue(api.hasHookApproval, "still waiting, not escalated away")
 
         guard case .failure(let early) = store.answerForSumi(api, .approve, reason: nil, userApproved: true) else {

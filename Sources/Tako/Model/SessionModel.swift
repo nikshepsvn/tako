@@ -141,9 +141,13 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     /// Browser: the agent it belongs to. Its tools act on this browser by default.
     /// Server: the agent whose workspace dev server it is; it closes with that agent.
     var owner: UUID?
+    /// Server: the agent that asked for it with start_server, which may stop it. Unlike `owner`,
+    /// it outlives that agent.
+    var startedBy: UUID?
     /// Parked on the shelf instead of taking a tile in split and grid.
     var minimized: Bool?
-    /// Agents: which Claude/Codex account it runs on (nil: the default account).
+    /// Agents: which Claude/Codex account it runs on, "default" included. Nil before launch means
+    /// not chosen yet; in specs saved by older versions it means the default account.
     var account: String?
     /// A shell opened to sign an account in: which kind of account `account` names.
     var accountKind: SessionKind?
@@ -164,11 +168,14 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     /// which is this Mac.
     var cloud: Bool?
 
+    /// Agents: when to tell it to carry on after a usage limit, as the user asked.
+    var resumeAt: Date?
+
     /// `sumi` keeps its old saved name, so sessions.json from before the rename still loads.
     enum CodingKeys: String, CodingKey {
         case id, label, labelSource, previousLabels, kind, cwd, command, agentSessionId, summary
-        case worktreeBranch, worktreeName, baseBranch, port, portSlot, url, owner, minimized
-        case account, accountKind, options, forkOf, race, memory, asleep, cloud, createdAt
+        case worktreeBranch, worktreeName, baseBranch, port, portSlot, url, owner, startedBy, minimized
+        case account, accountKind, options, forkOf, race, memory, asleep, cloud, resumeAt, createdAt
         case sumi = "organizer"
     }
 

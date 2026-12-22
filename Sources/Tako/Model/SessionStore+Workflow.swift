@@ -56,7 +56,7 @@ extension SessionStore {
     /// `fromTurn`: revert only the files this agent changed from that turn on, so other agents'
     /// edits in the same folder survive. Nil undoes the last restore, touching only what it changed.
     func restoreCheckpoint(_ session: TerminalSession, to commit: String, label: String, fromTurn: Int?,
-                           completion: @escaping @MainActor (Result<String, CheckpointError>) -> Void) {
+                           completion: @escaping @MainActor (Result<Checkpoints.Restored, CheckpointError>) -> Void) {
         let path = session.spec.workPath, id = session.id.uuidString
         checkpointQueue(for: session).async { [weak self, weak session] in
             let scope = fromTurn.map { Checkpoints.touched(at: path, session: id, from: $0) }
@@ -65,10 +65,11 @@ extension SessionStore {
             DispatchQueue.main.async { [weak self, weak session] in
                 MainActor.assumeIsolated {
                     guard let session else { return }
-                    if case .success = result {
-                        session.record(.note, "Files restored to \(label)")
+                    if case .success(let restored) = result {
+                        let left = Checkpoints.describe(restored.left).map { " " + $0 } ?? ""
+                        session.record(.note, "Files restored to \(label).\(left)")
                         if session.state == .idle {
-                            _ = session.deliver("\(takoNotePrefix)I restored the workspace files to \(label). Re-read any file before editing it.", from: nil)
+                            _ = session.deliver("\(takoNotePrefix)I restored the workspace files to \(label). Re-read any file before editing it.\(left)", from: nil)
                         }
                         self?.refreshReview(session)
                     }
@@ -89,7 +90,8 @@ extension SessionStore {
         spec.labelSource = .auto
         spec.forkOf = conversation
         spec.options = session.spec.options
-        spec.account = session.spec.account
+        // Named even when it is Default: the conversation it forks only exists there.
+        spec.account = session.spec.account ?? AgentAccount.defaultID
         spec.baseBranch = session.spec.baseBranch
         spec.cloud = session.spec.cloud
         // No port copied: two dev servers on one port collide, so the fork is given its own.
@@ -105,16 +107,42 @@ extension SessionStore {
     // MARK: - Dispatch to several agents
 
     /// Starts one agent per entry in `kinds` on the same task, each in its own worktree, so their
-    /// results can be compared side by side and the best one merged.
-    func dispatch(_ task: String, kinds: [SessionKind], cwd: String, options: AgentOptions?) {
-        for (index, spec) in dispatchSpecs(task, kinds: kinds, cwd: cwd, options: options).enumerated() {
-            let select = index == 0
-            Task { @MainActor [weak self, spec] in
-                guard let self else { return }
-                await self.launch(spec, select: select, isolateIfPossible: true, task: task)
+    /// results can be compared side by side and the best one merged. `completion` hears whether
+    /// any started, so the task's text can be kept when none did.
+    func dispatch(_ task: String, kinds: [SessionKind], cwd: String, options: AgentOptions?,
+                  completion: @escaping @MainActor (Bool) -> Void = { _ in }) {
+        let specs = dispatchSpecs(task, kinds: kinds, cwd: cwd, options: options)
+        guard specs.count > 1 else {
+            Task { @MainActor [weak self] in
+                guard let self, let spec = specs.first else { return completion(false) }
+                await self.launch(spec, isolateIfPossible: true, task: task)
+                completion(true)
+            }
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return completion(false) }
+            completion(await self.race(specs, task: task, in: cwd))
+        }
+    }
+
+    /// Racers never share a folder: they would overwrite each other's work, and there would be
+    /// nothing to compare. One that can't get its own isn't started, and the user hears why.
+    private func race(_ specs: [LaunchSpec], task: String, in cwd: String) async -> Bool {
+        if let refusal = await Task.detached(operation: { RaceRules.refusal(folder: cwd) }).value {
+            report(refusal)
+            return false
+        }
+        var started = 0, refusals: [String] = []
+        for spec in specs {
+            switch await launchRacer(spec, select: started == 0, task: task) {
+            case .success: started += 1
+            case .failure(let refusal): refusals.append(refusal.why)
             }
         }
-        if kinds.count > 1, layout == .focus { setLayout(.grid) }
+        if started > 1, layout == .focus { setLayout(.grid) }
+        if let why = refusals.first { report(RaceRules.partial(started: started, of: specs.count, why: why)) }
+        return started > 0
     }
 
     /// The agents `dispatch` starts: named from the task, and sharing one race when there are several.
@@ -188,15 +216,6 @@ extension SessionStore {
     }
 
     // MARK: - Recently closed
-
-    nonisolated private static var recentlyClosedURL: URL { ControlPaths.supportDirectory.appendingPathComponent("closed.json") }
-
-    nonisolated static func loadRecentlyClosed() -> [LaunchSpec] {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? Data(contentsOf: recentlyClosedURL) else { return [] }
-        return (try? decoder.decode([LaunchSpec].self, from: data)) ?? []
-    }
 
     /// Every agent but Sumi is kept for reopening, with what it did and how it ended.
     func rememberClosed(_ session: TerminalSession) {
@@ -280,20 +299,40 @@ extension SessionStore {
     }
 
     /// Resumes the conversation when there is one; otherwise starts a fresh agent in its folder.
-    @discardableResult
-    func reopen(_ spec: LaunchSpec) -> TerminalSession? { reopenExplained(spec).session }
+    func reopen(_ spec: LaunchSpec) {
+        Task { _ = await reopenExplained(spec) }
+    }
 
     /// `reopen`, and what happened to a missing folder: it is made again from its branch, or the
-    /// session opens in its repository. A session that can't come back stays in the list.
-    func reopenExplained(_ spec: LaunchSpec) -> (session: TerminalSession?, note: String?) {
+    /// session opens in its repository. A session that can't come back stays in the list. Git
+    /// runs off the main thread, so a second click meanwhile is ignored rather than opening it twice.
+    func reopenExplained(_ spec: LaunchSpec, select: Bool = true) async -> (session: TerminalSession?, note: String?) {
+        // A crash right after a close leaves the session in both saved lists, and a second one
+        // would run a second agent on its conversation.
+        if let open = sessions.first(where: { $0.id == spec.id }) {
+            self.select(open)
+            return (nil, "@\(open.label) is already open; it's on screen")
+        }
+        if restoration.waiting[spec.id] != nil {
+            lastError = UserFacingError(headline: "Couldn't reopen @\(spec.label).",
+                                        detail: "@\(spec.label) is already coming back after Tako's restart; it opens by itself.")
+            return (nil, nil)
+        }
+        guard reopening.insert(spec.id).inserted else { return (nil, "@\(spec.label) is already being reopened") }
+        defer { reopening.remove(spec.id) }
         var spec = spec
         var note: String?
-        switch Self.reopenPlace(for: spec, exists: { FileManager.default.fileExists(atPath: $0) },
-                                branchExists: { runGit(["-C", $0, "rev-parse", "--verify", "--quiet", "refs/heads/\($1)"]) != nil }) {
+        let closed = spec
+        let place = await Task.detached(priority: .userInitiated) {
+            Self.reopenPlace(for: closed, exists: { FileManager.default.fileExists(atPath: $0) },
+                             branchExists: { runGit(["-C", $0, "rev-parse", "--verify", "--quiet", "refs/heads/\($1)"]) != nil })
+        }.value
+        switch place {
         case .asIs:
             break
         case .recreate(let root, let path, let branch):
-            guard runGit(["-C", root, "worktree", "add", path, branch]) != nil else {
+            let made = await Task.detached(priority: .userInitiated) { runGit(["-C", root, "worktree", "add", path, branch]) != nil }.value
+            guard made else {
                 lastError = UserFacingError(headline: "Couldn't reopen @\(spec.label).",
                                             detail: "@\(spec.label)'s worktree is gone and couldn't be made again from branch \(branch).")
                 return (nil, nil)
@@ -309,68 +348,52 @@ extension SessionStore {
             lastError = UserFacingError(headline: "Couldn't reopen @\(spec.label).", detail: reason)
             return (nil, nil)
         }
+        spec.label = sessions.contains { $0.label == spec.label } ? "" : spec.label
+        let session = await launch(spec, resume: spec.canResume, select: select)
+        // Only now: until it runs again, its worktree is kept because it is in this list.
         recentlyClosed.removeAll { $0.id == spec.id }
         saveRecentlyClosed()
-        spec.label = sessions.contains { $0.label == spec.label } ? "" : spec.label
-        let session = create(spec, resume: spec.canResume)
         if let note { session.record(.note, note) }
         return (session, note)
     }
 
     func forgetClosed() {
         recentlyClosed = []
+        // The user asked for an empty list. A dated copy of the unreadable ones is in backups/.
+        unreadableClosed = []
         saveRecentlyClosed()
     }
 
     private func saveRecentlyClosed() {
-        guard persists else { return }
-        let specs = recentlyClosed
-        let url = Self.recentlyClosedURL
+        guard mayPersist else { return }
+        let specs = recentlyClosed, unreadable = unreadableClosed
+        let url = recentlyClosedFile
         Self.persistQueue.async {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            if let data = try? encoder.encode(specs) { try? data.write(to: url, options: .atomic) }
+            do {
+                try SavedListFile.encode(specs, unreadable: unreadable, pretty: false).write(to: url, options: .atomic)
+            } catch {
+                EventLog.record("error", "couldn't save \(url.lastPathComponent): \(error)")
+            }
         }
-    }
-
-    // MARK: - Rate limits
-
-    /// When the account's limit resets, tells the agent to carry on.
-    func continueAtReset(_ session: TerminalSession) {
-        let limits = self.limits(for: session)
-        guard let reset = [limits?.fiveHourResets, limits?.sevenDayResets].compactMap({ $0 })
-            .filter({ $0 > Date() }).min() else { return }
-        session.resumeAt = reset
-        session.record(.note, "Will continue at \(reset.formatted(date: .omitted, time: .shortened))")
-        // A minute's grace: resets land on the minute, and the first request after one can still bounce.
-        // Wall time: the uptime clock stops while the Mac sleeps, which would push this past the reset.
-        let delay = reset.timeIntervalSinceNow + 60
-        DispatchQueue.main.asyncAfter(wallDeadline: .now() + delay) { [weak session] in
-            guard let session, session.resumeAt == reset else { return }
-            session.resumeAt = nil
-            _ = session.deliver(takoResumePrompt, from: nil)
-        }
-    }
-
-    func cancelContinue(_ session: TerminalSession) {
-        session.resumeAt = nil
-    }
-
-    /// The reset time to offer, when an agent stopped on a rate limit.
-    func rateLimitReset(for session: TerminalSession) -> Date? {
-        guard case .failed(let reason) = session.state, reason.lowercased().contains("rate") else { return nil }
-        let limits = self.limits(for: session)
-        return [limits?.fiveHourResets, limits?.sevenDayResets].compactMap { $0 }.filter { $0 > Date() }.min()
     }
 
     // MARK: - Project actions
 
     /// The selected session's project actions: declared ones, else ones detected from manifests.
+    /// Runs git and reads files on the calling thread.
     func projectActions(for session: TerminalSession?) -> [ProjectAction] {
-        guard let session, session.kind != .browser else { return [] }
-        let path = session.spec.workPath
+        projectActionsPlace(for: session).map { Self.projectActions(at: $0.path, root: $0.root) } ?? []
+    }
+
+    /// Where a session's project actions are looked for, or nil when it can have none.
+    func projectActionsPlace(for session: TerminalSession?) -> (path: String, root: String)? {
+        guard let session, session.kind != .browser else { return nil }
+        return (session.spec.workPath, session.git?.root ?? session.spec.workPath)
+    }
+
+    /// The lookup itself, for callers that must not block the main thread.
+    nonisolated static func projectActions(at path: String, root: String) -> [ProjectAction] {
         if let declared = ProjectConfig.load(for: path)?.actions, !declared.isEmpty { return declared }
-        let root = session.git?.root ?? path
         return ProjectAction.detect(at: root)
     }
 

@@ -119,15 +119,33 @@ extension SessionStore {
     func requestAsk(_ session: TerminalSession, why: String, then: String) -> SumiAsk {
         let approval = approvals[session.id]
         let summary = approval?.summary ?? session.pendingRequest ?? session.state.detail ?? ""
+        let whole = session.pendingDetail?.forSumi.text ?? summary
         let keys = requestKeys(session)
         return SumiAsk(key: keys.first ?? "\(session.id)|request|", aliases: Array(keys.dropFirst()), what: "\(why) (\(summary))",
-                       question: "@\(session.label) wants to do \(why): \(summary). Allow it?", then: then)
+                       question: "@\(session.label) wants to do \(why): \(whole). Allow it?", then: then)
     }
 
-    /// Every text Tako may know this wait's request by, the fullest first: the hook's while Tako
-    /// holds it, else the screen's.
+    /// A request part of which can't be shown to Sumi. Harmless as far as anyone can see, so the
+    /// user is told what is missing before they say yes.
+    func partialAsk(_ session: TerminalSession, why: String, shown: String) -> SumiAsk {
+        let ask = requestAsk(session, why: why, then: answerAgain(session))
+        return SumiAsk(key: ask.key, aliases: ask.aliases, what: ask.what,
+                       question: "Part of what @\(session.label) asks isn't shown here (\(why)): \(shown). Allow it anyway?", then: ask.then)
+    }
+
+    func answerAgain(_ session: TerminalSession) -> String {
+        "answer_prompt again with \(requestID(session).map { "request \"\($0)\" and " } ?? "")user_approved true, otherwise deny"
+    }
+
+    /// The user wrote to Sumi after it learned of the request `session` waits on.
+    func userSaidYes(to session: TerminalSession) -> Bool {
+        requestKeys(session).first.flatMap(sumiConsent.userAnswered) != nil
+    }
+
+    /// Every text Tako may know this wait's request by, the fullest first: all of the call (for
+    /// an edit, what it writes and not just where), then the hook's, else the screen's.
     private func requestKeys(_ session: TerminalSession) -> [String] {
-        [approvals[session.id]?.request, session.pendingRequest, session.state.detail].compactMap { $0 }
+        [session.pendingDetail?.text, approvals[session.id]?.request, session.pendingRequest, session.state.detail].compactMap { $0 }
             .map { "\(session.id)|request|\($0)" }
     }
 

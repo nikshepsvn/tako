@@ -150,6 +150,8 @@ extension SessionStore {
     /// its work spans every project, so it never stops to ask before reading or running something.
     func startSumi(task: String? = nil) {
         guard !sumiStarting else { return }
+        // The last run's is still on its way back; a second would share its folder and notes.
+        guard !restoration.waiting.values.contains(where: { $0.sumi == true }) else { return }
         if let sumi {
             guard sumi.isExitedProcess else { return }
             close(sumi)

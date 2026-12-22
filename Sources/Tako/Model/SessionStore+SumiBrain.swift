@@ -57,10 +57,9 @@ extension SessionStore {
         let git = ReadingBox<(stat: DiffStat?, dirty: Int?)>()
         let group = DispatchGroup()
         for probe in probes { DispatchQueue.global(qos: .userInitiated).async(group: group) {
-            let status = Git.run(["status", "--porcelain"], at: probe.path)
-            let result = (Review.diffStat(at: probe.path, base: probe.base),
-                          status.map { $0.split(separator: "\n").count })
-            git.set(probe.id, result)
+            // Only a worktree has a recorded base. Shares the poll's reading, but looks again.
+            let reading = WorkspaceStats.shared.reading(.init(path: probe.path, base: probe.base, isWorktree: probe.base != nil), fresh: true)
+            git.set(probe.id, (reading.diff, reading.uncommitted))
         } }
         _ = group.wait(timeout: .now() + patience)
         return git.all
@@ -392,7 +391,7 @@ extension SessionStore {
     /// for the project. Risky requests aren't learned.
     func learnAnswer(_ session: TerminalSession, approval: PendingApproval, answer: PromptAnswer) {
         guard !sumiBrain.sumiAnswering, !session.isSumi,
-              RiskyRequest.reason(tool: approval.toolName, request: approval.request, workspace: session.spec.workPath) == nil,
+              whyLeftToUser(session, approval) == nil,
               let key = ApprovalMemory.key(tool: approval.toolName, request: approval.request) else { return }
         sumiBrain.approvals.learn(project: approvalProject(session), key: key, answer: answer)
     }
@@ -401,7 +400,7 @@ extension SessionStore {
     /// it isn't risky: Tako answers as the user did, and Sumi only hears it happened.
     func approveAsUserAlwaysDoes(_ session: TerminalSession) -> String? {
         guard let approval = approvals[session.id],
-              RiskyRequest.reason(tool: approval.toolName, request: approval.request, workspace: session.spec.workPath) == nil,
+              whyLeftToUser(session, approval) == nil,
               let key = ApprovalMemory.key(tool: approval.toolName, request: approval.request),
               sumiBrain.approvals.allows(project: approvalProject(session), key: key) else { return nil }
         sumiBrain.sumiAnswering = true
@@ -492,7 +491,7 @@ extension SessionStore {
     /// Whether the request a handed-over session waits on is one the user always allows here.
     func learnedAlways(_ session: TerminalSession) -> Bool {
         guard let approval = approvals[session.id],
-              RiskyRequest.reason(tool: approval.toolName, request: approval.request, workspace: session.spec.workPath) == nil,
+              whyLeftToUser(session, approval) == nil,
               let key = ApprovalMemory.key(tool: approval.toolName, request: approval.request) else { return false }
         return sumiBrain.approvals.allows(project: approvalProject(session), key: key)
     }

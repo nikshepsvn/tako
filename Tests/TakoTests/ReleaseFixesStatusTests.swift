@@ -38,6 +38,14 @@ final class ReleaseFixesStatusTests: XCTestCase {
         XCTAssertEqual(api.state, .idle)
     }
 
+    func testAToolCallKeepsItsWholeRequestUntilTheNext() {
+        let (store, api) = fixture()
+        store.applyHook(source: "claude", session: api, json: ["hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": ["command": "make\nmake install"]], sentAt: nil)
+        XCTAssertEqual(api.pendingDetail?.lines, ["Bash: make", "make install"])
+        api.pendingRequest = "something else"
+        XCTAssertNil(api.pendingDetail, "never another request's text")
+    }
+
     func testHeldToolCallMatchesByIdElseByNameAndInput() {
         let held = HeldToolCall(json: ["tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": ["command": "make"]])
         XCTAssertTrue(held.matches(["tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": ["command": "other"]]))
@@ -115,7 +123,9 @@ final class ReleaseFixesStatusTests: XCTestCase {
             store.applyHook(source: "claude", session: session, json: ["hook_event_name": "StopFailure", "error": "rate_limit"], sentAt: nil)
         }
         XCTAssertEqual(store.rateLimitReset(for: api), mine)
-        XCTAssertEqual(store.rateLimitReset(for: other), global, "no reading for its account yet: the last one")
+        XCTAssertEqual(store.rateLimitReset(for: other), global, "the only account there is")
+        store.accountLimits["claude/work"] = nil
+        XCTAssertNil(store.limits(for: api), "an account that hasn't reported never shows another's numbers")
     }
 
     // MARK: - Claude registry

@@ -10,6 +10,7 @@ extension SessionStore {
                 completion: @escaping @MainActor (String) -> Void) {
         var snapshot = Doctor.Snapshot()
         snapshot.now = now
+        snapshot.build = BuildInfo.current.summary
         let steward = Steward.shared
         snapshot.uptime = steward.uptime
         snapshot.footprint = TakoFootprint.current()

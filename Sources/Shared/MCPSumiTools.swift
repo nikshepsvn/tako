@@ -34,7 +34,7 @@ pkill. Never change global settings (~/.claude, ~/.codex, ~/.gemini) unless aske
 
 APPROVALS. Take over an agent's waits only when the user asks (handle_waiting, with their scope; stop_handling \
 when they take it back). For a handled wait, read_terminal and answer in the spirit of their note and the task: \
-send_message for a question, answer_prompt for a permission, choose_option for a menu. When unsure, leave it: the \
+send_message for a question, answer_prompt (with the request id shown) for a permission, choose_option for a menu. When unsure, leave it: the \
 user is notified after 90 s. Tako answers requests the user always allows in that project by itself, and a wait \
 shows their past answers. Push, deploy, recursive deletes, sudo, secrets and writes outside the workspace are \
 always the user's call. user_approved and force count only when the user wrote to you after you learned of that exact \
@@ -74,7 +74,7 @@ clear: standup, plan, recall.
 let sumiBoardToolDefinitions: [[String: Any]] = [
     [
         "name": "standup",
-        "description": "Everything about every terminal in one compact call: state and for how long, current action, todo progress, diff vs base and uncommitted files (read fresh from git), last test result, cost and context, last turn's summary, blockers (waiting on approval, failed, idle with uncommitted work), files overlapping another agent, the plan, steward warnings and account limits. Use it instead of reading terminals one by one.",
+        "description": "Every terminal in one compact call: state and for how long, current action, todos, diff vs base and uncommitted files (fresh from git), last test result, cost and context, last summary, blockers, files overlapping another agent, the plan, steward warnings and account limits. Use it instead of reading terminals one by one.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -85,14 +85,7 @@ let sumiBoardToolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "plan",
-        "description": """
-        Your task board, kept across restarts. Tasks have an owner (an agent's label) or a folder, deps, and a brief. \
-        Tako runs it: when a task's deps are done it sends the brief to its owner, or starts a new agent in its folder \
-        with the brief; the brief asks the agent to end with "TASK <id>: done" or "TASK <id>: blocked: why", and on that \
-        word the task is done and the next ones start. You hear each step. When an agent ends its turn without saying, \
-        the task keeps running and you decide: update it to done, or send_message what is missing. A task with an owner \
-        and no brief just runs (the owner was briefed when you started it).
-        """,
+        "description": "Your task board, kept across restarts. Tasks have an owner (an agent's label) or a folder, deps, and a brief. When a task's deps are done, Tako sends the brief to its owner, or starts a new agent in its folder with it. The brief asks the agent to end with \"TASK <id>: done\" or \"TASK <id>: blocked: why\"; on that word the task ends and the next ones start. You hear each step. When a turn ends without that word the task keeps running and you decide: update it to done, or send_message what is missing. A task with an owner and no brief just runs.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -126,7 +119,7 @@ let sumiBoardToolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "remember",
-        "description": "Keep a durable fact across conversations: a project's stack, test/build/run command or convention (section project, with its folder and a topic; a new command replaces the old one), a user preference, or a lesson learned. Each section is capped and the oldest entries drop out. forget true removes entries containing text (for project, text \"*\" forgets the user's learned approvals there). Never secrets.",
+        "description": "Keep a durable fact across conversations: a project's stack, command or convention (section project, with its folder and a topic; a new command replaces the old one), a user preference, or a lesson. The oldest entries of a full section drop out. forget true removes entries containing text (for project, text \"*\" forgets the user's learned approvals there). Never secrets.",
         "inputSchema": [
             "type": "object",
             "properties": [

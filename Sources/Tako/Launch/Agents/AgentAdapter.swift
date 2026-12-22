@@ -51,6 +51,13 @@ protocol AgentAdapter: Sendable {
     var historyFolder: String { get }
     /// Signs an account in, in a plain shell.
     var signInCommand: String { get }
+    /// Settings files and folders every account shares, linked to the default account's.
+    var sharedItems: [String] { get }
+    /// Everything one conversation keeps on disk, as paths under the config root: files and
+    /// folders, the transcript last. Empty when it isn't there.
+    func conversationItems(id: String, cwds: [String], root: URL) -> [String]
+    /// The project's own memory notes, as paths under the config root.
+    func memoryItems(cwds: [String]) -> [String]
     /// Fills a new account's root with the default one's shared settings (never its sign-in).
     func seed(_ directory: URL, from home: URL)
     /// The email an account's root is signed in as; nil when signed out.
@@ -89,6 +96,14 @@ extension SessionKind {
 }
 
 extension AgentAdapter {
+    var sharedItems: [String] { [] }
+    func memoryItems(cwds: [String]) -> [String] { [] }
+
+    /// The transcript alone, for CLIs that keep a conversation in one file.
+    func conversationItems(id: String, cwds: [String], root: URL) -> [String] {
+        transcriptFile(id: id, cwds: cwds, root: root).flatMap { ConversationCopy.path(of: $0, under: root) }.map { [$0] } ?? []
+    }
+
     /// Claude's "❯" and Codex's "›".
     var menuCursors: [String] { ["❯", "›"] }
 

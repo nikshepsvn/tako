@@ -10,7 +10,8 @@ import Foundation
 ///   is forwarded both ways.
 /// - Without one, the server starts at once and is forwarded transparently.
 /// - After each start the cache is refreshed from the real server; lists the agent was given from
-///   a stale cache are announced as changed. If the server exits, the next request starts it again.
+///   a stale cache are announced as changed. If the server exits, the next request starts it again,
+///   and the agent is told that what it held is gone (LazyMCPRestart.swift).
 func runLazyMCP(_ args: [String]) -> Never {
     let usage = "usage: ht mcp-lazy --name <name> [--env-keys A,B] -- <command> <args…>"
     guard let dash = args.firstIndex(of: "--"), dash + 1 < args.count else { fail(usage) }
@@ -45,9 +46,14 @@ func runLazyMCPConfig(_ args: [String]) -> Never {
               let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { exit(0) }
         let cwd = FileManager.default.currentDirectoryPath
         // Claude keeps local-scope servers under the repository's main checkout.
-        let projects = config["projects"] as? [String: Any] ?? [:]
-        let project = [gitRoot(cwd), cwd].compactMap { $0 }.first { projects[$0] != nil } ?? cwd
-        let servers = LazyMCP.claudeServers(config: config, projectPath: project, ht: ht, eager: eager)
+        let places = [gitRoot(cwd), cwd].compactMap { $0 }
+        var servers = LazyMCP.claudeServers(config: config, projectPath: LazyMCP.claudeProject(config, among: places), ht: ht, eager: eager)
+        // Another account, which the user chose to give the default account's servers too.
+        if env["HT_MCP_SHARED"] == "1", env["CLAUDE_CONFIG_DIR"] != nil,
+           let data = try? Data(contentsOf: home.appendingPathComponent(".claude.json")),
+           let shared = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            servers.merge(LazyMCP.sharedClaudeServers(from: shared, to: config, places: places, ht: ht)) { own, _ in own }
+        }
         guard !servers.isEmpty,
               let out = try? JSONSerialization.data(withJSONObject: ["mcpServers": servers], options: [.sortedKeys, .withoutEscapingSlashes])
         else { exit(0) }
@@ -80,16 +86,14 @@ private func selfPath() -> String {
 /// The main checkout's root for a repository or any of its worktrees.
 private func gitRoot(_ directory: String) -> String? {
     let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-    process.arguments = ["git", "-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"]
-    let output = Pipe()
-    process.standardOutput = output
-    process.standardError = FileHandle.nullDevice
-    guard (try? process.run()) != nil else { return nil }
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    let path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-    guard process.terminationStatus == 0, path.hasSuffix("/.git") else { return nil }
+    // Every Claude start waits for this one, so it skips Apple's stand-in; without developer
+    // tools, whatever git is on the PATH.
+    let git = GitBinary.installed
+    process.executableURL = URL(fileURLWithPath: git ?? "/usr/bin/env")
+    process.arguments = (git == nil ? ["git"] : []) + ["-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"]
+    guard let result = try? ChildProcess.run(process), result.succeeded else { return nil }
+    let path = String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard path.hasSuffix("/.git") else { return nil }
     return String(path.dropLast(5))
 }
 
@@ -133,11 +137,19 @@ private final class LazyProxy: @unchecked Sendable {
     private var hiddenReplies: [String: [String: Any]] = [:]
     private var hiddenWaiters: [String: DispatchSemaphore] = [:]
     private var hiddenCounter = 0
-    /// Last request to or reply from the server: one idle past `idleLimit` is stopped and starts
-    /// again on the next request, so a tool used once doesn't hold its memory (a whole Chrome,
-    /// for some) until the agent exits.
+    /// Tool calls among `pending`.
+    private var calls: Set<String> = []
+    /// Last request to or reply from the server: one idle past `LazyMCP.idleLimit` may be stopped
+    /// and starts again on the next request, so a tool used once doesn't hold its memory (a whole
+    /// Chrome, for some) while the Mac needs it.
     private var lastActivity = Date()
-    private static let idleLimit: TimeInterval = 600
+    /// The running server has been given a tool call, so it may hold state.
+    private var usedByAgent = false
+    /// A server that may have held state is gone and the agent hasn't been told: the next tool
+    /// call's reply says so.
+    private var loss: LazyMCP.Loss?
+    /// Checks for idleness only while a server runs, so a helper with none never wakes.
+    private let idle = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
 
     init(name: String, command: [String], cacheURL: URL) {
         self.name = name
@@ -162,8 +174,7 @@ private final class LazyProxy: @unchecked Sendable {
         }
         // An agent killed outright never closes our stdin when a grandchild still holds it.
         let watch = ParentWatch.start { [self] in shutDown(grace: 1) }
-        let idle = DispatchSource.makeTimerSource(queue: .global())
-        idle.schedule(deadline: .now() + 60, repeating: 60)
+        idle.schedule(deadline: .distantFuture)
         idle.setEventHandler { [self] in stopIfIdle() }
         idle.resume()
         while let line = readLine(strippingNewline: false) {
@@ -214,7 +225,7 @@ private final class LazyProxy: @unchecked Sendable {
             withState { self.directDiscover = (mcpRequestKey(id), version) }
         }
         if serverRunning {
-            if let id { forward(line, id: id) } else { sendToChild(line) }
+            if let id { forward(line, id: id, isCall: method == "tools/call") } else { sendToChild(line) }
             if method == "notifications/initialized", withState({ self.serverInitialize != nil }) {
                 DispatchQueue.global().async { self.refreshCache() }
             }
@@ -248,7 +259,7 @@ private final class LazyProxy: @unchecked Sendable {
             replyRPCError(id: id, "Couldn't start the \(name) MCP server (\(command.joined(separator: " "))).")
             return
         }
-        forward(line, id: id)
+        forward(line, id: id, isCall: method == "tools/call")
     }
 
     private func handleInitialize(_ message: [String: Any], line: String, id: Any?) {
@@ -273,12 +284,16 @@ private final class LazyProxy: @unchecked Sendable {
     }
 
     /// Sends an agent request to the server, failing it if there is no server to answer.
-    private func forward(_ line: String, id: Any) {
+    private func forward(_ line: String, id: Any, isCall: Bool = false) {
         let key = mcpRequestKey(id)
         let registered = withState { () -> Bool in
             guard self.child != nil else { return false }
             self.lastActivity = Date()
             self.pending[key] = id
+            if isCall {
+                self.calls.insert(key)
+                self.usedByAgent = true
+            }
             return true
         }
         guard registered, sendToChild(line) else {
@@ -292,8 +307,10 @@ private final class LazyProxy: @unchecked Sendable {
 
     private func stopIfIdle() {
         let process = withState { () -> Process? in
+            let idle = Date().timeIntervalSince(self.lastActivity)
             guard let child = self.child, self.pending.isEmpty, self.hiddenWaiters.isEmpty,
-                  Date().timeIntervalSince(self.lastActivity) > Self.idleLimit else { return nil }
+                  LazyMCP.mayStop(idleFor: idle, usedByAgent: self.usedByAgent, memoryShort: LazyMCP.memoryIsShort()) else { return nil }
+            if self.usedByAgent { self.loss = .idle(minutes: Int(idle / 60)) }
             return child
         }
         if let process { stopServer(process) }
@@ -317,7 +334,10 @@ private final class LazyProxy: @unchecked Sendable {
             self.child = process
             self.toChild = input.fileHandleForWriting
             self.serverInitialize = nil
+            self.usedByAgent = false
+            self.lastActivity = Date()
         }
+        idle.schedule(deadline: .now() + 60, repeating: 60, leeway: .seconds(20))
         Thread.detachNewThread { [self] in relayServerOutput(from: output, of: process) }
         guard replay else { return true }
         for line in handshake {
@@ -358,10 +378,14 @@ private final class LazyProxy: @unchecked Sendable {
             if self.child === process {
                 self.child = nil
                 self.toChild = nil
+                // Not stopped by us (`stopServer` lets go of it first).
+                if self.usedByAgent { self.loss = .exited }
             }
             guard self.child == nil else { return ([], []) }
+            self.idle.schedule(deadline: .distantFuture)
             let orphans = Array(self.pending.values), waiters = Array(self.hiddenWaiters.values)
             self.pending = [:]
+            self.calls = []
             self.hiddenWaiters = [:]
             return (orphans, waiters)
         }
@@ -445,8 +469,10 @@ private final class LazyProxy: @unchecked Sendable {
         }
         let key = mcpRequestKey(id)
         let hiddenKey = id as? String
+        var loss: LazyMCP.Loss?
         let waiter = withState { () -> DispatchSemaphore? in
             self.pending[key] = nil
+            if self.calls.remove(key) != nil { swap(&loss, &self.loss) }
             if key == self.directInitializeID {
                 self.directInitializeID = nil
                 self.serverInitialize = message["result"] as? [String: Any]
@@ -465,6 +491,14 @@ private final class LazyProxy: @unchecked Sendable {
         }
         // A late reply to one of our own timed-out hidden requests is not the agent's to see.
         if let text = id as? String, text.hasPrefix("ht-lazy-") { return }
+        if let loss {
+            if let told = LazyMCP.adding(LazyMCP.note(loss, server: name), to: message) {
+                writeToAgent(told)
+                return
+            }
+            // No room for it in this reply: the next one tells.
+            withState { if self.loss == nil { self.loss = loss } }
+        }
         writeToAgent(line)
     }
 
