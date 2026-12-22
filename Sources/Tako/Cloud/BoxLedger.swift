@@ -29,6 +29,8 @@ struct BoxLedger: Codable, Equatable {
     var runs: [Run] = []
     /// Create requests whose outcome isn't known yet, by the box's key, to repeat rather than redo.
     var creating: [String: Pending] = [:]
+    /// Starts boat took extra money for. Optional: files from before have none.
+    var extraStarts: [ExtraStart]?
 
     struct Pending: Codable, Equatable {
         var request: BoxCreateRequest
@@ -67,6 +69,7 @@ struct BoxLedger: Codable, Equatable {
 
     mutating func prune(now: Date) {
         runs.removeAll { !$0.isOpen(at: now) && $0.stopped(by: now) < now.addingTimeInterval(-Self.kept) }
+        extraStarts?.removeAll { $0.at < now.addingTimeInterval(-Self.kept) }
     }
 
     func hasOpenRun(at now: Date) -> Bool { runs.contains { $0.isOpen(at: now) } }
@@ -77,7 +80,8 @@ struct BoxLedger: Codable, Equatable {
     /// Dollars spent since midnight.
     func spentToday(now: Date, calendar: Calendar = .current) -> Double {
         let midnight = calendar.startOfDay(for: now)
-        return runs.reduce(0) { $0 + max(0, $1.stopped(by: now).timeIntervalSince(max($1.start, midnight))) * $1.dollarsPerSecond }
+        let extra = (extraStarts ?? []).filter { $0.at >= midnight }.reduce(0) { $0 + $1.dollars }
+        return runs.reduce(extra) { $0 + max(0, $1.stopped(by: now).timeIntervalSince(max($1.start, midnight))) * $1.dollarsPerSecond }
     }
 
     /// The seconds `box` may be told to run from now: what is left of today's limit once every

@@ -261,6 +261,24 @@ final class BoatProviderTests: XCTestCase {
         await assertThrows(.noAPIKey) { _ = try await bare.info("bx_23456789") }
     }
 
+    func testTheLimitsAnswerSaysWhatTheNextStartCosts() async throws {
+        BoatStubProtocol.handler = { _ in
+            (200, #"{"maxActiveSandboxes":100,"activeSandboxes":3,"canStart":true,"nextStartDollars":0.05,"startLimits":{"perMinute":12,"perHour":60,"perDay":200},"#
+                + #""starts":{"minute":{"limit":12,"used":2,"remaining":10},"hour":{"used":60,"remaining":0},"day":{"limit":200,"used":70,"remaining":130}}}"#)
+        }
+        let read = try await provider.limits(), account = try XCTUnwrap(read)
+        XCTAssertEqual(account.nextStartDollars, 0.05)
+        XCTAssertEqual(account.minute, .init(limit: 12, remaining: 10))
+        XCTAssertEqual(account.hour, .init(limit: 60, remaining: 0))
+        XCTAssertEqual(account.day, .init(limit: 200, remaining: 130))
+        BoatStubProtocol.handler = { _ in (200, #"{"canStart":true,"nextStartDollars":0}"#) }
+        let bare = try await provider.limits()
+        XCTAssertEqual(bare, BoxAccountLimits(canStart: true, nextStartDollars: 0))
+        BoatStubProtocol.handler = { _ in (200, #"{"canStart":false,"nextStartDollars":null}"#) }
+        let refused = try await provider.limits()
+        XCTAssertNil(refused?.nextStartDollars)
+    }
+
     /// Settings asks this of a key before saving it: only reads, and a key that may not see the
     /// account still counts.
     func testCheckingAKeyOnlyReads() async throws {
