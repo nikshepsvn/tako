@@ -308,7 +308,8 @@ struct CloudMoveQuestion: Sendable {
                 + "It may do no more without asking than it could here before, or than your own new agents can.")
             lines.append("Tako asks again if files that Claude loads or runs by itself aren't what this Mac has. \(Self.notFollowed)")
         }
-        lines.append(stops.isEmpty ? "Dev servers and commands it started don't come along." : "This ends \(stops.joined(separator: " and ")), and dev servers it started.")
+        lines.append("Commands and dev servers it has running, and subagents that haven't finished, end here and don't come along."
+            + (stops.isEmpty ? "" : " Now that is \(stops.joined(separator: " and "))."))
         if !sharing.isEmpty {
             lines.append("\(sharing.joined(separator: " and ")) \(sharing.count == 1 ? "works" : "work") in the same folder. A copy of all uncommitted changes there goes along, "
                 + "and from then on the two no longer see each other's changes.")
