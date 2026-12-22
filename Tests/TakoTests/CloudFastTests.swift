@@ -794,6 +794,18 @@ final class CloudFastTests: XCTestCase {
         XCTAssertTrue(ahead.body.contains("$0.90 of today's $1.00") && ahead.body.contains("5 boxes are running"), ahead.body)
     }
 
+    func testTheLimitReachedIsSaidOnceForAllBoxes() {
+        var said = LimitReached.Said()
+        let now = Date(), stop = BoxStop.dailyLimit(dollars: 1)
+        XCTAssertNil(said.news(["a": .idle(minutes: 20)], now: now))
+        let news = said.news(["a": stop, "b": stop, "c": .noPanes], now: now)
+        XCTAssertEqual(news, LimitReached(boxes: 2, limit: 1))
+        XCTAssertTrue(news?.body.hasPrefix("2 boxes stopped at $1.00; files on them are kept.") == true, news?.body ?? "")
+        XCTAssertNil(said.news(["d": stop], now: now.addingTimeInterval(60)), "one that took a minute longer")
+        XCTAssertEqual(said.news(["d": .dailyLimit(dollars: 2)], now: now)?.limit, 2, "the user raised it, and that is used too")
+        XCTAssertEqual(said.news(["d": .dailyLimit(dollars: 2)], now: now.addingTimeInterval(86_400))?.boxes, 1, "another day")
+    }
+
     func testRaisingTheLimitCountsForOneDayAndOnce() {
         let defaults = UserDefaults.standard, old = defaults.object(forKey: CloudSettings.raisedKey)
         defer { defaults.set(old, forKey: CloudSettings.raisedKey) }

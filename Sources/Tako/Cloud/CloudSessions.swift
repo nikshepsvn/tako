@@ -82,6 +82,7 @@ final class CloudSessions {
     private var preparing: [String: Int] = [:]
     /// Starts under way, by agent: until they are over, one may still appear on its box.
     private var starting: [UUID: Int] = [:]
+    private var limitReached = LimitReached.Said()
     private static var lookedForLeftovers = false
     private let gate = SetupGate()
     /// Starts under way, by session id: what their panes are told.
@@ -692,8 +693,13 @@ final class CloudSessions {
             let report = await self.boxes.heartbeat(activity, settled: settled)
             self.tickInFlight = false
             for (key, warning) in report.warnings { self.warn(byProject[key] ?? [], warning) }
-            if let ahead = report.limit { sessions.first?.store?.notifier.postCloudLimit(ahead) }
+            if let ahead = report.limit {
+                sessions.first?.store?.notifier.postCloudLimit(title: ahead.title, body: ahead.body, limit: ahead.limit)
+            }
             for (key, reason) in report.stopped { self.boxStopped(key, reason, panes: byProject[key] ?? []) }
+            if let store = sessions.first?.store, let reached = self.limitReached.news(report.stopped) {
+                store.notifier.postCloudLimit(title: reached.title, body: reached.body, limit: reached.limit)
+            }
             await self.settleCaps(report.stopped)
         }
     }
@@ -766,8 +772,9 @@ final class CloudSessions {
             endTurn(session, reason.note)
         }
         switch reason {
-        case .dailyLimit, .swarmLimit, .silent: notify(sessions.first, reason.note)
-        case .idle, .noPanes, .byUser, .itself: break
+        case .swarmLimit, .silent: notify(sessions.first, reason.note)
+        // The daily limit stops every box, and is said once for all (`LimitReached`).
+        case .dailyLimit, .idle, .noPanes, .byUser, .itself: break
         }
     }
 

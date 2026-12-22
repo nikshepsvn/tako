@@ -385,7 +385,7 @@ a twelfth of a box's memory is free, its cards say so with the numbers. Tako nev
 
 **The daily limit** (`DailyLimit`). Tako warns when about 60 and about 10 minutes are left at the current
 number of boxes. "Raise for Today" on the notification, or the Run menu, adds one more daily limit until
-midnight. No tool, `ht` command or agent can do it.
+midnight. When the limit stops boxes, one notification says so for all of them, with the same button. No tool, `ht` command or agent can do it.
 
 **Times** (`StartTimes`). `cloud/timings.json` keeps the last 50 starts: step names, milliseconds, and
 whether the box was running, stopped, copied or new. `ht doctor` shows the last start with its slowest
