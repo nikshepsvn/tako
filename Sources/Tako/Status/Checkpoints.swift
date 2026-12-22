@@ -329,8 +329,7 @@ enum CheckpointError: Error, Equatable, CustomStringConvertible {
 /// A small Git runner with its own environment, independent of AppKit so the logic built on it
 /// is tested anywhere Git is installed.
 enum Git {
-    static let executable = ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"]
-        .first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/git"
+    static var executable: String { GitBinary.path }
 
     /// Snapshots need an author even on machines with no Git identity configured.
     static let identity = [

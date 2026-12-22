@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 /// Large files Git doesn't track (renders, models, archives) are left out of checkpoints: every
@@ -84,8 +83,12 @@ extension Checkpoints {
     /// The regular file at `path` as it is now; nil when there is none.
     static func skippedFile(_ path: String, root: String) -> Skipped? {
         guard let info = fileInfo((root as NSString).appendingPathComponent(path)), info.st_mode & S_IFMT == S_IFREG else { return nil }
-        return Skipped(path: path, bytes: info.st_size,
-                       modified: Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec))
+        #if canImport(Darwin)
+        let modified = info.st_mtimespec
+        #else
+        let modified = info.st_mtim
+        #endif
+        return Skipped(path: path, bytes: Int64(info.st_size), modified: Int64(modified.tv_sec) * 1_000_000_000 + Int64(modified.tv_nsec))
     }
 
     /// `lstat`: a link is itself, not what it points to.
