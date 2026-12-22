@@ -64,10 +64,19 @@ struct Reclaimable: Equatable, Sendable {
     var worktrees: [Worktree] = []
     /// Unused ones that hold work, which only the user can judge.
     var holdingWork = 0
-    /// Which folders are in use couldn't be read, so no worktree is offered.
+    /// Which folders are in use couldn't be told, so no worktree is offered.
     var worktreesUnknown = false
     var checkpointAgents = 0
     var checkpointBytes: Int64 = 0
+
+    /// The same with no worktree offered, for when Tako can't know which are in use.
+    func withoutWorktrees() -> Reclaimable {
+        var copy = self
+        copy.worktrees = []
+        copy.holdingWork = 0
+        copy.worktreesUnknown = true
+        return copy
+    }
 
     func describe() -> String {
         var parts: [String] = []

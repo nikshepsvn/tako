@@ -51,5 +51,11 @@ final class ReclaimableTests: XCTestCase {
         XCTAssertTrue(text.contains("1 unused worktree has nothing left to lose, up to 2 GB"), text)
         XCTAssertFalse(text.contains("gone"), "removed since it was measured")
         XCTAssertTrue(text.contains("Checkpoints of 3 closed agents hold 1.5 GB"), text)
+
+        // Some saved session couldn't be read: its worktree must not be offered.
+        let unsure = some.withoutWorktrees().describe()
+        XCTAssertFalse(unsure.contains("nothing left to lose") || unsure.contains("isn't merged"), unsure)
+        XCTAssertTrue(unsure.contains("couldn't tell which worktrees are in use"), unsure)
+        XCTAssertTrue(unsure.contains("Checkpoints of 3 closed agents"), unsure)
     }
 }
