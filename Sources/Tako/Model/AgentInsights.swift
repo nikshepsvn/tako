@@ -253,10 +253,13 @@ enum TestCommand {
 
     /// "48 passed", "3 failed, 45 passed", "Tests: 2 failed" — the line a human would look for.
     static func summary(from output: String, passed: Bool) -> String {
-        let lines = output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
         let keywords = ["passed", "failed", "failing", "passing", "tests", "error"]
-        if let line = lines.reversed().first(where: { line in keywords.contains { line.lowercased().contains($0) } && line.count < 140 }) {
-            return line
+        // From the end, where it usually is, and no further than it takes.
+        for line in output.split(whereSeparator: \.isNewline).reversed() {
+            let lowered = line.lowercased()
+            guard keywords.contains(where: { lowered.contains($0) }) else { continue }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.count < 140 { return trimmed }
         }
         return passed ? "tests passed" : "tests failed"
     }

@@ -167,7 +167,7 @@ extension SessionStore {
     func dropAllApprovals(for session: TerminalSession) {
         queuedApprovals.removeValue(forKey: session.id)?.forEach { $0.approval.reply(ControlResponse.success()) }
         dropApproval(for: session)
-        session.approvalPlace = nil
+        if session.approvalPlace != nil { session.approvalPlace = nil }
     }
 
     /// How each held request ended and how long it waited, in events.jsonl: the record of
@@ -183,7 +183,7 @@ extension SessionStore {
     /// After a beat, so keys meant for the dialog just released land there first.
     private func holdNextApproval(for session: TerminalSession) {
         guard queuedApprovals[session.id]?.isEmpty == false else {
-            session.approvalPlace = nil
+            if session.approvalPlace != nil { session.approvalPlace = nil }
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self, weak session] in

@@ -117,13 +117,17 @@ func registryBusyIsStale(writtenAt: Date?, lastHookAt: Date, now: Date = Date())
 
 /// First meaningful line of an agent's last message, used as the row summary.
 func summarize(_ text: String, limit: Int = 140) -> String? {
-    let plain = text.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
-    let lines = plain.split(whereSeparator: \.isNewline)
-        .map { $0.trimmingCharacters(in: .whitespaces) }
-        .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "#*`>-• ")) }
-        .filter { !$0.isEmpty }
-    guard let first = lines.first else { return nil }
-    return first.count > limit ? String(first.prefix(limit - 1)) + "…" : first
+    // Line by line, only as far as the first one that says something: agents' closing messages are long.
+    var rest = text[...]
+    while !rest.isEmpty {
+        let line = rest.prefix { !$0.isNewline }
+        rest = rest[line.endIndex...].dropFirst()
+        let first = line.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: .whitespaces)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#*`>-• "))
+        if !first.isEmpty { return first.count > limit ? String(first.prefix(limit - 1)) + "…" : first }
+    }
+    return nil
 }
 
 /// Terminal titles from agents carry spinner glyphs; keep the words.
