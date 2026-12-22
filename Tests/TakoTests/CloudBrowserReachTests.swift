@@ -69,6 +69,15 @@ final class CloudBrowserReachTests: XCTestCase {
         XCTAssertEqual(reach(grants: [.init(address: .localhost, port: 5432)]).verdict(host: "localhost", port: 5432), .open([.localhost]))
     }
 
+    func testARefusalTellsTheBoxNothingOfTheNetwork() {
+        let known = reach(names: ["nas.local": ["192.168.1.23"]]).verdict(host: "nas.local", port: 80)
+        let unknown = reach().verdict(host: "nas.local", port: 80)
+        guard case .refused(let here) = known, case .refused(let nowhere) = unknown else { return XCTFail("let through") }
+        XCTAssertFalse(here.explanation.contains("192.168"), here.explanation)
+        XCTAssertEqual(here.explanation, nowhere.explanation, "whether the name exists isn't told either")
+        XCTAssertEqual(here.address, "192.168.1.23:80", "the user's menu says what they would open")
+    }
+
     // MARK: - The proxy, over real sockets
 
     /// A page's redirect or script is another connection, so it meets the same rules.
@@ -89,10 +98,11 @@ final class CloudBrowserReachTests: XCTestCase {
         // A name that changes its mind is looked up, and judged, each time.
         XCTAssertEqual(try Socks.connect(port, "rebind.test", 3000), 0)
         XCTAssertEqual(try Socks.connect(port, "rebind.test", 3000), 2)
+        XCTAssertEqual(try Socks.connect(port, "nowhere.test", 80), 2, "no such name is told no differently")
         XCTAssertEqual(try Socks.connect(port, "localhost", 3000, command: 3), 7, "no UDP")
         for _ in 0..<50 where server.count < 2 { try await Task.sleep(nanoseconds: 20_000_000) }
         XCTAssertEqual(server.count, 2)
-        XCTAssertEqual(proxy.refused(since: .distantPast).count, 3)
+        XCTAssertEqual(proxy.refused(since: .distantPast).count, 4)
         XCTAssertTrue(proxy.refused(since: Date()).isEmpty)
     }
 

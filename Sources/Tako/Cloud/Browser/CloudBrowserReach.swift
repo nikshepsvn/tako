@@ -225,16 +225,16 @@ struct CloudBrowserReach: Sendable {
 }
 
 extension CloudBrowserReach.Refusal {
-    /// For the agent, whose tool shows only that the connection failed.
+    /// For the agent, whose tool shows only that the connection failed. Names nothing it didn't ask for.
     var explanation: String {
         switch self {
         case .notOnBox(let port):
             return "localhost:\(port) was not opened: in this browser localhost is your box, and Tako sees no server of an agent on port \(port) there. "
                 + "Start it, or give Tako some seconds to notice one you just started. The user's Mac has its own localhost, which you can't reach"
-        case .local(let host, let address, let port):
-            let name = IPAddress(host) == nil ? "\(host.prefix(100)) (\(address))" : "\(address)"
-            return "\(name):\(port) was not opened: it is on the user's own network, which a browser of a cloud agent can't reach"
-        case .notFound(let host): return "\(host.prefix(100)) was not opened: there is no such name"
+        // One answer for both: which names this network has, and where, is not the box's to know.
+        case .local(let host, _, _), .notFound(let host):
+            return "\(host.prefix(100)) was not opened: it isn't an address on the internet. A browser of a cloud agent opens the internet "
+                + "and its own box, and nothing on the user's network"
         }
     }
 

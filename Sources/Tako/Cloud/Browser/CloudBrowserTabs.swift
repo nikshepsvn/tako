@@ -55,7 +55,8 @@ struct CloudBrowserTabs: CloudBrowserHost {
 
     @MainActor func refused(since: Date) async -> [String] {
         guard let box = CloudBrowsers.shared.box(of: agent), let proxy = CloudBrowsers.shared.proxy(for: box) else { return [] }
-        return proxy.refused(since: since).prefix(5).map { "Tako: " + $0.explanation + "." }
+        var told: Set<String> = []
+        return proxy.refused(since: since).map(\.explanation).filter { told.insert($0).inserted }.prefix(5).map { "Tako: " + $0 + "." }
     }
 
     func startHelper(_ tabs: [CloudBrowserTab]) async -> Result<any CloudBrowserTooling, MCPToolError> {

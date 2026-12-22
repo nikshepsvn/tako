@@ -101,7 +101,7 @@ final class CloudBrowserProxy: @unchecked Sendable {
 
 /// One proxied connection. Everything runs on the proxy's queue.
 private final class SocksConnection: @unchecked Sendable {
-    private enum Reply: UInt8 { case connected = 0, failed = 1, notAllowed = 2, unreachable = 4, refused = 5, unsupported = 7 }
+    private enum Reply: UInt8 { case connected = 0, failed = 1, notAllowed = 2, refused = 5, unsupported = 7 }
 
     var decide: ((String, UInt16, @escaping @Sendable (CloudBrowserReach.Verdict) -> Void) -> Void)?
     var onClose: (() -> Void)?
@@ -185,7 +185,7 @@ private final class SocksConnection: @unchecked Sendable {
             queue.async { [self] in
                 guard !closed else { return }
                 switch verdict {
-                case .refused(.notFound): answer(.unreachable)
+                // One reply for every reason: a page can tell them apart.
                 case .refused: answer(.notAllowed)
                 case .box(let local): dial([.localhost], local)
                 case .open(let addresses): dial(addresses, port)
