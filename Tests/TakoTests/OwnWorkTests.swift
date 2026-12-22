@@ -136,11 +136,41 @@ final class OwnWorkTests: XCTestCase {
         fixture.commit(other, "y.txt")
         fixture.git(root, "fetch", "-q", other, "main")
         let tree = fixture.worktree("agent", from: "FETCH_HEAD")
-        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main"), nothing)
+        // Nothing here shows that the two commits are still anywhere else, so they are warned about.
+        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main")?.unmerged, 2)
         XCTAssertEqual(Review.diffStat(at: tree, base: "main")?.files, 0)
         fixture.commit(tree, "mine.txt")
-        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main")?.unmerged, 1)
+        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main")?.unmerged, 3)
         XCTAssertEqual(Review.diffStat(at: tree, base: "main")?.files, 1)
+    }
+
+    /// Started from a remote branch that was later deleted unmerged: this is the last copy.
+    func testWorkWhoseRemoteBranchIsGoneIsAtRisk() {
+        fixture.addOrigin()
+        fixture.git(root, "checkout", "-q", "-b", "feat/x")
+        fixture.commit(root, "feature.txt")
+        fixture.git(root, "push", "-q", "origin", "feat/x")
+        fixture.git(root, "checkout", "-q", "main")
+        fixture.git(root, "branch", "-q", "-D", "feat/x")
+        let tree = fixture.worktree("agent", from: "origin/feat/x")
+        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main"), nothing)
+        fixture.git(root, "push", "-q", "origin", "--delete", "feat/x")
+        XCTAssertEqual(WorkAtRisk.evaluate(at: tree, base: "main")?.unmerged, 1)
+    }
+
+    /// Reopening costs no extra git: where a branch began is read from git's own log file.
+    func testReopenedWorktreeAsksGitNoMore() {
+        let tree = fixture.worktree("agent")
+        fixture.commit(tree, "mine.txt")
+        func calls() -> [String] {
+            var asked: [String] = []
+            _ = WorkAtRisk.evaluate(at: tree, base: "main", git: { asked.append($0.count > 2 ? $0[2] : ""); return runGit($0) })
+            return asked
+        }
+        let before = calls()
+        fixture.git(root, "worktree", "remove", tree)
+        fixture.git(root, "worktree", "add", "-q", tree, "tako/agent")
+        XCTAssertEqual(calls(), before)
     }
 
     func testPushedWorkIsSafeButStillShowsInTheDiff() {
