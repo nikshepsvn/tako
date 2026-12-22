@@ -204,7 +204,8 @@ final class ApprovalFlowTests: XCTestCase {
 
     func testConfirmationsWaitTheirTurn() throws {
         let queue = AgentConfirmations(notifier: AttentionNotifier(sink: RecordingNotificationSink())) { nil }
-        var answers: [String] = []
+        var answers: [String] = [], now: TimeInterval = 100
+        queue.clock = { now }
         _ = queue.ask("First?", "a") { answers.append("first \($0)") }
         _ = queue.ask("Second?", "b") { answers.append("second \($0)") }
         XCTAssertFalse(queue.waiting[1].panel.isVisible)
@@ -212,8 +213,35 @@ final class ApprovalFlowTests: XCTestCase {
         XCTAssertEqual(answers, ["first false"])
         XCTAssertEqual(queue.waiting.map(\.title), ["Second?"])
         XCTAssertEqual(queue.waiting.first?.panel.isVisible, true)
+        now += 1
         try XCTUnwrap(queue.waiting.first?.buttons).allow.performClick(nil)
         XCTAssertEqual(answers, ["first false", "second true"])
+    }
+
+    /// A press under way when an agent takes its question back must not allow the one that follows.
+    func testAllowIsIgnoredForAMomentWhenAQuestionTakesAnothersPlace() throws {
+        let queue = AgentConfirmations(notifier: AttentionNotifier(sink: RecordingNotificationSink())) { nil }
+        var answers: [String] = [], now: TimeInterval = 100
+        queue.clock = { now }
+        let takeBack = queue.ask("First?", "a") { answers.append("first \($0)") }
+        _ = queue.ask("Second?", "b") { answers.append("second \($0)") }
+        _ = queue.ask("Third?", "c") { answers.append("third \($0)") }
+        takeBack()
+        now += 0.2
+        try XCTUnwrap(queue.waiting.first?.buttons).allow.performClick(nil)
+        XCTAssertEqual(answers, ["first false"], "too soon to be meant for the second")
+        now += 0.4
+        try XCTUnwrap(queue.waiting.first?.buttons).allow.performClick(nil)
+        try XCTUnwrap(queue.waiting.first?.buttons).deny.performClick(nil)
+        XCTAssertEqual(answers, ["first false", "second true", "third false"], "a no counts at once")
+
+        now += 0.1
+        _ = queue.ask("Asked again?", "d") { answers.append("again \($0)") }
+        try XCTUnwrap(queue.waiting.first?.buttons).allow.performClick(nil)
+        XCTAssertEqual(answers.count, 3, "it came up right where the last one was")
+        now += 0.6
+        try XCTUnwrap(queue.waiting.first?.buttons).allow.performClick(nil)
+        XCTAssertEqual(answers.last, "again true")
     }
 
     // MARK: - Fixtures

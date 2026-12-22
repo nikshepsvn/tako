@@ -7,8 +7,6 @@ final class StartupGate {
     private(set) var approvedFolders: Set<String> = []
     /// Agents whose trust prompt Tako answers yes, because the user approved their folder.
     private(set) var autoTrust: Set<UUID> = []
-    /// Starts waiting on the user's answer for a folder: one question however many start calls ask.
-    private var waiting: [String: [(Bool) -> Void]] = [:]
     private var answeredAt: [UUID: Date] = [:]
 
     func isApproved(_ folder: String) -> Bool { approvedFolders.contains(FolderTrust.standardized(folder)) }
@@ -17,19 +15,6 @@ final class StartupGate {
     func forget(_ id: UUID) {
         autoTrust.remove(id)
         answeredAt[id] = nil
-    }
-
-    /// Asks `ask` once per folder; every call made while that question is open gets its answer.
-    func whenAnswered(_ folder: String, ask: (@escaping (Bool) -> Void) -> Void, then: @escaping (Bool) -> Void) {
-        let key = FolderTrust.standardized(folder)
-        if waiting[key] != nil { waiting[key]?.append(then); return }
-        waiting[key] = [then]
-        ask { [weak self] approved in
-            guard let self else { return }
-            if approved { self.approvedFolders.insert(key) }
-            let callers = self.waiting.removeValue(forKey: key) ?? []
-            callers.forEach { $0(approved) }
-        }
     }
 
     /// Whether to press yes on `id`'s trust prompt now: once every few seconds, as the prompt

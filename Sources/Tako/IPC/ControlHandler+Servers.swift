@@ -49,7 +49,7 @@ extension ControlHandler {
         guard let target = resolve(request.target) else { return reply(notFound(request.target)) }
         guard target.kind == .server else { return reply(.failure("agents can only restart servers")) }
         target.restart()
-        store.reportServer(target, did: "restarted", settle: SessionStore.portSettle, reply: reply)
+        store.reportServer(target, did: "restarted", reply: reply)
     }
 
     /// An agent may end what it started, and only that: the user's servers and other agents' stay.
@@ -80,8 +80,6 @@ extension ControlHandler {
 extension SessionStore {
     /// How long a start waits for a port or an exit before saying "no port yet".
     static let serverWait: TimeInterval = 15
-    /// After a restart, ports seen this soon can still be the old process's.
-    static let portSettle: TimeInterval = 4
 
     /// A live server already running `command` in `folder`.
     func runningServer(_ command: String, in folder: String) -> TerminalSession? {
@@ -93,19 +91,20 @@ extension SessionStore {
     }
 
     /// Replies once `server` listens on a port, exits, or `limit` passes.
-    func reportServer(_ server: TerminalSession, did: String, settle: TimeInterval = 0, limit: TimeInterval = SessionStore.serverWait,
+    func reportServer(_ server: TerminalSession, did: String, limit: TimeInterval = SessionStore.serverWait,
                       since start: Date = Date(), reply: @escaping (ControlResponse) -> Void) {
         let waited = Date().timeIntervalSince(start)
-        if let outcome = serverOutcome(server, did: did, portsCount: waited >= settle, waited: waited >= limit ? limit : nil) { return reply(outcome) }
+        if let outcome = serverOutcome(server, did: did, portsCount: server.portsSeen.areCurrent, waited: waited >= limit ? limit : nil) { return reply(outcome) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return reply(.failure("Tako is closing")) }
-                self.reportServer(server, did: did, settle: settle, limit: limit, since: start, reply: reply)
+                self.reportServer(server, did: did, limit: limit, since: start, reply: reply)
             }
         }
     }
 
-    /// What to say about `server` now, or nil to keep waiting. `waited` is set once the wait is over.
+    /// What to say about `server` now, or nil to keep waiting. `waited` is set once the wait is
+    /// over. `portsCount`: the ports seen are the new process's (`PortsSeen`).
     func serverOutcome(_ server: TerminalSession, did: String, portsCount: Bool, waited: TimeInterval?) -> ControlResponse? {
         let name = "@\(server.label)", folder = abbreviateHome(server.spec.workPath)
         guard sessions.contains(where: { $0 === server }) else { return .failure("\(name) was closed before it came up") }
@@ -117,6 +116,9 @@ extension SessionStore {
         } else if portsCount, !server.ports.isEmpty {
             let addresses = server.ports.map { "http://localhost:\($0)" }.joined(separator: ", ")
             response = .success(text: "\(name) \(did) and listens on \(addresses), in \(folder)")
+        } else if let waited, !portsCount {
+            response = .success(text: "\(name) \(did) and is running in \(folder), but Tako can't tell its port yet: "
+                + "the process it replaced may still be on its way out. Check server_logs, or wait_for its ready line with pattern")
         } else if let waited {
             response = .success(text: "\(name) \(did) and is running in \(folder), but has opened no port\(waited > 0 ? " after \(Int(waited)) s" : ""). "
                 + "If it should serve one, check server_logs, or wait_for its ready line with pattern")

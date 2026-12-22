@@ -123,6 +123,19 @@ final class MCPToolTableTests: XCTestCase {
         }
     }
 
+    func testARequestCancelledWhileConnectingIsNeverSent() throws {
+        var ends: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &ends), 0)
+        defer { ends.forEach { close($0) } }
+        let cancel = ControlRequestCancel()
+        cancel.cancel()
+        XCTAssertThrowsError(try exchange(ControlRequest(cmd: .new), on: ends[0], timeout: 1, cancel: cancel)) { error in
+            guard case SocketClientError.cancelled? = error as? SocketClientError else { return XCTFail("\(error)") }
+        }
+        var byte: UInt8 = 0
+        XCTAssertEqual(recv(ends[1], &byte, 1, MSG_PEEK | MSG_DONTWAIT), -1, "Tako must see nothing of it")
+    }
+
     // MARK: - Helpers
 
     /// Accepts connections and never answers.

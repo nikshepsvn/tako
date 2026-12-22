@@ -79,6 +79,47 @@ final class AgentServerToolTests: XCTestCase {
         XCTAssertTrue(fixture.store.agentTools.questions.isEmpty)
     }
 
+    private func delegate(_ task: String, call: String? = nil) -> ControlRequest {
+        var request = ControlRequest(cmd: .new)
+        request.kind = "claude"
+        request.text = task
+        request.cwd = folder
+        request.call = call
+        return request
+    }
+
+    func testAnAgentsStartIsAskedOnceAndCancelledWithItsCallers() {
+        let fixture = AgentToolFixture(folder: folder)
+        var answers: [(Bool) -> Void] = [], dismissed = 0
+        fixture.store.confirmHandler = { [store = fixture.store] _, _, done in
+            answers.append(done)
+            store.agentTools.dismissQuestion = { dismissed += 1 }
+        }
+        let replies = ReplyBox()
+        fixture.handler.handle(delegate("fix it", call: "agent-1"), reply: replies.add)
+        fixture.handler.handle(delegate("fix it", call: "agent-2"), reply: replies.add)
+        XCTAssertEqual(answers.count, 1, "a retry joins the question")
+        fixture.handler.handle(delegate("test it"), reply: replies.add)
+        XCTAssertEqual(answers.count, 2, "another task is another question")
+        HeldCalls.callerLeft("agent-1")
+        XCTAssertEqual(dismissed, 0)
+        HeldCalls.callerLeft("agent-2")
+        XCTAssertEqual(dismissed, 1)
+        answers[0](true)
+        XCTAssertEqual(fixture.store.sessions.count, 2, "nobody waits for that agent any more")
+        XCTAssertEqual(replies.all.compactMap(\.error), ["cancelled", "cancelled"])
+    }
+
+    func testACallerGoneBeforeTheQuestionIsNeverAskedFor() {
+        let fixture = AgentToolFixture(folder: folder)
+        fixture.store.confirmHandler = { _, _, _ in XCTFail("nobody waits for the answer") }
+        HeldCalls.callerLeft("gone-1")
+        let replies = ReplyBox()
+        for _ in 0..<2 { fixture.handler.handle(delegate("fix it", call: "gone-1"), reply: replies.add) }
+        XCTAssertEqual(replies.all.compactMap(\.error), ["cancelled", "cancelled"])
+        XCTAssertTrue(fixture.store.agentTools.questions.isEmpty)
+    }
+
     func testAQuestionIsTakenDownAfterItsLimit() {
         let fixture = AgentToolFixture(folder: folder)
         var asked = 0
@@ -112,6 +153,8 @@ final class AgentServerToolTests: XCTestCase {
 
         web.ports = [5173]
         XCTAssertNil(store.serverOutcome(web, did: "restarted", portsCount: false, waited: nil), "the old process's port")
+        let unknown = store.serverOutcome(web, did: "restarted", portsCount: false, waited: 15)?.text ?? ""
+        XCTAssertTrue(unknown.contains("can't tell its port yet") && !unknown.contains("5173"), unknown)
         XCTAssertTrue(store.serverOutcome(web, did: "started", portsCount: true, waited: nil)?.text?.contains("http://localhost:5173") == true)
 
         store.agentTools.outputReader = { _, _ in "> dev\nError: listen EADDRINUSE :5173\n\n" }
@@ -119,6 +162,23 @@ final class AgentServerToolTests: XCTestCase {
         let failed = store.serverOutcome(web, did: "started", portsCount: true, waited: nil)
         XCTAssertEqual(failed?.ok, false)
         XCTAssertTrue(failed?.error?.contains("exited (1)") == true && failed?.error?.contains("EADDRINUSE") == true, failed?.error ?? "")
+    }
+
+    func testPortsCountOnlyFromALookThatBeganAfterTheOldProcessHadGone() {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        var seen = PortsSeen()
+        XCTAssertTrue(seen.areCurrent, "never restarted, so there is nothing else they could be")
+        let first = seen.restarted()
+        seen.looked(at: start)
+        XCTAssertFalse(seen.areCurrent, "it is still exiting")
+        seen.oldProcessGone(restart: first, at: start.addingTimeInterval(1))
+        XCTAssertFalse(seen.areCurrent, "the last look was before it had gone")
+        seen.looked(at: start.addingTimeInterval(2))
+        XCTAssertTrue(seen.areCurrent)
+        _ = seen.restarted()
+        seen.oldProcessGone(restart: first, at: start.addingTimeInterval(3))
+        seen.looked(at: start.addingTimeInterval(4))
+        XCTAssertFalse(seen.areCurrent, "news of an earlier restart says nothing of this one")
     }
 
     func testAgentsStopOnlyServersTheyStarted() {

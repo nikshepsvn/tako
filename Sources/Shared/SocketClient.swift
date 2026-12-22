@@ -99,11 +99,22 @@ func sendControlRequest(_ request: ControlRequest, socketPath: String = ControlP
         }
     }
     guard connected == 0 else { throw SocketClientError.connectFailed(socketPath) }
+    return try exchange(request, on: fd, timeout: timeout, cancel: cancel)
+}
 
+/// Sends `request` on a connected socket and reads the reply.
+func exchange(_ request: ControlRequest, on fd: Int32, timeout: Int? = nil, cancel: ControlRequestCancel? = nil) throws -> ControlResponse {
     var line = try JSONEncoder().encode(request)
     line.append(0x0A)
+    // Cancelled while connecting: hanging up did nothing then, as there was no connection yet. From
+    // here on it does, and a write to a socket hung up on must fail rather than end this process.
+    var noSigPipe: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    if cancel?.isCancelled == true { throw SocketClientError.cancelled }
     let written = line.withUnsafeBytes { write(fd, $0.baseAddress, line.count) }
-    guard written == line.count else { throw SocketClientError.writeFailed }
+    guard written == line.count else {
+        throw cancel?.isCancelled == true ? SocketClientError.cancelled : SocketClientError.writeFailed
+    }
 
     let asked = Date()
     let raw = readLine(fd: fd)
