@@ -984,6 +984,8 @@ final class CloudSessions {
 
     /// Ends what a move that was cut off left on a box.
     func endCopy(of id: UUID, project: CloudProject) async { await moves.end(id, on: project) }
+    /// And takes away its folder there. False when that may still be there.
+    func takeBack(_ record: MoveRecord) async -> Bool { await moves.takeBack(record) }
     /// The same for what it had packed on a box where the agent goes on.
     func clearMove(of id: UUID, project: CloudProject) async { await moves.clear(id, on: project) }
 

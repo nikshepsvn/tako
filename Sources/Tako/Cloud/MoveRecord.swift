@@ -33,6 +33,23 @@ struct MoveRecord: Codable, Equatable {
     var box: Int?
     /// What the agent is told once it is at its new place.
     var notice: String?
+    /// Written before any of it is there, so nothing a crash leaves is without a name.
+    var copied: Copied?
+
+    /// What a move puts at the new place, and what it was when it was packed.
+    struct Copied: Codable, Equatable {
+        /// The agent's folder; on a box as seen from the project's clone.
+        var path: String
+        var branch: String
+        var commit: String
+        var tree: String
+        /// The transcript's hash.
+        var talk: String
+        /// The account's folder on a box (`BoxSignIn.claudeHome`).
+        var claudeHome: String?
+        /// Its other branches, and the commit of each.
+        var others: [String: String] = [:]
+    }
 
     var project: CloudProject { CloudProject(root: projectRoot, name: projectName, box: box ?? 1) }
     var hasSwitched: Bool { step == .switched && new != nil }
@@ -42,6 +59,31 @@ struct MoveRecord: Codable, Equatable {
     var leavesCopyOnBox: Bool { direction == .toBox ? !hasSwitched && step >= .sending : hasSwitched }
     /// The agent goes on there, and beside it may lie what the move had packed.
     var leavesParcelOnBox: Bool { direction == .toMac && !hasSwitched && step >= .packing }
+
+    /// What a move that was cut off had put on this Mac and is still here, by name. It is only named,
+    /// never deleted: the box may be gone by now, and then this is all there is. Blocking: asks git.
+    func leftHere() -> String? {
+        guard direction == .toMac, !hasSwitched, let new else { return nil }
+        func has(_ arguments: [String]) -> Bool { Git.run(["for-each-ref", "--count=1"] + arguments, at: projectRoot)?.isEmpty == false }
+        var names = FileManager.default.fileExists(atPath: new.workPath) ? ["the folder \(abbreviateHome(new.workPath))"] : []
+        if let copied {
+            let branches = [(copied.branch, copied.commit)] + copied.others.sorted { $0.key < $1.key }
+            names += branches.filter { has(["--contains", $0.1, "refs/heads/" + $0.0]) }.map { "branch \($0.0)" }
+        }
+        let refs = MoveLanding.refs(new.workPath)
+        if has([refs]) { names.append("commits under \(refs)") }
+        guard !names.isEmpty else { return nil }
+        return BoxText.printable(names.prefix(20).joined(separator: ", ")) + (names.count > 20 ? " and \(names.count - 20) more" : "")
+    }
+
+    /// What the agent's card says of a move that Tako didn't live to finish. `left`: what is still
+    /// at the place it didn't get to.
+    func afterCrash(left: String?) -> String {
+        let place = home.isCloud ? "in the cloud" : "on this Mac"
+        if hasSwitched { return "Tako stopped during its move, which was done: it goes on \(place)" }
+        return "Tako stopped during its move, so it goes on \(place), where it was"
+            + (left.map { ". What had arrived \(direction == .toBox ? "on the box" : "here") is a copy: \($0)" } ?? "")
+    }
 }
 
 extension LaunchSpec {

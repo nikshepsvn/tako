@@ -188,6 +188,19 @@ final class MoveBoxes {
         _ = try? await provider.run(box, command: MoveScripts.clear, env: ["TAKO_SESSION": CloudTransport.tmuxSession(for: id), "TAKO_REPO_NAME": project.name], stdin: nil, timeoutSeconds: 20)
     }
 
+    /// Takes away what a move that was cut off had copied to a box, as long as all of it is on this Mac
+    /// or GitHub too. False when some of it may still be there. Starts no box.
+    func takeBack(_ record: MoveRecord) async -> Bool {
+        guard let copied = record.copied, let talk = record.old.agentSessionId else { return record.new == nil }
+        let project = record.project
+        guard let box = await boxes.record(for: project)?.boxID, await boxes.running.contains(project.key) else { return false }
+        var env = ["TAKO_REPO_NAME": project.name, "TAKO_SESSION": CloudTransport.tmuxSession(for: record.session), "TAKO_TALK": talk,
+                   "TAKO_WT_PATH": copied.path, "TAKO_WT_BRANCH": copied.branch, "TAKO_AT": "\(copied.commit) \(copied.tree)", "TAKO_TALK_SUM": copied.talk]
+        env["TAKO_CLAUDE_HOME"] = copied.claudeHome
+        let ran = try? await provider.run(box, command: MoveScripts.takeBack, env: env, stdin: nil, timeoutSeconds: 180)
+        return ran.map { $0.succeeded && BoxBootstrap.said("gone", in: $0.stdout) } ?? false
+    }
+
     /// Ends the box's copy of an agent that lives on this Mac. Written down first: a box that is
     /// stopped or out of reach ends it on its next setup. Starts no box.
     func end(_ id: UUID, on project: CloudProject) async {

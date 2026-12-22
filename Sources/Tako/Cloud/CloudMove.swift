@@ -257,6 +257,9 @@ final class CloudMove {
         let plan = try await places.plan(new)
         record.new = new
         record.notice = Self.notice(toBox: parcel, from: folder, plan: plan, continues: wasInterrupted)
+        record.copied = plan.worktreePath.map {
+            .init(path: $0, branch: plan.worktreeBranch ?? "", commit: parcel.work.commit, tree: parcel.work.tree, talk: parcel.talk, claudeHome: signIn?.claudeHome)
+        }
         do {
             try enter(.sending, "Sending its work and conversation")
             let env = MoveScripts.environment(plan, signIn, talk: id, sum: CarryParcel.hex(parcel.data))
@@ -342,6 +345,9 @@ final class CloudMove {
         let others = extras.filter { !$0.isStash && $0.title != $0.branch }.map { "\($0.title) is \($0.branch)" }
         renamed = others.isEmpty ? nil : BoxText.printable(others.prefix(10).joined(separator: ", ")) + (others.count > 10 ? " and \(others.count - 10) more" : "")
         record.notice = Self.notice(toMac: packed, extras: extras, from: "~/work/\(project.name)/" + (plan.worktreePath ?? ""), to: new, continues: wasInterrupted)
+        record.copied = .init(path: new.workPath, branch: new.worktreeBranch ?? "", commit: at[0], tree: at[1], talk: talk,
+                              others: Dictionary(extras.filter { !$0.isHere }.map { ($0.branch, $0.id) }, uniquingKeysWith: { $1 }))
+        try enter(.sending, "Bringing its work and conversation here")
         try await Task.detached { try MoveArchive.unpack(data, into: scratch, limit: sizes[1]); try landing.land(scratch) }.value
         var isOut = false
         do {

@@ -224,8 +224,9 @@ enum MoveScripts {
 
     /// Takes back what a move that failed put on the box: the folder and branch it had made there,
     /// and the copy of the conversation. Only while that agent never ran a turn.
-    static let undo = #"""
-    #!/bin/sh
+    static let undo = "#!/bin/sh\n" + remove
+
+    private static let remove = #"""
     \#(claude)
     tmux kill-session -t "=$TAKO_SESSION" 2>/dev/null
     rm -rf "$HOME/.tako/moves/$TAKO_SESSION" "$HOME/.tako/sessions/$TAKO_SESSION.sh" "${TAKO_SHM_DIR:-/dev/shm}/tako-carry/$TAKO_SESSION"
@@ -235,7 +236,36 @@ enum MoveScripts {
     rm -rf "$place/$TAKO_TALK.jsonl" "$place/$TAKO_TALK"
     git worktree remove --force "$TAKO_WT_PATH" 2>/dev/null
     git branch -D "$TAKO_WT_BRANCH" >/dev/null 2>&1
-    exit 0
+
+    """#
+
+    /// The same after a crash, days later perhaps: only when nothing is there but what this Mac sent
+    /// or GitHub has. Says "gone" once nothing of it is left.
+    static let takeBack = #"""
+    #!/bin/sh
+    # The setup that the last run of Tako sent may still be at work.
+    exec 8>"${TAKO_SHM_DIR:-/dev/shm}/tako-$TAKO_SESSION.lock"
+    flock -w 60 8 || exit 1
+    tmux kill-session -t "=$TAKO_SESSION" 2>/dev/null
+    cd "$HOME/work/$TAKO_REPO_NAME" 2>/dev/null || { echo gone; exit 0; }
+    if [ ! -e "$TAKO_WT_PATH" ]; then
+      git show-ref -q --verify "refs/heads/$TAKO_WT_BRANCH" || echo gone
+      exit 0
+    fi
+
+    """# + common + #"""
+    [ "$(git symbolic-ref -q --short HEAD)" = "$TAKO_WT_BRANCH" ] || exit 1
+    talk="$claude/projects/$(pwd -P | sed 's/[^a-zA-Z0-9]/-/g' | cut -c1-200)/$TAKO_TALK.jsonl"
+    [ ! -e "$talk" ] || [ "$(sum "$talk")" = "$TAKO_TALK_SUM" ] || exit 1
+    look > "$scratch/now"
+    if [ "$(cat "$scratch/now")" != "at $TAKO_AT" ]; then
+      # Cut off before all of it had arrived.
+      changes "$scratch/said" && [ ! -s "$scratch/status" ] || exit 1
+      [ "$commit" = "${TAKO_AT% *}" ] || [ -z "$(git rev-list -n 1 HEAD --not --remotes=origin 2>&1)" ] || exit 1
+    fi
+
+    """# + remove + #"""
+    [ -e "$TAKO_WT_PATH" ] || git show-ref -q --verify "refs/heads/$TAKO_WT_BRANCH" || echo gone
     """#
 
     /// Takes what a move packed off the box again. The agent there, if any, isn't touched.

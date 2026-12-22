@@ -287,7 +287,9 @@ struct MoveLanding: Sendable {
         }
     }
 
-    private var refs: String { "refs/tako/move/" + (path as NSString).lastPathComponent }
+    /// Where the commits are until the branches are made.
+    static func refs(_ path: String) -> String { "refs/tako/move/" + (path as NSString).lastPathComponent }
+    private var refs: String { Self.refs(path) }
     private var ref: String { refs + "/head" }
 
     private func fill(_ folder: URL) throws {

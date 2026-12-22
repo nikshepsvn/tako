@@ -451,7 +451,7 @@ final class MoveScene {
     private let carry: CloudCarry
     let journal: MoveJournal
     let home: URL
-    var afterFill: (String) -> Void = { _ in }
+    var afterFill: (String) throws -> Void = { _ in }
     /// Whether the box's copy reports in once it is started.
     var onStart: () -> Bool = { true }
     var usualMode: PermissionMode?
@@ -556,14 +556,21 @@ final class MoveScene {
         mac.write(folder, "server.pem", "x\n")
     }
 
-    func move(from spec: LaunchSpec? = nil, crashAt: MoveRecord.Step? = nil) async throws -> LaunchSpec {
+    /// `time`: at which write of that step.
+    func move(from spec: LaunchSpec? = nil, crashAt: MoveRecord.Step? = nil, time: Int = 1) async throws -> LaunchSpec {
         let spec = spec ?? agent.spec
         let move = CloudMove(agent, direction: spec.isCloud ? .toMac : .toBox, spec: spec, project: project, places: places(), journal: journal)
         move.pause = { _ in await Task.yield() }
         move.patience = 5
         move.usualMode = usualMode
         move.limits = limits
-        if let crashAt { move.crash = { if $0 == crashAt { throw CloudMove.Crash() } } }
+        var writes = 0
+        if let crashAt {
+            move.crash = {
+                writes += $0 == crashAt ? 1 : 0
+                if $0 == crashAt, writes == time { throw CloudMove.Crash() }
+            }
+        }
         agent.onLocalStart = { [weak move, weak self] in
             self?.onLocalStart()
             move?.reportedIn()
@@ -623,7 +630,7 @@ final class MoveScene {
         let (fill, start) = (places.fill, places.start)
         places.fill = { [self] plan, work, signIn in
             let result = try await fill(plan, work, signIn)
-            afterFill(box.home(of: project.box == 1 ? "bx" : "bx2").path + "/work/repo/" + (plan.worktreePath ?? ""))
+            try afterFill(box.home(of: project.box == 1 ? "bx" : "bx2").path + "/work/repo/" + (plan.worktreePath ?? ""))
             return result
         }
         places.start = { [self] plan, signIn in

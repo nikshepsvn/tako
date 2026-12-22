@@ -642,6 +642,10 @@ A start that costs extra at boat is asked about, as for a new agent, and a no le
 
 After a crash the record decides before any session starts: earlier than `switched` the agent is where it
 was, from it on where it was going. The other copy is ended on the box, at its next setup if it is off.
+Where the copy goes is in the record before any of it is there. A copy on a box is taken away again
+(`MoveScripts.takeBack`) while the box runs and nothing is in it but what this Mac sent or GitHub has;
+otherwise the agent's card names its folder and branch. What had arrived on this Mac is never deleted,
+since the box may be gone by then: the card names the folder, the branches and any hidden refs.
 
 Not offered: Codex (it finds a copied rollout, but asks which folder to use) and agy (unknown). Refused in
 words, by the same script on both sides (`MoveScripts.refusals`): a repository inside the project, a submodule

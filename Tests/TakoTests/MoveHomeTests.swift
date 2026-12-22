@@ -332,6 +332,95 @@ final class MoveHomeTests: XCTestCase {
         XCTAssertEqual(scene.parcels(), [])
     }
 
+    // MARK: - What a crash leaves
+
+    /// Runs a move to the box that Tako doesn't live to finish, and returns its record and folder there.
+    private func cutOff(_ scene: MoveScene, _ body: () async throws -> LaunchSpec) async throws -> (MoveRecord, String) {
+        do { _ = try await body(); XCTFail("no crash") } catch { XCTAssertTrue(error is CloudMove.Crash, "\(error)") }
+        let record = try XCTUnwrap(scene.journal.unfinished().records.first)
+        return (record, scene.onBox(try XCTUnwrap(record.new)))
+    }
+
+    private func branches(_ scene: MoveScene, at root: String) -> [String] {
+        scene.mac.git(root, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads").split(separator: "\n").map(String.init)
+    }
+
+    /// The worktree, the branch and the transcript stayed on the box for good, and nobody was told.
+    func testWhatACrashLeftOnTheBoxIsTakenAway() async throws {
+        for (when, step) in [("filled", nil), ("half filled", nil), ("starting", MoveRecord.Step.starting)] as [(String, MoveRecord.Step?)] {
+            let scene = try MoveScene()
+            try scene.makeWork()
+            if step == nil {
+                scene.afterFill = { folder in
+                    if when == "half filled" { scene.mac.git(folder, "reset", "-q", "--hard"); scene.mac.git(folder, "clean", "-qfd") }
+                    throw CloudMove.Crash()
+                }
+            }
+            let (record, folder) = try await cutOff(scene) { try await scene.move(crashAt: step) }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder), when)
+            XCTAssertEqual(scene.boxTalks().count, step == nil ? 0 : 1, when)
+            let gone = await scene.moves?.takeBack(record)
+            XCTAssertEqual(gone, true, when)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder), when)
+            XCTAssertFalse(branches(scene, at: scene.scene.clone).contains(record.new?.worktreeBranch ?? ""), when)
+            XCTAssertEqual(scene.boxTalks(), [], when)
+            let again = await scene.moves?.takeBack(record)
+            XCTAssertEqual(again, true, "\(when): the next launch may find the record again")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: scene.folder + "/edited"), "the agent's own folder")
+        }
+    }
+
+    func testWorkDoneInTheCopyOnTheBoxStays() async throws {
+        let ways: [(String, (MoveScene, String, LaunchSpec) throws -> Void)] = [
+            ("a file", { scene, folder, _ in scene.mac.write(folder, "mine", "x\n") }),
+            ("a commit", { scene, folder, _ in scene.mac.commit(folder, "three") }),
+            ("a turn", { scene, _, new in try "more\n".write(toFile: scene.boxTalk(new), atomically: true, encoding: .utf8) }),
+            ("another branch", { scene, folder, _ in scene.mac.git(folder, "switch", "-q", "-c", "elsewhere") }),
+        ]
+        for (what, work) in ways {
+            let scene = try MoveScene()
+            let (record, folder) = try await cutOff(scene) { try await scene.move(crashAt: .starting) }
+            try work(scene, folder, try XCTUnwrap(record.new))
+            let gone = await scene.moves?.takeBack(record)
+            XCTAssertEqual(gone, false, what)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder), what)
+            XCTAssertEqual(scene.boxTalks().count, 1, what)
+        }
+    }
+
+    func testNoBoxStartsToBeCleanedUp() async throws {
+        let scene = try MoveScene()
+        let (record, folder) = try await cutOff(scene) { try await scene.move(crashAt: .starting) }
+        try await scene.boxes.stop(scene.project)
+        let starts = scene.boat.count("resume")
+        let gone = await scene.moves?.takeBack(record)
+        XCTAssertEqual(gone, false, "so the card names it")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder))
+        XCTAssertEqual(scene.boat.count("resume"), starts)
+    }
+
+    /// Here it is named and never deleted: the box may be gone, and then it is all there is.
+    func testWhatACrashLeftHereIsNamed() async throws {
+        for step in [MoveRecord.Step.sending, .starting] {
+            let scene = try MoveScene()
+            let cloud = try await scene.move(), there = scene.onBox(cloud)
+            scene.agent.spec = cloud
+            scene.mac.git(there, "branch", "side")
+            scene.mac.git(there, "switch", "-q", "side")
+            scene.mac.commit(there, "on the side")
+            scene.mac.git(there, "switch", "-q", cloud.worktreeBranch ?? "")
+            let (record, _) = try await cutOff(scene) { try await scene.move(from: cloud, crashAt: step, time: step == .sending ? 2 : 1) }
+            let new = try XCTUnwrap(record.new, "known before anything is put here")
+            XCTAssertEqual(record.copied?.others.keys.sorted(), ["side"])
+            XCTAssertTrue(record.home.isCloud)
+            guard step == .starting else { XCTAssertNil(record.leftHere(), "nothing is here yet"); continue }
+            let left = try XCTUnwrap(record.leftHere())
+            for name in [abbreviateHome(new.workPath), "branch \(new.worktreeBranch ?? "-")", "branch side"] { XCTAssertTrue(left.contains(name), "\(name) in \(left)") }
+            XCTAssertTrue(record.afterCrash(left: left).contains("goes on in the cloud, where it was. What had arrived here is a copy: the folder"))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: new.workPath))
+        }
+    }
+
     // MARK: - What the user said yes to
 
     func testAYesHoldsForTenMinutesAndForItsPrice() {

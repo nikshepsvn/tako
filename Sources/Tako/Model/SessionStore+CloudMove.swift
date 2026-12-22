@@ -35,7 +35,7 @@ extension SessionStore {
     // MARK: - Asking
 
     func requestCloudMove(_ session: TerminalSession) {
-        guard Self.mayMoveNow(session), cloudMoves[session.id] == nil else { NSSound.beep(); return }
+        guard Self.mayMoveNow(session), cloudMoves[session.id] == nil, !isMoveCutOff(session.id) else { NSSound.beep(); return }
         Task { @MainActor [weak self, weak session] in
             guard let self, let session else { return }
             do {
@@ -83,7 +83,7 @@ extension SessionStore {
     /// `yes`: what the user agreed to. Without one only a box that runs is used.
     func startCloudMove(_ session: TerminalSession, project: CloudProject, interrupting: Bool, yes: MoveYes?, places: MovePlaces? = nil) {
         // The question may have been open for a while.
-        guard Self.mayMoveNow(session) || (session.state.needsAttention && session.cloudMove == nil), cloudMoves[session.id] == nil else { return }
+        guard Self.mayMoveNow(session) || (session.state.needsAttention && session.cloudMove == nil), cloudMoves[session.id] == nil, !isMoveCutOff(session.id) else { return }
         let toBox = !session.spec.isCloud
         let mover = SessionMover(session, in: self, yes: yes)
         let move = CloudMove(mover, direction: toBox ? .toBox : .toMac, spec: session.spec, project: project,
@@ -146,6 +146,9 @@ extension SessionStore {
 
     // MARK: - After a crash
 
+    /// What its last move left is still being cleaned up. A new one would share its record and its names.
+    private func isMoveCutOff(_ id: UUID) -> Bool { movesCutOff.contains { $0.session == id } }
+
     /// Puts each agent whose move was cut off where the record of it says it lives. Runs before
     /// anything is started or saved.
     func cloudMovesSettled(_ specs: [LaunchSpec]) -> [LaunchSpec] {
@@ -165,7 +168,7 @@ extension SessionStore {
         let records = movesCutOff.filter { record in
             sessions.contains { $0.id == record.session } || restoration.waiting[record.session] != nil || !restoration.hidesSessions
         }
-        movesCutOff = []
+        movesCutOff = records
         guard !records.isEmpty else { return }
         for record in records {
             let session = sessions.first { $0.id == record.session }
@@ -173,26 +176,31 @@ extension SessionStore {
                !messagesHeld.contains(where: { $0.target == record.session && $0.message.text == notice }) {
                 messagesHeld.insert(.init(target: record.session, targetLabel: record.old.label, message: AgentMessage(text: notice, from: nil), handedOver: false), at: 0)
             }
-            let place = record.home.isCloud ? "in the cloud" : "on this Mac"
-            var note = record.hasSwitched ? "Tako stopped during its move, which was done: it goes on \(place)"
-                : "Tako stopped during its move, so it goes on \(place), where it was"
-            if record.direction == .toMac, !record.hasSwitched, let new = record.new, FileManager.default.fileExists(atPath: new.workPath) {
-                note += ". What had arrived here is a copy, in \(abbreviateHome(new.workPath))"
-            }
-            session?.record(.note, note)
             if record.direction == .toBox, record.hasSwitched, record.old.isWorktree {
                 let folder = record.old.workPath
                 DispatchQueue.global(qos: .utility).async { MoveGit.lock(folder) }
             }
         }
         Task { @MainActor in
+            defer { movesCutOff = [] }
             for record in records {
-                if record.leavesCopyOnBox { await CloudSessions.shared.endCopy(of: record.session, project: record.project) }
-                if record.leavesParcelOnBox { await CloudSessions.shared.clearMove(of: record.session, project: record.project) }
+                let left = await cleanUp(after: record)
+                sessions.first { $0.id == record.session }?.record(.note, record.afterCrash(left: left))
             }
             guard await persistNow() else { return }
             records.forEach { moveJournal.remove($0.session) }
         }
+    }
+}
+
+extension SessionStore {
+    /// Ends the copy a cut-off move left, and says what is still where the agent isn't.
+    private func cleanUp(after record: MoveRecord) async -> String? {
+        if record.leavesCopyOnBox { await CloudSessions.shared.endCopy(of: record.session, project: record.project) }
+        if record.leavesParcelOnBox { await CloudSessions.shared.clearMove(of: record.session, project: record.project) }
+        guard record.direction == .toBox, !record.hasSwitched else { return await Task.detached { record.leftHere() }.value }
+        guard let copied = record.copied, !(await CloudSessions.shared.takeBack(record)) else { return nil }
+        return "~/work/\(record.project.name)/\(copied.path) on branch \(copied.branch), if it isn't gone already"
     }
 }
 
