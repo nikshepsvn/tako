@@ -17,6 +17,10 @@ struct BoxSnapshot: Equatable, Sendable {
     /// Commits and files no remote has; only from a poll that asked for it.
     var unpushed: Int?
     var changed: Int?
+    var memory: BoxMemory?
+    var stashes = 0
+    /// A clone or worktree there that git couldn't read, so the counts leave something out.
+    var isUnread = false
     /// TCP ports the agents' processes listen on; nil when the box couldn't say.
     var listeners: [BoxListener]?
     /// More than any project opens; the box writes this list.
@@ -56,20 +60,37 @@ struct BoxSnapshot: Equatable, Sendable {
               if (r || id != "") print "port", (r ? name[r] : id), addr[i]
             }
           }'
-        """# + (work ? "\n" + workScript : "")
+        """# + "\n" + BoxMemory.script + (work ? "\n" + workScript : "")
     }
 
-    /// Counted over every branch and worktree of the project's clone, leaving out Tako's and
-    /// Claude's own worktree folders, which git would list as new files.
+    /// Counted over every branch, stash and worktree of each clone, a worktree's own HEAD included:
+    /// commits made there may be on no branch. Tako's and Claude's worktree folders are left out of
+    /// the clone's status, which would list them as new files. "unread" stands for whatever git
+    /// can't look at, which is never taken for nothing. A worktree whose folder was deleted has no
+    /// files left to lose, and its commits still count.
     private static let workScript = #"""
-        for g in "$HOME"/work/*/.git; do
-          [ -d "$g" ] || continue
-          r="${g%/.git}"
-          u=$(git -C "$r" rev-list --count HEAD --branches --not --remotes 2>/dev/null) || continue
-          c=$(git -C "$r" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while IFS= read -r w; do
-            git --no-optional-locks -C "$w" status --porcelain -- . ':(exclude).tako' ':(exclude).claude/worktrees' 2>/dev/null
-          done | grep -c .)
-          echo "work $u $c"
+        for r in "$HOME"/work/*/; do
+          case "$r" in *.tako-clone/) continue ;; esac
+          [ -n "$(ls -A "$r" 2>/dev/null)" ] || continue
+          (
+            r=$(cd "$r" && pwd -P) || exit 1
+            # Named outright: from a broken folder git would go up and answer for the one around it.
+            of() { d="$1"; shift; git --no-optional-locks -C "$d" --git-dir="$d/.git" --work-tree="$d" "$@"; }
+            list=$(of "$r" worktree list --porcelain) && stashes=$(of "$r" stash list) || exit 1
+            heads=$(printf '%s\n' "$list" | sed -n 's/^HEAD //p' | grep -v '^0*$')
+            u=$(of "$r" rev-list --count $heads --branches --not --remotes) || exit 1
+            c=$(printf '%s\n' "$list" | sed -n 's/^worktree //p' | while IFS= read -r w; do
+              [ -d "$w" ] || continue
+              of "$w" status --porcelain -- . ':(exclude).tako' ':(exclude).claude/worktrees' || echo unread
+            done)
+            echo "work $u $(printf '%s\n' "$c" | grep -vx unread | grep -c .)"
+            echo "stashes $(printf '%s\n' "$stashes" | grep -c .)"
+            printf '%s\n' "$c" | grep -qx unread && exit 1
+            for w in "$r"/.tako/worktrees/*/ "$r"/.claude/worktrees/*/; do
+              [ -n "$(ls -A "$w")" ] || continue
+              printf '%s\n' "$list" | grep -qxF "worktree ${w%/}" || exit 1
+            done
+          ) 2>/dev/null || echo unread
         done
         """#
 
@@ -84,6 +105,7 @@ struct BoxSnapshot: Equatable, Sendable {
                 let pane = Pane(alive: fields[2] == "0", activity: activity, ticks: ticks)
                 // A session with several panes runs while any does.
                 if panes[fields[1]]?.alive != true { panes[fields[1]] = pane }
+            case "mem": memory = BoxMemory(fields)
             case "listening" where fields.count == 1: listeners = listeners ?? []
             case "port" where fields.count == 3:
                 guard let listener = BoxListener(owner: fields[1], address: fields[2]), (listeners?.count ?? .max) < Self.maxListeners else { continue }
@@ -92,11 +114,19 @@ struct BoxSnapshot: Equatable, Sendable {
                 guard let ahead = Self.number(fields[1]), let files = Self.number(fields[2]) else { continue }
                 unpushed = (unpushed ?? 0) + ahead
                 changed = (changed ?? 0) + files
+            case "stashes" where fields.count == 2: stashes += Self.number(fields[1]) ?? 0
+            case "unread" where fields.count == 1: isUnread = true
             default: continue
             }
         }
         guard let now else { return nil }
         self.now = now
+    }
+
+    /// What the box holds that no remote has; nil from a poll that didn't look.
+    func work(at date: Date) -> BoxWork? {
+        guard isUnread || (unpushed != nil && changed != nil) else { return nil }
+        return BoxWork(unpushed: unpushed ?? 0, changed: changed ?? 0, stashes: stashes, isUnread: isUnread, checkedAt: date)
     }
 
     /// Anything on the box can print these lines: a number no clock or count gets to is dropped,

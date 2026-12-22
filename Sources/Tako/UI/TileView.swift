@@ -371,6 +371,7 @@ struct TileHeaderSnapshot: Equatable {
     let stateChangedAt: Date
     let statusWord: String
     let ports: [Int]
+    let boxPorts: [BoxPort]
     let summary: String?
     let overlap: OverlapBadge?
     let asleep: Bool
@@ -388,6 +389,7 @@ struct TileHeaderSnapshot: Equatable {
         stateChangedAt = session.stateChangedAt
         statusWord = session.statusWord
         ports = session.ports
+        boxPorts = session.boxPorts
         asleep = session.isAsleep
         finished = session.finishedUnseen
         if case .needsInput(let reason) = session.state {
@@ -463,7 +465,9 @@ struct TileHeader: View {
             if let delegation = snapshot.delegation, !compact {
                 Tag(text: "Sumi", tint: Palette.working).help(delegation)
             }
-            if !snapshot.ports.isEmpty, !compact { PortChips(ports: snapshot.ports, compact: true) }
+            if !snapshot.ports.isEmpty || !snapshot.boxPorts.isEmpty, !compact {
+                PortChips(ports: snapshot.ports, boxPorts: snapshot.boxPorts, compact: true)
+            }
             if snapshot.kind == .browser {
                 BrowserDriverBadge(label: snapshot.label)
             } else if hovering || compact {

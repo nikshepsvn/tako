@@ -76,15 +76,15 @@ final class LocalBox: BoxProvider, @unchecked Sendable {
 
     func create(_ request: BoxCreateRequest) async throws -> BoxInfo { throw BoxError.stopped }
     func info(_ id: String) async throws -> BoxInfo { throw BoxError.stopped }
-    func resume(_ id: String, ttlSeconds: Int) async throws { throw BoxError.stopped }
+    func resume(_ id: String, ttlSeconds: Int, size: BoxSize?) async throws { throw BoxError.stopped }
     func stop(_ id: String) async throws {}
-    func fork(_ id: String) async throws -> BoxInfo { throw BoxError.stopped }
+    func fork(_ id: String, _ request: BoxCreateRequest) async throws -> BoxInfo { throw BoxError.stopped }
     func extend(_ id: String, ttlSeconds: Int) async throws {}
     func delete(_ id: String) async throws {}
     func list(label: String, value: String) async throws -> [BoxInfo] { [] }
     func authorizeSSH(_ id: String, publicKey: String) async throws -> BoxAccess { throw BoxError.stopped }
     func start(_ id: String, command: String, env: [String: String], stdin: String?) async throws -> Int { throw BoxError.stopped }
-    func result(_ id: String, process: Int) async throws -> BoxCommandResult? { nil }
+    func status(_ id: String, process: Int) async throws -> BoxCommandStatus { .running(stdout: "") }
     func cancel(_ id: String, process: Int) async throws {}
 }
 

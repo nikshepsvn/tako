@@ -5,13 +5,17 @@ enum BoxLoss: Equatable, Sendable {
     /// Everything was pushed when Tako looked, at this time.
     case nothingSeen(Date)
     case work(BoxWork)
-    /// Tako never got to look.
+    /// Tako never got to look, or git couldn't read what is there.
     case unknown
     /// boat has deleted the disk already.
     case gone
+    /// The base box: nothing of the user's was ever on it.
+    case base
 
     init(_ record: BoxRecord) {
         if record.expired == true { self = .gone }
+        else if let golden = record.golden, golden.unfit == nil { self = .base }
+        else if let work = record.work, work.isUnread == true, work.seen.isEmpty { self = .unknown }
         else if let work = record.work { self = work.isEmpty ? .nothingSeen(work.checkedAt) : .work(work) }
         else { self = .unknown }
     }
@@ -19,10 +23,12 @@ enum BoxLoss: Equatable, Sendable {
     /// Said before the user confirms. Tako looks every five minutes, so what came later isn't known.
     func sentence(now: Date) -> String {
         switch self {
+        case .base: return "Nothing of yours is on it. Until Tako prepares another, new boxes are set up from scratch."
         case .gone: return "boat has deleted its disk already, so nothing more is lost."
         case .nothingSeen(let date): return "Everything on it was pushed when Tako last looked, \(elapsed(since: date, now: now)) ago. Anything newer is lost."
         case .work(let work):
-            return "It has \(work.summary) that exist nowhere else, as of \(elapsed(since: work.checkedAt, now: now)) ago. They are lost. To keep them, start an agent of the project and have it push."
+            let more = work.isUnread == true ? "Tako couldn't look at the rest, and anything there that wasn't pushed is lost too. " : ""
+            return "It has \(work.seen) that exist nowhere else, as of \(elapsed(since: work.checkedAt, now: now)) ago. They are lost. \(more)To keep them, start an agent of the project and have it push."
         case .unknown: return "Tako couldn't look at what is on it. Anything that wasn't pushed is lost."
         }
     }
@@ -31,7 +37,7 @@ enum BoxLoss: Equatable, Sendable {
     var isSerious: Bool {
         switch self {
         case .work, .unknown: return true
-        case .nothingSeen, .gone: return false
+        case .nothingSeen, .gone, .base: return false
         }
     }
 }
@@ -54,7 +60,7 @@ struct BoxRow: Identifiable, Equatable {
 
     var stateText: String {
         switch state {
-        case .running: return "Running"
+        case .running: return id == GoldenBox.project.key ? "Being prepared" : "Running"
         case .stopped: return "Stopped"
         case .gone: return "Disk deleted"
         }
@@ -66,10 +72,12 @@ struct BoxRow: Identifiable, Equatable {
         case .work(let work): return work.summary
         case .unknown: return "Not known"
         case .gone: return "Gone"
+        case .base: return "Nothing of yours"
         }
     }
 
     private static func name(_ key: String, _ names: [String: String]) -> String {
+        if key == GoldenBox.project.key { return GoldenBox.title }
         let number = CloudProject.number(of: key)
         return (names[key] ?? names[CloudProject.projectKey(of: key)] ?? "Unnamed project") + (number > 1 ? ", box \(number)" : "")
     }

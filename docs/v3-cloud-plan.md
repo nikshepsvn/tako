@@ -6,7 +6,7 @@ Status, 2026-12-22: **phases 1 and 2 are built, with limits on cost and loss (se
 |---|---|---|
 | 1 | Boxes, panes, reconnect, idle stop | Built |
 | 2 | Bridge: hooks, status, approvals, messages, Tako's tools | Built |
-| 3 | Signing agents in, golden box, syncing skills and `.env` | The setup screen, sign-ins, env files, agent setup and unpushed work are built; the golden box is not |
+| 3 | Signing agents in, golden box, syncing skills and `.env` | Built: the setup screen, sign-ins, env files, agent setup, unpushed work and the golden box ("Fast starts as built") |
 | 4 | Dev ports in the browser, machine popover, `ht doctor` | Dev ports and `ht doctor` built, the machine popover not (agy's hooks and wrapper came with phase 2) |
 | 5 | Local composer, cost in the sidebar | Not built |
 | 6 | Move an agent to the cloud and back | Not built; design under "Moving an agent" |
@@ -55,7 +55,7 @@ Mac (Tako.app)                                   boat box (one or more per proje
 ### 1. Boxes (`Cloud/BoatClient.swift`, `Cloud/BoxManager.swift`)
 - `BoxProvider` protocol: create, fork, resume, stop, delete, info, extend. `BoatProvider` implements it over `https://boat.dev/api/v1` with the API key from the Keychain (`tako-boat-api-key`). The protocol keeps a second provider possible (Hetzner/Fly in Asia) if latency demands it.
 - One box per project (repo) until it is full, then more (see "Several boxes per project"). Agents on a box share it: one clone, a git worktree per agent, a tmux session per agent. This is today's model (a worktree per agent) moved onto the box, and it lets dev servers and caches be shared.
-- Golden box: one stopped box with logins, dotfiles, mosh, tmux.conf and Tako's wrappers. New projects `fork` it, so they start signed in.
+- Golden box: one stopped box with mosh, tmux.conf and Tako's wrappers, which new boxes are copied from (`fork`). (As built it holds no sign-ins or dotfiles.)
 - Lifecycle: opening a project resumes its box. Tako extends the box while any agent is working and stops it after N idle minutes (setting, default 20). Stopped boxes cost nothing; disk is kept 14 days, longer with a named snapshot.
 
 ### 2. Bootstrap (`Cloud/BoxBootstrap.swift`)
@@ -92,7 +92,7 @@ Idempotent script pushed and run on create, fork and Tako update:
 - Accounts view gets a "Cloud" row per agent: signed in / not, with one button to fix it.
 
 ### 7. Browser, ports, tools
-- Dev servers run on the box. Tako forwards each listening port (`ss -ltn` over the control link) with `-L`, so `http://localhost:5173` in Tako's browser works as today, as do the portless `*.localhost` URLs. (As built, box pages open under a name of their own: see "Dev servers as built".)
+- Dev servers run on the box. The agent's card shows each port that listens there (`ss -ltn` over the control link); a click, or the agent opening the page in Tako's browser, forwards it with `-L`. Nothing is forwarded by itself. (See "Dev servers as built".)
 - Tako's browser MCP works for remote agents through the bridge (the browser itself stays on the Mac).
 - Not available to remote agents: Claude in Chrome itself (it needs a full claude.ai sign-in and the Mac's Chrome; a box has a setup token) and computer use (Mac apps). Remote agents use Tako's browser tools or headless Playwright on the box instead, or ask a Chrome helper on the Mac: see "The user's own Chrome".
 - User MCP servers: HTTP ones carry over; `npx` stdio ones run on the box (the lazy-MCP config already lists them); Mac-only ones are left out and named in `ht doctor`.
@@ -110,7 +110,7 @@ Unchanged: UI layout, design system, libghostty, sidebar, status reducer, approv
 0. Spikes, half a day: mosh over IPv6 to a boat box; HTTP MCP and hooks from the box through `-R`; `setup-token` login on the box; `boat fork` time from a golden box.
 1. (Built) Boxes and panes: open a project, its box resumes, panes attach through mosh/tmux, reconnect after sleep, idle stop. Agents run but Tako tools are not wired yet.
 2. (Built) Bridge: hooks, status, approvals, `send_message`, Tako MCP tools for Claude and Codex on the box.
-3. (Built but for the golden box) Signed in and synced: vault, golden box, skills/CLAUDE.md sync, `GH_TOKEN`, project `.env`.
+3. (Built) Signed in and synced: vault, golden box, skills/CLAUDE.md sync, `GH_TOKEN`, project `.env`.
 4. (Dev ports and `ht doctor` built, the machine popover not) agy on cloud (merge `feat/agy`), dev ports into the browser, machine popover, `ht doctor` checks.
 5. (Not built) Polish: local composer if still needed, cost in the sidebar, tests for token auth and remote launch, README.
 
@@ -279,7 +279,7 @@ is down. If that file or `boxes.json` can't be read, or can't be written, no box
 
 | Limit | Default | Setting (the first two are in Settings › Cloud) |
 |---|---|---|
-| All boxes of this Mac together, per day | $1, about 27 hours of one box | `cloudDailyDollars` |
+| All boxes of this Mac together, per day | $1, about 27 hours of one default box. The Run menu can raise it until midnight | `cloudDailyDollars` |
 | No agent working | 20 min | `cloudIdleMinutes` |
 | An agent marked as working, but nothing on the box moves (no output, hook or CPU time) | 60 min | `cloudSilentMinutes` |
 | No pane of the project open | 2 min | none |
@@ -319,24 +319,88 @@ doesn't have, and so does start_agent's reply to an agent, so that it can push f
 to start, which sign-ins boxes get, today's cost against the limit, and stopped boxes with work on
 them that boat may delete within five days.
 
+## Fast starts as built
+
+Targets: click to prompt in about 5 s on a running box and 20 s or less from a prepared one. Neither
+has been measured on a real box yet.
+
+**Order** (`BoxStart`). A start begins at the click, not when the pane's shell is ready; what it has to
+say is kept until the pane asks (`PaneFeed`). Steps that don't need each other overlap:
+
+    sign-ins (Keychain, gh) ---------------+
+    box up --+-- files to carry -----------+-- setup --+
+             +-- ssh key -- config -- link ------------+-- attach
+
+- The files (`CloudCarry`) are read and asked about from the click on, sent once the box is up, and put in place
+  after the agent's worktree is there and before it starts. A question about a sign-in comes before the box.
+- Waits poll quickly at first, then back off. A box that answered in the last 30 s isn't asked for again.
+- The pane shows the step it is on, with seconds. It opens over ssh as soon as ssh answers. Mosh is
+  installed by its own job on the box, and the pane uses it from its next connect.
+- A box with the current setup (`BoxBootstrap.stamp`) runs a short script: only the agent's worktree and
+  tmux session.
+
+**Many agents** (`SetupGate`, `BoxBootstrap`). Agents that start together on a box share one full setup;
+the others wait, then run the short script. `git worktree add` holds the lock only while it registers
+the worktree, and files are checked out side by side. There is one ssh link and one poll per box. The
+box's sshd takes 40 sessions per connection instead of 10.
+
+**The prepared box** (`GoldenBox`) is a stopped box with mosh, the firewall rule and Tako's wrappers, which
+new boxes are copied from. Nobody waits for it: while there is none, or it is being made, boxes start from scratch.
+
+- It is made in the background after a start has finished, one at a time, and only when the question before
+  that start named it and its cost (about $0.001). Today that is one question: the user's own agent needs
+  another box because the project's boxes are full. A start by Sumi or an agent, or in Phone Mode, never
+  makes it, and neither does one when today's limit is nearly used.
+- It counts towards today's limit, on its own line and not towards what a swarm may spend. The Boxes list
+  shows it as "Base box for new boxes", with "Being prepared" while it runs.
+- Before it is stopped, a script removes clones, env files, carried agent setup, launchers, hook tokens and
+  conversations, though no agent ever ran there. A second one then looks for sign-ins, tokens and keys, and
+  prints paths and names only. A box with any of them is never copied, and none is tried for a week.
+- One that Tako didn't finish (it quit) isn't copied. boat stops it after 15 minutes at the latest.
+- It is made anew when what Tako installs changes, or after 12 days (boat deletes disks after 14).
+- It saves the setup, not the clone. boat installs `claude` and `codex` itself, so Tako doesn't.
+- If a copy fails, a normal box is created and the pane says so.
+- `defaults write` with `cloudPreparedBox -bool NO` turns all of it off (`GoldenBox.isOn`). Whether a copy
+  beats a new box has not been measured.
+
+**Box size** (`BoxSize`). "Cloud Box Size" in the Run menu, per project and for all its boxes, with the price. It counts from the
+box's next start, because boat resizes stopped boxes only, and goes through the same limit. When less than
+a twelfth of a box's memory is free, its cards say so with the numbers. Tako never picks a bigger box.
+
+**The daily limit** (`DailyLimit`). Tako warns when about 60 and about 10 minutes are left at the current
+number of boxes. "Raise for Today" on the notification, or the Run menu, adds one more daily limit until
+midnight. No tool, `ht` command or agent can do it.
+
+**Times** (`StartTimes`). `cloud/timings.json` keeps the last 50 starts: step names, milliseconds, and
+whether the box was running, stopped, copied or new. `ht doctor` shows the last start with its slowest
+step, and the median of each kind.
+
 ## Dev servers as built
 
-An agent on a box starts a dev server; within one poll (15 s) its port is on the agent's card, and a
-click opens it like a local one. Nothing is public: the forward listens on this Mac's 127.0.0.1.
+An agent on a box starts a dev server; within one poll (15 s) its port is on the agent's card. Nothing on
+this Mac leads to it until somebody opens it: the user with a click, or an agent by opening the page in
+Tako's browser. Were every port opened by itself, a box could stand in for this Mac's own database and be
+sent its password, and a local server that starts later would find its number taken. Nothing is public
+either: a forward listens on this Mac's 127.0.0.1.
 
 - **Found** in the poll that already runs (`BoxSnapshot`, `ss -ltnp`). A port counts when its process is
   in an agent's tree, or carries the agent's `HT_SESSION_ID` after leaving it (`nohup`). `ss` names only
   the box user's processes, so sshd, DNS, Docker's published ports and the bridge are left out. Only
   plain numbers from 1024 up, on an address the box's `localhost` reaches, are taken from the box.
-- **Opened** by asking the bridge link's ssh (`ssh -O forward -L 127.0.0.1:<here>:127.0.0.1:<there>`, or
-  `[::1]` for a server on IPv6 only), and closed (`-O cancel`) when the port closes, the agent ends or its
-  pane does. They end with the link; the poll after a reconnect puts them back on the same numbers. At
-  most 32 per box, usual dev ports before 32768 and up; the timeline says when some are left out.
-- **The number** is the box's own when nothing on this Mac holds it, else the next free one, and the chip
-  says ":5173 → 5174". Tako looks at 127.0.0.1, 0.0.0.0, ::1 and :: itself, since ssh takes 127.0.0.1
-  beside a server on 0.0.0.0 and answers in its place. A local server that arrives later gets the
-  number: the forward moves at the next poll. Ports given to local agents and the DevTools ports of
-  Tako's browser are never used.
+- **Opened** by a click on the chip, *Open Preview* or *New Browser* on that agent (`BoxPort.open`), or from a
+  cloud agent's browser (`ForwardedPorts.lead(to:box:)`). Tako asks the bridge link's ssh (`ssh -O forward -L
+  127.0.0.1:<here>:127.0.0.1:<there>`, or `[::1]` for a server on IPv6 only). A grey chip is not open, a
+  coloured one is.
+- **Closed** (`-O cancel`) when the port closes, its agent or the box ends, or the user picks *Close on This
+  Mac*. A server that starts again later needs a new click. Forwards end with the link; the poll after a
+  reconnect puts back those that were open, on the same numbers. At most 32 open per box.
+- **The number** is the box's own when nothing on this Mac holds it and it isn't one where local programs
+  look for a service (`LocalPorts.isWellKnown`: databases, caches, queues, Docker, Ollama, debuggers, SSH,
+  anything under 1024). Else it is the next free one, and the chip says ":5173 → 5174". Tako looks at
+  127.0.0.1, 0.0.0.0, ::1 and :: itself, since ssh takes 127.0.0.1 beside a server on 0.0.0.0 and answers in
+  its place. A local server that arrives on 0.0.0.0 or ::1 later gets the number: the forward moves at the
+  next poll. One that wants 127.0.0.1 while the port is open here still finds it taken. Ports given to local
+  agents and the DevTools ports of Tako's browser are never used.
 - **Less trust than a local page.** Pages open as `http://<project>-box.localhost:<port>`, because
   browsers keep cookies by host and not by port: as `localhost` a box would be sent the cookies of every
   dev server here. The preview window keeps `localhost` with a cookie store per project instead. The
@@ -490,7 +554,7 @@ the user can watch and use (`Cloud/Browser/`, `IPC/Bridge+Browser.swift`).
   name that changes its answer is judged as a typed address is. Refused: this Mac, private, link-local,
   carrier, multicast and metadata addresses, those inside IPv6 ones, and this Mac's own networks. If the fence
   can't be set up, no browser opens.
-- **`localhost` is the agent's box**, through the ports Tako forwards from that box and no other
+- **`localhost` is the agent's box**, through the ports Tako forwards from that box and no other. Opening a page there opens the port
   (`ForwardedPorts.lead(to:box:)`).
 - **Its own pages only.** chrome-devtools-mcp runs on the Mac, in a sandbox that reaches one port: a filter on the
   DevTools protocol (`DevToolsGate`) that knows the agent's tabs by Chromium's ids. Other pages don't exist behind

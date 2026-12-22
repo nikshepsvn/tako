@@ -37,11 +37,12 @@ struct BrowserPane: View {
 
     /// Dev servers running in Tako, offered as one-click destinations.
     private var servers: [(label: String, port: Int)] {
-        let sessions = cloudPage.map { page in
-            // Only its own box's: that is all it can open.
-            CloudBrowsers.shared.box(of: page.owner).map { box in store.sessions.filter { CloudBrowsers.shared.box(of: $0.id) == box } } ?? []
-        } ?? store.sessions
-        return sessions.flatMap { session in session.ports.map { (label: session.label, port: $0) } }
+        guard let cloudPage else { return store.sessions.flatMap { session in session.ports.map { (label: session.label, port: $0) } } }
+        // Only its own box's, by the box's numbers: that is all it can open. Opening one opens the port.
+        guard let box = CloudBrowsers.shared.box(of: cloudPage.owner) else { return [] }
+        return store.sessions.filter { CloudBrowsers.shared.box(of: $0.id) == box }.flatMap { session in
+            Set(session.ports.compactMap { ForwardedPorts.entry($0)?.remote } + session.boxPorts.map(\.remote)).sorted().map { (label: session.label, port: $0) }
+        }
     }
 }
 
@@ -318,11 +319,11 @@ private struct BrowserStartPage: View {
                     FlowLayout(spacing: 6) {
                         ForEach(servers, id: \.port) { server in
                             let address = DevServer(port: server.port)
-                            // In a cloud agent's browser localhost is the box, whose numbers its ports keep.
-                            let url = isCloud ? address.box.flatMap { URL(string: "http://localhost:\($0.remote)") } : address.url
+                            // In a cloud agent's browser localhost is the box.
+                            let url = isCloud ? URL(string: "http://localhost:\(server.port)") : address.url
                             Button { if let url { open(url) } } label: {
                                 HStack(spacing: 5) {
-                                    Text(address.label).font(Typeface.codeSmall.weight(.semibold))
+                                    Text(isCloud ? ":\(server.port)" : address.label).font(Typeface.codeSmall.weight(.semibold))
                                         .foregroundStyle(Palette.running)
                                     Text(server.label).font(Typeface.caption).foregroundStyle(.secondary)
                                 }
@@ -331,7 +332,7 @@ private struct BrowserStartPage: View {
                                 .background(Capsule().fill(Color.primary.opacity(0.06)))
                             }
                             .buttonStyle(.plain)
-                            .help(address.help)
+                            .help(isCloud ? "Open http://localhost:\(server.port) on the box" : address.help)
                         }
                     }
                     .frame(maxWidth: 340)

@@ -2,15 +2,6 @@ import AppKit
 import CefKit
 import Observation
 
-extension ForwardedPorts {
-    /// This Mac's port that leads to `port` on that box, or nil when there is none. `port` is the
-    /// box's own number, or already this Mac's. Called off the main thread, which it may keep waiting.
-    static func lead(to port: UInt16, box: String) -> UInt16? {
-        if let local = local(for: Int(port), box: box) { return UInt16(exactly: local) }
-        return leads(Int(port), to: box) ? port : nil
-    }
-}
-
 /// The browsers of cloud agents: one empty profile per box, kept in memory only, whose only
 /// way out is a proxy of its own (CloudBrowserReach).
 @MainActor @Observable
@@ -70,7 +61,8 @@ final class CloudBrowsers {
 
     private func prepare(_ key: String) async -> Fence? {
         let grants = Grants()
-        let reach = CloudBrowserReach(forward: { ForwardedPorts.lead(to: $0, box: key) }, grants: { grants.all }, isTakos: { OwnPorts.listens(on: $0) })
+        let ports = CloudBrowserPorts { ForwardedPorts.lead(to: $0, box: key) }
+        let reach = CloudBrowserReach(forward: { ports.lead(to: $0) }, grants: { grants.all }, isTakos: { OwnPorts.listens(on: $0) })
         let proxy = CloudBrowserProxy(reach: reach) { refusal in
             DispatchQueue.main.async { MainActor.assumeIsolated { CloudBrowsers.shared.note(refusal, box: key) } }
         }

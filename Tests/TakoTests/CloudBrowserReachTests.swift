@@ -202,3 +202,37 @@ private enum Socks {
         return reply
     }
 }
+
+final class CloudBrowserPortsTests: XCTestCase {
+    private final class Asked: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ports: [UInt16] = [], date = Date(timeIntervalSince1970: 0)
+        var count: Int { lock.withLock { ports.count } }
+        var now: Date { get { lock.withLock { date } } set { lock.withLock { date = newValue } } }
+        func note(_ port: UInt16) { lock.withLock { ports.append(port) } }
+    }
+
+    func testANoHoldsForAMomentAndAYesIsAskedAgain() {
+        let asked = Asked()
+        let ports = CloudBrowserPorts(now: { asked.now }) { asked.note($0); return $0 == 3000 ? 41_000 : nil }
+        XCTAssertNil(ports.lead(to: 5173))
+        XCTAssertNil(ports.lead(to: 5173))
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertEqual(ports.lead(to: 3000), 41_000, "another port isn't held back")
+        asked.now = Date(timeIntervalSince1970: 3)
+        XCTAssertNil(ports.lead(to: 5173))
+        XCTAssertEqual(asked.count, 3)
+        // Closed meanwhile, its number may be anybody's: a yes is never remembered.
+        XCTAssertEqual(ports.lead(to: 3000), 41_000)
+        XCTAssertEqual(asked.count, 4)
+    }
+
+    func testAskingAtOnceWaitsForOneAnswer() {
+        let asked = Asked()
+        let ports = CloudBrowserPorts { asked.note($0); usleep(100_000); return nil }
+        let start = Date()
+        DispatchQueue.concurrentPerform(iterations: 4) { _ in XCTAssertNil(ports.lead(to: 5173)) }
+        XCTAssertEqual(asked.count, 1)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+    }
+}
