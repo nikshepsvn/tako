@@ -83,8 +83,8 @@ jobs:
           export CLIMB_BASE_COMMIT CLIMB_HEAD_COMMIT
           # An A/A run also takes the slower look at idling long after launch.
           EXTRA=(); if grep -q "A/A" "$RUNNER_TEMP/climb/sides.txt"; then EXTRA=(-l); fi
-          # Profile only: no launch rounds, one steady round a side.
-          scripts/climb/measure.sh -o out -n 0 -r 1 -i 5 -p 25 ${EXTRA[@]+"${EXTRA[@]}"} "$RUNNER_TEMP/climb/base/Tako.app" "$RUNNER_TEMP/climb/head/Tako.app"
+          # Profile only: no launch rounds, two steady rounds a side.
+          scripts/climb/measure.sh -o out -n 0 -r 2 -i 5 -p 25 ${EXTRA[@]+"${EXTRA[@]}"} "$RUNNER_TEMP/climb/base/Tako.app" "$RUNNER_TEMP/climb/head/Tako.app"
 
       - name: Compare
         if: always()
