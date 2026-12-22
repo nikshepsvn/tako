@@ -676,19 +676,24 @@ final class CloudFastTests: XCTestCase {
                          day: .init(limit: 200, remaining: day), nextStartDollars: dollars)
     }
 
-    private func payingManager(_ said: Trail, limit: Double = 1, answer: Bool?) -> BoxManager {
+    /// `lookPause`: how the wait for boat's numbers ends. It never does by itself unless a test says so.
+    private func payingManager(_ said: Trail, limit: Double = 1, answer: Bool?,
+                               lookPause: @escaping @Sendable (Double) async -> Void = { _ in try? await Task.sleep(nanoseconds: 60_000_000_000) }) -> BoxManager {
         let clock = clock!
         return BoxManager(provider: provider, directory: directory, now: { clock.now },
                           pause: { seconds in
                               if seconds >= 3 { said.add("waited \(Int(seconds))") }
+                              clock.advance(minutes: seconds / 60)
                               try? await Task.sleep(nanoseconds: 2_000_000)
                           },
+                          lookPause: lookPause,
                           limits: { BoxLimits(idleMinutes: 20, silentMinutes: 60, dailyDollars: limit) },
                           publicKey: { "ssh-ed25519 AAAApub me@mac" }, macID: "mac1",
                           mayPay: { project, offer in
                               said.add("asked \(CloudSettings.dollars(offer.dollars)) for \(project.name): \(offer.reason)")
                               return answer
-                          })
+                          },
+                          tell: { _, progress in if case .note(let text) = progress { said.add(text) } })
     }
 
     private func extra(_ boxes: BoxManager) async -> [Double] { await (boxes.ledger.extraStarts ?? []).map(\.dollars) }
@@ -827,6 +832,186 @@ final class CloudFastTests: XCTestCase {
         _ = try await boxes.ensureRunning(project("api"), .start)
         XCTAssertEqual(provider.created, 2)
         XCTAssertEqual(said.all, [])
+    }
+
+    // MARK: - boat is slow to say what a start costs
+
+    func testClearRoomIsAZeroPriceAndMoreLeftEverywhereThanTakoHasStarted() {
+        XCTAssertTrue(Self.account(0).hasClearRoom(taken: 8))
+        XCTAssertFalse(Self.account(0).hasClearRoom(taken: 9))
+        XCTAssertFalse(Self.account(day: 1, 0).hasClearRoom(taken: 1))
+        XCTAssertFalse(Self.account(0.03).hasClearRoom(taken: 0))
+        XCTAssertFalse(Self.account(nil).hasClearRoom(taken: 0))
+        XCTAssertFalse(BoxAccountLimits(nextStartDollars: 0).hasClearRoom(taken: 0), "boat didn't say how many are left")
+    }
+
+    /// The wait for boat's numbers is over at once when boat is silent, and never before that.
+    private static func timeUp(_ isSilent: Flag, _ looked: Trail) -> @Sendable (Double) async -> Void {
+        { seconds in
+            guard isSilent.value else {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                return
+            }
+            looked.add("\(Int(seconds.rounded()))")
+        }
+    }
+
+    /// Starts a box after `first` (nil: no answer yet) was heard, with boat silent from then on.
+    /// Returns how long the start waited for it.
+    private func waits(after first: BoxAccountLimits?, minutes: Double = 0) async throws -> [String] {
+        let looked = Trail(), door = Door(), isSilent = Flag(first == nil)
+        let boxes = payingManager(Trail(), answer: nil, lookPause: Self.timeUp(isSilent, looked))
+        if let first {
+            provider.onLimits = { first }
+            _ = try await boxes.ensureRunning(project("first"), .start)
+        }
+        clock.advance(minutes: minutes)
+        isSilent.value = true
+        provider.onLimits = {
+            await door.pass()
+            return nil
+        }
+        let made = provider.created
+        _ = try await boxes.ensureRunning(project("web"), .start)
+        XCTAssertEqual(provider.created, made + 1, "it goes ahead")
+        let paid = await extra(boxes)
+        XCTAssertEqual(paid, [])
+        await door.open()
+        return looked.all
+    }
+
+    func testASlowAnswerHoldsAStartUpForTwoSecondsOnlyWithClearRoom() async throws {
+        let clear = try await waits(after: Self.account(0))
+        XCTAssertEqual(clear, ["2"])
+    }
+
+    func testWithoutClearRoomAStartWaitsTenSeconds() async throws {
+        let none = try await waits(after: nil)
+        XCTAssertEqual(none, ["10"], "boat has never answered")
+    }
+
+    func testAnOldAnswerShowsNoRoom() async throws {
+        let old = try await waits(after: Self.account(0), minutes: 11)
+        XCTAssertEqual(old, ["10"])
+    }
+
+    func testRoomThatTakosOwnStartsUsedUpIsNoRoom() async throws {
+        let used = try await waits(after: Self.account(minute: 1, 0))
+        XCTAssertEqual(used, ["10"])
+    }
+
+    /// Room for one more, and two starts: the second sees it gone when its two seconds are over.
+    func testRoomUsedUpDuringTheShortWaitMakesItALongOne() async throws {
+        let looked = Trail(), door = Door(), gate = Door(), isSilent = Flag(false)
+        let timeUp = Self.timeUp(isSilent, looked)
+        let boxes = payingManager(Trail(), answer: nil, lookPause: { seconds in
+            await timeUp(seconds)
+            if seconds < 3 { await gate.pass() }
+        })
+        provider.onLimits = { Self.account(minute: 2, 0) }
+        _ = try await boxes.ensureRunning(project("first"), .start)
+        isSilent.value = true
+        provider.onLimits = {
+            await door.pass()
+            return nil
+        }
+        let web = project("web"), api = project("api")
+        async let one = boxes.ensureRunning(web, BoxManager.Ask.start)
+        async let two = boxes.ensureRunning(api, BoxManager.Ask.start)
+        while looked.all.count < 2 { try await Task.sleep(nanoseconds: 2_000_000) }
+        await gate.open()
+        _ = try await (one, two)
+        XCTAssertEqual(looked.all.sorted(), ["2", "2", "8"], "ten in all for the second")
+        await door.open()
+    }
+
+    func testTheTimeCountsFromTheQuestionAndAnOldQuestionIsNotAskedAgain() async throws {
+        for (busy, left) in [(4, ["6"]), (12, [])] {
+            let looked = Trail(), asked = Trail(), door = Door()
+            let boxes = payingManager(Trail(), answer: nil, lookPause: { looked.add("\(Int($0.rounded()))") })
+            provider.onLimits = {
+                asked.add("limits")
+                await door.pass()
+                return nil
+            }
+            // The look for the box takes this long.
+            provider.failures["list"] = [.temporary(code: "busy", message: "", retryAfter: busy)]
+            _ = try await boxes.ensureRunning(project("web\(busy)"), .start)
+            XCTAssertEqual(looked.all, left)
+            XCTAssertEqual(asked.all.count, 1)
+            await door.open()
+        }
+    }
+
+    /// One start that didn't wait, then boat's answer. Returns today's extra spend and what was said.
+    private func late(_ answer: BoxAccountLimits, refused: BoxError? = nil) async throws -> (paid: [Double], said: [String]) {
+        let said = Trail(), door = Door(), answered = Flag(false), boxes = payingManager(said, answer: nil, lookPause: { _ in })
+        provider.onLimits = {
+            await door.pass()
+            answered.value = true
+            return answer
+        }
+        if let refused { provider.failures["create"] = [refused] }
+        let started = try? await boxes.ensureRunning(project("web"), .start)
+        XCTAssertEqual(started == nil, refused != nil)
+        let before = await extra(boxes)
+        XCTAssertEqual(before, [])
+        await door.open()
+        while !answered.value { try await Task.sleep(nanoseconds: 2_000_000) }
+        for _ in 0..<50 where said.all.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
+        let saved = try CloudFile.read(directory.appendingPathComponent(CloudFile.usage), empty: BoxLedger())
+        return ((saved.extraStarts ?? []).map(\.dollars), said.all)
+    }
+
+    func testAPriceThatComesLateIsOnTodaysSpendAndSaidOnce() async throws {
+        let late = try await late(Self.account(hour: 0, 0.03))
+        XCTAssertEqual(late.paid, [0.03])
+        XCTAssertEqual(late.said, ["boat takes $0.03 extra for this start, because your boat plan's 60 included starts an hour are used up. "
+            + "Its answer came too late to ask you first. It counts towards today's cloud limit."])
+    }
+
+    func testALateAnswerWithoutAPriceChangesNothing() async throws {
+        let late = try await late(Self.account(0))
+        XCTAssertEqual(late.paid, [])
+        XCTAssertEqual(late.said, [])
+    }
+
+    func testALatePriceForAStartBoatRefusedIsNotPaid() async throws {
+        let late = try await late(Self.account(hour: 0, 0.03), refused: .limit(code: "limit_reached", message: "too many boxes", retryAfter: nil))
+        XCTAssertEqual(late.paid, [])
+        XCTAssertEqual(late.said, [])
+    }
+
+    func testAPriceTheUserAgreedToStandsWhenBoatFallsSilent() async throws {
+        let said = Trail(), door = Door(), asked = Trail()
+        let boxes = payingManager(said, answer: true, lookPause: { _ in if !said.all.isEmpty { return }; try? await Task.sleep(nanoseconds: 60_000_000_000) })
+        provider.onLimits = {
+            asked.add("limits")
+            if asked.all.count > 1 { await door.pass() }
+            return Self.account(hour: 0, 0.03)
+        }
+        _ = try await boxes.ensureRunning(project("web"), .start)
+        await door.open()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let paid = await extra(boxes)
+        XCTAssertEqual(paid, [0.03], "once")
+        XCTAssertEqual(said.all.count, 1, "asked, and nothing more: \(said.all)")
+    }
+
+    func testTheBaseBoxIsNotStartedWithoutAnAnswer() async throws {
+        let looked = Trail(), door = Door(), isSilent = Flag(false)
+        let boxes = payingManager(Trail(), answer: nil, lookPause: Self.timeUp(isSilent, looked))
+        provider.onLimits = { Self.account(0) }
+        _ = try await boxes.ensureRunning(project("web"), .start)
+        isSilent.value = true
+        provider.onLimits = {
+            await door.pass()
+            return nil
+        }
+        await boxes.prepareBase()
+        XCTAssertEqual(looked.all, ["10"], "nobody waits for it, so it takes its time")
+        XCTAssertEqual(provider.created, 1)
+        await door.open()
     }
 
     func testALedgerFromBeforeExtraStartsIsRead() throws {

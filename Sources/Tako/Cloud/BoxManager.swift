@@ -159,6 +159,8 @@ actor BoxManager {
     private let knownHostsURL: URL
     private let now: @Sendable () -> Date
     private let pause: @Sendable (Double) async -> Void
+    /// Counts the seconds a start waits for boat's numbers.
+    private let lookPause: @Sendable (Double) async -> Void
     private let limits: @Sendable () -> BoxLimits
     private let publicKey: @Sendable () -> String?
     private let upTimeout: TimeInterval
@@ -208,10 +210,13 @@ actor BoxManager {
     private var startsSent = 0
     /// boat's numbers, asked for while the box is looked up, by box key.
     private var looks: [String: AccountLook] = [:]
+    /// The newest numbers boat has given.
+    private var lastLook: AccountLook?
 
     init(provider: BoxProvider, directory: URL,
          now: @escaping @Sendable () -> Date = { Date() },
          pause: @escaping @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
+         lookPause: @escaping @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
          limits: @escaping @Sendable () -> BoxLimits = { .current },
          publicKey: @escaping @Sendable () -> String? = { BoxSSHKey().publicKey },
          upTimeout: TimeInterval = 300, macID: String = CloudSettings.macID,
@@ -226,6 +231,7 @@ actor BoxManager {
         self.knownHostsURL = directory.appendingPathComponent("known_hosts")
         self.now = now
         self.pause = pause
+        self.lookPause = lookPause
         self.limits = limits
         self.publicKey = publicKey
         self.upTimeout = upTimeout
@@ -387,7 +393,7 @@ actor BoxManager {
         _ = await stopping[project.key]?.value
         kinds[project.key] = .running
         // Read beside the look for the box, so that a start doesn't wait for it.
-        if ask.mayStart { looks[project.key] = look() }
+        if ask.mayStart { looks[project.key] = look(project.key) }
         defer { looks[project.key] = nil }
         var info = try await existingBox(for: project, ask)
         if info == nil {
@@ -748,12 +754,36 @@ actor BoxManager {
     /// The prepared box couldn't be copied, so the project's box is made from nothing.
     private struct CopyGivenUp: Error { var isUncertain: Bool }
 
-    /// boat's numbers, and which of Tako's own starts they may not count.
-    private struct AccountLook {
-        var account: Task<BoxAccountLimits?, Never>
-        var at: Date
-        var underWay: Int
-        var sent: Int
+    /// Seconds from asking for boat's numbers to starting without them: few when its last answer
+    /// left clear room, else as long as a price could be missed.
+    static let shortLook = 2.0
+    static let longLook = 10.0
+    /// How long an answer can show clear room.
+    static let roomLasts: TimeInterval = 600
+
+    /// One question for boat's numbers, and which of Tako's own starts the answer may not count.
+    private final class AccountLook {
+        let at: Date
+        let underWay: Int
+        let sent: Int
+        var asking: Task<Void, Never>?
+        var isAnswered = false
+        /// Nil also when they can't be read.
+        var account: BoxAccountLimits?
+        /// The start that didn't wait for the answer.
+        var late: Start?
+
+        init(at: Date, underWay: Int, sent: Int) { (self.at, self.underWay, self.sent) = (at, underWay, sent) }
+    }
+
+    /// A start that was sent to boat, and what it cost extra.
+    private final class Start {
+        let at: Date
+        var extra: ExtraStart?
+        /// boat surely didn't start it.
+        var isRefused = false
+
+        init(at: Date, extra: ExtraStart?) { (self.at, self.extra) = (at, extra) }
     }
 
     /// How long one start has waited, and the extra price the user agreed to for it.
@@ -768,8 +798,8 @@ actor BoxManager {
     private func paced<T: Sendable>(_ project: CloudProject, _ start: () async throws -> T) async throws -> T {
         var pace = Pace()
         while true {
-            let extra: ExtraStart?
-            (extra, pace) = try await admit(project, pace)
+            let sent: Start
+            (sent, pace) = try await admit(project, pace)
             do {
                 let started = try await start()
                 startsUnderWay -= 1
@@ -777,9 +807,12 @@ actor BoxManager {
             } catch {
                 startsUnderWay -= 1
                 // One that may have reached boat stays paid for.
-                if let extra, (error as? BoxError)?.isUncertain == false || (error as? CopyGivenUp)?.isUncertain == false {
-                    ledger.extraStarts?.removeAll { $0.id == extra.id }
-                    saveLedger()
+                if (error as? BoxError)?.isUncertain == false || (error as? CopyGivenUp)?.isUncertain == false {
+                    sent.isRefused = true
+                    if let extra = sent.extra {
+                        ledger.extraStarts?.removeAll { $0.id == extra.id }
+                        saveLedger()
+                    }
                 }
                 guard case BoxError.startRate(_, _, let after) = error else { throw error }
                 try await wait(after, project, &pace, for: error)
@@ -790,14 +823,25 @@ actor BoxManager {
     /// Returns once the next start is included in boat's plan, or the user agreed to its price and
     /// that is written down. It then counts as under way. Without boat's numbers it goes ahead:
     /// they are no reason to start nothing.
-    private func admit(_ project: CloudProject, _ before: Pace) async throws -> (ExtraStart?, Pace) {
+    private func admit(_ project: CloudProject, _ before: Pace) async throws -> (Start, Pace) {
         var pace = before
         while true {
-            var seen = looks.removeValue(forKey: project.key) ?? look()
-            if now().timeIntervalSince(seen.at) > 10 { seen = look() }
-            let account = await seen.account.value
+            var seen = looks.removeValue(forKey: project.key) ?? look(project.key)
+            // An old answer is asked for again; an old question isn't.
+            if seen.isAnswered, now().timeIntervalSince(seen.at) > Self.longLook { seen = look(project.key) }
+            await answer(to: seen, isBase: project.key == GoldenBox.project.key)
             // From here to the end of a branch that goes ahead nothing else runs in between.
-            switch account?.nextStart(taken: seen.underWay + startsSent - seen.sent) ?? .go {
+            let account = seen.account
+            // A price the user has agreed to stands when boat doesn't say it again.
+            switch account?.nextStart(taken: taken(since: seen)) ?? (pace.agreed > 0 ? .costs(pace.agreed) : .go) {
+            case .go where !seen.isAnswered:
+                // Nobody waits for the base box, so it is never the start that may cost.
+                guard project.key != GoldenBox.project.key else { throw BoxError.timedOut("boat's limits") }
+                NSLog("Tako cloud: a box starts before boat has said what the start costs")
+                let start = goAhead(nil)
+                // One that was paid for already, and is only sent again, has no price to come.
+                if !isPaid(project.key) { seen.late = start }
+                return (start, pace)
             case .go:
                 return (goAhead(nil), pace)
             case .lookAgain:
@@ -831,21 +875,53 @@ actor BoxManager {
         }
     }
 
-    private func goAhead(_ extra: ExtraStart?) -> ExtraStart? {
+    private func goAhead(_ extra: ExtraStart?) -> Start {
         startsUnderWay += 1
         startsSent += 1
-        return extra
+        return Start(at: now(), extra: extra)
     }
 
-    private func look() -> AccountLook {
-        let task = Task { [provider] () -> BoxAccountLimits? in
-            do {
-                if let account = try await provider.limits() { return account }
-                NSLog("Tako cloud: this boat key can't read the account's limits, so extra starts aren't counted")
-            } catch { NSLog("Tako cloud: boat's limits couldn't be read, so this start's price isn't known: \(error)") }
-            return nil
+    private func taken(since look: AccountLook) -> Int { look.underWay + startsSent - look.sent }
+
+    /// Waits for boat's numbers, counted from when they were asked for. Whether there is clear room
+    /// is looked at again when the short wait is over: other starts may have used it.
+    private func answer(to look: AccountLook, isBase: Bool) async {
+        var waited = now().timeIntervalSince(look.at)
+        while !look.isAnswered, let asking = look.asking {
+            let isShort = !isBase && lastLook.map { now().timeIntervalSince($0.at) < Self.roomLasts && $0.account?.hasClearRoom(taken: taken(since: $0)) == true } == true
+            let longest = isShort ? Self.shortLook : Self.longLook
+            guard waited < longest else { return }
+            _ = await Patience.value(of: asking, orAfter: { [lookPause, waited] in await lookPause(longest - waited) })
+            waited = longest
         }
-        return AccountLook(account: task, at: now(), underWay: startsUnderWay, sent: startsSent)
+    }
+
+    /// boat has answered. A price that comes after its start still counts towards today's limit.
+    private func heard(_ look: AccountLook, _ account: BoxAccountLimits?, project key: String) {
+        look.isAnswered = true
+        look.account = account
+        guard let account else { return }
+        if lastLook.map({ $0.at <= look.at }) ?? true { lastLook = look }
+        guard let start = look.late, !start.isRefused, let dollars = account.nextStartDollars, dollars > 0 else { return }
+        let extra = ExtraStart(key: key, at: start.at, dollars: dollars)
+        start.extra = extra
+        ledger.extraStarts = (ledger.extraStarts ?? []) + [extra]
+        saveLedger()
+        tell(key, .note("boat takes \(CloudSettings.dollars(dollars)) extra for this start, because \(account.usedUp). "
+            + "Its answer came too late to ask you first. It counts towards today's cloud limit."))
+    }
+
+    private func look(_ key: String) -> AccountLook {
+        let look = AccountLook(at: now(), underWay: startsUnderWay, sent: startsSent)
+        look.asking = Task {
+            var account: BoxAccountLimits?
+            do {
+                account = try await provider.limits()
+                if account == nil { NSLog("Tako cloud: this boat key can't read the account's limits, so extra starts aren't counted") }
+            } catch { NSLog("Tako cloud: boat's limits couldn't be read, so this start's price isn't known: \(error)") }
+            heard(look, account, project: key)
+        }
+        return look
     }
 
     /// A create that is repeated because its answer was lost was agreed to and written down then.

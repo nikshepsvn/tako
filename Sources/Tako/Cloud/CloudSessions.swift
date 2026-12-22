@@ -416,7 +416,13 @@ final class CloudSessions {
 
     /// What concerns a box is said in the pane of every agent waiting for it.
     private func tellAll(_ project: String, _ progress: BoxProgress) {
-        for feed in feeds.values where feed.project == project { tell(feed, progress) }
+        let open = feeds.values.filter { $0.project == project }
+        open.forEach { tell($0, progress) }
+        // A note that comes once the starts are over goes to the agents' timelines.
+        guard open.isEmpty, case .note(let text) = progress else { return }
+        for id in cloudIDs where plan(id)?.project.key == project {
+            note(text, PaneFeed(sessionID: id.uuidString, project: project, directory: sessionsDir))
+        }
     }
 
     private func account(_ plan: CloudSessionPlan) -> AgentAccount? {
