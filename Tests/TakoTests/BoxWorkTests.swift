@@ -130,6 +130,66 @@ final class BoxWorkTests: XCTestCase {
         XCTAssertEqual(numbers(try look()), [1, 0, 0])
     }
 
+    /// A library with an origin of its own, as a submodule of the project; the parent is pushed.
+    private let addSubmodule = """
+        git init -q --bare -b main "$HOME/lib.git" && git clone -q "$HOME/lib.git" "$HOME/lib" 2>/dev/null
+        (cd "$HOME/lib" && git checkout -q -b main && echo l > l && git add l && git commit -q -m l && git push -q origin main)
+        cd "$HOME/work/web" && git -c protocol.file.allow=always submodule --quiet add "$HOME/lib.git" lib && git commit -q -m lib && git push -q origin main
+
+        """
+
+    func testASubmodulesCommitsAreWorkWhenOnlyTheParentsArePushed() throws {
+        run(addSubmodule)
+        XCTAssertTrue(try look().isEmpty, "all of it is pushed")
+        run("cd \"$HOME/work/web/lib\" && git commit -q --allow-empty -m one && cd .. && git add lib && git commit -q -m uses-one && git push -q origin main")
+        XCTAssertEqual(numbers(try look()), [1, 0, 0])
+        // Its folder can go; the commit is only in the clone's .git then.
+        run("cd \"$HOME/work/web\" && git submodule --quiet deinit -f lib")
+        let gone = try look()
+        XCTAssertEqual(numbers(gone), [1, 0, 0])
+        XCTAssertTrue(loss(gone).isSerious)
+    }
+
+    func testASubmoduleOfAWorktreeCountsAndSoDoFilesItsParentIsToldToIgnore() throws {
+        run(addSubmodule + """
+            git config -f .gitmodules submodule.lib.ignore all && git commit -qam ignore && git push -q origin main
+            git worktree add -q -b tako/w .tako/worktrees/w origin/main && cd .tako/worktrees/w && git -c protocol.file.allow=always submodule --quiet update --init
+            cd lib && git commit -q --allow-empty -m one && echo n > new
+            """)
+        let work = try look()
+        XCTAssertEqual(numbers(work), [1, 1, 0], work.summary)
+        XCTAssertNotEqual(work.isUnread, true)
+    }
+
+    func testARepositoryInAnIgnoredFolderIsWork() throws {
+        run("""
+            cd "$HOME/work/web" && echo 'vendor/' >> .git/info/exclude && mkdir vendor && git clone -q "$HOME/origin.git" vendor/tool
+            git init -q vendor/new && mkdir -p vendor/data/.git
+            """)
+        XCTAssertTrue(try look().isEmpty, "a copy of what a remote has, and nothing yet")
+        run("""
+            cd "$HOME/work/web/vendor/tool" && git commit -q --allow-empty -m b && echo c >> a && git stash -q && echo d >> a
+            cd ../new && echo n > n && git add n && git commit -q -m n
+            """)
+        XCTAssertEqual(numbers(try look()), [2, 1, 1])
+        // The same in a worktree outside the clone.
+        run("cd \"$HOME/work/web\" && git worktree add -q -b out \"$HOME/elsewhere\" && mkdir \"$HOME/elsewhere/vendor\" && mv vendor/tool \"$HOME/elsewhere/vendor/tool\"")
+        XCTAssertEqual(numbers(try look()), [2, 1, 1])
+    }
+
+    func testWhatIsBrokenOrHangsInsideIsUnread() throws {
+        run("cd \"$HOME/work/web\" && echo 'vendor/' >> .git/info/exclude && git clone -q \"$HOME/origin.git\" vendor/tool && echo junk > vendor/tool/.git/HEAD")
+        XCTAssertEqual(try look().isUnread, true)
+        run("""
+            mkdir "$HOME/bin" && printf '%s\\n' '#!/usr/bin/perl' 'splice @ARGV, 0, 3; alarm 1; exec @ARGV;' > "$HOME/bin/timeout" && chmod +x "$HOME/bin/timeout"
+            cd "$HOME/work/web/vendor" && for i in 1 2 3 4 5 6 7 8 9; do cp -R tool "t$i"; done; for t in t? tool; do rm -f $t/.git/HEAD && mkfifo $t/.git/HEAD; done
+            cd .. && git commit -q --allow-empty -m b
+            """)
+        let began = Date(), work = try look()
+        XCTAssertEqual(work.summary, "1 unpushed commit and work Tako can't read")
+        XCTAssertLessThan(Date().timeIntervalSince(began), 2 * 11, "ten that hang don't take ten times as long")
+    }
+
     func testRecordsFromBeforeStashesWereCountedLoad() throws {
         let work = try JSONDecoder().decode(BoxWork.self, from: Data(#"{"unpushed":2,"changed":0,"checkedAt":0}"#.utf8))
         XCTAssertEqual(work.summary, "2 unpushed commits")
