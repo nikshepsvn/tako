@@ -29,6 +29,10 @@ final class CloudSessions {
     /// box: they join a running one, or wait in their pane for Return.
     private static var joining: Set<UUID> = []
     static func startsNoBox(_ id: UUID) { joining.insert(id) }
+    /// Agents the user is starting from Tako's own window, so there is somebody to ask, and their
+    /// uncommitted work is meant to go along.
+    private static var byUser: Set<UUID> = []
+    static func startedByUser(_ id: UUID) { byUser.insert(id) }
     /// Replaced before first use by drivers that run the coordinator outside the app.
     nonisolated(unsafe) static var makeProvider: () -> BoxProvider = { BoatProvider() }
 
@@ -85,11 +89,13 @@ final class CloudSessions {
         forgetAttach(spec.id)
         // For this launch only: the next one may be the user's.
         let mayStart = Self.joining.remove(spec.id) == nil && !Self.restoring
-        let plan: CloudSessionPlan
+        let byUser = Self.byUser.remove(spec.id) != nil && mayStart
+        var plan: CloudSessionPlan
         switch CloudTransport.plan(for: spec, resume: resume, task: task) {
         case .success(let made): plan = made
         case .failure(let error): return refuse(spec, "\(error)")
         }
+        plan.byUser = byUser
         do {
             try install()
             let data = try JSONEncoder().encode(plan)
@@ -237,6 +243,13 @@ final class CloudSessions {
         await localState?.value
         return CloudTransport.readyFile(endpoint: endpoint, session: plan.tmuxSession, configPath: configURL.path,
                                         forceSSH: CloudSettings.sshOnly || BoxBootstrap.said("no-mosh", in: result.stdout))
+    }
+
+    /// Whether the user is there to be asked: they started this agent, or pressed Return in its
+    /// pane, which every start after a pane's first request is.
+    private func isAttended(_ plan: CloudSessionPlan, nonce: String, _ ask: BoxManager.Ask) -> Bool {
+        guard ask != .attach, !known.values.contains(where: { $0.session?.store?.isPhoneModeOn == true }) else { return false }
+        return plan.byUser == true || !nonce.hasSuffix("-1")
     }
 
     /// Tells a new agent's pane what of this Mac's checkout the box doesn't have.

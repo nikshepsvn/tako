@@ -26,6 +26,8 @@ struct CloudSessionPlan: Codable, Equatable {
     /// The agent hasn't run on the box yet; false once it has. A plan from before this was kept
     /// has none, and counts as new at worst: one more look at this Mac's git state.
     var firstStart: Bool?
+    /// The user started it, here: they can be asked, and their uncommitted work goes along.
+    var byUser: Bool?
 
     var project: CloudProject { CloudProject(root: projectRoot, name: projectName) }
 
