@@ -155,6 +155,26 @@ final class CloudBrowserToolTests: XCTestCase {
         XCTAssertTrue(CloudBrowserHelper.arguments.contains("--no-source-maps"), "it would fetch them from this Mac itself")
     }
 
+    /// What a taken-over helper could still do to the user's other programs, asked of the real sandbox.
+    func testASandboxedHelperStopsNoOtherProgram() throws {
+        func run(_ path: String, _ arguments: [String]) throws -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: path)
+            process.arguments = arguments
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            return process
+        }
+        let victim = try run("/bin/sleep", ["30"])
+        defer { victim.terminate() }
+        let profile = CloudBrowserHelper.sandbox(.init(node: "/bin/node", script: "/x/a.js"), folder: "/private/tmp", gate: 5000)
+        // The shell's own kill: nothing is forked.
+        let sender = try run("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", "kill -0 $$ && ! kill -TERM \(victim.processIdentifier)"])
+        sender.waitUntilExit()
+        XCTAssertEqual(sender.terminationStatus, 0, "it may signal itself, and no other")
+        XCTAssertTrue(victim.isRunning)
+    }
+
     // MARK: - The route
 
     func testListingToolsStartsNothing() async throws {

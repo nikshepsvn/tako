@@ -92,6 +92,8 @@ final class CloudBrowserHelper: @unchecked Sendable {
         (deny file-read-data (subpath "/Users") (subpath "/Volumes") (subpath "/private/tmp") (subpath "/private/var/folders"))
         (allow file-read-data \(own))
         (deny process-fork)
+        (deny signal)
+        (allow signal (target self))
         (deny mach-lookup)
         (deny appleevent-send)
         """
