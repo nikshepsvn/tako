@@ -5,7 +5,7 @@ import Foundation
 /// list, arguments included, before anything on this Mac acts on it.
 enum CloudBrowserTools {
     static let instructions = "You have a browser of your own, which the user sees in Tako on their Mac. It has no sign-ins of the user, only what "
-        + "agents of this project on the box signed in to. In it localhost is your box: open a dev server you started here by its own port, a few seconds "
+        + "the agents on your box signed in to. In it localhost is your box: open a dev server you started here by its own port, a few seconds "
         + "after it started. The user's Mac and their network can't be opened. Tools act on your current tab; leave out pageId unless you mean another "
         + "of your tabs. Alerts and confirms are accepted by themselves. Files can't be uploaded or saved: screenshots and text come back to you."
 
@@ -143,5 +143,14 @@ enum CloudBrowserTools {
         guard text.utf8.count > limit else { return text }
         let kept = String(decoding: text.utf8.prefix(limit), as: UTF8.self)
         return kept + "\n[Cut here: \(text.utf8.count / 1000) KB is more than one answer may hold. Ask for less, such as fewer items per page, or read the part you need with evaluate_script.]"
+    }
+}
+
+extension CloudBrowserTools {
+    /// Where a frame may go: also the pages a site makes up itself. An address Foundation can't
+    /// read is left to the profile, which goes by the text (CefFence).
+    static func isInPage(_ url: URL?) -> Bool {
+        guard let scheme = url?.scheme?.lowercased() else { return true }
+        return ["http", "https", "about", "data", "blob"].contains(scheme)
     }
 }

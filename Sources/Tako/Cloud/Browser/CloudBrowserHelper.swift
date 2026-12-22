@@ -124,7 +124,7 @@ final class CloudBrowserHelper: @unchecked Sendable {
     private func take(_ id: Int) -> CheckedContinuation<[String: Any], Error>? { lock.withLock { waiting.removeValue(forKey: id) } }
 
     private func send(_ message: [String: Any]) {
-        let line = Bridge.json(message) + Data("\n".utf8)
+        let line = BridgeRouter.json(message) + Data("\n".utf8)
         writes.async { [self] in
             do { try input.fileHandleForWriting.write(contentsOf: line) } catch { ended() }
         }

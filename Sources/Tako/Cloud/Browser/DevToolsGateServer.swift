@@ -89,9 +89,9 @@ final class DevToolsGateServer: @unchecked Sendable {
         // Tako answers these itself; to the helper an open dialog would bar every other tool.
         if message["method"] as? String == "Page.javascriptDialogOpening" {
             let params = message["params"] as? [String: Any]
-            if let type = params?["type"] as? String, let text = params?["message"] as? String, dialogs.count < 5 {
-                dialogs.append("\(type) \"\(text.prefix(300))\"")
-            }
+            // Told once per session on the page.
+            let dialog = "\(params?["type"] as? String ?? "dialog") \"\((params?["message"] as? String ?? "").prefix(300))\""
+            if dialogs.count < 5, dialogs.last != dialog { dialogs.append(dialog) }
             return
         }
         if message["method"] as? String == "Page.javascriptDialogClosed" { return }
@@ -99,8 +99,8 @@ final class DevToolsGateServer: @unchecked Sendable {
     }
 
     private func deliver(_ output: DevToolsGate.Output, _ message: Data?, toBrowser: Bool) {
-        output.toBrowser.forEach { upstream?.send(Bridge.json($0)) }
+        output.toBrowser.forEach { upstream?.send(BridgeRouter.json($0)) }
         if output.pass, let message { (toBrowser ? upstream : client)?.send(message) }
-        output.toClient.forEach { client?.send(Bridge.json($0)) }
+        output.toClient.forEach { client?.send(BridgeRouter.json($0)) }
     }
 }

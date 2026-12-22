@@ -237,8 +237,10 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// so it reopens there.
     private func bindBrowser() {
         guard let browser = surface as? BrowserSurfaceView else { return }
-        browser.onNavigate = { [weak self] url, title in
+        browser.onNavigate = { [weak self, unowned browser] url, title in
             guard let self else { return }
+            // A cloud browser's own empty page says nothing of where it will reopen.
+            if CloudBrowserPage.isOwn(url) || (browser.cloudPage != nil && browser.cloudPage?.tab == nil) { return }
             let address = url?.absoluteString == "about:blank" ? nil : url?.absoluteString
             if self.spec.url != address {
                 self.spec.url = address
@@ -1227,7 +1229,8 @@ enum TerminalSessionFactory {
         if spec.kind == .browser, let store {
             // `ht new browser @docs -- <address>` passes the address as the command.
             let url = spec.url.flatMap(URL.init(string:)) ?? spec.command.flatMap(resolveAddress)
-            return BrowserSurfaceView(url: url, label: spec.label, store: store)
+            let cloudPage = spec.cloud == true ? CloudBrowserPage(session: spec.id, owner: spec.owner, url: url) : nil
+            return BrowserSurfaceView(url: url, label: spec.label, store: store, cloudPage: cloudPage)
         }
         return TerminalSurfaceView(launch: AgentIntegration.surfaceLaunch(for: spec))
     }

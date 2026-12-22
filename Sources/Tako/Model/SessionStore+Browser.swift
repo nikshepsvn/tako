@@ -20,7 +20,7 @@ extension SessionStore {
         let port = current?.ports.first ?? sessions.first { $0.kind == .server && !$0.ports.isEmpty }?.ports.first
         var spec = LaunchSpec(label: "", kind: .browser, cwd: current?.spec.cwd ?? NSHomeDirectory())
         spec.url = (url ?? port.flatMap { URL(string: "http://localhost:\($0)") })?.absoluteString
-        if let agent = current, agent.kind.isAgent, browsers(ownedBy: agent).isEmpty {
+        if let agent = current, agent.kind.isAgent, !agent.spec.isCloud, browsers(ownedBy: agent).isEmpty {
             spec.owner = agent.id
         }
         return create(spec)
@@ -57,10 +57,11 @@ extension SessionStore {
                 surface.goDormant()
                 session.record(.note, "Page closed to save memory; it reopens when shown or used")
             } else {
-                live.insert(session.label)
+                live.insert(surface.pageTag)
                 if let url = surface.model.url?.absoluteString { addresses.insert(url) }
             }
         }
+        CloudBrowsers.shared.tidy()
         BrowserJanitor.shared.sweep(keeping: live, addresses: addresses)
     }
 

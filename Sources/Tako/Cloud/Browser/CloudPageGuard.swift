@@ -11,13 +11,16 @@ final class CloudPageGuard: @unchecked Sendable {
     // On `queue`.
     private var socket: DevToolsSocket?
     private var nextID = 0
+    /// The tag of the browser each session belongs to.
+    private var tags: [String: String] = [:]
     private var waiting: [Int: CheckedContinuation<[String: Any]?, Never>] = [:]
     /// Called when the connection is lost, and with it what was set on every page.
     private let onLost: @Sendable () -> Void
 
     init(onLost: @escaping @Sendable () -> Void) { self.onLost = onLost }
 
-    static func address(nonce: String) -> URL { URL(string: "about:blank#tako-" + nonce)! }
+    /// In lower case, as Tako's Chromium shows it whatever it was given.
+    static func address(nonce: String) -> URL { URL(string: "about:blank#tako-" + nonce.lowercased())! }
 
     /// The browser showing `address(nonce:)`, with `tag` and the rules set on its page; nil when
     /// it isn't there in time or a rule can't be set.
@@ -25,20 +28,46 @@ final class CloudPageGuard: @unchecked Sendable {
         guard await connect(port: port) else { return nil }
         guard let tab = await find(Self.address(nonce: nonce).absoluteString) else { return nil }
         guard let session = (await call("Target.attachToTarget", ["targetId": tab.page, "flatten": true]))?["sessionId"] as? String,
-              await call("Page.enable", [:], session) != nil,
-              await call("Page.addScriptToEvaluateOnNewDocument", ["source": Self.script(tag: tag), "runImmediately": true], session) != nil,
+              await setRules(tag: tag, session) else { return nil }
+        queue.sync { tags[session] = tag }
+        guard await call("Target.setAutoAttach", ["autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true], session) != nil,
               // The chooser would show the Mac's files. Nobody answers it, so nothing is chosen.
               await call("Page.setInterceptFileChooserDialog", ["enabled": true], session) != nil else { return nil }
         return tab
     }
 
+    private func setRules(tag: String, _ session: String) async -> Bool {
+        guard await call("Page.enable", [:], session) != nil else { return false }
+        return await call("Page.addScriptToEvaluateOnNewDocument", ["source": Self.script(tag: tag), "runImmediately": true], session) != nil
+    }
+
+    /// A frame of another site runs in a process, and for DevTools is a page, of its own. It waits
+    /// until the rules are set on it too; one they can't be set on never runs.
+    private func attached(_ session: String, type: String?, tag: String) {
+        tags[session] = tag
+        Task {
+            if type == "iframe" {
+                guard await setRules(tag: tag, session) else { return }
+                _ = await call("Target.setAutoAttach", ["autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true], session)
+            }
+            _ = await call("Runtime.runIfWaitingForDebugger", [:], session)
+        }
+    }
+
     /// Before any script of the page: its name in Tako, which the page can't change to pass for
-    /// a local agent's, and no WebRTC, whose connections don't go through a proxy.
+    /// a local agent's; no WebRTC, whose connections don't go through a proxy (the profile stops
+    /// those too, CefFence); and no copying, since the clipboard is the user's.
     static func script(tag: String) -> String {
         """
         (() => {
           Object.defineProperty(window, '__tako', { value: \(quoted(tag)), writable: false, configurable: false });
           for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection']) { try { delete window[name]; } catch {} }
+          const refuse = () => Promise.reject(new DOMException('Not available in this browser', 'NotAllowedError'));
+          if (window.Clipboard) { Object.assign(Clipboard.prototype, { write: refuse, writeText: refuse, read: refuse, readText: refuse }); }
+          const run = Document.prototype.execCommand;
+          Document.prototype.execCommand = function (name, ...rest) {
+            return /^(copy|cut|paste)$/i.test(String(name)) ? false : run.call(this, name, ...rest);
+          };
         })();
         """
     }
@@ -89,21 +118,29 @@ final class CloudPageGuard: @unchecked Sendable {
                 waiting[id] = continuation
                 var message = unnumbered
                 message["id"] = id
-                socket.send(Bridge.json(message))
+                socket.send(BridgeRouter.json(message))
                 queue.asyncAfter(deadline: .now() + 10) { [weak self] in self?.waiting.removeValue(forKey: id)?.resume(returning: nil) }
             }
         }
     }
 
     private func received(_ data: Data) {
-        guard let message = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let id = message["id"] as? Int,
-              let continuation = waiting.removeValue(forKey: id) else { return }
+        guard let message = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        if message["method"] as? String == "Target.attachedToTarget", let parent = message["sessionId"] as? String, let tag = tags[parent],
+           let params = message["params"] as? [String: Any], let session = params["sessionId"] as? String {
+            return attached(session, type: (params["targetInfo"] as? [String: Any])?["type"] as? String, tag: tag)
+        }
+        if message["method"] as? String == "Target.detachedFromTarget", let session = (message["params"] as? [String: Any])?["sessionId"] as? String {
+            tags[session] = nil
+        }
+        guard let id = message["id"] as? Int, let continuation = waiting.removeValue(forKey: id) else { return }
         nonisolated(unsafe) let result = message["result"] as? [String: Any]
         continuation.resume(returning: result)
     }
 
     private func lost() {
         socket = nil
+        tags = [:]
         let left = waiting.values
         waiting = [:]
         left.forEach { $0.resume(returning: nil) }

@@ -17,6 +17,8 @@ final class BrowserSurfaceView: NSView, SessionSurface {
         }
     }
     private let store: SessionStore
+    /// Set for a cloud agent's browser, which opens only behind its fence.
+    let cloudPage: CloudBrowserPage?
     /// Chromium and this page start only once the tile is on screen or an agent asks for it,
     /// so restored browsers nobody is looking at cost nothing.
     private(set) var isLive = false
@@ -26,8 +28,9 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     private var destroyed = false
     private var lastSearch = ""
 
-    init(url: URL?, label: String, store: SessionStore) {
-        self.model = CefWebViewModel(url: url ?? URL(string: "about:blank"))
+    init(url: URL?, label: String, store: SessionStore, cloudPage: CloudBrowserPage? = nil) {
+        self.model = CefWebViewModel(url: cloudPage == nil ? url ?? URL(string: "about:blank") : URL(string: "about:blank"))
+        self.cloudPage = cloudPage
         self.label = label
         self.store = store
         super.init(frame: NSRect(origin: .zero, size: Self.defaultSize))
@@ -37,12 +40,18 @@ final class BrowserSurfaceView: NSView, SessionSurface {
         pane.frame = bounds
         addSubview(pane)
         host = pane
+        cloudPage?.attach(self)
         observeModel()
     }
 
     private func pane() -> BrowserPane {
-        BrowserPane(browser: AgentBrowser.shared, model: model, label: label, store: store, isLive: isLive)
+        BrowserPane(browser: AgentBrowser.shared, model: model, label: label, store: store, isLive: isLive, cloudPage: cloudPage)
     }
+
+    func refreshPane() { host?.rootView = pane() }
+
+    /// What agents' tools and the janitor know the page by.
+    var pageTag: String { cloudPage?.tag ?? label }
 
     /// Last time the user looked at it or an agent used it; hidden browsers idle past a limit sleep.
     private(set) var lastUsedAt = Date()
@@ -54,6 +63,7 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     func goDormant() {
         guard isLive, !destroyed else { return }
         isLive = false
+        cloudPage?.closed()
         host?.rootView = pane()
     }
 
@@ -107,8 +117,18 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     func goLive() {
         noteUse()
         guard !isLive, !destroyed else { return }
-        isLive = true
+        if let cloudPage {
+            Task { await cloudPage.open() }
+            return
+        }
         AgentBrowser.shared.start()
+        showPage()
+    }
+
+    /// Creates the page. A cloud agent's browser comes here once its fence is up.
+    func showPage() {
+        guard !isLive, !destroyed else { return }
+        isLive = true
         host?.rootView = pane()
         // Chromium creates the page once its view is laid out in a window; hidden tiles don't
         // lay out on their own.
@@ -137,6 +157,8 @@ final class BrowserSurfaceView: NSView, SessionSurface {
 
     /// Agents' tools find "their" page by this tag, so it's set again after every load.
     func mark() {
+        // Set for good when it opened (CloudPageGuard).
+        guard cloudPage == nil else { return }
         model.executeJavaScript("window.__tako = '\(label)'")
     }
 
@@ -164,6 +186,7 @@ final class BrowserSurfaceView: NSView, SessionSurface {
         // with the tile (BrowserJanitor sweeps up any that linger anyway).
         isLive = false
         host?.rootView = pane()
+        if cloudPage != nil { CloudBrowsers.shared.browserClosed() }
     }
 
     /// Typing into a page goes through the agent's browser tools, not the terminal channel.

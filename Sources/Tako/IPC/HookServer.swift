@@ -63,7 +63,7 @@ final class HookServer: @unchecked Sendable {
     static func isBridgeRoute(method: String, path: String) -> Bool {
         switch method {
         case "POST":
-            return path == "/mcp" || path == "/statusline"
+            return path == "/mcp" || path == BridgeRouter.browserRoute || path == "/statusline"
                 || kind(in: path, under: "/hook/").map(RemoteHooks.hookKinds.contains) == true
                 || kind(in: path, under: "/permission/").map(RemoteHooks.permissionKinds.contains) == true
         case "GET", "DELETE": return path == "/mcp"

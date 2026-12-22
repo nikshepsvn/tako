@@ -126,6 +126,9 @@ final class CloudSessions {
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath)
     }
 
+    /// The box an agent runs on, once Tako has connected to it.
+    func boxID(of id: UUID) -> String? { plan(id).flatMap { boxIDs[$0.project.key] } }
+
     // MARK: - Attach requests
 
     private func startWatching() {

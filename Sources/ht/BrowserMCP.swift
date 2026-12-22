@@ -1,9 +1,5 @@
 import Foundation
 
-/// The pinned server. scripts/browser-mcp-tools.sh captures its handshake and tools into
-/// BrowserMCPTools.swift; rerun it after changing this.
-let chromeDevtoolsMCP = "chrome-devtools-mcp@1.10.1"
-
 /// `ht browser-mcp`: an agent's browser tools. Proxies `chrome-devtools-mcp`, which is attached
 /// to Tako's Chromium and sees every Tako browser, and scopes it to this agent:
 ///
@@ -51,6 +47,8 @@ private final class BrowserProxy: @unchecked Sendable {
     private var hiddenWaiters: [String: DispatchSemaphore] = [:]
     private var rewrites: [String: Rewrite] = [:]
     private var pages = BrowserPages()
+    /// Pages of agents on cloud boxes, which are kept out of what local agents see.
+    private var cloudPages: Set<Int> = []
     private var ownLabel: String?
     /// A different endpoint Tako reported while the server was running; the next call restarts there.
     private var movedEndpoint: String?
@@ -530,18 +528,22 @@ private final class BrowserProxy: @unchecked Sendable {
         guard let listing = hiddenCall("list_pages", [:]) else { return 0 }
         let previous = withState { self.pages.current }
         var map: [Int: String] = [:]
-        var untagged = 0
+        var untagged = 0, cloud: Set<Int> = []
         for page in pageNumbers(in: listing) {
             // Only reads the tag, so there's no DOM to wait for.
             let reply = hiddenCall("evaluate_script", ["pageId": page, "function": "() => window.__tako ?? null",
                                                        "waitForStableDom": false], timeout: 5)
-            if let reply, let tag = pageTag(in: reply) { map[page] = tag; continue }
+            if let reply, let tag = pageTag(in: reply) {
+                if tag.hasPrefix(BrowserToolList.cloudTagPrefix) { cloud.insert(page) } else { map[page] = tag }
+                continue
+            }
             // Navigation wipes the tag until the load ends; keep what the page was known as.
             untagged += 1
             if let known = previous[page] { map[page] = known }
         }
         withState {
             self.pages.current = map
+            self.cloudPages = cloud
             self.mapRefreshedAt = Date()
         }
         return untagged
@@ -624,7 +626,7 @@ private final class BrowserProxy: @unchecked Sendable {
             result["tools"] = offered.tools
         case .listPages:
             let own = withState { self.ownLabel }
-            let (opened, closed) = withState { (self.openedLabels, self.closedLabels) }
+            let (opened, closed, cloud) = withState { (self.openedLabels, self.closedLabels, self.cloudPages) }
             let labels = withState { () -> [Int: String] in
                 self.pages.tell()
                 return self.pages.current
@@ -633,6 +635,7 @@ private final class BrowserProxy: @unchecked Sendable {
                 for index in content.indices {
                     guard let text = content[index]["text"] as? String else { continue }
                     content[index]["text"] = text.split(separator: "\n", omittingEmptySubsequences: false).compactMap { line -> String? in
+                        if let page = pageNumber(in: line), cloud.contains(page) { return nil }
                         guard let page = pageNumber(in: line), let label = labels[page] else { return String(line) }
                         if closed.contains(label) { return nil }
                         return line + "  — @\(label)" + (label == own ? " (your browser)" : opened.contains(label) ? " (your tab)" : "")

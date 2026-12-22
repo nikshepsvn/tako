@@ -1,9 +1,16 @@
 import Foundation
 
+/// The pinned server. scripts/browser-mcp-tools.sh captures its handshake and tools into
+/// BrowserMCPTools.swift; rerun it after changing this.
+let chromeDevtoolsMCP = "chrome-devtools-mcp@1.10.1"
+
 /// chrome-devtools-mcp's tools as Tako's agents are offered them. Every agent carries this list,
 /// so it says each thing once, leaves out what the schema already shows, and folds the profiling
 /// tools, which few turns need, into one.
 enum BrowserToolList {
+    /// How the pages of agents on cloud boxes are tagged; a page can't change its tag.
+    static let cloudTagPrefix = "cloud:"
+
     static let instructions = "Each Tako agent has its own browser, shown to the user as a session. Tools act on yours unless you pass pageId, "
         + "so leave it out. new_page opens another tab and makes it the default; close_page closes only tabs you opened. "
         + "list_pages names every Tako browser by @label: pass another agent's pageId only when you mean to use its browser."
