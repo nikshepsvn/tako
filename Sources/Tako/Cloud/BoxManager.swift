@@ -88,9 +88,12 @@ struct BoxLimits: Equatable, Sendable {
     var idleMinutes = 20
     var silentMinutes = 60
     var dailyDollars = 1.0
+    /// What the user allowed for cloud helpers, by project key, below today's limit.
+    var caps: [String: SpendCap] = [:]
 
     static var current: BoxLimits {
-        BoxLimits(idleMinutes: CloudSettings.idleMinutes, silentMinutes: CloudSettings.silentMinutes, dailyDollars: CloudSettings.dailyDollars)
+        BoxLimits(idleMinutes: CloudSettings.idleMinutes, silentMinutes: CloudSettings.silentMinutes, dailyDollars: CloudSettings.dailyDollars,
+                  caps: SwarmCaps.current)
     }
 }
 
@@ -460,7 +463,10 @@ actor BoxManager {
         let left = Int(ledger.secondsLeft(for: box, multiplier: multiplier, limit: limit, now: now()) + 0.001)
         if left < wanted { cut.insert(key) } else { cut.remove(key) }
         guard left >= least else { throw BoxError.dailyLimit(spent: ledger.spentToday(now: now()), limit: limit) }
-        return min(wanted, left)
+        guard let cap = limits().caps[CloudProject.projectKey(of: key)] else { return min(wanted, left) }
+        let capLeft = Int(ledger.secondsLeft(for: box, under: cap, project: CloudProject.projectKey(of: key), multiplier: multiplier, now: now()) + 0.001)
+        guard capLeft >= least else { throw BoxError.command(cap.usedUp) }
+        return min(wanted, left, capLeft)
     }
 
     /// Writes the time down before boat is asked for it. Throws when it can't be saved: a box
@@ -562,8 +568,12 @@ actor BoxManager {
         var report = BoxReport()
         let limit = limits().dailyDollars
         for key in running.sorted() where !isStarting(key) && stopping[key] == nil {
-            guard let id = records[key]?.boxID, secondsUntilLimit(limit) <= Self.limitMargin else { continue }
-            if await stop(key, box: id) { report.stopped[key] = .dailyLimit(dollars: limit) }
+            guard let id = records[key]?.boxID else { continue }
+            if secondsUntilLimit(limit) <= Self.limitMargin {
+                if await stop(key, box: id) { report.stopped[key] = .dailyLimit(dollars: limit) }
+            } else if let cap = limits().caps[CloudProject.projectKey(of: key)], ledger.secondsUntil(cap, project: CloudProject.projectKey(of: key), now: now()) <= Self.limitMargin {
+                if await stop(key, box: id) { report.stopped[key] = .swarmLimit(dollars: cap.dollars) }
+            }
         }
         return report
     }
@@ -583,6 +593,9 @@ actor BoxManager {
                 : (.idle(minutes: limits.idleMinutes), Double(limits.idleMinutes) * 60 - quiet),
             (.dailyLimit(dollars: limits.dailyDollars), secondsUntilLimit(limits.dailyDollars) - Self.limitMargin),
         ]
+        if let cap = limits.caps[CloudProject.projectKey(of: key)] {
+            candidates.append((.swarmLimit(dollars: cap.dollars), ledger.secondsUntil(cap, project: CloudProject.projectKey(of: key), now: now()) - Self.limitMargin))
+        }
         if let since = paneless[key] { candidates.append((.noPanes, Self.noPaneGrace - now().timeIntervalSince(since))) }
         return candidates.min { $0.1 < $1.1 }!
     }
@@ -598,7 +611,7 @@ actor BoxManager {
         let ahead: TimeInterval
         switch reason {
         case .idle: ahead = 300
-        case .silent, .dailyLimit: ahead = 600
+        case .silent, .dailyLimit, .swarmLimit: ahead = 600
         case .noPanes, .itself: return nil
         }
         guard left <= ahead else { warned[key] = nil; return nil }

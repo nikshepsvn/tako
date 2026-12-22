@@ -228,6 +228,7 @@ is down. If that file or `boxes.json` can't be read, or can't be written, no box
 | No agent working | 20 min | `cloudIdleMinutes` |
 | An agent marked as working, but nothing on the box moves (no output, hook or CPU time) | 60 min | `cloudSilentMinutes` |
 | No pane of the project open | 2 min | none |
+| The project's boxes, once its agents were given a yes for helpers | $0.50, set in the question | none: it is part of each yes |
 
 - boat is never asked for more time than today's limit has left after what other boxes were already
   promised, so its auto-stop enforces the limit too, also with the Mac asleep. Prices are boat's
@@ -288,9 +289,37 @@ click opens it like a local one. Nothing is public: the forward listens on this 
 
 Known gaps: an address typed as `localhost:<port>`, or opened that way by an agent, works but shares
 `localhost`'s cookies. A page from a box can send requests to other servers on this Mac, as any page on
-`localhost` can. The rule for risky commands takes a forwarded `localhost` port for this Mac, so an agent
-here can post data to a box without a question. A server that works all the time (a polling file
+`localhost` can. A server that works all the time (a polling file
 watcher) counts as CPU use, as before.
+
+## Swarms: many helpers from one yes
+
+An agent (on this Mac or on a box) or Sumi can hand parts of a task to many cloud helpers. `start_agent`
+takes `where`: `mac`, `cloud`, or nothing for the project's setting.
+
+- **One yes per task** (`Cloud/Swarm.swift`, `Cloud/SwarmStart.swift`). The first cloud helper raises one
+  question with numbers the user sets: helpers in all, boxes, dollars today. Later helpers of the same
+  agent in the same project, and helpers of those, start under it unasked. One past the numbers asks
+  again. Closing a helper makes no room. At most 50 per yes.
+- **It ends** when everyone in it has rested for two minutes, when the agent that got it is closed (its
+  helpers finish, and start no more), at midnight, or when the dollars are spent. After a restart of Tako
+  the next helper asks again, while the dollars still hold (`cloud/swarms.json`).
+- **The dollars** count everything the project's boxes cost from the yes on, whoever uses them, and stop
+  the project's boxes when spent (`BoxLimits.caps`). Today's limit always holds on top. boat's own
+  auto-stop is set within both.
+- **Phone Mode.** Nobody at the Mac can answer, so a helper without an earlier yes is refused, except that
+  a local agent may still add one to a running box of a Cloud project, up to five agents there. Sumi
+  names helpers, boxes and dollars, asks the user in chat, and gets exactly that batch
+  (`consentRefusal`, forgotten once used).
+- **Results** come back as for local helpers. Hooks wait on the box while the link is down. When the box
+  stops under a working helper, or a helper never comes up, whoever gave it the task is told once with the
+  reason; if it goes on later, that result comes too. An agent whose screen merely went quiet counts as
+  interrupted, not finished.
+- **Which box** is `BoxPlacing.place` (`Cloud/BoxPlacing.swift`), asked once per helper before it starts. Today
+  every helper goes to the project's one box; `LaunchSpec.cloudBox` holds another choice.
+- **This Mac short of memory.** Cloud helpers under a yes don't wait for room here and don't count towards
+  the agent cap. When a local start has to wait and there is a boat key, the reply says the cloud wouldn't.
+  Nothing goes there by itself.
 
 ## Moving an agent (design, not built)
 
@@ -368,8 +397,14 @@ this Mac.
   `POST /hook/claude`.
 - **Its own project's cloud agents, and no more** (`IPC/BridgeScope.swift`). Tools: `list_terminals`,
   `send_message`, `read_terminal`, `wait_for` (no pattern), `set_status`, `rename_terminal`,
-  `notify_user`. Everything else is refused until it is added there. `agent_changes` is out because it
+  `notify_user`, `task_result`, `start_agent`, `close_terminal`. Everything else is refused until it is added there. `agent_changes` is out because it
   reads the Mac's checkout, not the box's.
+- **Its helpers are cloud helpers.** `start_agent` from a box is rebuilt from the task, label, model,
+  effort and wished-for number alone: same kind, same account, same project, own worktree, always in the
+  cloud. A folder, a command, `where: mac` or another kind is refused. It never starts one without a yes
+  given at the Mac or covering its parent, puts at most 10 into the question, and after a no the project's
+  boxes can't ask for ten minutes. A helper's helper starts none. It closes only helpers it started, and
+  besides its project's cloud agents it can write to the agent that gave it its task.
 - **Nothing it sends is looked up on this Mac.** Hook kinds and fields are allowlisted
   (`RemoteHooks`), so paths are dropped, and its conversation ids are never used to find transcripts,
   usage or checkpoints here. Its rate limits stay on its own card.

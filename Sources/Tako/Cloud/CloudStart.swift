@@ -5,6 +5,13 @@ import Foundation
 struct CloudStart: Equatable, Sendable {
     /// The project's key, as in `boxes.json`.
     var project: String
+    /// Its main checkout on this Mac.
+    var root: String
+    /// The project is set to Cloud; false when only this start asked for it.
+    var isSetting: Bool
+    /// There is a key to start boxes with. Looked up only when the project isn't set to Cloud; one
+    /// that is says in the pane what it lacks.
+    var isSetUp = true
     /// Its box runs already, so one more agent on it starts nothing that costs money.
     var boxRuns: Bool
     var dollarsPerHour: Double
@@ -12,27 +19,30 @@ struct CloudStart: Equatable, Sendable {
     /// What today's limit has left; nil when Tako can't read what boxes cost.
     var left: Double?
 
-    /// Nil when the folder's agents run on this Mac. Blocking: asks Git.
-    static func read(folder: String, directory: URL = CloudSessions.directory, limit: Double = CloudSettings.dailyDollars,
+    /// Nil when the folder's agents run on this Mac and nobody asked for the cloud (`asked`).
+    /// Blocking: asks Git.
+    static func read(folder: String, asked: Bool = false, directory: URL = CloudSessions.directory, limit: Double = CloudSettings.dailyDollars,
                      now: Date = Date()) -> CloudStart? {
-        guard CloudSettings.isCloud(folder: folder) else { return nil }
+        let isSetting = CloudSettings.isCloud(folder: folder)
+        guard isSetting || asked else { return nil }
+        let isSetUp = isSetting || hasKey()
         let path = expandTilde(folder)
         let root = GitInspector.query(path)?.mainRoot ?? path
         let key = CloudProject(root: root, name: (root as NSString).lastPathComponent).key
         guard let ledger = try? CloudFile.read(directory.appendingPathComponent(CloudFile.usage), empty: BoxLedger()) else {
-            return CloudStart(project: key, boxRuns: false, dollarsPerHour: BoxLedger.dollarsPerHour, limit: limit, left: nil)
+            return CloudStart(project: key, root: root, isSetting: isSetting, isSetUp: isSetUp, boxRuns: false, dollarsPerHour: BoxLedger.dollarsPerHour, limit: limit, left: nil)
         }
         let runs = ledger.runs.filter { $0.project == key }
-        return CloudStart(project: key, boxRuns: runs.contains { $0.isOpen(at: now) },
+        return CloudStart(project: key, root: root, isSetting: isSetting, isSetUp: isSetUp, boxRuns: runs.contains { $0.isOpen(at: now) },
                           dollarsPerHour: BoxLedger.dollarsPerHour * (runs.last?.multiplier ?? 1), limit: limit,
                           left: max(0, limit - ledger.spentToday(now: now)))
     }
 
     /// `read` off the main thread. With no project in the cloud it answers at once.
     @MainActor
-    static func look(_ folder: String, then: @escaping @MainActor (CloudStart?) -> Void) {
-        guard CloudSettings.anyCloud else { return then(nil) }
-        Task { @MainActor in then(await Task.detached { read(folder: folder) }.value) }
+    static func look(_ folder: String, asked: Bool = false, then: @escaping @MainActor (CloudStart?) -> Void) {
+        guard asked || CloudSettings.anyCloud else { return then(nil) }
+        Task { @MainActor in then(await Task.detached { read(folder: folder, asked: asked) }.value) }
     }
 
     var price: String { String(format: "$%.3f an hour", dollarsPerHour) }
@@ -53,6 +63,10 @@ struct StartPermit: Equatable {
     /// a box that stops before the agent starts stays stopped until Return in its pane.
     var mayStartBox: Bool
 
+    /// The yes it was started under (`SwarmBook`), and the box it was given when that isn't the project's first.
+    var swarm: UUID?
+    var box: String?
+
     static let local = StartPermit(cloud: false, mayStartBox: false)
 
     /// Fixes where the agent runs to what was asked about, also if the project's setting changes
@@ -60,6 +74,7 @@ struct StartPermit: Equatable {
     @MainActor
     func apply(to spec: inout LaunchSpec) {
         spec.cloud = cloud
+        spec.cloudBox = box
         if cloud && !mayStartBox { CloudSessions.startsNoBox(spec.id) }
     }
 }
