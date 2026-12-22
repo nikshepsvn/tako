@@ -45,6 +45,18 @@ enum SignInWords {
     static let stop = "You can stop this in Settings › Accounts."
     static let oldToken = "A token from before is still in your Keychain; no box gets it any more."
 
+    static func asking(_ account: AgentAccount, _ seconds: Int) -> String {
+        "Tako's window asks whether boxes may use this Mac's \(account.kind.displayName) sign-in. The agent waits up to \(seconds) seconds for that."
+    }
+
+    static func unanswered(_ account: AgentAccount) -> String {
+        "Nobody has answered yet, so \(account.kind.displayName) signs in on the box itself. Say yes and agents started after that are signed in."
+    }
+
+    static func stoppedMeanwhile(_ account: AgentAccount) -> String {
+        "You stopped sharing “\(account.name)” while the box was starting, so \(account.kind.displayName) signs in on the box itself."
+    }
+
     /// Sharing ended, but not everything the user was told went through.
     static func notTaken(from boxes: Int) -> String {
         "Nothing more is sent, but \(boxes == 1 ? "1 box" : "\(boxes) boxes") didn't answer, so the token may still be there. "

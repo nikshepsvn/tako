@@ -17,6 +17,7 @@ final class CloudSignIns: ObservableObject {
         var removeClaudeToken: @Sendable (AgentAccount) throws -> Void = { try Vault.remove(CloudSignIns.service($0)) }
         var usesClaudeToken = CloudSettings.usesClaudeToken
         var now: @Sendable () -> Date = { Date() }
+        var pause: @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
     }
 
     typealias Ask = @MainActor (_ title: String, _ message: String) async -> Bool
@@ -39,6 +40,8 @@ final class CloudSignIns: ObservableObject {
     /// Sign-ins waiting for the user on a box, by session.
     @Published var logins: [UUID: BoxLogin] = [:]
     @Published var queue = SignInQueue()
+    /// The box each of them waits on, which also names its project.
+    var boxNames: [UUID: String] = [:]
     /// The account whose token field is open in Settings › Accounts.
     @Published var addingToken: String?
 
@@ -56,6 +59,8 @@ final class CloudSignIns: ObservableObject {
     private var held: [String: Held] = [:]
     private var reading: [String: Task<Held, Never>] = [:]
     private var asking: [String: Task<Bool, Never>] = [:]
+    /// By account key, then box: when a sign-in went there.
+    private var onTheWay: [String: [String: Date]] = [:]
     private var renewing = false
     private var usageAsked: [String: Date] = [:]
 
@@ -142,26 +147,70 @@ final class CloudSignIns: ObservableObject {
         case nil: break
         }
         guard let ask else { return false }
-        // One question, however many agents start together.
-        if let open = asking[account.key] { return await open.value }
-        let asked = Task { await ask(SignInWords.title, question) }
-        asking[account.key] = asked
-        let yes = await asked.value
-        asking[account.key] = nil
-        objectWillChange.send()
-        grants[account] = yes ? .shared(owner: owner) : .declined
-        return yes
+        // One question, however many agents start together; an answer that comes late still counts.
+        let open = asking[account.key] ?? Task {
+            let yes = await ask(SignInWords.title, question)
+            asking[account.key] = nil
+            objectWillChange.send()
+            grants[account] = yes ? .shared(owner: owner) : .declined
+            return yes
+        }
+        asking[account.key] = open
+        note(SignInWords.asking(account, Int(Self.patience)))
+        let pause = sources.pause
+        if let yes = await Patience.value(of: open, orAfter: { await pause(Self.patience) }) { return yes }
+        note(SignInWords.unanswered(account))
+        return false
     }
 
+    /// Seconds an agent's start waits for the answer, as for the env files.
+    nonisolated static let patience = 120.0
+
+    func isAsking(_ account: AgentAccount) -> Bool { asking[account.key] != nil }
+
+    /// The last look before `signIn` goes to `box`: it was read when the start began, and the user
+    /// may have stopped sharing since. The box then gets nothing and its CLI signs in there.
+    func lastCheck(_ signIn: BoxSignIn?, account: AgentAccount?, box: String, note: Note) -> BoxSignIn? {
+        guard let signIn, let account, signIn.way == .sent else { return signIn }
+        guard case .shared? = grants[account] else {
+            note(SignInWords.stoppedMeanwhile(account))
+            return BoxSignIn(kind: account.kind, account: account.id, way: .box)
+        }
+        onTheWay[account.key, default: [:]][box] = sources.now()
+        return signIn
+    }
+
+    /// The agent runs with it. If sharing ended while the setup did its work, the sign-in may have
+    /// landed after it was taken off, so it is taken off again.
     func started(_ id: UUID, _ signIn: BoxSignIn, account: AgentAccount, box: String) {
         uses[id] = Use(account: account, box: box, way: signIn.way, secret: signIn.secret)
         signingInAgain.remove(id)
+        guard signIn.way == .sent else { return }
+        onTheWay[account.key]?[box] = nil
+        if case .shared? = grants[account] { return }
+        guard account.kind != .claude else { return }
+        setLeft(box, true, of: account)
+        Task { setLeft(box, await !takeOff(account, [box]).isEmpty, of: account) }
+    }
+
+    private func setLeft(_ box: String, _ isLeft: Bool, of account: AgentAccount) {
+        let others = (grants.left[account.key] ?? []).filter { $0 != box }
+        grants.left[account.key] = (others + (isLeft ? [box] : [])).sorted()
+    }
+
+    /// Boxes a sign-in was sent to in the last minutes with no word yet that the agent started: it
+    /// may still arrive there, also when the start failed.
+    private func pending(_ key: String) -> Set<String> {
+        let now = sources.now()
+        onTheWay[key] = onTheWay[key]?.filter { now.timeIntervalSince($0.value) < 10 * 60 }
+        return Set((onTheWay[key] ?? [:]).keys)
     }
 
     func ended(_ id: UUID) {
         uses[id] = nil
         logins[id] = nil
         queue.drop(id)
+        boxNames[id] = nil
         looked[id] = nil
         flagged[id] = nil
         signingInAgain.remove(id)
@@ -327,9 +376,12 @@ final class CloudSignIns: ObservableObject {
                 problem = SignInWords.notRemoved(account, Self.service(account))
             }
         } else {
-            let boxes = Set(uses.values.filter { $0.account == account && $0.way == .sent }.map(\.box)).union(grants.left[account.key] ?? [])
+            let boxes = Set(uses.values.filter { $0.account == account && $0.way == .sent }.map(\.box))
+                .union(grants.left[account.key] ?? []).union(pending(account.key))
+            // Kept before the first try: Tako may quit, or a start may end, in between.
+            grants.left[account.key] = boxes.sorted()
             let left = await takeOff(account, boxes)
-            grants.left[account.key] = left.sorted()
+            grants.left[account.key] = left.union(pending(account.key)).sorted()
             if !left.isEmpty { problem = SignInWords.notTaken(from: left.count) }
         }
         trouble[account.key] = nil
@@ -356,8 +408,9 @@ final class CloudSignIns: ObservableObject {
             if case .shared? = grants[account] { grants.left[key] = nil; continue }
             let now = reachable.intersection(boxes)
             guard !now.isEmpty else { continue }
-            let still = await takeOff(account, now)
-            grants.left[key] = boxes.filter { !now.contains($0) || still.contains($0) }
+            let still = await takeOff(account, now).union(pending(key))
+            // Read again: a start may have added a box meanwhile.
+            grants.left[key] = (grants.left[key] ?? []).filter { !now.contains($0) || still.contains($0) }
         }
     }
 

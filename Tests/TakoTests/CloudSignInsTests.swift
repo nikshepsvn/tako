@@ -48,6 +48,14 @@ final class CloudSignInsTests: XCTestCase {
     private var sent: [Sent] = []
     /// Boxes that don't answer.
     private var silent: Set<String> = []
+    /// Ends every wait for an answer at once when the test says so.
+    private actor Clock {
+        private var isOver = false
+        private var waiting: [CheckedContinuation<Void, Never>] = []
+        func wait() async { if !isOver { await withCheckedContinuation { waiting.append($0) } } }
+        func end() { isOver = true; waiting.forEach { $0.resume() }; waiting = [] }
+    }
+    private let clock = Clock()
     private var notes: [String] = []
     private var questions: [String] = []
 
@@ -69,7 +77,8 @@ final class CloudSignInsTests: XCTestCase {
         let signIns = CloudSignIns(sources: CloudSignIns.Sources(
             codex: { mac.ask($0, $1) }, changedAt: { mac.changedAt($0) }, claudeToken: { tokens[$0.id] },
             hasClaudeToken: { tokens[$0.id] != nil },
-            removeClaudeToken: { _ in throw CocoaError(.fileWriteNoPermission) }, usesClaudeToken: usesClaudeToken, now: { mac.now }), grants: SignInGrants(defaults: defaults))
+            removeClaudeToken: { _ in throw CocoaError(.fileWriteNoPermission) }, usesClaudeToken: usesClaudeToken, now: { mac.now },
+            pause: { [clock] _ in await clock.wait() }), grants: SignInGrants(defaults: defaults))
         signIns.send = { [weak self] box, script, env in
             guard self?.silent.contains(box) == false else { return false }
             self?.sent.append(Sent(box: box, token: env["TAKO_CODEX_TOKEN"], forgets: script == BoxSignIn.forgetScript))
@@ -269,6 +278,62 @@ final class CloudSignInsTests: XCTestCase {
         XCTAssertTrue(problem?.contains(CloudSignIns.service(main)) == true, problem ?? "nothing said")
         let next = await signIn(signIns, main, answer(true))
         XCTAssertNil(next.secret)
+    }
+
+    func testSharingStoppedWhileABoxStartsSendsNothing() async throws {
+        mac.has(try access(token("a", hours: 240)), codex)
+        let signIns = make()
+        let read = await signIn(signIns, codex, answer(true))
+        await signIns.stopSharing(codex)
+        let checked = signIns.lastCheck(read, account: codex, box: "box-1", note: { self.notes.append($0) })
+        XCTAssertEqual(checked, BoxSignIn(kind: .codex, account: "default", way: .box))
+        XCTAssertTrue(notes.last?.contains("stopped sharing") == true)
+        XCTAssertEqual(sent, [])
+    }
+
+    /// The user says stop while the setup script, with the token, is under way.
+    func testSharingStoppedDuringTheSetupTakesTheTokenOffAgain() async throws {
+        mac.has(try access(token("a", hours: 240)), codex)
+        let signIns = make(), off = Sent(box: "box-1", token: nil, forgets: true)
+        let read = await signIn(signIns, codex, answer(true))
+        let checked = try XCTUnwrap(signIns.lastCheck(read, account: codex, box: "box-1", note: { _ in }))
+        XCTAssertEqual(checked, read)
+        let problem = await signIns.stopSharing(codex)
+        XCTAssertNil(problem)
+        XCTAssertEqual(sent, [off], "it may be there already")
+        XCTAssertEqual(signIns.grants.left[codex.key], ["box-1"], "or arrive yet")
+        signIns.started(UUID(), checked, account: codex, box: "box-1")
+        for _ in 0..<200 where signIns.grants.left[codex.key] != nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertEqual(sent, [off, off])
+        XCTAssertNil(signIns.grants.left[codex.key])
+    }
+
+    func testAStartThatFailedAfterTheTokenWentIsClearedToo() async throws {
+        mac.has(try access(token("a", hours: 240)), codex)
+        let signIns = make()
+        _ = signIns.lastCheck(await signIn(signIns, codex, answer(true)), account: codex, box: "box-1", note: { _ in })
+        await signIns.stopSharing(codex)
+        mac.now += 11 * 60
+        await signIns.renew(reachable: ["box-1"])
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertNil(signIns.grants.left[codex.key])
+    }
+
+    func testAQuestionNobodyAnswersHoldsNoBox() async throws {
+        mac.has(try access(token("a", hours: 240)), codex)
+        let signIns = make(), user = Clock()
+        let start = Task { await signIn(signIns, codex, { _, _ in await user.wait(); return true }) }
+        while !signIns.isAsking(codex) { await Task.yield() }
+        await clock.end()
+        let given = await start.value
+        XCTAssertEqual(given.way, .box)
+        XCTAssertNil(given.secret)
+        XCTAssertTrue(notes.last?.contains("Nobody has answered") == true, "\(notes)")
+        // The question is still open, and its answer counts from then on.
+        await user.end()
+        while signIns.isAsking(codex) { await Task.yield() }
+        let next = await signIn(signIns, codex, nil)
+        XCTAssertEqual(next.way, .sent)
     }
 
     // MARK: - Claude
