@@ -34,7 +34,9 @@ final class CloudChromium {
     private var lastNumber = 0
     private var ending: DispatchWorkItem?
     private var asking: Timer?
-    private var unanswered = 0
+    private var unanswered = 0, isStuck = false
+    /// Its memory when it was last asked.
+    private var footprint: UInt64 = 0
 
     init(program: URL?, app: URL, lingers: TimeInterval = 10, askInterval: TimeInterval = 5) {
         (self.program, self.app, self.lingers, self.askInterval) = (program, app, lingers, askInterval)
@@ -123,7 +125,7 @@ final class CloudChromium {
         guard let program, let port = OwnPorts.free(),
               let process = CloudChromiumProcess(program: program, app: app, devToolsPort: port) else { return failed + ". Reload to try again." }
         running = process
-        unanswered = 0
+        (unanswered, isStuck, footprint) = (0, false, 0)
         process.onLine = { [weak self, weak process] message in
             guard let self, let process, self.running === process else { return }
             self.received(message)
@@ -132,9 +134,9 @@ final class CloudChromium {
             guard let self, let process, self.running === process else { return }
             self.tiles[number]?.show(surface, part: part)
         }
-        process.onEnd = { [weak self, weak process] in
+        process.onEnd = { [weak self, weak process] end in
             guard let self, let process, self.running === process else { return }
-            self.lost()
+            self.lost(end)
         }
         let problem = await withCheckedContinuation { continuation in
             onStarted = { continuation.resume(returning: $0) }
@@ -170,18 +172,21 @@ final class CloudChromium {
     }
 
     /// The process ended without being told to.
-    private func lost() {
+    private func lost(_ end: CloudChromiumEnd) {
         running = nil
         asking?.invalidate()
         asking = nil
         started("it stopped at once")
         let left = tiles.values
         tiles = [:]
-        for tile in left { tile.lost(Self.stopped) }
+        let why = isStuck ? "it didn't answer for \(Int(askInterval) * Self.mostUnanswered) seconds, so Tako ended it" : end.why(lastFootprint: footprint)
+        for tile in left { tile.lost(Self.stopped(why)) }
     }
 
-    static let stopped = "The browser of your cloud agents stopped, and with it what you had signed in to there. "
-        + "Your other browsers and all agents go on."
+    static func stopped(_ why: String) -> String {
+        "The browser of your cloud agents stopped: \(why). What you had signed in to there is gone. "
+            + "Your other browsers and all agents go on."
+    }
 
     private func keepAsking() {
         guard asking == nil else { return }
@@ -193,9 +198,29 @@ final class CloudChromium {
 
     private func ask() {
         guard let running, tiles.values.contains(where: \.isNeeded) else { return unanswered = 0 }
-        guard unanswered < Self.mostUnanswered else { return running.kill() }
+        guard unanswered < Self.mostUnanswered else {
+            isStuck = true
+            return running.kill()
+        }
         unanswered += 1
+        footprint = ProcessUsage.read(running.pid)?.footprint ?? 0
         running.send(.init(command: .areYouThere))
+    }
+}
+
+/// How the process ended, for the user.
+struct CloudChromiumEnd: Equatable {
+    /// A healthy one stays far below this; one that a page floods passes it in a second or two.
+    static let muchMemory: UInt64 = 2 << 30
+
+    /// The exit code, or the signal.
+    var status: Int32
+    var isSignal: Bool
+
+    func why(lastFootprint: UInt64) -> String {
+        if lastFootprint >= Self.muchMemory { return String(format: "it had grown to %.1f GB of memory", Double(lastFootprint) / Double(1 << 30)) }
+        guard isSignal else { return "it ended by itself (code \(status))" }
+        return [SIGKILL, SIGTERM, SIGINT, SIGHUP].contains(status) ? "something on this Mac ended it" : "it crashed (signal \(status))"
     }
 }
 
@@ -205,7 +230,7 @@ final class CloudChromiumProcess: @unchecked Sendable {
     /// All called on the main thread.
     @MainActor var onLine: ((BrowserWire.FromBrowser) -> Void)?
     @MainActor var onPicture: ((_ page: Int, _ part: UInt32, IOSurfaceRef) -> Void)?
-    @MainActor var onEnd: (() -> Void)?
+    @MainActor var onEnd: ((CloudChromiumEnd) -> Void)?
 
     private let process = Process()
     private let input = Pipe(), output = Pipe()
@@ -299,7 +324,8 @@ final class CloudChromiumProcess: @unchecked Sendable {
         pictures.cancel()
         output.fileHandleForReading.readabilityHandler = nil
         try? FileManager.default.removeItem(at: folder)
-        DispatchQueue.main.async { [self] in MainActor.assumeIsolated { onEnd?() } }
+        let end = CloudChromiumEnd(status: process.terminationStatus, isSignal: process.terminationReason == .uncaughtSignal)
+        DispatchQueue.main.async { [self] in MainActor.assumeIsolated { onEnd?(end) } }
     }
 
     // MARK: - Pictures

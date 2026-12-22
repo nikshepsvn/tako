@@ -636,7 +636,8 @@ along, with what was signed in to there. Tako, the user's own browsers and all a
 - **Its life.** It starts with the first cloud browser and ends 10 seconds after the last; who has none pays
   nothing. It ends when Tako quits or is killed: its input closes, and it watches Tako's process too. While a page
   is looked at or used it is asked every 5 seconds whether it is there, and ended after three asks without an answer.
-- **When it dies** each of its tiles says so and has Reload. A tile doesn't come back just by being shown, since
+- **When it dies** each of its tiles says so and why (it crashed, didn't answer, had grown to so many GB, or was ended
+  by something on this Mac) and has Reload. A tile doesn't come back just by being shown, since
   its page may be the one that did it; Reload or the agent's next call opens it.
 - **What it gets**: no environment of Tako's, no Keychain, an empty folder that goes with it. It is not sandboxed:
   it runs as the user, as Tako's own Chromium does, and Chromium's own sandbox holds its pages.
@@ -654,7 +655,7 @@ along, with what was signed in to there. Tako, the user's own browsers and all a
 **Later**: VoiceOver can't read these pages; nothing can be dragged in or out; there is no Developer Tools window.
 The user's own browsers have all three.
 
-**Still to try in real Chromium**: that it starts from there, its idle cost (the aim is what a tile costs today,
+**Still to try in real Chromium** (`Tests/BrowserLive`, run by `browser-live.yml` on CI): that it starts from there, its idle cost (the aim is what a tile costs today,
 about 1.3% of a core), dropdown lists, right click, dead keys and Japanese input, copy and paste, scroll and zoom,
 and that the fence holds for pages painted this way. Tried so far, with a program in Chromium's place: start and end,
 death and Reload, a stuck process, and that another process's pictures are refused.

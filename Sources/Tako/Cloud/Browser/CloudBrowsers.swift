@@ -37,7 +37,17 @@ final class CloudBrowsers {
 
     /// The box an agent runs on. Agents on one box share its browsers' profile: whatever one has
     /// there, the others can take anyway.
-    func box(of agent: UUID?) -> String? { agent.flatMap { CloudSessions.active?.boxID(of: $0) } }
+    func box(of agent: UUID?) -> String? {
+        #if DEBUG
+        if let stubBox { return stubBox }
+        #endif
+        return agent.flatMap { CloudSessions.active?.boxID(of: $0) }
+    }
+
+    #if DEBUG
+    /// Every agent's box, for checks without one (Tests/BrowserLive).
+    @ObservationIgnored var stubBox: String?
+    #endif
 
     // MARK: - Fences
 

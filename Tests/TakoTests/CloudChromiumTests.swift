@@ -65,7 +65,7 @@ final class CloudChromiumTests: XCTestCase {
         let pid = try XCTUnwrap(chromium.pid)
         kill(pid, SIGKILL)
         await wait { said.count == 2 }
-        XCTAssertEqual(said, [CloudChromium.stopped, CloudChromium.stopped])
+        XCTAssertEqual(said, Array(repeating: CloudChromium.stopped("something on this Mac ended it"), count: 2))
         XCTAssertTrue(first.isClosed && second.isClosed)
         XCTAssertNil(first.model.remote)
         let problem = await chromium.open(third, at: address, proxyPort: 1)
@@ -79,12 +79,23 @@ final class CloudChromiumTests: XCTestCase {
         for (loop, isLost) in [(answers, false), (":", true)] {
             let chromium = chromium(try program(loop), askInterval: 0.1), page = tile()
             var lost = false
-            page.onLost = { _ in lost = true }
+            page.onLost = {
+                lost = true
+                XCTAssertTrue($0.contains("didn't answer"), $0)
+            }
             _ = await chromium.open(page, at: address, proxyPort: 1)
             await wait(isLost ? 5 : 1.5) { lost }
             XCTAssertEqual(lost, isLost, loop)
             page.close()
         }
+    }
+
+    func testATileSaysWhyItStopped() {
+        func why(_ status: Int32, _ isSignal: Bool, _ memory: UInt64 = 0) -> String { CloudChromiumEnd(status: status, isSignal: isSignal).why(lastFootprint: memory) }
+        XCTAssertEqual(why(SIGTRAP, true), "it crashed (signal 5)")
+        XCTAssertEqual(why(SIGKILL, true), "something on this Mac ended it")
+        XCTAssertEqual(why(1, false), "it ended by itself (code 1)")
+        XCTAssertEqual(why(SIGTRAP, true, 3 << 30), "it had grown to 3.0 GB of memory")
     }
 
     func testAStartThatFailsSaysWhy() async throws {
