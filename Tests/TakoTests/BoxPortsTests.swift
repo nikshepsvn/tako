@@ -313,6 +313,12 @@ final class BoxPortsTests: XCTestCase {
             XCTAssertFalse(HookServer.originAllowed(["origin": origin]), origin)
         }
         XCTAssertTrue(HookServer.originAllowed(["origin": "http://localhost:4000"]))
+        // Data sent there leaves this Mac.
+        func risk(_ address: String) -> String? { RiskyRequest.reason(tool: "Bash", request: "curl -d a=1 \(address)", workspace: nil) }
+        for address in ["http://localhost:5174/api", "localhost:5174", "http://web-box.localhost:5174", "http://127.0.0.1:3000?x=1"] {
+            XCTAssertNotNil(risk(address), address)
+        }
+        for address in ["http://localhost:4000/api", "localhost:4000", "http://localhost/api"] { XCTAssertNil(risk(address), address) }
         XCTAssertEqual(DevServer(port: 5174).label, ":5173 → 5174")
         XCTAssertEqual(DevServer(port: 5174).url?.absoluteString, "http://web-box.localhost:5174")
         XCTAssertTrue(DevServer(port: 5174).help.hasSuffix("5173 on the box, 5174 here"))
