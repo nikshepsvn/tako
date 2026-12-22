@@ -1,0 +1,72 @@
+import AppKit
+import XCTest
+@testable import Tako
+
+/// What the card of a moving agent keeps: its messages, and after a crash its place.
+@MainActor
+final class CloudMoveCardTests: XCTestCase {
+    func testMessagesWaitForTheMoveAndTheNoticeGoesFirst() async throws {
+        let fixture = MessagingFixture([("alpha", .idle), ("bravo", .idle)])
+        let alpha = fixture["alpha"], surface = fixture.surface("alpha")
+        alpha.cloudMove = CloudMoveProgress(text: "Sending", holdsKeys: true)
+        XCTAssertFalse(alpha.atRest)
+        let answer = fixture.send("the build is green", to: "alpha", from: fixture["bravo"])
+        XCTAssertEqual(answer.text?.contains("NOT delivered yet"), true, "\(answer.text ?? answer.error ?? "")")
+        alpha.typeAsUser("mine", submit: true)
+        alpha.retryPendingMessages()
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(surface.typed, [], "nothing reaches the copy that is about to end")
+        XCTAssertEqual(alpha.pendingMessages.count, 2)
+
+        alpha.restoreQueue([AgentMessage(text: "Tako moved you", from: nil)])
+        alpha.endCloudMove()
+        try await eventually("the notice is typed") { surface.typed.first?.contains("Tako moved you") == true }
+        XCTAssertTrue(alpha.pendingMessages.contains { $0.contains("the build is green") })
+        XCTAssertTrue(alpha.pendingMessages.contains { $0.contains("mine") })
+    }
+
+    func testOnlyTheMoveStartsItsTerminalAgain() {
+        let fixture = MessagingFixture([("alpha", .idle)])
+        let alpha = fixture["alpha"], surface = alpha.surface
+        alpha.cloudMove = CloudMoveProgress(text: "Sending")
+        alpha.restart()
+        XCTAssertTrue(alpha.surface === surface)
+    }
+
+    func testWhichAgentsCanMove() {
+        let fixture = MessagingFixture([("alpha", .idle)]), alpha = fixture["alpha"]
+        alpha.spec.agentSessionId = "11111111-2222-3333-4444-555555555555"
+        XCTAssertTrue(SessionStore.mayMoveNow(alpha))
+        alpha.apply(.processStarted, source: "test", force: .needsInput("Allow Bash?"))
+        XCTAssertFalse(SessionStore.mayMoveNow(alpha), "it waits for an answer")
+        let codex = MessagingFixture([("bravo", .idle)], kind: .codex)["bravo"]
+        codex.spec.agentSessionId = "11111111-2222-3333-4444-555555555555"
+        XCTAssertFalse(SessionStore.canMoveBetweenMachines(codex))
+    }
+
+    /// Tako stopped before or after the move counted: the agent comes back in one place.
+    func testACutOffMoveIsSettledBeforeAnythingStarts() async throws {
+        for step in MoveRecord.Step.allCases {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("move-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: folder) }
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            var old = LaunchSpec(label: "alpha", kind: .claude, cwd: folder.path)
+            old.agentSessionId = "11111111-2222-3333-4444-555555555555"
+            try JSONEncoder().encode([old]).write(to: folder.appendingPathComponent("sessions.json"))
+            let new = CloudMove.onBox(old, root: folder.path, branch: "main", taken: [])
+            let journal = MoveJournal(directory: folder.appendingPathComponent("cloud"))
+            try journal.write(MoveRecord(session: old.id, direction: .toBox, step: step, old: old, new: new, projectRoot: folder.path, projectName: "p", notice: "Tako moved you"))
+
+            let store = SessionStore(savedIn: folder)
+            store.loadSavedState()
+            XCTAssertEqual(store.restoration.waiting[old.id]?.isCloud ?? false, step == .switched, "\(step)")
+            XCTAssertEqual(store.movesCutOff.count, 1)
+            guard step == .switched else { continue }
+            store.finishMovesCutOff()
+            XCTAssertEqual(store.messagesHeld.map(\.message.text), ["Tako moved you"])
+            try await eventually("the record is gone") { journal.unfinished().records.isEmpty }
+            let saved = try JSONDecoder().decode([LaunchSpec].self, from: Data(contentsOf: folder.appendingPathComponent("sessions.json")))
+            XCTAssertEqual(saved.first?.isCloud, true, "and only once that is saved")
+        }
+    }
+}

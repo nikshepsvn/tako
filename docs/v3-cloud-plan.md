@@ -9,7 +9,7 @@ Status, 2026-12-22: **phases 1 and 2 are built, with limits on cost and loss (se
 | 3 | Signing agents in, golden box, syncing skills and `.env` | Env files, agent setup and unpushed work built; signing in and golden box not |
 | 4 | Dev ports in the browser, machine popover, `ht doctor` | `ht doctor` built, the rest not (agy's hooks and wrapper came with phase 2) |
 | 5 | Local composer, cost in the sidebar | Not built |
-| 6 | Move an agent to the cloud and back | Not built; design under "Moving an agent" |
+| 6 | Move an agent to the cloud and back | Built for Claude; never run against a real box yet. See "Moving an agent" |
 
 ## Goal
 
@@ -286,36 +286,42 @@ that exists only on the box, until they are pushed. `~/.claude/rules`, plugins a
 the Mac. Checked against real git and `/bin/sh` on a Mac with stand-ins for `tmux`, `flock` and boat, not
 yet on a real box.
 
-## Moving an agent (design, not built)
+## Moving an agent
 
-Left out because losing work is the one failure it must not have, and that needs a run against a real
-box first.
+"Move to Cloud…" and "Move to This Mac…" on a Claude agent's card menu. Only a click starts a move. The
+code is `CloudMove` (the order), `MoveRecord` (what a crash finds), `MoveParcel` and `MoveLanding` (this
+Mac's side), `MoveScripts` (the box's) and `SessionStore+CloudMove` (card, question, restart).
 
-1. **Ask.** A sheet lists what goes: branch, unpushed commits, changed and untracked files, the
-   conversation (which can hold secrets the agent has read). Ignored files stay. Untracked files that
-   look like secrets by name (`.env*`, `*.pem`, `*.key`, `id_*`, `credentials*`) or by content (a
-   private key header, a known token prefix), and files over 5 MB, are listed and left out unless ticked.
-2. **Stop at a rest.** Wait for the turn to end, or interrupt it if the user says so. The local agent
-   stays open but gets no input.
-3. **Pack.** `git bundle` of the commits origin lacks; a temporary index (`GIT_INDEX_FILE`) holding the
-   working tree, written with `git write-tree`. The user's index, files and refs are not touched.
-   That tree's id is the content hash; the real index's tree is sent as well, to restore what was staged.
-4. **Send** over the control link's ssh into a new folder on the box, never an existing worktree.
-5. **Unpack and prove.** The box fetches the bundle, checks the tree out, runs `write-tree` on what is
-   really on its disk and answers with commit and tree id. Any difference: the new folder is removed,
-   and the agent goes on locally.
-6. **Resume.** Claude's `<id>.jsonl` is copied under the box's project folder and resumed by id, with a
-   first message naming the new folder. Codex's session file is unverified across machines, and agy is
-   unknown: both would start with a summary, and say so.
-7. **Only then** end the local process. Its worktree and conversation stay until the user removes them.
+1. **Ask.** The sheet names the branch, unpushed commits, changed and new files, what stays because it
+   looks like a secret or is too big, that the conversation can hold secrets the agent has read, what
+   the move ends, who shares the folder, and the price.
+2. **Rest.** Waits for the turn to end, or presses Esc if the user picks that. Messages queue from the
+   yes on; keys are kept from the packing on.
+3. **Pack.** `LocalWork` for commits and changes, plus what was staged, plus the transcript with its
+   subagent files, file history and tasks.
+4. **Send and prove.** The work goes the way a new agent's does (`BoxCarry`), with the setup script held
+   before it starts anything (`TAKO_HOLD`); the conversation goes over ssh, never through boat's API.
+   The box answers with its commit, the id of the tree on its disk, the id of its index and the hash of
+   the transcript. All four must be this Mac's.
+5. **Start there, with nothing to do.** The copy must send its `SessionStart` for the same conversation.
+   Then both sides are compared again with what was packed.
+6. **Switch.** Writing `switched` to `cloud/moves/<session>.json` is the moment the agent lives there.
+   Only after it does the old process end. Every earlier failure ends the copy instead.
+7. **Tell it.** One message with the new folder and branch and what was left out, ahead of the queue.
 
-Back is the same in reverse, always into a new worktree on a new branch, never into a folder with
-changes. The box is not stopped before the Mac's hash matches.
+The way back is the same in reverse, always into a new worktree on a new branch. The folder an agent
+left here is locked in git with the reason, so nothing cleans it up. An earlier copy of the conversation
+is renamed, not deleted: with two under one id, Claude resumes neither.
 
-Tests before it ships: round trips between two temporary repositories with staged, unstaged, deleted,
-renamed, binary, executable, symlinked and untracked files; a transfer cut off at each step; a file
-changed during packing. Then one signed-in resume each way on a real box. Open: submodules and Git LFS
-(refuse, in words, at first).
+After a crash the record decides before any session starts: earlier than `switched` the agent is where it
+was, from it on where it was going. The other copy is ended on the box, at its next setup if it is off.
+
+Not offered: Codex (it finds a copied rollout, but asks which folder to use) and agy (unknown). Refused in
+words: a merge or rebase in progress, changed submodules, files under a git filter such as LFS, a secret in
+an unpushed commit, work over the limits of `LocalWork`.
+
+Tested offline with real repositories, scripts and files, ssh and tmux played by stand-ins. Open: one
+signed-in round trip on a real box.
 
 ## What a box may do
 
