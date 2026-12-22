@@ -6,6 +6,8 @@ protocol MovingAgent: AnyObject {
     /// At its prompt between turns, with nothing of Tako's or the user's on its way in. Throws when
     /// it can't get there any more (it exited, or a draft is in its prompt).
     func isResting() throws -> Bool
+    /// A turn runs, or something of the agent's waits for an answer: ending it now would lose that.
+    var isAtWork: Bool { get }
     /// At rest and about to move: the box it goes to or comes from, once what the user said yes to
     /// still holds for it. Asks again when it doesn't, and throws at a no.
     func settle(_ project: CloudProject) async throws -> MoveSettled
@@ -146,7 +148,8 @@ final class CloudMove {
             while true {
                 let settled = try await agent.settle(record.project)
                 record.box = settled.project.box
-                guard settled.asked else { break }
+                // Choosing a box can be a question too, open for as long as the user likes.
+                if !settled.asked, try agent.isResting() { break }
                 try await rest(interrupting: settled.interrupting)
             }
             record.old = agent.currentSpec()
@@ -226,6 +229,11 @@ final class CloudMove {
         guard MoveScripts.answer("talk", in: now) == [talk] else { throw MoveFailure("the agent went on working while it was moving") }
     }
 
+    /// A turn that has just begun has written nothing yet.
+    private func stillAtRest() throws {
+        guard !agent.isAtWork else { throw MoveFailure("the agent went on working while it was moving") }
+    }
+
     private func conversation() throws -> String {
         guard record.old.kind == .claude, let id = record.old.agentSessionId, isSafeIdentifier(id) else {
             throw MoveFailure("only a Claude agent with a conversation can move")
@@ -265,10 +273,12 @@ final class CloudMove {
             }
             try await stillAsPacked(folder, parcel, history)
             try journal.remember(MoveLeft(commit: parcel.work.commit, mode: agent.mode ?? old.options?.mode), of: record.session)
+            try stillAtRest()
             try enter(.starting, "Starting it on the box")
             try await places.start(plan, signIn)
             try await waitForCopy()
             try await stillAsPacked(folder, parcel, history)
+            try stillAtRest()
             try enter(.switched, "Ending it on this Mac")
         } catch let error as Crash {
             throw error
@@ -348,6 +358,7 @@ final class CloudMove {
                 }
             }.value
             try await stillAsPacked(on: env, at: at, talk: talk)
+            try stillAtRest()
             try enter(.starting, "Starting it on this Mac")
             isOut = true
             await agent.endPane()

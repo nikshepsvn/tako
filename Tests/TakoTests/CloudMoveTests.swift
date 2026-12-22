@@ -120,6 +120,29 @@ final class CloudMoveTests: XCTestCase {
         await assertStaysHere(talking, "went on working")
     }
 
+    /// All boxes were full, and the user took a while to say which. It was given something to do meanwhile.
+    func testATurnBegunDuringTheQuestionEndsBeforeThePacking() async throws {
+        let scene = try MoveScene(), agent = scene.agent
+        agent.settles = [{ agent.busyFor = 4; return MoveSettled(project: $0) }]
+        var left: Int?
+        agent.onShow = { if $0.hasPrefix("Packing"), left == nil { left = agent.busyFor } }
+        _ = try await scene.move()
+        XCTAssertEqual(left, 0, "its turn would have been killed")
+    }
+
+    func testATurnThatBeginsBeforeTheSwitchStopsTheMove() async throws {
+        let scene = try MoveScene()
+        // Nothing of it is in the conversation yet.
+        scene.onStart = { scene.agent.isAtWork = true; return true }
+        await assertStaysHere(scene, "went on working")
+
+        let back = try MoveScene(), cloud = try await back.move()
+        back.agent.did = []
+        back.agent.isAtWork = true
+        do { _ = try await back.move(from: cloud); XCTFail("it moved") } catch { XCTAssertTrue("\(error)".contains("went on working"), "\(error)") }
+        XCTAssertEqual(back.agent.did, ["save"], "its pane was never touched")
+    }
+
     func testACopyThatNeverReportsInIsEnded() async throws {
         let scene = try MoveScene()
         scene.onStart = { false }
@@ -351,8 +374,12 @@ final class FakeMovingAgent: MovingAgent {
     func isResting() throws -> Bool {
         looks += 1
         onRest(looks)
-        return true
+        busyFor -= busyFor > 0 ? 1 : 0
+        return busyFor == 0
     }
+    /// How many more looks find it in a turn.
+    var busyFor = 0
+    var isAtWork = false
     func interrupt() { did.append("interrupt") }
     /// What the user answers when asked again, one after the other.
     var settles: [(CloudProject) throws -> MoveSettled] = []
@@ -362,7 +389,11 @@ final class FakeMovingAgent: MovingAgent {
         return try settles.removeFirst()(project)
     }
     var shown: [String] = []
-    func show(_ text: String, holdsKeys: Bool) { shown.append(text) }
+    var onShow: (String) -> Void = { _ in }
+    func show(_ text: String, holdsKeys: Bool) {
+        shown.append(text)
+        onShow(text)
+    }
     func currentSpec() -> LaunchSpec { spec }
     var mode: PermissionMode?
     /// The user's answer about the box's files, and the files they were asked about.

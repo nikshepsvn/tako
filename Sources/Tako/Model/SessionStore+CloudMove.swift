@@ -255,6 +255,15 @@ final class SessionMover: MovingAgent {
         return true
     }
 
+    var isAtWork: Bool {
+        if session.isAsleep { return false }
+        switch session.state {
+        // One that has exited has nothing left to lose.
+        case .idle, .failed, .exited: return false
+        default: return true
+        }
+    }
+
     func interrupt() { _ = session.surface.pressKey(named: "esc") }
 
     func show(_ text: String, holdsKeys: Bool) {
