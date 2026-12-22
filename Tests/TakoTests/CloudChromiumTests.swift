@@ -1,0 +1,144 @@
+import CefSwiftUI
+import XCTest
+@testable import Tako
+
+/// The life of the cloud browsers' process, with a script in its place.
+@MainActor
+final class CloudChromiumTests: XCTestCase {
+    /// Says it is ready, then does `loop` for each line it is sent, until its input closes.
+    private func program(_ loop: String = ":", first: String = #"echo '{"page":0,"event":{"ready":{}}}'"#) throws -> URL {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("cloud-chromium-\(UUID().uuidString)")
+        try "#!/bin/sh\nread start\n\(first)\nwhile read line; do \(loop); done\n".write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        addTeardownBlock { try? FileManager.default.removeItem(at: file) }
+        return file
+    }
+
+    private func chromium(_ program: URL, askInterval: TimeInterval = 5) -> CloudChromium {
+        CloudChromium(program: program, app: URL(fileURLWithPath: "/"), lingers: 0.3, askInterval: askInterval)
+    }
+
+    private func tile() -> CloudTile { CloudTile(model: CefWebViewModel(), size: CGSize(width: 100, height: 100), scale: 2) }
+    private let address = URL(string: "about:blank")!
+
+    private func wait(_ seconds: Double = 5, until done: () -> Bool) async {
+        for _ in 0..<Int(seconds * 50) where !done() { try? await Task.sleep(for: .milliseconds(20)) }
+    }
+
+    private func isGone(_ pid: pid_t) -> Bool { kill(pid, 0) != 0 && errno == ESRCH }
+
+    func testItStartsWithTheFirstPageAndEndsAfterTheLast() async throws {
+        let chromium = chromium(try program()), first = tile(), second = tile()
+        XCTAssertFalse(chromium.isRunning, "nobody without a cloud browser pays for it")
+        async let one = chromium.open(first, at: address, proxyPort: 1)
+        async let two = chromium.open(second, at: address, proxyPort: 1)
+        let problems = await [one, two]
+        XCTAssertEqual(problems, [nil, nil])
+        let pid = try XCTUnwrap(chromium.pid)
+        first.close()
+        try await Task.sleep(for: .seconds(0.6))
+        XCTAssertEqual(chromium.pid, pid, "one page is still open")
+        second.close()
+        await wait { self.isGone(pid) }
+        XCTAssertTrue(isGone(pid))
+        XCTAssertFalse(chromium.isRunning)
+    }
+
+    func testAPageOpenedMeanwhileKeepsIt() async throws {
+        let chromium = chromium(try program()), first = tile(), second = tile()
+        _ = await chromium.open(first, at: address, proxyPort: 1)
+        let pid = chromium.pid
+        first.close()
+        _ = await chromium.open(second, at: address, proxyPort: 1)
+        try await Task.sleep(for: .seconds(0.6))
+        XCTAssertEqual(chromium.pid, pid)
+        second.close()
+    }
+
+    func testWhenItDiesEveryPageSaysSoAndTheNextOneStartsItAgain() async throws {
+        let chromium = chromium(try program()), first = tile(), second = tile(), third = tile()
+        var said: [String] = []
+        first.onLost = { said.append($0) }
+        second.onLost = { said.append($0) }
+        _ = await chromium.open(first, at: address, proxyPort: 1)
+        _ = await chromium.open(second, at: address, proxyPort: 1)
+        let pid = try XCTUnwrap(chromium.pid)
+        kill(pid, SIGKILL)
+        await wait { said.count == 2 }
+        XCTAssertEqual(said, [CloudChromium.stopped, CloudChromium.stopped])
+        XCTAssertTrue(first.isClosed && second.isClosed)
+        XCTAssertNil(first.model.remote)
+        let problem = await chromium.open(third, at: address, proxyPort: 1)
+        XCTAssertNil(problem)
+        XCTAssertNotEqual(chromium.pid, pid)
+        third.close()
+    }
+
+    func testOneThatStopsAnsweringIsEnded() async throws {
+        let answers = #"case $line in *areYouThere*) echo '{"page":0,"event":{"alive":{}}}';; esac"#
+        for (loop, isLost) in [(answers, false), (":", true)] {
+            let chromium = chromium(try program(loop), askInterval: 0.1), page = tile()
+            var lost = false
+            page.onLost = { _ in lost = true }
+            _ = await chromium.open(page, at: address, proxyPort: 1)
+            await wait(isLost ? 5 : 1.5) { lost }
+            XCTAssertEqual(lost, isLost, loop)
+            page.close()
+        }
+    }
+
+    func testAStartThatFailsSaysWhy() async throws {
+        let failing = chromium(try program(first: #"echo '{"page":0,"event":{"failed":{"_0":"no framework"}}}'"#))
+        let said = await failing.open(tile(), at: address, proxyPort: 1)
+        XCTAssertTrue(said?.contains("no framework") == true, said ?? "nil")
+        XCTAssertFalse(failing.isRunning)
+        let ending = await chromium(try program(first: "exit 1")).open(tile(), at: address, proxyPort: 1)
+        XCTAssertNotNil(ending)
+        let missing = await chromium(URL(fileURLWithPath: "/nowhere")).open(tile(), at: address, proxyPort: 1)
+        XCTAssertNotNil(missing)
+    }
+
+    /// It is told nothing of the user's: not even in its environment.
+    func testItGetsNoEnvironmentOfTakos() async throws {
+        setenv("TAKO_TEST_SECRET", "hidden", 1)
+        defer { unsetenv("TAKO_TEST_SECRET") }
+        let list = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: list) }
+        let chromium = chromium(try program(first: #"env | cut -d= -f1 > '\#(list.path)'; echo '{"page":0,"event":{"ready":{}}}'"#)), page = tile()
+        _ = await chromium.open(page, at: address, proxyPort: 1)
+        let names = Set(try String(contentsOf: list, encoding: .utf8).split(separator: "\n").map(String.init))
+        // The shell adds the last three itself.
+        XCTAssertTrue(names.isSubset(of: ["PATH", "HOME", "TMPDIR", "MallocNanoZone", "__CF_USER_TEXT_ENCODING", "PWD", "SHLVL", "_"]), "\(names)")
+        page.close()
+    }
+
+    func testEveryMessageComesBackAsItWas() throws {
+        let commands: [BrowserWire.Command] = [
+            .open(address: "https://a.b/\n", proxyPort: 65_535, frame: .init()), .forget(proxyPort: 1), .reload(fresh: true), .find("ü", forward: false),
+            .attention(isShown: true, isUsed: false), .button(.right, isDown: true, x: 1.5, y: 2, clicks: 2, modifiers: 3),
+            .key(.init(kind: .character, modifiers: 1, windowsCode: 65, nativeCode: 0, character: 97, plainCharacter: 97)),
+            .compose("に", selection: .init(NSRange(location: 0, length: 1)), replacing: .init(NSRange(location: NSNotFound, length: 0))), .chose(nil), .chose(114)]
+        for command in commands {
+            let line = BrowserWire.line(BrowserWire.ToBrowser(page: 3, command: command))
+            XCTAssertEqual(line.filter { $0 == 0x0a }.count, 1, "one line each")
+            let back = try JSONDecoder().decode(BrowserWire.ToBrowser.self, from: line)
+            XCTAssertEqual("\(back)", "\(BrowserWire.ToBrowser(page: 3, command: command))")
+        }
+        XCTAssertEqual(BrowserWire.Span(NSRange(location: NSNotFound, length: 0)).range.location, NSNotFound)
+        for cursor in BrowserWire.Cursor.allCases { XCTAssertNotNil(cursor.type) }
+    }
+
+    func testAPagesMenuComesUpOnlyForTheUsersClick() {
+        let tile = tile()
+        var sent: [String] = []
+        tile.connect { sent.append("\($0)") }
+        tile.received(.menu([CefMenuItem(label: "Copy", commandID: 113)], x: 1, y: 1))
+        XCTAssertEqual(sent, ["chose(nil)"], "an agent's right-click shows the user nothing")
+    }
+
+    func testMenusLoseSeparatorsThatSeparateNothing() {
+        let line = CefMenuItem(label: "", commandID: -1, isSeparator: true), copy = CefMenuItem(label: "Copy", commandID: 113)
+        XCTAssertEqual(CefMenuItem.tidied([line, copy, line, line, copy, line]), [copy, line, copy])
+        XCTAssertEqual(CefMenuItem.tidied([line]), [])
+    }
+}

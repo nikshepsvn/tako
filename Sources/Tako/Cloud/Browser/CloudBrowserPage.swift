@@ -2,9 +2,9 @@ import AppKit
 import CefSwiftUI
 import Observation
 
-/// What makes one browser session a cloud agent's: its box's fenced profile, a page Tako
-/// knows by Chromium's id, and a load only once both hold. If either can't be had it stays
-/// closed and says why; it never opens as one of the user's browsers.
+/// What makes one browser session a cloud agent's: a page in the cloud browsers' own Chromium, in its
+/// box's fenced profile, that Tako knows by Chromium's id, and a load only once all of that holds. If
+/// it can't be had the tile stays closed and says why; it never opens as one of the user's browsers.
 @MainActor @Observable
 final class CloudBrowserPage {
     /// The cloud agent it belongs to.
@@ -12,16 +12,26 @@ final class CloudBrowserPage {
     /// The box whose agents share the profile, once it has opened.
     private(set) var box: String?
     let tag: String
+    /// The page while there is one.
+    private(set) var tile: CloudTile?
     /// Set while the page is open and fenced.
     private(set) var tab: DevToolsGate.Tab?
+    /// It went without being closed. It comes back when somebody asks, not just because its tile shows:
+    /// it may be the page that ended Chromium.
+    @ObservationIgnored private(set) var waitsForReload = false
     /// Why it isn't open, for the pane and the agent.
     private(set) var problem: String?
     /// What to show once it is.
     private(set) var wanted: URL?
+    /// What to say of a page whose process ended.
+    private(set) var stop = BrowserStop.text(byGuard: false)
+    /// For the session's notes.
+    @ObservationIgnored var onNote: ((String) -> Void)?
+    @ObservationIgnored private var refusedDownloads: [(name: String, at: Date)] = []
     @ObservationIgnored private weak var surface: BrowserSurfaceView?
     @ObservationIgnored private var opening: Task<Bool, Never>?
     /// Holds the page's rules for as long as it is open.
-    @ObservationIgnored private var pageGuard: (nonce: String, connection: CloudPageGuard)?
+    @ObservationIgnored private var pageGuard: CloudPageGuard?
 
     init(session: UUID, owner: UUID?, url: URL?) {
         self.owner = owner
@@ -32,17 +42,7 @@ final class CloudBrowserPage {
     /// Tako's own empty page, which counts as blank.
     static func isOwn(_ url: URL?) -> Bool { url?.absoluteString.hasPrefix("about:blank#tako-") == true }
 
-    func attach(_ surface: BrowserSurfaceView) {
-        self.surface = surface
-        let model = surface.model
-        model.onNavigationDecision = { url in CloudBrowserTools.isInPage(url) ? .allow : .cancel }
-        // One page, one tile: what would open a window opens here.
-        model.onWindowOpen = { ["http", "https"].contains($0.targetURL?.scheme?.lowercased()) ? .openInCurrentBrowser : .deny }
-        model.onDownloadDecision = { _, _ in .deny }
-        // A dialog would stop the app until somebody clicks. The gate tells the agent it was there.
-        model.onJSDialog = { ($0.kind != .prompt, nil) }
-        model.showsFileDialogs = false
-    }
+    func attach(_ surface: BrowserSurfaceView) { self.surface = surface }
 
     /// What the address bar and the start page load.
     func load(_ url: URL) {
@@ -52,7 +52,12 @@ final class CloudBrowserPage {
         Task { await open() }
     }
 
+    func reload() {
+        if tab == nil { Task { await open() } } else { surface?.model.reload() }
+    }
+
     /// True once the page is open behind its fence. Callers at the same time share one try.
+    @discardableResult
     func open() async -> Bool {
         if tab != nil { return true }
         if let opening { return await opening.value }
@@ -65,25 +70,44 @@ final class CloudBrowserPage {
     private func start() async -> Bool {
         guard let surface else { return false }
         problem = nil
+        waitsForReload = false
+        surface.refreshPane()
         guard let box = CloudBrowsers.shared.box(of: owner) else { return fail("Its agent isn't connected to its cloud box. Open a page once it is.") }
         self.box = box
-        guard AgentBrowser.shared.start() else { return fail(AgentBrowser.shared.startError ?? "Chromium didn't start.") }
-        guard let profile = await CloudBrowsers.shared.profile(for: box) else {
+        guard let proxyPort = await CloudBrowsers.shared.proxyPort(for: box) else {
             return fail("Tako couldn't set up a browser that is kept apart from this Mac, so it stays closed.")
         }
-        let nonce = UUID().uuidString
-        surface.model.options.profile = profile
-        surface.model.url = CloudPageGuard.address(nonce: nonce)
+        let nonce = UUID().uuidString, address = CloudPageGuard.address(nonce: nonce)
+        let tile = CloudTile(model: surface.model, size: surface.pageArea, scale: surface.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+        tile.onLost = { [weak self, weak tile] problem in
+            guard let self, let tile, self.tile === tile else { return }
+            self.lost(problem)
+        }
+        tile.onCrash = { [weak self] in self?.stop = .text(byGuard: $0) }
+        tile.onRefusedDownload = { [weak self] in self?.refused($0) }
+        surface.model.url = address
+        self.tile = tile
         surface.showPage()
-        let pageGuard = CloudPageGuard { [weak self] in DispatchQueue.main.async { MainActor.assumeIsolated { self?.unguarded(nonce) } } }
-        self.pageGuard = (nonce, pageGuard)
-        guard let browser = await DevToolsSocket.browserAddress(port: AgentBrowser.port),
+        if let problem = await CloudChromium.shared.open(tile, at: address, proxyPort: proxyPort) { return drop(tile, problem) }
+        let pageGuard = CloudPageGuard { [weak self, weak tile] in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, let tile, self.tile === tile else { return }
+                    self.surface?.goDormant()
+                }
+            }
+        }
+        guard let port = await CloudChromium.shared.devToolsPort(), let browser = await DevToolsSocket.browserAddress(port: port),
               let tab = await pageGuard.adopt(nonce: nonce, tag: tag, browser: browser) else {
-            surface.goDormant()
-            return fail("Chromium didn't open the page in time. Try again.")
+            pageGuard.close()
+            return drop(tile, "Chromium didn't open the page in time. Reload to try again.")
         }
         // Closed while it opened.
-        guard surface.isLive else { return false }
+        guard self.tile === tile, surface.isLive else {
+            pageGuard.close()
+            return false
+        }
+        self.pageGuard = pageGuard
         self.tab = tab
         surface.refreshPane()
         if let wanted { surface.model.load(wanted) }
@@ -96,17 +120,36 @@ final class CloudBrowserPage {
         return false
     }
 
-    /// The connection that holds the page's rules is gone, so the page goes too.
-    private func unguarded(_ nonce: String) {
-        guard pageGuard?.nonce == nonce else { return }
+    /// Opening `tile` failed. When it was closed meanwhile, that isn't worth saying.
+    private func drop(_ tile: CloudTile, _ text: String) -> Bool {
+        guard self.tile === tile else { return false }
         surface?.goDormant()
+        return fail(text)
+    }
+
+    private func lost(_ text: String) {
+        surface?.goDormant()
+        waitsForReload = true
+        _ = fail(text)
+        onNote?(text)
     }
 
     /// The page went: closed to save memory, or its session did. It reopens where it was.
     func closed() {
         if let url = surface?.model.url, tab != nil { wanted = Self.isOwn(url) ? nil : url }
         tab = nil
-        pageGuard?.connection.close()
+        pageGuard?.close()
         pageGuard = nil
+        tile?.close()
+        tile = nil
     }
+
+    // MARK: - Downloads
+
+    private func refused(_ name: String) {
+        refusedDownloads = refusedDownloads.suffix(9) + [(name, Date())]
+        onNote?("Refused the download \(name): cloud agents' browsers don't save files on this Mac")
+    }
+
+    func refusedDownloads(since: Date) -> [String] { refusedDownloads.filter { $0.at >= since }.map(\.name) }
 }

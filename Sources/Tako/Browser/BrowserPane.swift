@@ -13,25 +13,34 @@ struct BrowserPane: View {
     /// Set for a cloud agent's browser.
     var cloudPage: CloudBrowserPage?
 
+    static let barHeight: CGFloat = 42
+
     private var isBlank: Bool { model.url == nil || model.url?.absoluteString == "about:blank" || CloudBrowserPage.isOwn(model.url) }
 
     var body: some View {
         VStack(spacing: 0) {
             BrowserBar(browser: browser, model: model, label: label, cloudPage: cloudPage)
             ZStack {
-                if isLive && browser.isRunning {
+                if let tile = cloudPage?.tile {
+                    CloudTileView(tile: tile).id(ObjectIdentifier(tile))
+                } else if cloudPage == nil && isLive && browser.isRunning {
                     CefWebView(model: model)
                 }
-                if (isLive || cloudPage?.problem != nil) && (isBlank || !browser.isRunning) {
+                if let cloudPage, let problem = cloudPage.problem {
+                    AppKitLayer {
+                        BrowserStoppedPage(text: BrowserStop(title: "Browser unavailable", detail: problem)) { cloudPage.reload() }
+                    }
+                    .id(problem)
+                } else if isLive && (isBlank || (cloudPage == nil && !browser.isRunning)) {
                     // Hosted as its own AppKit view: Chromium's view would otherwise draw over it.
                     AppKitLayer {
-                        BrowserStartPage(label: label, error: cloudPage?.problem ?? (browser.isRunning ? nil : browser.startError),
+                        BrowserStartPage(label: label, error: cloudPage != nil || browser.isRunning ? nil : browser.startError,
                                          servers: servers, isCloud: cloudPage != nil,
                                          open: { url in cloudPage.map { $0.load(url) } ?? model.load(url) })
                     }
                 } else if isLive, model.terminated != nil {
                     AppKitLayer {
-                        BrowserStoppedPage(text: BrowserStop.text(byGuard: FloodGuard.shared.stoppedJustNow)) { model.reload() }
+                        BrowserStoppedPage(text: cloudPage?.stop ?? .text(byGuard: FloodGuard.shared.stoppedJustNow)) { model.reload() }
                     }
                 }
             }
@@ -72,7 +81,7 @@ private struct BrowserBar: View {
             BarButton(symbol: "chevron.right", help: "Forward") { model.goForward() }
                 .disabled(!model.canGoForward)
             BarButton(symbol: model.isLoading ? "xmark" : "arrow.clockwise", help: model.isLoading ? "Stop" : "Reload") {
-                model.isLoading ? model.stopLoading() : model.reload()
+                model.isLoading ? model.stopLoading() : cloudPage.map { $0.reload() } ?? model.reload()
             }
             .disabled(currentURL == nil)
             addressField
@@ -84,7 +93,7 @@ private struct BrowserBar: View {
             menu
         }
         .padding(.horizontal, 8)
-        .frame(height: 42)
+        .frame(height: BrowserPane.barHeight)
         .animation(.easeOut(duration: 0.2), value: activity)
         .overlay(alignment: .bottom) { LoadProgress(progress: model.isLoading ? model.estimatedProgress : nil) }
         .onChange(of: model.url) { _, _ in if !editing { address = currentURL?.absoluteString ?? "" } }
@@ -149,7 +158,10 @@ private struct BrowserBar: View {
             if cloudPage == nil {
                 Button("Import Chrome Logins…") { BrowserLogins.importFromChrome(reload: model) }
             }
-            Button("Developer Tools") { model.browser?.toggleDevTools() }
+            // Not yet for a page in another process.
+            if cloudPage == nil {
+                Button("Developer Tools") { model.browser?.toggleDevTools() }
+            }
         } label: {
             Image(systemName: "ellipsis")
                 .font(Typeface.headline)

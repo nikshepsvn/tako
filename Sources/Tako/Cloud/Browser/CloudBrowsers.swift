@@ -1,5 +1,4 @@
 import AppKit
-import CefKit
 import Observation
 
 /// The browsers of cloud agents: one empty profile per box, kept in memory only, whose only
@@ -17,7 +16,8 @@ final class CloudBrowsers {
 
     private struct Fence {
         var proxy: CloudBrowserProxy
-        var profile: CefProfile
+        /// Where it listens. The box's profile in the cloud browsers' Chromium goes by it (CloudChromium).
+        var port: UInt16
         var grants: Grants
         /// The latest addresses refused that the user could open, newest last.
         var refused: [CloudBrowserReach.Refusal] = []
@@ -39,9 +39,9 @@ final class CloudBrowsers {
     /// there, the others can take anyway.
     func box(of agent: UUID?) -> String? { agent.flatMap { CloudSessions.active?.boxID(of: $0) } }
 
-    // MARK: - Profiles
+    // MARK: - Fences
 
-    func profile(for key: String) async -> CefProfile? { await fence(key)?.profile }
+    func proxyPort(for key: String) async -> UInt16? { await fence(key)?.port }
     func proxy(for key: String) -> CloudBrowserProxy? { fences[key]?.proxy }
 
     private func fence(_ key: String) async -> Fence? {
@@ -63,12 +63,7 @@ final class CloudBrowsers {
             DispatchQueue.main.async { MainActor.assumeIsolated { CloudBrowsers.shared.note(refusal, box: key) } }
         }
         guard let port = await proxy.start() else { return nil }
-        let profile = CefProfile.fenced(proxyPort: port)
-        guard await profile.prepare() else {
-            proxy.stop()
-            return nil
-        }
-        return Fence(proxy: proxy, profile: profile, grants: grants)
+        return Fence(proxy: proxy, port: port, grants: grants)
     }
 
     /// A cloud browser closed. A closed agent's helper goes too, and with a box's last
@@ -85,6 +80,7 @@ final class CloudBrowsers {
         let used = Set(sessions.compactMap { $0.cloudPage?.box })
         for (key, fence) in fences where !used.contains(key) {
             fence.proxy.stop()
+            CloudChromium.shared.forget(proxyPort: fence.port)
             fences[key] = nil
         }
     }
@@ -116,10 +112,41 @@ final class CloudBrowsers {
     }
 }
 
-/// The ports this process listens on: Tako's bridge, Chromium's DevTools, the proxies.
+/// The ports Tako listens on: its bridge, the DevTools of both its Chromiums, the proxies.
 enum OwnPorts {
+    private final class Others: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pids: Set<pid_t> = []
+        var all: Set<pid_t> { lock.withLock { pids } }
+        func change(_ change: (inout Set<pid_t>) -> Void) { lock.withLock { change(&pids) } }
+    }
+    private static let others = Others()
+
+    /// A process of Tako's whose ports count as its own, until `no(longer:)`.
+    static func also(_ pid: pid_t) { others.change { _ = $0.insert(pid) } }
+    static func no(longer pid: pid_t) { others.change { _ = $0.remove(pid) } }
+
     static func listens(on port: UInt16) -> Bool {
-        let pid = getpid()
+        listens(on: port, pid: getpid()) || others.all.contains { listens(on: port, pid: $0) }
+    }
+
+    /// A loopback port nothing listens on now.
+    static func free() -> Int? {
+        let file = socket(AF_INET, SOCK_STREAM, 0)
+        guard file >= 0 else { return nil }
+        defer { close(file) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        return withUnsafeMutablePointer(to: &address) { pointer -> Int? in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(file, $0, length) == 0 && getsockname(file, $0, &length) == 0 }
+                ? Int(UInt16(bigEndian: pointer.pointee.sin_port)) : nil
+        }
+    }
+
+    /// Yes when it can't be told.
+    static func listens(on port: UInt16, pid: pid_t) -> Bool {
         let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard size > 0 else { return true }
         let stride = MemoryLayout<proc_fdinfo>.stride

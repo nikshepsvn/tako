@@ -19,6 +19,7 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     private let store: SessionStore
     /// Set for a cloud agent's browser, which opens only behind its fence.
     let cloudPage: CloudBrowserPage?
+    private var isOccluded = false
     /// Chromium and this page start only once the tile is on screen or an agent asks for it,
     /// so restored browsers nobody is looking at cost nothing.
     private(set) var isLive = false
@@ -53,9 +54,6 @@ final class BrowserSurfaceView: NSView, SessionSurface {
 
     func refreshPane() { host?.rootView = pane() }
 
-    /// What agents' tools and the janitor know the page by.
-    var pageTag: String { cloudPage?.tag ?? label }
-
     /// Last time the user looked at it or an agent used it; hidden browsers idle past a limit sleep.
     private(set) var lastUsedAt = Date()
 
@@ -76,6 +74,9 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(Self.pageSize(newSize, current: frame.size, offScreen: isOffScreen))
     }
+
+    /// What is left for the page under the bar.
+    var pageArea: CGSize { CGSize(width: bounds.width, height: max(1, bounds.height - BrowserPane.barHeight)) }
 
     static let defaultSize = NSSize(width: 800, height: 600)
 
@@ -133,6 +134,7 @@ final class BrowserSurfaceView: NSView, SessionSurface {
         guard !isLive, !destroyed else { return }
         isLive = true
         host?.rootView = pane()
+        showOrHide()
         // Chromium creates the page once its view is laid out in a window; hidden tiles don't
         // lay out on their own.
         if window != nil { host?.layoutSubtreeIfNeeded() }
@@ -142,19 +144,31 @@ final class BrowserSurfaceView: NSView, SessionSurface {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        showOrHide()
         guard window != nil else { return }
         if isLive {
             host?.layoutSubtreeIfNeeded()
         } else if !isHiddenOrHasHiddenAncestor {
-            goLive()
+            wasShown()
         }
     }
 
     /// Sent when this view or an ancestor (its tile) is unhidden: the user is now looking at it.
     override func viewDidUnhide() {
         super.viewDidUnhide()
-        if window != nil, !isHiddenOrHasHiddenAncestor { goLive() }
+        showOrHide()
+        if window != nil, !isHiddenOrHasHiddenAncestor { wasShown() }
     }
+
+    private func wasShown() { if cloudPage?.waitsForReload != true { goLive() } }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        showOrHide()
+    }
+
+    /// A cloud agent's page paints only while somebody can see it.
+    private func showOrHide() { cloudPage?.tile?.setShown(!isOffScreen && !isOccluded) }
 
     // MARK: Page tag
 
@@ -175,7 +189,7 @@ final class BrowserSurfaceView: NSView, SessionSurface {
                     self.onNavigate?(self.model.url, self.model.title)
                     if !self.model.isLoading { self.mark() }
                     let isStopped = self.model.terminated != nil
-                    if isStopped, !self.wasStopped { self.onStop?(.text(byGuard: FloodGuard.shared.stoppedJustNow)) }
+                    if isStopped, !self.wasStopped { self.onStop?(self.cloudPage?.stop ?? .text(byGuard: FloodGuard.shared.stoppedJustNow)) }
                     self.wasStopped = isStopped
                     self.observeModel()
                 }
@@ -210,11 +224,14 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     func performBinding(_ action: String) {
         if action.hasPrefix("search:") {
             lastSearch = String(action.dropFirst("search:".count))
-            if !lastSearch.isEmpty { model.browser?.find(lastSearch, forward: true, matchCase: false) }
+            if !lastSearch.isEmpty { model.control?.find(lastSearch, forward: true, matchCase: false) }
         } else if action.hasPrefix("navigate_search:"), !lastSearch.isEmpty {
-            model.browser?.find(lastSearch, forward: action.hasSuffix("next"), matchCase: false)
+            model.control?.find(lastSearch, forward: action.hasSuffix("next"), matchCase: false)
         }
     }
 
-    func setOccluded(_ occluded: Bool) {}
+    func setOccluded(_ occluded: Bool) {
+        isOccluded = occluded
+        showOrHide()
+    }
 }

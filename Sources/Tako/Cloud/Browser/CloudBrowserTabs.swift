@@ -50,13 +50,16 @@ struct CloudBrowserTabs: CloudBrowserHost {
     @MainActor func note(tool: String, on tab: CloudBrowserTab) async {
         guard let store = CloudBrowsers.shared.store, let agent = store.sessions.first(where: { $0.id == agent }),
               let browser = store.sessions.first(where: { $0.id == tab.id }) else { return }
+        browser.cloudPage?.tile?.noteUse()
         AgentBrowser.shared.noteActivity(agent: agent.label, browser: browser.label, tool: tool)
     }
 
     @MainActor func refused(since: Date) async -> [String] {
         guard let box = CloudBrowsers.shared.box(of: agent), let proxy = CloudBrowsers.shared.proxy(for: box) else { return [] }
         var told: Set<String> = []
-        return proxy.refused(since: since).map(\.explanation).filter { told.insert($0).inserted }.prefix(5).map { "Tako: " + $0 + "." }
+        let pages = CloudBrowsers.shared.store?.sessions.filter { $0.spec.owner == agent }.compactMap(\.cloudPage) ?? []
+        let downloads = pages.flatMap { $0.refusedDownloads(since: since) }.map { "the page offered a download (\($0)), which this browser refuses. Fetch it on your box instead" }
+        return (proxy.refused(since: since).map(\.explanation) + downloads).filter { told.insert($0).inserted }.prefix(5).map { "Tako: " + $0 + "." }
     }
 
     func startHelper(_ tabs: [CloudBrowserTab]) async -> Result<any CloudBrowserTooling, MCPToolError> {
@@ -65,7 +68,7 @@ struct CloudBrowserTabs: CloudBrowserHost {
         case .success(let found): program = found
         case .failure(let error): return .failure(error)
         }
-        guard let browser = await DevToolsSocket.browserAddress(port: await AgentBrowser.port) else {
+        guard let port = await CloudChromium.shared.devToolsPort(), let browser = await DevToolsSocket.browserAddress(port: port) else {
             return .failure(MCPToolError(message: "Tako's browser isn't answering. Call the tool again"))
         }
         let helper = CloudBrowserHelper(gate: DevToolsGateServer(tabs: tabs.map(\.target), browser: browser))

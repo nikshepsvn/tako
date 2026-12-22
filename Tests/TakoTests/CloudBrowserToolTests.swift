@@ -78,14 +78,14 @@ final class CloudBrowserToolTests: XCTestCase {
     }
 
     func testALongAnswerIsReadOnceAndATooLongOneIsNotKept() {
-        var lines = CloudBrowserLines(limit: 10)
+        var lines = WireLines(limit: 10)
         XCTAssertEqual(lines.read(Data("one\ntw".utf8)), [Data("one".utf8)])
         XCTAssertEqual(lines.read(Data("o\n\n0123456789\n0123".utf8)), [Data("two".utf8), Data(), Data("0123456789".utf8)])
         XCTAssertEqual(lines.read(Data("4567890".utf8)), [])
         XCTAssertEqual(lines.read(Data("more of it\nnext\n".utf8)), [nil, Data("next".utf8)])
 
         // 32 MB in the pieces a pipe gives took 37 s when each one had the whole line searched again.
-        var large = CloudBrowserLines()
+        var large = WireLines(limit: CloudBrowserHelper.longestAnswer)
         let piece = Data(repeating: 0x61, count: 65_536), started = Date()
         for _ in 0..<512 { XCTAssertEqual(large.read(piece).count, 0) }
         XCTAssertEqual(large.read(Data("\n".utf8)).first??.count, 32 << 20)

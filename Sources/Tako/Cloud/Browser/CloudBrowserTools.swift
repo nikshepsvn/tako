@@ -145,12 +145,3 @@ enum CloudBrowserTools {
         return kept + "\n[Cut here: \(text.utf8.count / 1000) KB is more than one answer may hold. Ask for less, such as fewer items per page, or read the part you need with evaluate_script.]"
     }
 }
-
-extension CloudBrowserTools {
-    /// Where a frame may go: also the pages a site makes up itself. An address Foundation can't
-    /// read is left to the profile, which goes by the text (CefFence).
-    static func isInPage(_ url: URL?) -> Bool {
-        guard let scheme = url?.scheme?.lowercased() else { return true }
-        return ["http", "https", "about", "data", "blob"].contains(scheme)
-    }
-}
