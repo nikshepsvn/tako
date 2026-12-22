@@ -134,9 +134,9 @@ final class MCPToolTableTests: XCTestCase {
             buffer.copyBytes(from: Array(path.utf8))
         }
         let bound = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
-        guard bound == 0, listen(fd, 8) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        guard bound == 0, Darwin.listen(fd, 8) == 0 else { throw CocoaError(.fileWriteUnknown) }
         return fd
     }
 }

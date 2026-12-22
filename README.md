@@ -336,7 +336,7 @@ Every agent started in Tako gets a `tako` MCP server (tools `mcp__tako__*`; answ
 | `read_terminal` | Read an agent's or server's output, e.g. dev-server logs |
 | `set_status` | Post a one-line status to its card |
 | `rename_terminal` | Rename itself as the work changes (`@auth-refactor` → `@fix-login`); old names keep working |
-| `start_server` / `restart_server` | Run dev servers in their own labeled terminals. Starting one asks you first |
+| `start_server` / `restart_server` / `stop_server` | Run dev servers in their own labeled terminals, and hear whether they came up. Starting one asks you first; an agent stops only servers it started |
 | `start_agent` | Delegate a self-contained subtask to a new Claude or Codex agent in its own worktree. Asks you first; the new agent inherits the parent's account and permission choices and messages it back when done |
 | `wait_for` | Block until another agent finishes its turn, waits on you or exits, or until a server prints a matching line, instead of polling |
 | `agent_changes` | Another agent's branch, commits since its base, changed files and optionally the patch, to review or build on its work |
