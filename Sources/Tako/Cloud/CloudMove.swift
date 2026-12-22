@@ -6,6 +6,9 @@ protocol MovingAgent: AnyObject {
     /// At its prompt between turns, with nothing of Tako's or the user's on its way in. Throws when
     /// it can't get there any more (it exited, or a draft is in its prompt).
     func isResting() throws -> Bool
+    /// At rest and about to move: the box it goes to or comes from, once what the user said yes to
+    /// still holds for it. Asks again when it doesn't, and throws at a no.
+    func settle(_ project: CloudProject) async throws -> MoveSettled
     /// Esc, as the user would press it.
     func interrupt()
     /// The step on the card. `holdsKeys`: what the user types now is kept for later.
@@ -138,6 +141,12 @@ final class CloudMove {
         do {
             signIn = await places.signIn(record.old)
             try await rest(interrupting: interrupting)
+            while true {
+                let settled = try await agent.settle(record.project)
+                record.box = settled.project.box
+                guard settled.asked else { break }
+                try await rest(interrupting: settled.interrupting)
+            }
             record.old = agent.currentSpec()
             let new = record.direction == .toBox ? try await toBox() : try await toMac()
             // Not saved, the record stays: the next launch puts the agent where it is from that.

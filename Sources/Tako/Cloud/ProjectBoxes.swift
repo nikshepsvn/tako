@@ -157,6 +157,12 @@ final class BoxPlaces {
         claims[index].isTaken = true
     }
 
+    /// The agent that was given a place on `box` isn't coming.
+    func givenUp(on box: String) {
+        guard let index = claims.lastIndex(where: { $0.box == box && !$0.isTaken }) else { return }
+        claims.remove(at: index)
+    }
+
     // MARK: - The user's own agents
 
     /// How many boxes the user's own agents in a project may use today. The first needs no yes of

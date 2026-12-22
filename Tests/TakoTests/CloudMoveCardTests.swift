@@ -54,6 +54,21 @@ final class CloudMoveCardTests: XCTestCase {
         XCTAssertFalse(try mover.isResting())
     }
 
+    /// The turn took longer than the yes holds, and nobody is at the Mac to give another.
+    func testAYesThatIsTooOldIsntTakenForOneInPhoneMode() async throws {
+        let fixture = MessagingFixture([("alpha", .idle)]), alpha = fixture["alpha"]
+        alpha.spec.cloud = true
+        fixture.store.setPhoneMode(true)
+        let project = CloudProject(root: NSTemporaryDirectory(), name: "p")
+        let old = SessionMover(alpha, in: fixture.store, yes: MoveYes(cost: nil, at: .distantPast, placed: .distantPast))
+        do {
+            _ = try await old.settle(project)
+            XCTFail("it goes on")
+        } catch { XCTAssertTrue("\(error)".contains("10 minutes ago, and in Phone Mode"), "\(error)") }
+        let without = try await SessionMover(alpha, in: fixture.store).settle(project)
+        XCTAssertEqual(without, MoveSettled(project: project), "nothing was agreed to, so only a box that runs is used")
+    }
+
     func testOnlyTheMoveStartsItsTerminalAgain() {
         let fixture = MessagingFixture([("alpha", .idle)])
         let alpha = fixture["alpha"], surface = alpha.surface

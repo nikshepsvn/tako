@@ -345,8 +345,22 @@ final class FakeMovingAgent: MovingAgent {
     var onLocalStart: () -> Void = {}
     var needsUser = false
     init(_ spec: LaunchSpec) { self.spec = spec }
-    func isResting() throws -> Bool { true }
+    private var looks = 0
+    /// Told how often it was asked whether it is at rest.
+    var onRest: (Int) -> Void = { _ in }
+    func isResting() throws -> Bool {
+        looks += 1
+        onRest(looks)
+        return true
+    }
     func interrupt() { did.append("interrupt") }
+    /// What the user answers when asked again, one after the other.
+    var settles: [(CloudProject) throws -> MoveSettled] = []
+    func settle(_ project: CloudProject) async throws -> MoveSettled {
+        guard !settles.isEmpty else { return MoveSettled(project: project) }
+        did.append("settle")
+        return try settles.removeFirst()(project)
+    }
     var shown: [String] = []
     func show(_ text: String, holdsKeys: Bool) { shown.append(text) }
     func currentSpec() -> LaunchSpec { spec }

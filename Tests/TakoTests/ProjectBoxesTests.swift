@@ -61,6 +61,22 @@ final class ProjectBoxesTests: XCTestCase {
         XCTAssertEqual([1, 4, 5, 12, 500, .max, 0, .min].map(ProjectBoxPlacing.boxes), [1, 1, 2, 3, CloudProject.mostBoxes, CloudProject.mostBoxes, 1, 1])
     }
 
+    func testAPlaceThatIsGivenUpIsFreeAgain() async {
+        let manager = manager(), places = places(manager)
+        for _ in 0..<4 { _ = await places.place(project, atMost: 1) }
+        let full = await places.place(project, atMost: 1)
+        XCTAssertEqual(full, .full(1))
+        places.givenUp(on: box(1).key)
+        guard case .box(let slot) = await places.place(project, atMost: 1) else { return XCTFail("still full") }
+        XCTAssertEqual(slot.key, box(1).key)
+        // One that has arrived is an agent of that box, not a place.
+        for _ in 0..<4 { places.arrived(on: box(1).key) }
+        agents[box(1).key] = 4
+        places.givenUp(on: box(1).key)
+        let after = await places.place(project, atMost: 1)
+        XCTAssertEqual(after, .full(1))
+    }
+
     func testTwelveAgentsSpreadOverThreeBoxesFromOneYesAndTheNextBoxAsks() async throws {
         let manager = manager(), places = places(manager)
         // All at once, as a swarm does it: none has arrived when the next is placed.

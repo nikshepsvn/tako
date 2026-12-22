@@ -261,4 +261,46 @@ final class MoveHomeTests: XCTestCase {
         _ = try await scene.move()
         XCTAssertEqual(scene.parcels(), [])
     }
+
+    // MARK: - What the user said yes to
+
+    func testAYesHoldsForTenMinutesAndForItsPrice() {
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        func cost(_ runs: Bool, _ dollars: Double) -> CloudStart {
+            CloudStart(project: "p", root: "/p", isSetting: true, boxRuns: runs, dollarsPerHour: dollars, limit: 3, left: 2)
+        }
+        let yes = MoveYes(cost: cost(true, 0.1), at: start, placed: start)
+        XCTAssertNil(yes.lapsed(for: cost(true, 0.1), now: start + 599))
+        XCTAssertNotNil(yes.lapsed(for: cost(true, 0.1), now: start + 600))
+        XCTAssertNotNil(yes.lapsed(for: cost(true, 0.1), now: start - 5), "a clock that was set back proves nothing")
+        XCTAssertNotNil(yes.lapsed(for: cost(false, 0.1), now: start + 5), "it would have to be started now")
+        XCTAssertNotNil(yes.lapsed(for: cost(true, 0.2), now: start + 5))
+        XCTAssertNil(yes.lapsed(for: cost(true, 0.05), now: start + 5))
+        XCTAssertNil(MoveYes(cost: cost(false, 0.1), at: start, placed: start).lapsed(for: cost(true, 0.1), now: start + 5))
+        XCTAssertTrue(yes.holdsPlace(now: start + 599))
+        XCTAssertFalse(yes.holdsPlace(now: start + 601))
+    }
+
+    /// The turn ended long after the yes, and the box that was free then is full now.
+    func testAMoveGoesToTheBoxOfTheSecondYes() async throws {
+        let scene = try MoveScene()
+        scene.agent.settles = [{ project in
+            XCTAssertEqual(scene.agent.did, ["settle"], "before anything is packed or a box is up")
+            var project = project
+            project.box = 2
+            return MoveSettled(project: project, asked: true)
+        }]
+        scene.agent.onRest = { if $0 == 3 { scene.agent.did.append("rests again") } }
+        let cloud = try await scene.move()
+        XCTAssertEqual(cloud.cloudBox.map(CloudProject.number(of:)), 2)
+        XCTAssertEqual(Array(scene.agent.did.prefix(2)), ["settle", "rests again"], "it may have been given something to do meanwhile")
+    }
+
+    func testANoTheSecondTimeStartsNothing() async throws {
+        let scene = try MoveScene()
+        scene.agent.settles = [{ _ in throw MoveFailure("no", isCancel: true) }]
+        do { _ = try await scene.move(); XCTFail("it moved") } catch {}
+        XCTAssertEqual(scene.agent.did, ["settle", "save"])
+        XCTAssertEqual(scene.boat.calls, [])
+    }
 }

@@ -34,53 +34,60 @@ extension SessionStore {
 
     // MARK: - Asking
 
-    /// Reads what would go, off the main thread, then asks.
     func requestCloudMove(_ session: TerminalSession) {
         guard Self.mayMoveNow(session), cloudMoves[session.id] == nil else { NSSound.beep(); return }
-        let spec = session.spec
-        let sharing = sessions.filter { $0 !== session && $0.kind.isAgent && !$0.spec.isCloud && $0.spec.workPath == spec.workPath }.map { "@" + $0.label }
         Task { @MainActor [weak self, weak session] in
-            let look = await Task.detached { CloudMoveQuestion.read(spec, sharing: sharing) }.value
             guard let self, let session else { return }
-            switch look {
-            case .failure(let failure):
-                self.report(UserFacingError(headline: "@\(session.label) can't move now.", detail: failure.why.prefix(1).uppercased() + failure.why.dropFirst() + "."))
-            case .success(var question):
-                question.stops = Self.stoppedByMove(session)
-                question.isWorking = session.state == .working
-                question.losesChrome = question.toBox ? AgentBrowser.agentsMayUseOutsideChrome : self.chromeHelpers.isOn(session.id)
-                CloudMoveQuestion.ask(question, label: session.label) { [weak self, weak session] answer in
-                    guard let self, let session, let answer else { return }
-                    self.placeAndMove(session, question, interrupting: answer == .interrupt)
-                }
+            do {
+                guard let (question, answer, yes) = try await self.askToMove(session) else { return }
+                self.startCloudMove(session, project: question.project, interrupting: answer == .interrupt, yes: yes)
+            } catch {
+                let why = "\(error)"
+                self.report(UserFacingError(headline: "@\(session.label) can't move now.", detail: why.prefix(1).uppercased() + why.dropFirst() + "."))
             }
         }
     }
 
-    /// To the box a new agent would get, with the question a new one would ask when all are full.
-    private func placeAndMove(_ session: TerminalSession, _ question: CloudMoveQuestion, interrupting: Bool) {
-        Task { @MainActor in
-            var project = question.project
-            if question.toBox {
-                guard let place = await place(session.spec) else { return }
-                project.box = CloudProject.number(of: place.slot.key)
-                if let note = place.note { session.record(.note, note) }
-            }
-            // The question had the price in it, so this click may start the box.
-            startCloudMove(session, project: project, interrupting: interrupting, mayStartBox: question.cost != nil)
+    /// Reads what would go, off the main thread, finds the box it would go to, and asks with that
+    /// box's price. Nil at a no. `again`: why the user is asked once more.
+    func askToMove(_ session: TerminalSession, again: String? = nil) async throws -> (CloudMoveQuestion, CloudMoveQuestion.Answer, MoveYes)? {
+        let spec = session.spec
+        let sharing = sessions.filter { $0 !== session && $0.kind.isAgent && !$0.spec.isCloud && $0.spec.workPath == spec.workPath }.map { "@" + $0.label }
+        var question = try await Task.detached { try CloudMoveQuestion.read(spec, sharing: sharing) }.value
+        // The box a new agent would get, with the question a new one would ask when all are full.
+        let placed = Date()
+        if question.toBox {
+            guard let place = await place(spec) else { return nil }
+            question.project.box = CloudProject.number(of: place.slot.key)
+            if let note = place.note { session.record(.note, note) }
         }
+        question.cost = await Self.cost(of: question.project)
+        question.stops = Self.stoppedByMove(session)
+        question.isWorking = session.state == .working
+        question.losesChrome = question.toBox ? AgentBrowser.agentsMayUseOutsideChrome : chromeHelpers.isOn(session.id)
+        question.again = again
+        let answer = await withCheckedContinuation { done in CloudMoveQuestion.ask(question, label: session.label) { done.resume(returning: $0) } }
+        guard let answer else {
+            if question.toBox { BoxPlaces.shared.givenUp(on: question.project.key) }
+            return nil
+        }
+        return (question, answer, MoveYes(cost: question.cost, at: Date(), placed: placed))
+    }
+
+    static func cost(of project: CloudProject) async -> CloudStart? {
+        await Task.detached { CloudStart.read(folder: project.root, asked: true, box: project.key) }.value
     }
 
     // MARK: - Moving
 
-    /// `mayStartBox`: the user agreed to what the box costs. Without it only one that runs is used.
-    func startCloudMove(_ session: TerminalSession, project: CloudProject, interrupting: Bool, mayStartBox: Bool, places: MovePlaces? = nil) {
+    /// `yes`: what the user agreed to. Without one only a box that runs is used.
+    func startCloudMove(_ session: TerminalSession, project: CloudProject, interrupting: Bool, yes: MoveYes?, places: MovePlaces? = nil) {
         // The question may have been open for a while.
         guard Self.mayMoveNow(session) || (session.state.needsAttention && session.cloudMove == nil), cloudMoves[session.id] == nil else { return }
         let toBox = !session.spec.isCloud
-        let mover = SessionMover(session, in: self)
+        let mover = SessionMover(session, in: self, yes: yes)
         let move = CloudMove(mover, direction: toBox ? .toBox : .toMac, spec: session.spec, project: project,
-                             places: places ?? CloudSessions.shared.movePlaces(mayStart: mayStartBox), journal: moveJournal)
+                             places: places ?? CloudSessions.shared.movePlaces(mayStart: yes?.cost != nil), journal: moveJournal)
         move.usualMode = AppSettings.defaultMode
         cloudMoves[session.id] = move
         session.cloudMove = CloudMoveProgress(text: "Moving")
@@ -100,6 +107,7 @@ extension SessionStore {
                 }
             } catch {
                 let why = "\(error)", place = toBox ? "on this Mac" : "in the cloud"
+                if toBox { BoxPlaces.shared.givenUp(on: move.record.project.key) }
                 session.record(.note, "Not moved, it goes on \(place): \(why)")
                 if (error as? MoveFailure)?.isCancel != true {
                     self.report(UserFacingError(headline: "@\(session.label) is still \(place).", detail: why.prefix(1).uppercased() + why.dropFirst() + "."))
@@ -192,8 +200,35 @@ extension SessionStore {
 final class SessionMover: MovingAgent {
     private let session: TerminalSession
     private unowned let store: SessionStore
+    private var yes: MoveYes?
 
-    init(_ session: TerminalSession, in store: SessionStore) { (self.session, self.store) = (session, store) }
+    init(_ session: TerminalSession, in store: SessionStore, yes: MoveYes? = nil) { (self.session, self.store, self.yes) = (session, store, yes) }
+
+    func settle(_ project: CloudProject) async throws -> MoveSettled {
+        // Nothing was agreed to, so nothing can start and cost anything.
+        guard var yes else { return MoveSettled(project: project) }
+        let toBox = !session.spec.isCloud
+        var project = project
+        if toBox, !yes.holdsPlace(now: Date()) {
+            yes.placed = Date()
+            guard let place = await store.place(session.spec) else { throw MoveFailure("its project has no box for it any more") }
+            project.box = CloudProject.number(of: place.slot.key)
+        }
+        guard let why = yes.lapsed(for: await SessionStore.cost(of: project), now: Date()) else {
+            self.yes = yes
+            return MoveSettled(project: project)
+        }
+        if toBox { BoxPlaces.shared.givenUp(on: project.key) }
+        guard !store.isPhoneModeOn else {
+            throw MoveFailure("\(why), and in Phone Mode nobody is at the Mac to say it again. Move it again when you are back")
+        }
+        show("Waiting for your answer: move it now?", holdsKeys: false)
+        guard let (question, answer, newYes) = try await store.askToMove(session, again: why) else {
+            throw MoveFailure("you didn't want to move it any more", isCancel: true)
+        }
+        self.yes = newYes
+        return MoveSettled(project: question.project, asked: true, interrupting: answer == .interrupt)
+    }
 
     var needsUser: Bool { session.state.needsAttention || session.dialogOnScreen }
 
@@ -279,26 +314,26 @@ struct CloudMoveQuestion: Sendable {
     var isWorking = false
     /// It can use the user's own Chrome where it is now.
     var losesChrome = false
+    /// Why a yes that was given doesn't count any more.
+    var again: String?
 
     /// Blocking: packs the work once to say exactly what goes, and why it can't when it can't.
-    static func read(_ spec: LaunchSpec, sharing: [String]) -> Result<CloudMoveQuestion, MoveFailure> {
-        guard let root = GitInspector.query(expandTilde(spec.cwd))?.mainRoot else { return .failure(MoveFailure("its folder isn't a git repository")) }
+    static func read(_ spec: LaunchSpec, sharing: [String]) throws -> CloudMoveQuestion {
+        guard let root = GitInspector.query(expandTilde(spec.cwd))?.mainRoot else { throw MoveFailure("its folder isn't a git repository") }
         var project = CloudProject(root: root, name: (root as NSString).lastPathComponent)
         if spec.isCloud, let box = spec.cloudBox { project.box = CloudProject.number(of: box) }
-        do {
-            if case .failure(let error) = CloudTransport.plan(for: spec.living(at: CloudMove.onBox(spec, project: project, branch: nil, taken: [])), resume: true, task: nil) {
-                return .failure(MoveFailure("\(error)"))
-            }
-            return .success(CloudMoveQuestion(toBox: !spec.isCloud, project: project, work: spec.isCloud ? nil : try MoveParcel.work(spec.workPath),
-                                              sharing: spec.isCloud ? [] : sharing, hasOwnFolder: spec.hasOwnWorktree,
-                                              cost: CloudStart.read(folder: root, asked: true, box: spec.isCloud ? project.key : nil)))
-        } catch { return .failure(error as? MoveFailure ?? MoveFailure(error.localizedDescription)) }
+        if case .failure(let error) = CloudTransport.plan(for: spec.living(at: CloudMove.onBox(spec, project: project, branch: nil, taken: [])), resume: true, task: nil) {
+            throw MoveFailure("\(error)")
+        }
+        return CloudMoveQuestion(toBox: !spec.isCloud, project: project, work: spec.isCloud ? nil : try MoveParcel.work(spec.workPath),
+                                 sharing: spec.isCloud ? [] : sharing, hasOwnFolder: spec.hasOwnWorktree)
     }
 
     func title(_ label: String) -> String { toBox ? "Move @\(label) to the cloud?" : "Move @\(label) to this Mac?" }
 
     var text: String {
         var lines: [String] = []
+        if let again { lines.append("It is ready to move now, but \(again).") }
         if let work {
             func count(_ number: Int, _ one: String) -> String? { number > 0 ? "\(number) \(one)\(number == 1 ? "" : "s")" : nil }
             let parts = [count(work.commits, "unpushed commit"), count(work.changed, "changed file"), count(work.added, "new file")].compactMap { $0 }

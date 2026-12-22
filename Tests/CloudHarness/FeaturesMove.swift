@@ -123,7 +123,7 @@ extension Scenario {
         let clicked = Date(), wasCloud = agent.session.spec.isCloud
         store.lastError = nil
         // No yes to a price: the box runs, and a move that needed to start one would have to fail.
-        store.startCloudMove(agent.session, project: project, interrupting: false, mayStartBox: false)
+        store.startCloudMove(agent.session, project: project, interrupting: false, yes: nil)
         guard let move = store.cloudMoves[agent.session.id] else { throw Stop("the move didn't begin: \(agent.session.state)") }
         move.patience = patience
         var shown: [String] = [], both = false
