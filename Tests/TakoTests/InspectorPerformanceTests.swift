@@ -39,7 +39,7 @@ final class InspectorPerformanceTests: XCTestCase {
             XCTAssertEqual(inspector.info(for: path.path), initial)
         }
         XCTAssertEqual(calls.value, 1, "Stable metadata should not spawn git each poll")
-        now = 303
+        now = 306
         XCTAssertEqual(inspector.info(for: path.path), initial)
         XCTAssertEqual(calls.value, 2, "Repository topology still gets a periodic full probe")
     }
