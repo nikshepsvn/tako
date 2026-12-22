@@ -70,6 +70,9 @@ struct BoardNote: Codable, Equatable {
     let author: String
     let text: String
     let date: Date
+    /// Its number on the board, kept when older notes drop off. Nil in boards saved before notes
+    /// had one; they are numbered when loaded.
+    var id: Int? = nil
 }
 
 /// One project's shared board: notes are append-only; claims are leases that end on release,
@@ -122,9 +125,72 @@ struct TeamBoard {
         return mine.map(\.path)
     }
 
+    /// The newest note's number, or 0.
+    var lastID: Int { notes.last?.id ?? 0 }
+
+    /// Numbers notes from a file saved before they had numbers.
+    mutating func numberNotes() {
+        for index in notes.indices where notes[index].id == nil {
+            notes[index].id = (index > 0 ? notes[index - 1].id ?? 0 : 0) + 1
+        }
+    }
+
     mutating func add(_ note: BoardNote) {
+        var note = note
+        note.id = lastID + 1
         notes.append(note)
         if notes.count > Self.noteCap { notes.removeFirst(notes.count - Self.noteCap) }
+    }
+
+    static let overviewLimit = 4_000
+    static let readLimit = 12_000
+    static let recent: TimeInterval = 48 * 3600
+
+    /// What a reader needs first: who holds which files, then the recent notes, each shortened.
+    func overview(project: String, reader: String, now: Date = Date()) -> String {
+        var lines = claimLines(reader: reader, now: now)
+        guard !notes.isEmpty else { return (lines + ["No notes on the \(project) board yet."]).joined(separator: "\n") }
+        var shown = notes.filter { now.timeIntervalSince($0.date) < Self.recent }
+        // A quiet board still says what was last decided.
+        if shown.isEmpty { shown = Array(notes.suffix(3)) }
+        var listed = shown.map { Self.line($0, limit: 200) }
+        // The oldest give way first.
+        while listed.count > 1, listed.reduce(0, { $0 + $1.count + 1 }) > Self.overviewLimit { listed.removeFirst() }
+        lines.append("Notes on the \(project) board, newest last:")
+        let older = notes.count - listed.count
+        if older > 0 { lines.append("(\(older) older: pass since 0)") }
+        lines += listed
+        if listed.contains(where: { $0.hasSuffix("…") }) { lines.append("(… marks a shortened note; pass since with the number before it for the whole text)") }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Every kept note after number `since`, whole, oldest first, up to `limit` characters.
+    func newNotes(after since: Int, project: String, limit: Int = readLimit) -> String {
+        let newer = notes.filter { ($0.id ?? 0) > since }
+        guard !newer.isEmpty else { return "No notes after \(since) on the \(project) board (the newest is \(lastID))." }
+        var lines: [String] = [], size = 0
+        for note in newer {
+            let line = Self.line(note, limit: .max)
+            guard lines.isEmpty || size + line.count <= limit else {
+                lines.append("(\(newer.count - lines.count) more: pass since \((note.id ?? 1) - 1))")
+                break
+            }
+            lines.append(line)
+            size += line.count + 1
+        }
+        return "Notes on the \(project) board:\n" + lines.joined(separator: "\n")
+    }
+
+    private func claimLines(reader: String, now: Date) -> [String] {
+        let byOwner = Dictionary(grouping: claims.filter { $0.expires > now }, by: \.ownerLabel)
+        guard !byOwner.isEmpty else { return ["No files claimed."] }
+        return ["Claims:"] + byOwner.sorted { $0.key < $1.key }.map { owner, claims in
+            "  @\(owner)\(owner == reader ? " (you)" : ""): " + claims.map(\.path).joined(separator: ", ")
+        }
+    }
+
+    private static func line(_ note: BoardNote, limit: Int) -> String {
+        "\(note.id ?? 0). @\(note.author), \(note.date.formatted(date: .abbreviated, time: .shortened)): \(clip(note.text, limit))"
     }
 
     /// A new agent's brief starts it where the others are: the latest notes and live claims, in
@@ -154,8 +220,7 @@ struct TeamBoard {
 
 // MARK: - Logs
 
-/// Reading a terminal's output a slice at a time. Scrollback has no stable line numbers, so a
-/// cursor names the last few lines read instead: the next read returns what follows them.
+/// Reading a terminal's output a slice at a time (cursors and searches: LogMarks.swift).
 enum LogTail {
     /// Lines from a screen read, without the blank rows below the last output.
     static func lines(_ text: String) -> [String] {
@@ -164,48 +229,8 @@ enum LogTail {
         return lines
     }
 
-    /// How many non-empty lines a cursor covers: enough that a repeated log line rarely fools it.
-    static let anchorLength = 3
-
-    /// The cursor after `lines`: a hash of its last few non-empty lines ("0" for no output).
-    static func cursor(_ lines: [String]) -> String {
-        anchor(lines, endingAt: lines.count - 1).map(hash) ?? "0"
-    }
-
-    /// Lines after the cursor's position, or nil when it isn't in `lines` (scrolled away or cleared).
-    static func after(_ cursor: String, in lines: [String]) -> [String]? {
-        if cursor == "0" { return lines }
-        for end in stride(from: lines.count - 1, through: 0, by: -1) {
-            guard let anchor = anchor(lines, endingAt: end), hash(anchor) == cursor else { continue }
-            return Array(lines[(end + 1)...])
-        }
-        return nil
-    }
-
-    /// The last `anchorLength` non-empty lines up to `end`, when `end` itself is non-empty.
-    private static func anchor(_ lines: [String], endingAt end: Int) -> [String]? {
-        guard lines.indices.contains(end), !lines[end].trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
-        var picked: [String] = []
-        var index = end
-        while index >= 0, picked.count < anchorLength {
-            if !lines[index].trimmingCharacters(in: .whitespaces).isEmpty { picked.append(lines[index]) }
-            index -= 1
-        }
-        return picked
-    }
-
-    /// FNV-1a: stable across runs, unlike `hashValue`, so a cursor survives an app restart.
-    private static func hash(_ lines: [String]) -> String {
-        var value: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in lines.joined(separator: "\n").utf8 {
-            value ^= UInt64(byte)
-            value = value &* 0x100_0000_01b3
-        }
-        return String(value, radix: 16)
-    }
-
     static let errorPattern = try! NSRegularExpression(
-        pattern: #"\w*(error|exception)s?\b|\berr!|\b(fatal|panic|panicked|traceback|failed|failure|uncaught|unhandled|segmentation fault)\b|✗|✘"#,
+        pattern: #"(error|exception)s?\b|\berr!|\b(fatal|panic|panicked|traceback|failed|failure|uncaught|unhandled|segmentation fault)\b|✗|✘"#,
         options: [.caseInsensitive])
 
     /// "0 errors", "no failures": summaries that say all is well.
@@ -247,7 +272,9 @@ enum LogTail {
 /// Another agent's work as text an agent can act on: where it lives, its commits, its files,
 /// and optionally the patch. Blocks on Git; run it off the main thread.
 enum AgentChanges {
-    static let patchLimit = 60_000
+    static let patchLimit = 12_000
+    static let commitLimit = 30
+    static let fileLimit = 100
 
     static func report(at path: String, base: String?, uncommitted: Bool, patch: Bool, paths: [String]) -> String {
         guard FileManager.default.fileExists(atPath: path), let head = runGit(["-C", path, "rev-parse", "--short", "HEAD"]) else {
@@ -257,7 +284,8 @@ enum AgentChanges {
         var lines = ["Workspace \(abbreviateHome(path)) · branch \(branch) at \(head)" + (base.map { " · base \($0)" } ?? "")]
         if !uncommitted, let base, let commits = commitList(at: path, base: base), !commits.isEmpty {
             lines.append("Commits since \(base):")
-            lines += commits.map { "  " + $0 }
+            lines += commits.prefix(commitLimit).map { "  " + $0 }
+            if commits.count > commitLimit { lines.append("  … and older ones; git log \(base)..\(branch) lists them all") }
         }
         var files = Review.fileDiffs(at: path, base: base, scope: uncommitted ? .uncommitted : .branch)
         if !paths.isEmpty {
@@ -270,19 +298,40 @@ enum AgentChanges {
         }
         let added = files.reduce(0) { $0 + $1.added }, removed = files.reduce(0) { $0 + $1.removed }
         lines.append("\(what): \(files.count) file\(files.count == 1 ? "" : "s"), +\(added) −\(removed)")
-        lines += files.map { "  \($0.path) +\($0.added) −\($0.removed)" }
-        guard patch else { return lines.joined(separator: "\n") }
-        var text = files.map(\.patch).joined(separator: "\n")
-        if text.count > patchLimit {
-            text = String(text.prefix(patchLimit)) + "\n… patch cut at \(patchLimit / 1000)k characters; pass paths to see the rest"
+        lines += files.prefix(fileLimit).map { "  \($0.path) +\($0.added) −\($0.removed)" }
+        if files.count > fileLimit { lines.append("  … and \(files.count - fileLimit) more files; pass paths to see them") }
+        if let hidden = Review.untrackedBeyondLimit(at: path) {
+            lines.append("  … and \(hidden) more new files Git doesn't track yet, not counted above")
         }
-        return lines.joined(separator: "\n") + "\n\n" + text
+        guard patch else { return lines.joined(separator: "\n") }
+        return lines.joined(separator: "\n") + "\n\n" + patchText(files.map { ($0.path, $0.patch) })
     }
 
-    /// Commits on the branch that its base doesn't have, newest first (at most 30).
+    /// Whole files up to the limit, then the names of those left out: a patch cut mid-line reads as
+    /// a change that isn't there. A first file too long by itself is cut at a line's end.
+    static func patchText(_ files: [(path: String, patch: String)], limit: Int = patchLimit) -> String {
+        var shown: [String] = [], left: [String] = [], room = limit
+        for (path, patch) in files {
+            if patch.count <= room {
+                shown.append(patch)
+                room -= patch.count
+            } else if shown.isEmpty, left.isEmpty {
+                let cut = patch.prefix(limit)
+                shown.append(String(cut[..<(cut.lastIndex(of: "\n") ?? cut.endIndex)]) + "\n… the rest of \(path) is left out (\(patch.count) characters in all)")
+                room = 0
+            } else {
+                left.append(path)
+            }
+        }
+        guard !left.isEmpty else { return shown.joined(separator: "\n") }
+        let names = left.prefix(20).joined(separator: ", ") + (left.count > 20 ? " and \(left.count - 20) more" : "")
+        return shown.joined(separator: "\n") + "\n… left out, over \(limit) characters: \(names). Pass paths to see them."
+    }
+
+    /// Commits on the branch that its base doesn't have, newest first: one more than is shown, to tell when some are left out.
     private static func commitList(at path: String, base: String) -> [String]? {
         guard base != "HEAD", let mergeBase = runGit(["-C", path, "merge-base", "HEAD", base]) else { return nil }
-        let log = runGit(["-C", path, "log", "--oneline", "--no-decorate", "-n", "30", "\(mergeBase)..HEAD"]) ?? ""
+        let log = runGit(["-C", path, "log", "--oneline", "--no-decorate", "-n", String(commitLimit + 1), "\(mergeBase)..HEAD"]) ?? ""
         return log.split(separator: "\n").map(String.init)
     }
 }

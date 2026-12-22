@@ -15,6 +15,22 @@ enum AgentTranscript {
         return (Array(conversation.suffix(room)) + [separator] + shown.map(String.init)).joined(separator: "\n")
     }
 
+    /// `conversation` without the end that `screen` already shows, so a reader isn't sent the same
+    /// answer twice. Lines are compared without spacing, since the screen wraps and indents them;
+    /// tool calls look different there, so one only goes along with the text around it.
+    static func beyondScreen(_ conversation: [String], screen: String) -> [String] {
+        func plain(_ text: String) -> String { text.filter { !$0.isWhitespace } }
+        let shown = plain(screen)
+        var end = conversation.count
+        for index in conversation.indices.reversed() {
+            let line = plain(conversation[index])
+            if line.isEmpty || line.hasPrefix("[") { continue }
+            guard shown.contains(line) else { break }
+            end = index
+        }
+        return Array(conversation[..<end])
+    }
+
     /// Rendered lines from the end of the conversation's transcript; empty when it can't be found.
     static func conversation(kind: SessionKind, id: String, cwds: [String], root: URL) -> [String] {
         guard isSafeIdentifier(id), let adapter = kind.adapter else { return [] }

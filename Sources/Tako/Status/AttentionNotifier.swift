@@ -25,6 +25,20 @@ final class RecordingNotificationSink: NotificationSink {
     func removeDelivered(_ identifiers: [String]) {}
 }
 
+/// What became of one banner, for the agent that asked for it (notify_user).
+enum BannerOutcome {
+    case sent, held, inView, cardOnly
+
+    var report: String {
+        switch self {
+        case .sent: return "notification sent, and your card is marked"
+        case .held: return "your card is marked; the notification follows in a few seconds, together with other agents'"
+        case .inView: return "the user has your terminal in front of them, so there was no notification; they can read what you print"
+        case .cardOnly: return "your card is marked, but no notification was shown: Tako shows one per turn"
+        }
+    }
+}
+
 /// macOS notifications and the Dock badge. Clicking a notification focuses its session;
 /// approval notifications carry Allow / Deny buttons that answer the agent directly.
 @MainActor
@@ -65,17 +79,24 @@ final class AttentionNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// `foreground` banners also show while Tako is active (for sessions you aren't looking at).
     /// Each goes through the gate: once per turn per kind, never for a session in view, and a
     /// burst becomes one banner.
+    @discardableResult
     func post(session: TerminalSession, title: String, body: String, foreground: Bool,
-              kind: NotificationGate.Kind, now: Date = Date()) {
+              kind: NotificationGate.Kind, now: Date = Date()) -> BannerOutcome {
         if NSApp.isActive && !foreground || isLooking?(session) == true {
             counts.suppressed += 1
-            return
+            return .inView
         }
         let item = NotificationGate.Item(sessionID: session.id, label: session.label, kind: kind, title: title, body: body)
         switch gate.offer(item, now: now) {
-        case .deliver(let delivery): show(delivery)
-        case .hold(let until): scheduleFlush(at: until)
-        case .drop: counts.suppressed += 1
+        case .deliver(let delivery):
+            show(delivery)
+            return .sent
+        case .hold(let until):
+            scheduleFlush(at: until)
+            return .held
+        case .drop:
+            counts.suppressed += 1
+            return .cardOnly
         }
     }
 

@@ -18,8 +18,8 @@ final class AgentToolsTests: XCTestCase {
         XCTAssertEqual(wait.target, "@api")
         XCTAssertEqual(wait.pattern, "ready")
         XCTAssertEqual(agentToolSocketTimeout(wait), 45, "the socket outlasts the wait")
-        XCTAssertTrue(agentToolBlocks("wait_for"))
-        XCTAssertFalse(agentToolBlocks("team_board"))
+        XCTAssertEqual(mcpToolLane("wait_for"), .alone)
+        XCTAssertEqual(mcpToolLane("team_board"), .ordered)
 
         let board = try XCTUnwrap(agentToolRequest("team_board", ["action": "claim", "paths": "src/a.ts", "minutes": 30, "since": 4]))
         XCTAssertEqual(board.text, "claim")
@@ -31,7 +31,7 @@ final class AgentToolsTests: XCTestCase {
         XCTAssertEqual([logs.pattern, logs.since], ["GET", "abc"])
         XCTAssertEqual(logs.flag, true)
         XCTAssertEqual(logs.lines, 20)
-        XCTAssertNil(agentToolSocketTimeout(logs))
+        XCTAssertEqual(agentToolSocketTimeout(logs), 30, "no call waits on Tako for good")
     }
 
     /// Every agent pays for these definitions on every turn.
@@ -142,7 +142,15 @@ final class AgentToolsTests: XCTestCase {
         request.flag = nil
         request.since = cursor
         request.pattern = "GET"
-        let next = try XCTUnwrap(response(store, me, request).text)
+        // A pattern is searched for off the main thread.
+        let answered = expectation(description: "searched")
+        let replies = Replies()
+        handler(store, me).handle(request) { response in
+            replies.add(response)
+            answered.fulfill()
+        }
+        wait(for: [answered], timeout: 3)
+        let next = try XCTUnwrap(replies.texts.first)
         XCTAssertTrue(next.hasPrefix("GET /c 200\nGET /d 200\n──"), next)
     }
 
@@ -289,7 +297,7 @@ final class AgentToolsTests: XCTestCase {
         let all = board(store, api, "read").text ?? ""
         XCTAssertTrue(all.contains("1. @me, "), all)
         XCTAssertTrue(all.contains(": POST /orders takes {sku, qty}"), all)
-        XCTAssertTrue(all.hasSuffix("No files claimed."), all)
+        XCTAssertTrue(all.hasPrefix("No files claimed."), all)
 
         var since = ControlRequest(cmd: .board)
         since.text = "read"
@@ -316,10 +324,12 @@ final class AgentToolsTests: XCTestCase {
 
     func testCursorReturnsOnlyNewerLines() {
         let first = ["boot", "", "GET /a 200", "GET /b 200"]
-        let cursor = LogTail.cursor(first)
-        XCTAssertEqual(LogTail.after(cursor, in: first + ["GET /c 500", ""]), ["GET /c 500", ""])
-        XCTAssertEqual(LogTail.after(cursor, in: ["GET /c 500"]), nil, "scrolled away")
-        XCTAssertEqual(LogTail.after("0", in: ["x"]), ["x"], "no output yet means everything is new")
+        let session = UUID()
+        var marks = LogMarks()
+        let cursor = marks.add(first, of: session), empty = marks.add([], of: session)
+        XCTAssertEqual(marks.newer(than: cursor, in: first + ["GET /c 500", ""], of: session), ["GET /c 500", ""])
+        XCTAssertNil(marks.newer(than: cursor, in: ["GET /c 500"], of: session), "scrolled away")
+        XCTAssertEqual(marks.newer(than: empty, in: ["x"], of: session), ["x"], "no output yet means everything is new")
         XCTAssertEqual(LogTail.lines("a\nb\n\n  \n"), ["a", "b"])
     }
 
@@ -349,7 +359,7 @@ final class AgentToolsTests: XCTestCase {
         let (store, me, _) = fixture()
         var request = ControlRequest(cmd: .notify)
         request.text = "PR is ready\nfor review"
-        XCTAssertEqual(response(store, me, request).text, "the user was notified")
+        XCTAssertEqual(response(store, me, request).text, BannerOutcome.cardOnly.report, "previews show no banner, and the reply says so")
         XCTAssertEqual(me.timeline.last?.text, "Notified the user: PR is ready for review")
         XCTAssertTrue(response(store, me, request).error?.hasPrefix("you notified the user") == true)
         request.text = " "
