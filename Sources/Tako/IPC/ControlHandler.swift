@@ -541,6 +541,7 @@ struct ControlHandler {
 
     private func startForSumi(_ request: ControlRequest, options: AgentOptions?, kind: SessionKind, task: String, path: String,
                               count: Int, reply: @escaping ControlServer.Reply) {
+        let store = self.store
         let launch = { [self] (autoTrust: Bool) in
             store.permitSumiStart(in: path, userApproved: request.userApproved == true) { answer in
                 switch answer {
@@ -572,7 +573,6 @@ struct ControlHandler {
                     + "trust prompt. " + refusal.description))
             }
         }
-        let store = self.store
         store.startupGate.whenAnswered(path, ask: { done in
             store.confirm("Trust \(place) for Sumi's agents?",
                           "Sumi is starting \(kind.displayName) agents in \(place), a folder \(kind.displayName) hasn't been told to trust. "
