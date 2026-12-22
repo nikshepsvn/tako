@@ -94,7 +94,7 @@ struct CloudSignInRow: View {
         guard let store = TerminalSessionFactory.store else { return }
         Task {
             await signIns.offer(account) { await store.confirmed($0, $1) }
-            problem = signIns.grants[account] == nil ? "There is no Codex sign-in on this Mac to share. Sign in first." : nil
+            problem = signIns.grants[account] == nil && !signIns.isAsking(account) ? "There is no Codex sign-in on this Mac to share. Sign in first." : nil
         }
     }
 

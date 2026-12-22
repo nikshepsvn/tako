@@ -5,7 +5,7 @@ import AppKit
 extension CloudSignIns {
     enum Fix: Equatable {
         /// The box waits for a sign-in in a browser: opens the page, with its code copied.
-        case openPage(BoxLogin, others: Int)
+        case openPage(BoxLogin, box: String, others: Int)
         /// The account is signed out here, which one sign-in fixes for every box.
         case signInOnMac
         case sendAgain
@@ -16,7 +16,7 @@ extension CloudSignIns {
 
         var title: String {
             switch self {
-            case .openPage(_, let others): return others == 0 ? "Open Sign-In Page" : "Sign In to \(others + 1) Boxes"
+            case .openPage(_, _, let others): return others == 0 ? "Open Sign-In Page" : "Sign In to \(others + 1) Boxes"
             case .signInOnMac: return "Sign In on This Mac"
             case .sendAgain: return "Send Sign-In Again"
             case .share: return "Use This Mac's Sign-In"
@@ -27,10 +27,10 @@ extension CloudSignIns {
 
         var help: String {
             switch self {
-            case .openPage(let login, let others):
+            case .openPage(let login, let box, let others):
                 let next = others == 0 ? "" : ". The next box's page opens when this one is done"
-                guard let code = login.code else { return "Opens the page in your browser. Paste the code it gives you in this agent's pane" + next }
-                return "Opens the page in your browser and copies the code \(code) to paste there" + next
+                guard let code = login.code else { return "Opens the page for \(box) in your browser. Paste the code it gives you in this agent's pane" + next }
+                return "Opens the page for \(box) in your browser and copies the code \(code) to paste there" + next
             case .signInOnMac: return "Opens a terminal that signs the account in here. Tako then sends it to your boxes"
             case .sendAgain: return "Gets a new token from this Mac's Codex and sends it to the box"
             case .share: return "Asks what you agree to, then starts the agent again on the same conversation"
@@ -41,7 +41,7 @@ extension CloudSignIns {
     }
 
     func fix(for id: UUID, kind: SessionKind, account: AgentAccount) -> Fix {
-        if let login = logins[id] { return .openPage(login, others: queue.others(than: id)) }
+        if let login = logins[id] { return .openPage(login, box: boxNames[id] ?? "this box", others: queue.others(than: id)) }
         let sent = isOnAccount(id)
         switch kind {
         case .claude where !sources.usesClaudeToken: return .signInOnBox
@@ -55,7 +55,7 @@ extension CloudSignIns {
 
     func perform(_ fix: Fix, for session: TerminalSession, account: AgentAccount, store: SessionStore) {
         switch fix {
-        case .openPage(let login, _): open(login, for: session, store: store)
+        case .openPage(let login, _, _): open(login, for: session, store: store)
         case .signInOnMac: store.signIn(account)
         case .sendAgain: Task { await sendAgain(session, account: account) }
         case .share:
@@ -116,10 +116,10 @@ extension CloudSignIns {
 
     /// Every process poll, for each cloud agent. Its hooks can't say that a sign-in is waited for
     /// or was refused; its screen does. Read while it starts, and once when a turn ends.
-    func look(at session: TerminalSession) {
+    func look(at session: TerminalSession, on box: String) {
         guard let use = uses[session.id], use.account.kind != .claude || use.way == .box else { return }
         if session.lastHookAt == .distantPast, session.state == .starting || session.state.needsAttention || flagged[session.id] == .waiting {
-            return lookForLogin(session, use)
+            return lookForLogin(session, use, box)
         }
         let trouble = use.way == .sent ? trouble[use.account.key] : nil
         if let trouble { return flag(session, .onMac, trouble) }
@@ -135,12 +135,12 @@ extension CloudSignIns {
         flag(session, .refused, "Codex's sign-in was refused on the box")
     }
 
-    private func lookForLogin(_ session: TerminalSession, _ use: Use) {
+    private func lookForLogin(_ session: TerminalSession, _ use: Use, _ box: String) {
         let screen = session.surface.readViewport()
         let login = BoxLogin(screen)
         if logins[session.id] != login { logins[session.id] = login }
         if let login {
-            waits(session, login)
+            waits(session, login, box)
         } else if use.way == .sent, PromptScreen.hasSignIn(screen, kind: session.kind) {
             let trouble = trouble[use.account.key]
             // Signed in again here: at this screen Codex doesn't look for it by itself.
@@ -152,9 +152,10 @@ extension CloudSignIns {
     }
 
     /// Boxes that start together make one notification, and one more that says there are others.
-    private func waits(_ session: TerminalSession, _ login: BoxLogin) {
+    private func waits(_ session: TerminalSession, _ login: BoxLogin, _ box: String) {
+        if boxNames[session.id] != box { boxNames[session.id] = box }
         let news = queue.add(session.id)
-        flag(session, .waiting, "\(session.kind.displayName) needs you to sign in on its box, once", isTold: news != .first)
+        flag(session, .waiting, "\(session.kind.displayName) needs you to sign in on \(box), once", isTold: news != .first)
         if news == .second {
             session.store?.notifier.postLink(identifier: "cloud-sign-ins", title: "More boxes need a sign-in",
                                              body: "Press Sign In on any of their cards. The other pages follow, one at a time")

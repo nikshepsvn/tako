@@ -51,7 +51,7 @@ struct CloudSettingsView: View {
             }
             section("Sign-ins on a box") {
                 row(.claude) {
-                    if setup.facts?.hasClaudeToken == true { removeButton(.claude) }
+                    if setup.facts?.hasClaudeToken == true, setup.facts?.usesClaudeToken == true { removeButton(.claude) }
                     else if setup.connectingClaude { Button("Cancel") { claudeToken = ""; setup.cancelClaude() } }
                     else if setup.facts?.usesClaudeToken == true { Button("Connect Claude") { setup.connectClaude(openPane: connectClaude) } }
                 } field: {

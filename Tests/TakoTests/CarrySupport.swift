@@ -19,6 +19,8 @@ final class LocalBox: BoxProvider, @unchecked Sendable {
     private var _outputs: [String] = []
     /// Commands holding this text fail, as boat would say it.
     var refuses: String?
+    /// The same, for the next such command only.
+    var refusesOnce: String?
 
     var calls: [Call] { lock.withLock { _calls } }
     var outputs: [String] { lock.withLock { _outputs } }
@@ -53,6 +55,12 @@ final class LocalBox: BoxProvider, @unchecked Sendable {
 
     func run(_ id: String, command: String, env: [String: String], stdin: String?, timeoutSeconds: Int) async throws -> BoxCommandResult {
         lock.withLock { _calls.append(Call(command: command, env: env, stdin: stdin)) }
+        let isRefused = lock.withLock {
+            guard let once = refusesOnce, command.contains(once) else { return false }
+            refusesOnce = nil
+            return true
+        }
+        if isRefused { throw BoxError.http(status: 400, code: "bad_request", message: "refused") }
         if let refuses, command.contains(refuses) { throw BoxError.http(status: 400, code: "bad_request", message: "refused") }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -131,9 +139,22 @@ final class CarryScene {
     /// `start` among others, whose notes stay.
     @discardableResult
     func startBesides(_ plan: CloudSessionPlan, attended: Bool = true, on id: String = "bx") async throws -> BoxCommandResult {
-        let note: CloudCarry.Note = { [weak self] in self?.notes.append($0) }
-        let load = await carry.gather(plan, attended: attended, note: note)
-        let sent = await carry.send(load, plan: plan, to: id, note: note)
+        try await setUp(plan, with: await send(plan, attended: attended, on: id))
+    }
+
+    private var note: CloudCarry.Note { { [weak self] in self?.notes.append($0) } }
+
+    /// The first half of a start: everything is in the box's RAM.
+    func send(_ plan: CloudSessionPlan, attended: Bool = true, on id: String = "bx") async -> CloudCarry.Sent {
+        await carry.send(await carry.gather(plan, attended: attended, note: note), plan: plan, to: id, note: note)
+    }
+
+    /// The box never set this agent up.
+    func fail(_ plan: CloudSessionPlan) { carry.finish(plan, sent: nil, output: nil, note: note) }
+
+    @discardableResult
+    func setUp(_ plan: CloudSessionPlan, with sent: CloudCarry.Sent) async throws -> BoxCommandResult {
+        let id = sent.box
         let env = BoxBootstrap.environment(for: plan, secrets: [:]).merging(BoxCarry.environment(sent.parcels)) { $1 }
         let result = try await box.run(id, command: BoxBootstrap.script, env: env, stdin: BoxBootstrap.launcher(for: plan), timeoutSeconds: 600)
         XCTAssertTrue(result.succeeded, result.stderr + result.stdout)

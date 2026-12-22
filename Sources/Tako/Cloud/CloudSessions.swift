@@ -269,8 +269,8 @@ final class CloudSessions {
         let config = RemoteAgentConfig(port: ControlLink.boxPort, home: home)
         let bridge = BoxBootstrap.bridgeEnvironment(for: plan, token: token, port: ControlLink.boxPort)
         let setup = BoxSetup(provider: provider, boxID: endpoint.boxID)
-        let signIn = await signingIn.value
         let load = await carry.send(await gathering.value, plan: plan, to: endpoint.boxID, note: say)
+        let signIn = signIns.lastCheck(await signingIn.value, account: account(plan), box: endpoint.boxID, note: say)
         let variables = BoxBootstrap.environment(for: plan, secrets: secrets, signIn: signIn, bridge: bridge, home: home, ended: record?.ended ?? [])
         let result = try await setup.run(BoxBootstrap.script(files: config.files()),
                                          env: variables.merging(BoxCarry.environment(load.parcels)) { $1 },
@@ -326,7 +326,9 @@ final class CloudSessions {
     /// doesn't have. For one they did, that work goes along (CloudCarry).
     private func noteLocalState(_ plan: CloudSessionPlan, nonce: String) -> Task<Void, Never> {
         Task { [weak self] in
-            let state = await Task.detached { LocalState.read(plan.projectRoot) }.value
+            let state = await Task.detached {
+                LocalState.read(LocalWork.source(root: plan.localRoot ?? plan.projectRoot, base: plan.worktreePath == nil ? nil : plan.worktreeBase))
+            }.value
             let text = state.map { $0.note(base: plan.worktreeBase) }
                 ?? "Tako couldn't read this Mac's git state. The box has only what is on GitHub."
             if let text { self?.note(text, sessionID: plan.sessionID, nonce: nonce) }
@@ -515,7 +517,7 @@ final class CloudSessions {
             let key = plan.project.key
             byProject[key, default: []].append(session)
             settle(session, now: now)
-            signIns.look(at: session)
+            signIns.look(at: session, on: plan.project.boxName)
             let one = BoxActivity(state: session.state, lastHook: session.lastHookAt, stateChanged: session.stateChangedAt,
                                   pulse: pulses[session.id], now: now)
             activity[key] = activity[key]?.merged(with: one) ?? one

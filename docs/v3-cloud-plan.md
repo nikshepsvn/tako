@@ -266,6 +266,10 @@ yes nothing is sent, and the pane says so.
 - **Stopping.** Tako takes the token off boxes that run and sends no more. A box that doesn't answer is named
   in Settings and told when it does, also after Tako was restarted; a stopped one has lost it already. A
   copy already made works until it ends or is revoked, and Tako says so.
+  The grant is looked at again right before a start sends anything (`CloudSignIns.lastCheck`), and once the
+  agent runs: a no said while a box starts takes the token off that box again.
+- **No answer.** A start waits 120 seconds for the sign-in question, then goes on and the CLI signs in on
+  the box; the pane says so. The question stays open, and a yes counts from the next start.
 
 ## Limits and recovery as built
 
@@ -291,8 +295,8 @@ is down. If that file or `boxes.json` can't be read, or can't be written, no box
   only, watches again a box it knows and stops one it doesn't. Another Mac's box is never touched.
 
 **What a box is given.** Create, resume and fork send `noEnv: true`, so none of the boat account's
-variables, secret files or sign-ins reach a box. It gets the Claude token if one is in the Keychain,
-and the GitHub sign-in only when the Run menu says so. Users, addresses and host keys from boat are
+variables, secret files or sign-ins reach a box. It gets a Codex token only for an account the user agreed
+to share, no Claude sign-in, and the GitHub sign-in only when the Run menu says so. Users, addresses and host keys from boat are
 checked before they become lines of an ssh config.
 
 **When something fails.**
@@ -307,7 +311,8 @@ checked before they become lines of an ssh config.
   last seen on it. Only Return replaces it.
 
 **What stays on the Mac.** An agent the user started gets this Mac's unpushed work (next section). For
-any other, the pane and timeline say which commits and files the box doesn't have. A cloud agent makes no worktree on the Mac, and Tako runs no
+any other, which Sumi or another agent started, the pane and timeline say which commits and files the box
+doesn't have, and so does start_agent's reply to an agent, so that it can push first. A cloud agent makes no worktree on the Mac, and Tako runs no
 `git status` or diff for it here.
 
 **`ht doctor`** reports, without asking boat or opening the Keychain's items: what is missing for a box
@@ -396,6 +401,8 @@ until the setup script checks the parcel's hash and puts it in place, under its 
 starts. Every failure is a line in the pane, and the agent starts without that parcel.
 Agents that start together share one question, one reading of the Mac and one upload per box; the box
 keeps shared commits in RAM for an hour. What the user agreed to counts for the project, on all its boxes.
+None of these agents depends on another: a failed upload, or one whose parts are gone, is made again by the
+next, and env files or setup the box didn't find whole follow the agent a moment after it starts.
 A box prepared for reuse by other projects must not contain `~/.tako/carry` or the files put from it.
 
 **Env files** (`EnvFiles`). Files such as `.env`, `.env.local` or `apps/web/.env.development` that git
@@ -437,7 +444,7 @@ with the Mac's, and goes back to where it was if either differs.
 Known gaps: what was staged arrives unstaged. Git LFS content isn't sent. Carried commits count as work
 that exists only on the box, until they are pushed. `~/.claude/rules`, plugins and MCP servers stay on
 the Mac. Checked against real git and `/bin/sh` on a Mac with stand-ins for `tmux`, `flock` and boat, not
-yet on a real box.
+yet on a real box. The features live check below is for that; it is written, not run yet.
 
 ## Moving an agent (design, not built)
 
@@ -494,6 +501,13 @@ the box's number in `CloudProject`. Tests: `ProjectBoxesTests`.
   about to start count too.
 - **One team.** Agents of a project see and message each other across its boxes, through the Mac.
   Branches carry eight characters of the session's id, so two boxes never push to the same one.
+- **Live check.** `Tests/CloudHarness/run.sh features <repo>` starts five agents on two real boxes, the way a
+  click does, in a clone of its own of a public repo. A small program takes Claude's place on the box, so
+  nobody signs in, and every secret is made up. It checks what travels and that no secret stays anywhere it
+  shouldn't, one upload for three agents that start together, a second box with its env files and its cost,
+  a web server opened on the Mac, and a box stopped and started again. It refuses any box it isn't about, deletes
+  the ones it made, also after a failure or Ctrl-C, and asks boat about each. Not covered: Claude,
+  Codex and agy themselves, their sign-ins, and Tako's real terminal. CI builds the driver (`cloud-harness` in app.yml); nothing runs it by itself.
 
 ## What a box may do
 

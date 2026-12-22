@@ -75,8 +75,7 @@ struct CloudSetupRow: Equatable {
             return CloudSetupRow(item: item, state: facts.sshKey == .ready ? .done : .missing, title: "SSH key", detail: detail)
         case .claude where !facts.usesClaudeToken:
             return CloudSetupRow(item: item, state: .onBox, title: "Claude",
-                                 detail: "Nothing to set up. It signs in once on each box: its card opens the page, and the box keeps the sign-in."
-                                     + (facts.hasClaudeToken ? " " + SignInWords.oldToken : ""))
+                                 detail: "Nothing to set up. It signs in once on each box: its card opens the page, and the box keeps the sign-in.")
         case .claude:
             return CloudSetupRow(item: item, state: facts.hasClaudeToken ? .done : .optional, title: "Claude", detail: facts.hasClaudeToken
                 ? "Its token is in your Keychain and goes to each cloud agent as it starts. Code on a box can use it."
