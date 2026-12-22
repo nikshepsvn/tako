@@ -191,8 +191,10 @@ enum MoveScripts {
       [ -d "$claude/$part/$id" ] && mkdir -p "$move/x/$part" && cp -R "$claude/$part/$id" "$move/x/$part/$id"
     done
     echo "talk $(sum "$move/x/talk/$id.jsonl")"
+    unpacked=$(find "$move/x" -type f -exec cat {} + | wc -c)
     tar -czf "$move/parcel" -C "$move/x" . && rm -rf "$move/x" || fail "the box has no room to pack the agent"
     echo "parcel $(sum "$move/parcel")"
+    echo "size $(($(wc -c < "$move/parcel"))) $((unpacked)) $(aside ls-tree -r -l "$tree" | awk '{ n += $4 } END { printf "%.0f", n }')"
     git status --porcelain --ignored | sed -n 's/^!! //p' > "$scratch/ignored"
     head -n 40 "$scratch/ignored" | sed 's/^/ignored /'
     echo "count-ignored $(($(wc -l < "$scratch/ignored")))"
@@ -260,14 +262,15 @@ struct BoxShell: Sendable {
     var ssh = ControlLink.sshPath
 
     /// Blocking; off the main thread.
-    func run(_ command: String, input: Data? = nil, timeout: TimeInterval = 600) throws -> Data {
+    func run(_ command: String, input: Data? = nil, limit: Int = 1_000_000, timeout: TimeInterval = 600) throws -> Data {
         var said = "there is no address to reach it at"
         for alias in aliases {
             let task = Process()
             task.executableURL = URL(fileURLWithPath: ssh)
             task.arguments = ["-F", configPath, "-T", "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=\(socketPath)", alias, command]
-            let result = try ChildProcess.run(task, input: input, capturesErrors: true, timeout: timeout)
+            let result = try ChildProcess.run(task, input: input, capturesErrors: true, timeout: timeout, limit: limit)
             if result.succeeded { return result.output }
+            if result.wroteTooMuch { throw MoveFailure("the box sent more than it said") }
             said = result.timedOut ? "it took too long" : String(decoding: result.errors, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             // 255 is ssh's own failure: the other address may work.
             guard result.exitCode == 255 else { break }
@@ -281,7 +284,8 @@ struct BoxShell: Sendable {
         _ = try run("umask 077; mkdir -p \(folder) && cat > \(folder)/parcel", input: data)
     }
 
-    func get(session: String) throws -> Data { try run("cat \"$HOME/.tako/moves/\(session)/parcel\"") }
+    /// `size`: what the box says it is.
+    func get(session: String, size: Int) throws -> Data { try run("cat \"$HOME/.tako/moves/\(session)/parcel\"", limit: size) }
 }
 
 extension BoxShell {

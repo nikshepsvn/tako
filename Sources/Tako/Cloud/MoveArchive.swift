@@ -1,0 +1,79 @@
+import Foundation
+
+/// How much a box may send home. What it says of itself is checked first, so that nothing is fetched
+/// in vain; then each limit is kept here too, whatever it said.
+struct MoveLimits: Sendable {
+    /// Bytes of the parcel, and of what is in it.
+    var zipped = 200_000_000
+    var unpacked = 1_000_000_000
+    /// Stays free on this Mac's disk.
+    var spare = 500_000_000
+    /// Bytes that are free where a path is.
+    var room: @Sendable (String) -> Int = MoveLimits.free
+
+    static func free(_ path: String) -> Int {
+        let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        // The first counts what macOS clears when it is needed; some disks only know the second.
+        return max(Int(values?.volumeAvailableCapacityForImportantUsage ?? 0), values?.volumeAvailableCapacity ?? 0)
+    }
+
+    static func size(_ bytes: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file) }
+
+    /// Throws when the parcel is too big or this Mac too full. `files` is what the agent's folder takes.
+    func check(zipped: Int, unpacked: Int, files: Int, root: String) throws {
+        guard zipped >= 0, unpacked >= 0, files >= 0 else { throw MoveFailure("the box didn't say how much it packed") }
+        for (what, size, limit) in [("zipped", zipped, self.zipped), ("unpacked", unpacked, self.unpacked)] where size > limit {
+            throw MoveFailure("its conversation and unpushed work are \(Self.size(size)) \(what), and Tako brings \(Self.size(limit)) home at most. Push the work, or delete large files that git doesn't need")
+        }
+        try check(files.addingReportingOverflow(zipped + 2 * unpacked), root: root)
+    }
+
+    /// The same for the files alone, once git here can say what they take.
+    func check(files: Int, root: String) throws { try check((files, false), root: root) }
+
+    private func check(_ bytes: (partialValue: Int, overflow: Bool), root: String) throws {
+        let free = min(room(root), room(FileManager.default.temporaryDirectory.path))
+        guard !bytes.overflow, bytes.partialValue <= free - spare else {
+            throw MoveFailure("this Mac has \(Self.size(max(0, free))) free, too little for the agent's \(Self.size(bytes.partialValue)) and some room to spare")
+        }
+    }
+}
+
+/// tar and gzip, by the system's own tar.
+enum MoveArchive {
+    static func pack(_ folder: URL) throws -> Data {
+        let file = folder.deletingLastPathComponent().appendingPathComponent("parcel")
+        // Without the Mac's extra attributes, which Linux's tar complains about.
+        try run("/usr/bin/tar", ["-czf", file.path, "--no-xattrs", "--no-mac-metadata", "-C", folder.path, "."], or: "the conversation couldn't be packed")
+        return try Data(contentsOf: file)
+    }
+
+    /// Unpacks what a box sent into a new `folder`. Only plain files and folders are taken, and never
+    /// more than `limit` bytes: a small parcel can hold a very large file.
+    static func unpack(_ data: Data, into folder: URL, limit: Int) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let file = folder.appendingPathComponent("parcel")
+        try data.write(to: file)
+        // tar's own headers and padding take some room too.
+        let script = #"/usr/bin/gzip -dc "$1" | /usr/bin/head -c "$2" | /usr/bin/tar -xf - --no-same-owner -C "$3""#
+        try run("/bin/sh", ["-c", script, "sh", file.path, String(limit + limit / 10 + 10_000_000), folder.path], or: "what the box sent couldn't be unpacked, or is larger than it said")
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .linkCountKey, .fileSizeKey]
+        guard let walk = fm.enumerator(at: folder, includingPropertiesForKeys: Array(keys)) else { throw MoveFailure("what the box sent couldn't be read") }
+        var size = 0
+        for case let url as URL in walk {
+            let values = try url.resourceValues(forKeys: keys)
+            guard values.isDirectory == true || (values.isRegularFile == true && values.linkCount == 1) else { throw MoveFailure("the box sent a link where a file belongs") }
+            if url.lastPathComponent != "parcel" { size += values.fileSize ?? 0 }
+            guard size <= limit else { throw MoveFailure("what the box sent is larger than it said") }
+        }
+    }
+
+    private static func run(_ program: String, _ arguments: [String], or why: String) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: program)
+        process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.merging(["COPYFILE_DISABLE": "1"]) { $1 }
+        guard try ChildProcess.run(process, capturesErrors: true, timeout: 300).succeeded else { throw MoveFailure(why) }
+    }
+}

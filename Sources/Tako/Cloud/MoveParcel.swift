@@ -175,39 +175,6 @@ enum MoveTalk {
     }
 }
 
-/// tar and gzip, by the system's own tar.
-enum MoveArchive {
-    static func pack(_ folder: URL) throws -> Data {
-        let file = folder.deletingLastPathComponent().appendingPathComponent("parcel")
-        // Without the Mac's extra attributes, which Linux's tar complains about.
-        try tar(["-czf", file.path, "--no-xattrs", "--no-mac-metadata", "-C", folder.path, "."], or: "the conversation couldn't be packed")
-        return try Data(contentsOf: file)
-    }
-
-    /// Unpacks what a box sent into a new `folder`. Only plain files and folders are taken.
-    static func unpack(_ data: Data, into folder: URL) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let file = folder.appendingPathComponent("parcel")
-        try data.write(to: file)
-        try tar(["-xzf", file.path, "--no-same-owner", "-C", folder.path], or: "what the box sent couldn't be unpacked")
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey]
-        guard let walk = fm.enumerator(at: folder, includingPropertiesForKeys: keys) else { throw MoveFailure("what the box sent couldn't be read") }
-        for case let url as URL in walk {
-            let values = try url.resourceValues(forKeys: Set(keys))
-            guard values.isRegularFile == true || values.isDirectory == true else { throw MoveFailure("the box sent a link where a file belongs") }
-        }
-    }
-
-    private static func tar(_ arguments: [String], or why: String) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        process.arguments = arguments
-        process.environment = ProcessInfo.processInfo.environment.merging(["COPYFILE_DISABLE": "1"]) { $1 }
-        guard try ChildProcess.run(process, capturesErrors: true, timeout: 300).succeeded else { throw MoveFailure(why) }
-    }
-}
-
 /// A branch or stash an agent had on its box besides the branch it was on. It becomes a branch here:
 /// in the list of stashes it would be the first one the user's own next `git stash pop` takes.
 struct MoveExtra: Equatable, Sendable {
@@ -222,7 +189,9 @@ struct MoveExtra: Equatable, Sendable {
     var isHere = false
 
     static func read(_ output: String) throws -> [MoveExtra] {
-        try ["branch", "stash"].flatMap { kind in
+        // The box's script stops at 100.
+        guard ["branch", "stash"].reduce(0, { $0 + MoveScripts.answers($1, in: output).count }) <= 100 else { throw MoveFailure("the box sent more than 100 branches and stashes") }
+        return try ["branch", "stash"].flatMap { kind in
             try MoveScripts.answers(kind, in: output).map { line in
                 let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
                 guard parts.count == 3, let number = Int(parts[0]), parts[1].range(of: "^[0-9a-f]{40,64}$", options: .regularExpression) != nil else {
@@ -272,6 +241,7 @@ struct MoveLanding: Sendable {
     var tree: String
     var staged: String
     var extras: [MoveExtra] = []
+    var limits = MoveLimits()
 
     /// Blocking. Undone again when anything differs.
     func land(_ folder: URL) throws {
@@ -308,6 +278,12 @@ struct MoveLanding: Sendable {
             if !wanted.isEmpty { _ = try MoveGit.run(["fetch", "-q", "--no-tags", bundle] + wanted, at: root, or: "git couldn't read the commits from the box") }
         }
         guard has(commit) else { throw MoveFailure("commit \(commit.prefix(8)) didn't arrive") }
+        // By git here: what the box said of its folder isn't proven, and a small commit can hold a very large file.
+        let files = try MoveGit.line(["ls-tree", "-r", "-l", commit], at: root, or: "git couldn't read commit \(commit.prefix(8))")
+        try limits.check(files: files.split(separator: "\n").reduce(0) { sum, line in
+            let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+            return sum + (parts.count > 3 ? Int(parts[3].prefix { $0.isNumber }) ?? 0 : 0)
+        }, root: root)
         for extra in new {
             guard try MoveGit.line(["rev-parse", "\(refs)/\(extra.number)"], at: root, or: "\(extra.title) didn't arrive") == extra.id else { throw MoveFailure("\(extra.title) didn't arrive") }
             // The zeros: only where there is none of that name.

@@ -77,6 +77,7 @@ final class CloudMove {
     var patience = 150.0
     /// The mode the user's own new agents start in; nil for the CLI's own.
     var usualMode: PermissionMode?
+    var limits = MoveLimits()
     /// Tests stop here, as a crash would: nothing after a step's write happens.
     var crash: ((MoveRecord.Step) throws -> Void)?
     private var isCancelled = false
@@ -295,12 +296,16 @@ final class CloudMove {
         let old = record.old, project = record.project, id = try conversation()
         let packed = try await command(MoveScripts.pack, env)
         guard let at = MoveScripts.answer("at", in: packed), at.count == 2, let staged = MoveScripts.answer("staged", in: packed)?.first,
-              let talk = MoveScripts.answer("talk", in: packed)?.first, let sum = MoveScripts.answer("parcel", in: packed)?.first else {
+              let talk = MoveScripts.answer("talk", in: packed)?.first, let sum = MoveScripts.answer("parcel", in: packed)?.first,
+              let sizes = MoveScripts.answer("size", in: packed)?.map({ Int($0) ?? -1 }), sizes.count == 3 else {
             throw MoveFailure("the box didn't say what it packed")
         }
 
+        let limits = limits
+        try await Task.detached { try limits.check(zipped: sizes[0], unpacked: sizes[1], files: sizes[2], root: project.root) }.value
+
         try enter(.sending, "Bringing its work and conversation here")
-        let data = try await Task.detached { try shell.get(session: plan.tmuxSession) }.value
+        let data = try await Task.detached { try shell.get(session: plan.tmuxSession, size: sizes[0]) }.value
         // Not needed there any more. If this fails, the end of the move takes it away.
         _ = try? await places.run(project, MoveScripts.clear, env)
         guard CarryParcel.hex(data) == sum else { throw MoveFailure("what the box sent arrived incomplete") }
@@ -309,12 +314,12 @@ final class CloudMove {
         let new = await Task.detached { Self.onMac(old, root: project.root, mode: mode) }.value
         let history = await places.history(new), found = try MoveExtra.read(packed)
         let extras = await Task.detached { MoveExtra.placed(found, root: project.root, agent: new) }.value
-        let landing = MoveLanding(root: project.root, path: new.workPath, branch: new.worktreeBranch ?? "", commit: at[0], tree: at[1], staged: staged, extras: extras)
+        let landing = MoveLanding(root: project.root, path: new.workPath, branch: new.worktreeBranch ?? "", commit: at[0], tree: at[1], staged: staged, extras: extras, limits: limits)
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("tako-move-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: scratch) }
         record.new = new
         record.notice = Self.notice(toMac: packed, extras: extras, from: "~/work/\(project.name)/" + (plan.worktreePath ?? ""), to: new, continues: wasInterrupted)
-        try await Task.detached { try MoveArchive.unpack(data, into: scratch); try landing.land(scratch) }.value
+        try await Task.detached { try MoveArchive.unpack(data, into: scratch, limit: sizes[1]); try landing.land(scratch) }.value
         var isOut = false
         do {
             let foreign = try await Task.detached { try MoveTrust.changed(in: new.workPath, known: known) }.value

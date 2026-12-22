@@ -15,8 +15,10 @@ enum ChildProcess {
         /// Nil when a signal ended it, or it was still running when we gave up on it.
         var exitCode: Int32?
         var timedOut = false
+        /// It wrote more than it was allowed to, and was stopped.
+        var wroteTooMuch = false
 
-        var succeeded: Bool { exitCode == 0 && !timedOut }
+        var succeeded: Bool { exitCode == 0 && !timedOut && !wroteTooMuch }
     }
 
     /// How long a child gets to end after SIGTERM before SIGKILL, and after that before the call
@@ -28,9 +30,10 @@ enum ChildProcess {
 
     /// Starts `process` (its executable, arguments, environment and folder set by the caller; its
     /// standard streams are set here) and blocks until it ends or `timeout` passes. On a timeout
-    /// the child and its process group are stopped. Throws when it can't be started.
+    /// the child and its process group are stopped, and so they are once either stream is longer
+    /// than `limit` bytes. Throws when it can't be started.
     static func run(_ process: Process, input: Data? = nil, capturesErrors: Bool = false,
-                    timeout: TimeInterval? = nil) throws -> Result {
+                    timeout: TimeInterval? = nil, limit: Int? = nil) throws -> Result {
         let exit = try Exit()
         let output = Pipe(), errors = capturesErrors ? Pipe() : nil, stdin = input == nil ? nil : Pipe()
         process.standardOutput = output
@@ -41,7 +44,7 @@ enum ChildProcess {
         try process.run()
 
         var streams = Streams(output: output.fileHandleForReading.fileDescriptor,
-                              errors: errors?.fileHandleForReading.fileDescriptor)
+                              errors: errors?.fileHandleForReading.fileDescriptor, limit: limit ?? .max)
         if let input, let stdin { streams.feed(input, to: stdin.fileHandleForWriting) }
         // The handles own the descriptors polled below: keep them until the loop is over.
         return withExtendedLifetime((output, errors, stdin)) {
@@ -51,7 +54,7 @@ enum ChildProcess {
 
     private static func wait(for exit: Exit, pid: pid_t, streams: inout Streams, timeout: TimeInterval?) -> Result {
         var deadline = timeout.map { now() + $0 }
-        var hasEnded = false, timedOut = false, killed = false
+        var hasEnded = false, timedOut = false, killed = false, wroteTooMuch = false
         while !(hasEnded && streams.outputsClosed) {
             hasEnded = streams.poll(exit: hasEnded ? nil : exit.descriptor, until: deadline) || hasEnded
             if hasEnded {
@@ -62,6 +65,10 @@ enum ChildProcess {
                     deadline = min(deadline ?? .infinity, now() + drain)
                 }
             }
+            if streams.wroteTooMuch, !wroteTooMuch {
+                wroteTooMuch = true
+                if !hasEnded, !timedOut { deadline = now() }
+            }
             guard let limit = deadline, now() >= limit else { continue }
             if hasEnded || killed { break }
             exit.signal(timedOut ? SIGKILL : SIGTERM, pid: pid)
@@ -69,7 +76,8 @@ enum ChildProcess {
             timedOut = true
             deadline = now() + grace
         }
-        return Result(output: streams.output.data, errors: streams.errors?.data ?? Data(), exitCode: exit.code, timedOut: timedOut)
+        return Result(output: streams.output.data, errors: streams.errors?.data ?? Data(), exitCode: exit.code,
+                      timedOut: timedOut && !wroteTooMuch, wroteTooMuch: wroteTooMuch)
     }
 
     /// Seconds that don't jump when the clock is set, and stand still while the Mac sleeps.
@@ -126,12 +134,14 @@ enum ChildProcess {
     private struct Streams {
         struct Reader {
             let descriptor: Int32
+            let limit: Int
             var data = Data()
             var isOpen = true
 
             mutating func read(into buffer: inout [UInt8]) {
                 let count = Foundation.read(descriptor, &buffer, buffer.count)
-                if count > 0 { data.append(contentsOf: buffer[0..<count]) }
+                // Past the limit it is only read, so that the child doesn't hang until it is stopped.
+                if count > 0 { if data.count <= limit { data.append(contentsOf: buffer[0..<count]) } }
                 else if count == 0 || (errno != EINTR && errno != EAGAIN) { isOpen = false }
             }
         }
@@ -143,11 +153,12 @@ enum ChildProcess {
         private var pending = Data()
         private var writer: FileHandle?
 
-        init(output: Int32, errors: Int32?) {
-            self.output = Reader(descriptor: output)
-            self.errors = errors.map { Reader(descriptor: $0) }
+        init(output: Int32, errors: Int32?, limit: Int) {
+            self.output = Reader(descriptor: output, limit: limit)
+            self.errors = errors.map { Reader(descriptor: $0, limit: limit) }
         }
 
+        var wroteTooMuch: Bool { output.data.count > output.limit || errors.map { $0.data.count > $0.limit } == true }
         var outputsClosed: Bool { !output.isOpen && errors?.isOpen != true }
 
         mutating func feed(_ input: Data, to handle: FileHandle) {

@@ -173,6 +173,62 @@ final class MoveHomeTests: XCTestCase {
         XCTAssertEqual(scene.mac.git(place, "for-each-ref", "refs/tako/move"), "")
     }
 
+    // MARK: - How much a box may send
+
+    func testTooMuchOrTooLittleRoomIsSaidBeforeAnythingIsFetched() async throws {
+        let scene = try MoveScene(), usual = scene.limits, got = scene.mac.folder + "/got"
+        let (cloud, place) = try await moved(scene)
+        scene.mac.write(place, "large", String(repeating: "0123456789", count: 100_000))
+        scene.ssh("touch '\(got)'; exec /bin/sh -c \"$last\"")
+        scene.limits.zipped = 100
+        await refused(scene, from: cloud, "zipped", "100 bytes home at most")
+        scene.limits = usual
+        scene.limits.unpacked = 1000
+        await refused(scene, from: cloud, "unpacked", "1 KB home at most")
+        scene.limits = usual
+        scene.limits.room = { _ in 2_000_000 }
+        await refused(scene, from: cloud, "this Mac has 2 MB free")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: got))
+        scene.limits = usual
+        _ = try await scene.move(from: cloud)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: got))
+    }
+
+    func testABoxThatSendsMoreThanItSaidIsCutOff() async throws {
+        let scene = try MoveScene()
+        let cloud = try await scene.move()
+        scene.ssh("exec cat /dev/zero")
+        let start = Date()
+        await refused(scene, from: cloud, "more than it said")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 30)
+    }
+
+    /// 40 MB of zeros are 40 KB zipped.
+    func testASmallParcelThatUnpacksToALotIsNotWrittenToTheDisk() throws {
+        let git = try GitFixture(), inside = URL(fileURLWithPath: git.folder + "/in"), out = URL(fileURLWithPath: git.folder + "/out")
+        try FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true)
+        try Data(count: 40_000_000).write(to: inside.appendingPathComponent("zeros"))
+        let parcel = try MoveArchive.pack(inside)
+        XCTAssertLessThan(parcel.count, 100_000)
+        XCTAssertThrowsError(try MoveArchive.unpack(parcel, into: out, limit: 1_000_000))
+        // What it takes on the disk: tar gives the file its full length all the same.
+        let written = try out.appendingPathComponent("zeros").resourceValues(forKeys: [.fileAllocatedSizeKey]).fileAllocatedSize
+        XCTAssertLessThan(try XCTUnwrap(written), 12_000_000)
+        try MoveArchive.unpack(parcel, into: URL(fileURLWithPath: git.folder + "/fits"), limit: 40_000_000)
+    }
+
+    /// The box can say less than its commits hold, which git here knows.
+    func testTheFolderItselfMustFitToo() async throws {
+        let scene = try MoveScene()
+        let (cloud, place) = try await moved(scene)
+        scene.mac.write(place, "large", String(repeating: "0123456789", count: 500_000))
+        scene.mac.git(place, "add", "-A")
+        scene.mac.git(place, "commit", "-q", "-m", "large")
+        scene.mac.git(place, "rm", "-q", "large")
+        scene.limits.room = { _ in 3_000_000 }
+        await refused(scene, from: cloud, "this Mac has 3 MB free")
+    }
+
     // MARK: - Nothing stays on the box
 
     func testTheParcelIsGoneFromTheBoxAfterEveryMove() async throws {

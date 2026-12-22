@@ -402,6 +402,7 @@ final class MoveScene {
     /// Whether the box's copy reports in once it is started.
     var onStart: () -> Bool = { true }
     var usualMode: PermissionMode?
+    var limits = MoveLimits(spare: 0, room: { _ in 1_000_000_000 })
     private(set) var current: CloudMove?
     private let sshPath: String
 
@@ -508,6 +509,7 @@ final class MoveScene {
         move.pause = { _ in await Task.yield() }
         move.patience = 5
         move.usualMode = usualMode
+        move.limits = limits
         if let crashAt { move.crash = { if $0 == crashAt { throw CloudMove.Crash() } } }
         agent.onLocalStart = { [weak move, weak self] in
             self?.onLocalStart()
