@@ -290,7 +290,8 @@ takes `where`: `mac`, `cloud`, or nothing for the project's setting.
   every helper goes to the project's one box; `LaunchSpec.cloudBox` holds another choice.
 - **This Mac short of memory.** Cloud helpers under a yes don't wait for room here and don't count towards
   the agent cap. When a local start has to wait and there is a boat key, the reply says the cloud wouldn't.
-  Nothing goes there by itself.
+  In New Terminal the user gets a "Run in the Cloud Instead" button, which only changes where the agent will
+  run. Nothing goes there by itself.
 
 ## The Boxes list
 
