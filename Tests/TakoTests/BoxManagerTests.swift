@@ -25,6 +25,9 @@ final class FakeBoxProvider: BoxProvider, @unchecked Sendable {
     var onRun: (@Sendable (_ script: String, _ env: [String: String], _ stdin: String?) async throws -> BoxCommandResult?)?
     var hostKey: String? = "ssh-ed25519 AAAAhost"
     var created = 0
+    /// boat's numbers for the account; a key that can't read them gets nil.
+    var onLimits: (@Sendable () throws -> BoxAccountLimits?)?
+    func limits() async throws -> BoxAccountLimits? { try onLimits?() }
 
     var calls: [String] { lock.withLock { _calls } }
     private func record(_ call: String) { lock.withLock { _calls.append(call) } }
