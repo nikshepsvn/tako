@@ -16,6 +16,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// hook, and reading them from `spec` copied all of it each time.
     let kind: SessionKind
     let isSumi: Bool
+    /// Works in the user's own Chrome for a cloud agent: only the user answers it (ChromeHelpers).
+    let isChromeHelper: Bool
     @Published var spec: LaunchSpec
     @Published private(set) var state: AgentState = .starting
     @Published private(set) var stateSource = "launch"
@@ -67,7 +69,13 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// What the agent asked with AskUserQuestion, while it waits for the answer.
     @Published var pendingQuestion: PendingQuestion?
     /// The user handed this session's waits to Sumi (saved with Sumi's desk).
-    @Published var delegation: Delegation? { didSet { if delegation != oldValue { store?.deskChanged() } } }
+    @Published var delegation: Delegation? {
+        didSet {
+            // A Chrome helper's waits are the user's alone, whoever tries to hand them over.
+            if isChromeHelper, delegation != nil { delegation = nil }
+            if delegation != oldValue { store?.deskChanged() }
+        }
+    }
     /// True while a PermissionRequest hook is held open, so approvals go through the CLI's API.
     @Published var hasHookApproval = false
     /// A held request nobody answered in time: Tako let go of it, and the agent's own prompt is
@@ -206,6 +214,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         self.id = spec.id
         self.kind = spec.kind
         self.isSumi = spec.sumi == true
+        self.isChromeHelper = spec.chromeHelperFor != nil
         self.spec = spec
         self.surface = TerminalSessionFactory.makeSurface(spec: spec)
         self.surface.events = self
@@ -649,6 +658,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// after SessionStart, so this runs for the first two minutes whatever the hooks said. True
     /// while one is on screen.
     private func answerStartupScreen() -> Bool {
+        // Its screen shows words from web pages, and those must never press a key.
+        guard !isChromeHelper else { return false }
         let screen = surface.readViewport()
         let keys: [String]
         let note: String
@@ -843,7 +854,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Claude's Remote Control continues this session on the phone or web; typed only at an idle,
     /// empty prompt.
     func openRemoteControl() {
-        guard kind == .claude else { return }
+        guard kind == .claude, !isChromeHelper else { return }
         if state == .idle && !isAsleep && !submitInFlight && inputIsEmpty && !dialogOnScreen {
             type("/remote-control", submit: true, countsAsWork: false)
         } else {

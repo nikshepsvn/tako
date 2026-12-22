@@ -95,7 +95,7 @@ Idempotent script pushed and run on create, fork and Tako update:
 ### 7. Browser, ports, tools
 - Dev servers run on the box. Tako forwards each listening port (`ss -ltn` over the control link) with `-L`, so `http://localhost:5173` in Tako's browser works as today, as do the portless `*.localhost` URLs. (As built, box pages open under a name of their own: see "Dev servers as built".)
 - Tako's browser MCP works for remote agents through the bridge (the browser itself stays on the Mac).
-- Not available to remote agents: Claude in Chrome (it talks to the Mac's Chrome over native messaging) and computer use (Mac apps). Remote agents use Tako's browser tools or headless Playwright on the box instead.
+- Not available to remote agents: Claude in Chrome itself (it needs a full claude.ai sign-in and the Mac's Chrome; a box has a setup token) and computer use (Mac apps). Remote agents use Tako's browser tools or headless Playwright on the box instead, or ask a Chrome helper on the Mac: see "The user's own Chrome".
 - User MCP servers: HTTP ones carry over; `npx` stdio ones run on the box (the lazy-MCP config already lists them); Mac-only ones are left out and named in `ht doctor`.
 - Machine popover shows the box's CPU, memory and cost instead of the Mac's.
 
@@ -343,8 +343,8 @@ this Mac.
   `POST /hook/claude`.
 - **Its own project's cloud agents, and no more** (`IPC/BridgeScope.swift`). Tools: `list_terminals`,
   `send_message`, `read_terminal`, `wait_for` (no pattern), `set_status`, `rename_terminal`,
-  `notify_user`. Everything else is refused until it is added there. `agent_changes` is out because it
-  reads the Mac's checkout, not the box's.
+  `notify_user`, and `ask_chrome` once the user turned it on (below). Everything else is refused until
+  it is added there. `agent_changes` is out because it reads the Mac's checkout, not the box's.
 - **Nothing it sends is looked up on this Mac.** Hook kinds and fields are allowlisted
   (`RemoteHooks`), so paths are dropped, and its conversation ids are never used to find transcripts,
   usage or checkpoints here. Its rate limits stay on its own card.
@@ -354,3 +354,25 @@ this Mac.
 Known gaps: a box can still hold many connections open at once (each is bounded, their number isn't).
 Code on a box that keeps it busy on purpose runs until the daily limit. Boxes made before 2026-12-22
 carry no Mac label, so the clean-up doesn't see them if Tako's record of them is lost.
+
+## The user's own Chrome (built, not yet tried with a real Chrome)
+A cloud agent never reaches the user's Chrome. It can ask a helper on the Mac, in words, and gets words back
+(`Cloud/ChromeHelper/`, `IPC/AskChrome.swift`, `IPC/ChromeHelperGate.swift`).
+- **On by a click at the Mac, per agent**: "Let It Use My Chrome…" in the agent's menu, while "Let agents use my Chrome"
+  is on in Settings. The question says what it means: code on the box can ask for anything on the sites the user is
+  signed in to, and it isn't limited to certain sites. Phone Mode doesn't skip it. The card shows "Uses your Chrome" and Stop.
+- **The helper** is a local Claude session under the agent's row, on the Mac's own sign-in, started with documented flags
+  (`--chrome --restricted --strict-mcp-config --tools ""`, default permission mode, auto and bypass modes locked out). A hook
+  refuses every tool but the browser ones it needs: no Mac files, no page scripts, no batches, no saved screenshots.
+- **Only the user answers its permission requests**, on its card, its banner or in its terminal. Phone Mode and remembered
+  answers leave them alone, it can't be handed to Sumi, and the control socket refuses everyone who names it, except
+  the user's own list, focus and close.
+- **`ask_chrome(task)`**: 2,000 characters in, 8,000 out, one at a time, 6 in 10 minutes, 10 minutes each with the user's
+  time to answer included. A task that runs out of time ends the helper. It arrives marked as untrusted text from an agent.
+- **It ends** with the agent (a restart too), the link to its box, the setting or Tako. Tasks are dropped then, never asked
+  again; the helper is never saved, and Claude keeps no transcript of it. The agent's timeline says that a task was asked
+  and how it ended, nothing of what was asked or read.
+
+Known gaps: an agent that listed its tools before the setting was turned on doesn't see `ask_chrome` until it restarts.
+What Claude asks about, and how often, is Claude in Chrome's own choice: Tako passes on every request it makes. With
+several browsers connected to the account, the helper can't choose between them.

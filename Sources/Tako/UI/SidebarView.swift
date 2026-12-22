@@ -34,6 +34,9 @@ struct SidebarView: View {
                             ForEach(project.agents) { session in
                                 AgentRow(session: session, store: store, actions: actions)
                                     .id(session.id)
+                                ForEach(store.chromeHelpers(ownedBy: session)) { helper in
+                                    AgentRow(session: helper, store: store, actions: actions).id(helper.id).padding(.leading, Space.l)
+                                }
                                 ForEach(store.browsers(ownedBy: session)) { browser in
                                     UtilityRow(session: browser, store: store, actions: actions, nested: true).id(browser.id)
                                 }
@@ -244,12 +247,15 @@ struct AgentRow: View {
                 }
                 if session.limitStop != nil || session.signInNeeded { LimitActions(session: session, store: store) }
                 badges
+                ChromeHelperStrip(session: session, helpers: store.chromeHelpers)
             }
             .padding(.leading, Size.avatar + Space.s)
             HelpersLine(session: session)
         }
         .modifier(RowChrome(selected: selected, waiting: session.state.needsAttention, press: RowPress(session: session, store: store)))
-        .contextMenu { SessionMenu(session: session, actions: actions) }
+        .contextMenu {
+            if session.isChromeHelper { ChromeHelperMenu(session: session) } else { SessionMenu(session: session, actions: actions) }
+        }
         .opacity(session.isMinimized ? 0.6 : 1)
         .help(tooltip)
         .accessibilityElement(children: .combine)
@@ -1372,6 +1378,9 @@ struct SessionMenu: View {
             }
             if session.resumeAt != nil {
                 Button("Cancel Scheduled Continue") { session.store?.cancelContinue(session) }
+            }
+            if session.spec.isCloud, let helpers = session.store?.chromeHelpers {
+                ChromeHelperMenuItem(session: session, helpers: helpers)
             }
         }
         if session.kind != .browser {
