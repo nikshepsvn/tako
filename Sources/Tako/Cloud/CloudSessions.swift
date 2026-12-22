@@ -65,8 +65,8 @@ final class CloudSessions {
     /// Box id per box key (`CloudProject.key`), from the last attach.
     private var boxIDs: [String: String] = [:]
     private var links: [String: ControlLink] = [:]
-    /// The agents' dev servers, opened on this Mac.
-    private lazy var ports = CloudPorts(isReserved: CloudSessions.isPortReserved) { [weak self] box, action, forward in
+    /// The agents' dev servers: what listens, and what was opened on this Mac.
+    private(set) lazy var ports = CloudPorts(isReserved: CloudSessions.isPortReserved) { [weak self] box, action, forward in
         await self?.links[box]?.forward(action, forward) ?? false
     }
     /// Live tmux sessions per box, from the last poll.
@@ -397,6 +397,7 @@ final class CloudSessions {
     private func stopLink(project key: String) {
         guard let id = boxIDs[key] else { return }
         links.removeValue(forKey: id)?.stop()
+        ports.ended(box: id)
         panes[id] = nil
         polls[id] = nil
     }
@@ -419,19 +420,23 @@ final class CloudSessions {
             guard let plan = plan(id), boxIDs[plan.project.key] == box, let pane = snapshot.panes[plan.tmuxSession] else { continue }
             pulses[id, default: AgentPulse()].note(pane, boxNow: snapshot.now, at: now)
         }
-        openPorts(snapshot, box: box)
+        notePorts(snapshot, box: box)
         guard let work = snapshot.work(at: now), let key = boxIDs.first(where: { $0.value == box })?.key else { return }
         Task { await boxes.note(work, project: key) }
     }
 
-    /// Opens on this Mac what the box's running agents listen on. Only a link that is up can.
-    private func openPorts(_ snapshot: BoxSnapshot, box: String) {
+    /// Puts what the box's running agents listen on onto their cards. Only a link that is up can open them.
+    private func notePorts(_ snapshot: BoxSnapshot, box: String) {
         guard links[box]?.connected == true, let project = plans.values.first(where: { boxIDs[$0.project.key] == box })?.project else { return }
         let agents = cloudIDs.compactMap { id -> CloudPorts.Agent? in
             guard let plan = plan(id), boxIDs[plan.project.key] == box, snapshot.panes[plan.tmuxSession]?.alive == true,
                   let session = known[id]?.session else { return nil }
             return .init(id: id, names: [plan.tmuxSession, plan.sessionID],
-                         show: { [weak session] ports in if let session, session.ports != ports { session.ports = ports } },
+                         show: { [weak session] open, onBox in
+                             guard let session else { return }
+                             if session.ports != open { session.ports = open }
+                             if session.boxPorts != onBox { session.boxPorts = onBox }
+                         },
                          note: { [weak session] in session?.record(.note, $0) })
         }
         ports.look(snapshot.listeners, box: box, project: project.projectKey, name: project.name, agents: agents)

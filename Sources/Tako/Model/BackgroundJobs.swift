@@ -37,7 +37,7 @@ extension SessionStore {
     /// tree that listens on a port is likely a dev server, which never ends: not counted.
     func ownJob(_ session: TerminalSession, now: Date = Date()) -> BackgroundJob? {
         let jobs = session.backgroundJobs.values.filter { $0.startedAt > session.createdAt }
-        guard session.ports.isEmpty, let newest = jobs.max(by: { $0.startedAt < $1.startedAt }) else { return nil }
+        guard session.ports.isEmpty, session.boxPorts.isEmpty, let newest = jobs.max(by: { $0.startedAt < $1.startedAt }) else { return nil }
         let running = session.backgroundShells > 0 || now.timeIntervalSince(newest.startedAt) < Self.jobSeenAfter
         return running ? jobs.min { $0.startedAt < $1.startedAt } : nil
     }

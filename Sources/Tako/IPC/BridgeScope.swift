@@ -124,6 +124,7 @@ struct BridgeScope {
     /// What the reply may tell the caller about the others.
     func filtered(_ response: ControlResponse, for request: ControlRequest) -> ControlResponse {
         var response = response
+        let visible = visible
         let ids = Set(visible.map(\.id.uuidString))
         response.sessions = response.sessions?.filter { ids.contains($0.id) }.map { info in
             var info = info
@@ -131,7 +132,8 @@ struct BridgeScope {
             info.claims = nil
             info.delegation = nil
             // Its own numbers, not those they have on the Mac.
-            info.ports = info.ports.map { ForwardedPorts.entry($0)?.remote ?? $0 }
+            let onBox = visible.first { $0.id.uuidString == info.id }?.boxPorts.map(\.remote) ?? []
+            info.ports = (info.ports.map { ForwardedPorts.entry($0)?.remote ?? $0 } + onBox).sorted()
             return info
         }
         // Its folder is a path on the Mac.

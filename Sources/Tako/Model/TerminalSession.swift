@@ -32,6 +32,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Not published: agent TUIs animate their title many times a second and no view shows it.
     private(set) var title: String = ""
     @Published var ports: [Int] = []
+    /// Ports it listens on at its box that aren't open on this Mac, so `ports` doesn't have them.
+    @Published var boxPorts: [BoxPort] = []
     /// Whether `ports` are those of the process it runs now.
     var portsSeen = PortsSeen()
     @Published var foregroundProcess: String?
@@ -348,6 +350,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         guardTyping()
         scheduleInitialInput(resume: true)
         ports = []
+        boxPorts = []
         agentProcessSeen = false
         createdAt = Date()
         lastHookSentAt = 0

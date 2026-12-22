@@ -92,7 +92,7 @@ Idempotent script pushed and run on create, fork and Tako update:
 - Accounts view gets a "Cloud" row per agent: signed in / not, with one button to fix it.
 
 ### 7. Browser, ports, tools
-- Dev servers run on the box. Tako forwards each listening port (`ss -ltn` over the control link) with `-L`, so `http://localhost:5173` in Tako's browser works as today, as do the portless `*.localhost` URLs. (As built, box pages open under a name of their own: see "Dev servers as built".)
+- Dev servers run on the box. The agent's card shows each port that listens there (`ss -ltn` over the control link); a click, or the agent opening the page in Tako's browser, forwards it with `-L`. Nothing is forwarded by itself. (See "Dev servers as built".)
 - Tako's browser MCP works for remote agents through the bridge (the browser itself stays on the Mac).
 - Not available to remote agents: Claude in Chrome itself (it needs a full claude.ai sign-in and the Mac's Chrome; a box has a setup token) and computer use (Mac apps). Remote agents use Tako's browser tools or headless Playwright on the box instead, or ask a Chrome helper on the Mac: see "The user's own Chrome".
 - User MCP servers: HTTP ones carry over; `npx` stdio ones run on the box (the lazy-MCP config already lists them); Mac-only ones are left out and named in `ht doctor`.
@@ -321,22 +321,30 @@ them that boat may delete within five days.
 
 ## Dev servers as built
 
-An agent on a box starts a dev server; within one poll (15 s) its port is on the agent's card, and a
-click opens it like a local one. Nothing is public: the forward listens on this Mac's 127.0.0.1.
+An agent on a box starts a dev server; within one poll (15 s) its port is on the agent's card. Nothing on
+this Mac leads to it until somebody opens it: the user with a click, or an agent by opening the page in
+Tako's browser. Were every port opened by itself, a box could stand in for this Mac's own database and be
+sent its password, and a local server that starts later would find its number taken. Nothing is public
+either: a forward listens on this Mac's 127.0.0.1.
 
 - **Found** in the poll that already runs (`BoxSnapshot`, `ss -ltnp`). A port counts when its process is
   in an agent's tree, or carries the agent's `HT_SESSION_ID` after leaving it (`nohup`). `ss` names only
   the box user's processes, so sshd, DNS, Docker's published ports and the bridge are left out. Only
   plain numbers from 1024 up, on an address the box's `localhost` reaches, are taken from the box.
-- **Opened** by asking the bridge link's ssh (`ssh -O forward -L 127.0.0.1:<here>:127.0.0.1:<there>`, or
-  `[::1]` for a server on IPv6 only), and closed (`-O cancel`) when the port closes, the agent ends or its
-  pane does. They end with the link; the poll after a reconnect puts them back on the same numbers. At
-  most 32 per box, usual dev ports before 32768 and up; the timeline says when some are left out.
-- **The number** is the box's own when nothing on this Mac holds it, else the next free one, and the chip
-  says ":5173 → 5174". Tako looks at 127.0.0.1, 0.0.0.0, ::1 and :: itself, since ssh takes 127.0.0.1
-  beside a server on 0.0.0.0 and answers in its place. A local server that arrives later gets the
-  number: the forward moves at the next poll. Ports given to local agents and the DevTools ports of
-  Tako's browser are never used.
+- **Opened** by a click on the chip, *Open Preview* or *New Browser* on that agent (`BoxPort.open`), or from a
+  cloud agent's browser (`ForwardedPorts.lead(to:box:)`). Tako asks the bridge link's ssh (`ssh -O forward -L
+  127.0.0.1:<here>:127.0.0.1:<there>`, or `[::1]` for a server on IPv6 only). A grey chip is not open, a
+  coloured one is.
+- **Closed** (`-O cancel`) when the port closes, its agent or the box ends, or the user picks *Close on This
+  Mac*. A server that starts again later needs a new click. Forwards end with the link; the poll after a
+  reconnect puts back those that were open, on the same numbers. At most 32 open per box.
+- **The number** is the box's own when nothing on this Mac holds it and it isn't one where local programs
+  look for a service (`LocalPorts.isWellKnown`: databases, caches, queues, Docker, Ollama, debuggers, SSH,
+  anything under 1024). Else it is the next free one, and the chip says ":5173 → 5174". Tako looks at
+  127.0.0.1, 0.0.0.0, ::1 and :: itself, since ssh takes 127.0.0.1 beside a server on 0.0.0.0 and answers in
+  its place. A local server that arrives on 0.0.0.0 or ::1 later gets the number: the forward moves at the
+  next poll. One that wants 127.0.0.1 while the port is open here still finds it taken. Ports given to local
+  agents and the DevTools ports of Tako's browser are never used.
 - **Less trust than a local page.** Pages open as `http://<project>-box.localhost:<port>`, because
   browsers keep cookies by host and not by port: as `localhost` a box would be sent the cookies of every
   dev server here. The preview window keeps `localhost` with a cookie store per project instead. The
