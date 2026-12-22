@@ -170,6 +170,13 @@ final class MoveBoxes {
         return result
     }
 
+    /// Takes what a move packed off a box where the agent goes on. A box that is stopped loses it when
+    /// the agent starts there again (BoxBootstrap). Starts no box.
+    func clear(_ id: UUID, on project: CloudProject) async {
+        guard let box = await boxes.record(for: project)?.boxID, await boxes.running.contains(project.key) else { return }
+        _ = try? await provider.run(box, command: MoveScripts.clear, env: ["TAKO_SESSION": CloudTransport.tmuxSession(for: id)], stdin: nil, timeoutSeconds: 20)
+    }
+
     /// Ends the box's copy of an agent that lives on this Mac. Written down first: a box that is
     /// stopped or out of reach ends it on its next setup. Starts no box.
     func end(_ id: UUID, on project: CloudProject) async {
@@ -178,7 +185,7 @@ final class MoveBoxes {
         await boxes.endLater(session, project: project)
         guard await boxes.running.contains(project.key) else { return }
         let command = "tmux kill-session -t =\(session) 2>/dev/null\n\(BoxSignIn.release(session))\ntmux has-session -t =\(session) 2>/dev/null && exit 1\n"
-            + "rm -rf \"$HOME/.tako/sessions/\(session).sh\" \"/dev/shm/tako-hooks/\(id.uuidString)\""
+            + "rm -rf \"$HOME/.tako/sessions/\(session).sh\" \"$HOME/.tako/moves/\(session)\" \"/dev/shm/tako-hooks/\(id.uuidString)\""
         let ran = try? await provider.run(box, command: command, env: [:], stdin: nil, timeoutSeconds: 20)
         // One that may still appear stays written down, and is ended when it does (`endStragglers`).
         if ran?.succeeded == true, !unanswered.contains(session) { await boxes.ended([session], project: project) }

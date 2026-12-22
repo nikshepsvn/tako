@@ -134,4 +134,36 @@ final class MoveHomeTests: XCTestCase {
         check(home.workPath, "there")
     }
 
+    // MARK: - Nothing stays on the box
+
+    func testTheParcelIsGoneFromTheBoxAfterEveryMove() async throws {
+        let scene = try MoveScene()
+        let cloud = try await scene.move()
+        XCTAssertEqual(scene.parcels(), [])
+        scene.agent.reports = false
+        do { _ = try await scene.move(from: cloud); XCTFail("it moved") } catch {}
+        XCTAssertEqual(scene.parcels(), [], "also after one that failed")
+        scene.agent.reports = true
+        _ = try await scene.move(from: cloud)
+        XCTAssertEqual(scene.parcels(), [])
+    }
+
+    /// Tako ended with the conversation on its way: the next launch takes it off the box.
+    func testAParcelThatACrashLeftIsTakenAway() async throws {
+        let scene = try MoveScene()
+        let folder = scene.box.home.path + "/.tako/moves/" + scene.tmux
+        _ = try await scene.move(crashAt: .sending, allowsCrash: true)
+        let record = try XCTUnwrap(scene.journal.unfinished().records.first)
+        XCTAssertTrue(record.leavesCopyOnBox)
+        _ = try await scene.boxes.ensureRunning(scene.project, .start)
+        scene.mac.write(folder, "parcel", "a conversation")
+        await scene.moves?.end(record.session, on: record.project)
+        XCTAssertEqual(scene.parcels(), [])
+
+        // One that lies on a box that was stopped goes with the next start of the agent there.
+        scene.mac.write(folder, "parcel", "a conversation")
+        scene.afterFill = { _ in scene.mac.write(folder + "/x", "old", "a conversation") }
+        _ = try await scene.move()
+        XCTAssertEqual(scene.parcels(), [])
+    }
 }

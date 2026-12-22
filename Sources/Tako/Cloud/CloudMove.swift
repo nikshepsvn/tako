@@ -72,8 +72,6 @@ final class CloudMove {
     private let agent: MovingAgent
     private let places: MovePlaces
     private let journal: MoveJournal
-    /// Names this move's folder on the box.
-    private let name = UUID().uuidString.lowercased().prefix(12).description
     var pause: @Sendable (Double) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
     /// How long the copy may take to report in.
     var patience = 150.0
@@ -241,14 +239,13 @@ final class CloudMove {
         record.notice = Self.notice(toBox: parcel, from: folder, plan: plan, continues: wasInterrupted)
         do {
             try enter(.sending, "Sending its work and conversation")
-            let env = MoveScripts.environment(plan, signIn, move: name, talk: id, sum: CarryParcel.hex(parcel.data))
+            let env = MoveScripts.environment(plan, signIn, talk: id, sum: CarryParcel.hex(parcel.data))
             let filled = try await places.fill(plan, parcel.work, signIn)
             guard filled.succeeded, BoxBootstrap.said("carried-work", in: filled.stdout), BoxBootstrap.said("held", in: filled.stdout) else {
                 let why = BoxBootstrap.notes(in: filled.stdout).first { $0.contains("work isn't on the box") } ?? filled.stderr.split(separator: "\n").last.map(String.init)
                 throw MoveFailure(BoxText.printable(why ?? "its work didn't arrive on the box"))
             }
-            let name = name
-            try await Task.detached { try shell.put(parcel.data, move: name) }.value
+            try await Task.detached { try shell.put(parcel.data, session: plan.tmuxSession) }.value
             let answer = try await command(MoveScripts.receive, env)
             guard MoveScripts.answer("at", in: answer) == [parcel.work.commit, parcel.work.tree], MoveScripts.answer("staged", in: answer) == [parcel.staged],
                   MoveScripts.answer("talk", in: answer) == [parcel.talk] else {
@@ -266,7 +263,7 @@ final class CloudMove {
         } catch {
             places.letGo(record.session)
             await places.end(plan)
-            _ = try? await places.run(project, MoveScripts.undo, MoveScripts.environment(plan, signIn, move: name, talk: id))
+            _ = try? await places.run(project, MoveScripts.undo, MoveScripts.environment(plan, signIn, talk: id))
             throw error
         }
         // From here on the agent is on the box, whatever happens.
@@ -285,7 +282,17 @@ final class CloudMove {
         let shell = try await reach("Packing its work and conversation on the box")
         var plan = try await places.plan(old)
         plan.worktreePath = CloudTransport.worktreeFolder(for: old)
-        let env = MoveScripts.environment(plan, signIn, move: name, talk: id)
+        let env = MoveScripts.environment(plan, signIn, talk: id)
+        do { return try await bringHome(plan, env, shell) } catch let error as Crash {
+            throw error
+        } catch {
+            _ = try? await places.run(project, MoveScripts.clear, env)
+            throw error
+        }
+    }
+
+    private func bringHome(_ plan: CloudSessionPlan, _ env: [String: String], _ shell: BoxShell) async throws -> LaunchSpec {
+        let old = record.old, project = record.project, id = try conversation()
         let packed = try await command(MoveScripts.pack, env)
         guard let at = MoveScripts.answer("at", in: packed), at.count == 2, let staged = MoveScripts.answer("staged", in: packed)?.first,
               let talk = MoveScripts.answer("talk", in: packed)?.first, let sum = MoveScripts.answer("parcel", in: packed)?.first else {
@@ -293,8 +300,9 @@ final class CloudMove {
         }
 
         try enter(.sending, "Bringing its work and conversation here")
-        let name = name
-        let data = try await Task.detached { try shell.get(move: name) }.value
+        let data = try await Task.detached { try shell.get(session: plan.tmuxSession) }.value
+        // Not needed there any more. If this fails, the end of the move takes it away.
+        _ = try? await places.run(project, MoveScripts.clear, env)
         guard CarryParcel.hex(data) == sum else { throw MoveFailure("what the box sent arrived incomplete") }
         let left = journal.left(of: record.session), known = await Task.detached { MoveTrust.known(root: project.root, left: left?.commit) }.value
         let mode = PermissionMode.home(from: agent.mode ?? old.options?.mode, left: left?.mode, usual: usualMode)

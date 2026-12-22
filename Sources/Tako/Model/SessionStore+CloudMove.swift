@@ -177,7 +177,10 @@ extension SessionStore {
             }
         }
         Task { @MainActor in
-            for record in records where record.leavesCopyOnBox { await CloudSessions.shared.endCopy(of: record.session, project: record.project) }
+            for record in records {
+                if record.leavesCopyOnBox { await CloudSessions.shared.endCopy(of: record.session, project: record.project) }
+                if record.leavesParcelOnBox { await CloudSessions.shared.clearMove(of: record.session, project: record.project) }
+            }
             guard await persistNow() else { return }
             records.forEach { moveJournal.remove($0.session) }
         }

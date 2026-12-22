@@ -968,6 +968,8 @@ final class CloudSessions {
 
     /// Ends what a move that was cut off left on a box.
     func endCopy(of id: UUID, project: CloudProject) async { await moves.end(id, on: project) }
+    /// The same for what it had packed on a box where the agent goes on.
+    func clearMove(of id: UUID, project: CloudProject) async { await moves.clear(id, on: project) }
 
     private static func session(_ id: String) -> TerminalSession? { TerminalSessionFactory.store?.session(forEnvironmentID: id) }
 

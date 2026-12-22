@@ -286,7 +286,8 @@ final class CloudMoveTests: XCTestCase {
             XCTAssertEqual(record.step, step)
             XCTAssertEqual(record.home.isCloud, step == .switched, "\(step)")
             // Every copy that may run and isn't the agent is on the list to be ended.
-            XCTAssertEqual(record.leavesCopyOnBox, step == .starting, "\(step)")
+            XCTAssertEqual(record.leavesCopyOnBox, step == .sending || step == .starting, "\(step)")
+            XCTAssertFalse(record.leavesParcelOnBox)
             if step == .switched {
                 XCTAssertTrue(scene.box.isRunning(scene.tmux))
                 XCTAssertEqual(scene.boxTalks().count, 1)
@@ -305,6 +306,9 @@ final class CloudMoveTests: XCTestCase {
             let record = try XCTUnwrap(scene.journal.unfinished().records.first)
             XCTAssertEqual(record.home.isCloud, step != .switched, "\(step)")
             XCTAssertEqual(record.leavesCopyOnBox, step == .switched, "the box's is the agent until then")
+            XCTAssertEqual(record.leavesParcelOnBox, step != .waiting && step != .switched)
+            if record.leavesParcelOnBox { await scene.moves?.clear(record.session, on: record.project) }
+            XCTAssertEqual(scene.parcels(), [], "\(step)")
             XCTAssertTrue(scene.box.isRunning(scene.tmux))
         }
     }

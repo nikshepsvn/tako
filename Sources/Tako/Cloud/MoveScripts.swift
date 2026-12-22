@@ -60,7 +60,7 @@ enum MoveScripts {
     umask 077
     export GIT_TERMINAL_PROMPT=0 GIT_LITERAL_PATHSPECS=1
     top="$HOME/work/$TAKO_REPO_NAME${TAKO_WT_PATH:+/$TAKO_WT_PATH}"
-    move="$HOME/.tako/moves/$TAKO_MOVE"
+    move="$HOME/.tako/moves/$TAKO_SESSION"
     cd "$top" 2>/dev/null || fail "the agent's folder isn't on the box"
     [ "$(git rev-parse --show-toplevel)" = "$(pwd -P)" ] || fail "the agent's folder on the box isn't a checkout of its own"
     sum() { sha256sum < "$1" | cut -c1-64; }
@@ -166,7 +166,7 @@ enum MoveScripts {
     #!/bin/sh
     \#(claude)
     tmux kill-session -t "=$TAKO_SESSION" 2>/dev/null
-    rm -rf "$HOME/.tako/moves/$TAKO_MOVE" "$HOME/.tako/sessions/$TAKO_SESSION.sh" "${TAKO_SHM_DIR:-/dev/shm}/tako-carry/$TAKO_SESSION"
+    rm -rf "$HOME/.tako/moves/$TAKO_SESSION" "$HOME/.tako/sessions/$TAKO_SESSION.sh" "${TAKO_SHM_DIR:-/dev/shm}/tako-carry/$TAKO_SESSION"
     cd "$HOME/work/$TAKO_REPO_NAME" 2>/dev/null || exit 0
     place="$claude/projects/$(printf '%s' "$(pwd -P)/$TAKO_WT_PATH" | sed 's/[^a-zA-Z0-9]/-/g' | cut -c1-200)"
     [ -d "$TAKO_WT_PATH" ] && [ "$(git -C "$TAKO_WT_PATH" symbolic-ref -q --short HEAD)" = "$TAKO_WT_BRANCH" ] || exit 0
@@ -174,6 +174,12 @@ enum MoveScripts {
     git worktree remove --force "$TAKO_WT_PATH" 2>/dev/null
     git branch -D "$TAKO_WT_BRANCH" >/dev/null 2>&1
     exit 0
+    """#
+
+    /// Takes what a move packed off the box again. The agent there, if any, isn't touched.
+    static let clear = #"""
+    #!/bin/sh
+    rm -rf "$HOME/.tako/moves/$TAKO_SESSION"
     """#
 
     /// Whether the agent's account is signed in on the box: "signed 0", or 1 when it isn't, as
@@ -185,8 +191,8 @@ enum MoveScripts {
     echo "signed $?"
     """#
 
-    static func environment(_ plan: CloudSessionPlan, _ signIn: BoxSignIn?, move: String, talk: String, sum: String? = nil) -> [String: String] {
-        var env = ["TAKO_REPO_NAME": plan.projectName, "TAKO_SESSION": plan.tmuxSession, "TAKO_MOVE": move, "TAKO_TALK": talk]
+    static func environment(_ plan: CloudSessionPlan, _ signIn: BoxSignIn?, talk: String, sum: String? = nil) -> [String: String] {
+        var env = ["TAKO_REPO_NAME": plan.projectName, "TAKO_SESSION": plan.tmuxSession, "TAKO_TALK": talk]
         env["TAKO_WT_PATH"] = plan.worktreePath
         env["TAKO_WT_BRANCH"] = plan.worktreeBranch
         env["TAKO_SUM"] = sum
@@ -229,12 +235,13 @@ struct BoxShell: Sendable {
         throw MoveFailure("the box couldn't be reached over ssh: \(BoxText.printable(String(said.suffix(200))))")
     }
 
-    func put(_ data: Data, move: String) throws {
-        let folder = "\"$HOME/.tako/moves/\(move)\""
+    /// `session`: the agent's tmux session, which names the folder of its move on the box.
+    func put(_ data: Data, session: String) throws {
+        let folder = "\"$HOME/.tako/moves/\(session)\""
         _ = try run("umask 077; mkdir -p \(folder) && cat > \(folder)/parcel", input: data)
     }
 
-    func get(move: String) throws -> Data { try run("cat \"$HOME/.tako/moves/\(move)/parcel\"") }
+    func get(session: String) throws -> Data { try run("cat \"$HOME/.tako/moves/\(session)/parcel\"") }
 }
 
 extension BoxShell {

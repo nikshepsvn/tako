@@ -38,8 +38,10 @@ struct MoveRecord: Codable, Equatable {
     var hasSwitched: Bool { step == .switched && new != nil }
     /// Where the agent lives by this record.
     var home: LaunchSpec { hasSwitched ? new ?? old : old }
-    /// The box may still run a copy that isn't the agent.
-    var leavesCopyOnBox: Bool { direction == .toBox ? !hasSwitched && step >= .starting : hasSwitched }
+    /// The box may still have a copy that isn't the agent, running or on its way.
+    var leavesCopyOnBox: Bool { direction == .toBox ? !hasSwitched && step >= .sending : hasSwitched }
+    /// The agent goes on there, and beside it may lie what the move had packed.
+    var leavesParcelOnBox: Bool { direction == .toMac && !hasSwitched && step >= .packing }
 }
 
 extension LaunchSpec {
