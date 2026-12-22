@@ -401,27 +401,27 @@
             <th></th>
             <th class="k">Tako</th>
             <th>tmux managers<small>Claude Squad, dmux</small></th>
-            <th>Workspace apps<small>Conductor, Emdash, Superset</small></th>
+            <th>Workspace apps<small>Conductor, Emdash, Paradev</small></th>
             <th>Agent terminals<small>cmux</small></th>
           </tr>
         </thead>
         <tbody>
           <tr><td>Real agent CLI in a real terminal</td><td class="k">Yes</td><td>Yes</td><td>Often a chat UI</td><td>Yes</td></tr>
           <tr><td>Native app, GPU-rendered terminal</td><td class="k">Yes</td><td>Terminal UI</td><td>Mostly Electron</td><td>Yes</td></tr>
-          <tr><td>Status from the agents' own hooks</td><td class="k">Yes</td><td>Partly</td><td>Yes</td><td>Notifications</td></tr>
-          <tr><td>Approve the exact command from a card, notification or CLI</td><td class="k">Yes</td><td class="no">No</td><td>Partly</td><td class="no">No</td></tr>
+          <tr><td>Status from the agents' own hooks</td><td class="k">Yes</td><td>Partly</td><td>Yes</td><td>Yes</td></tr>
+          <tr><td>Approve the exact command from a card, notification or CLI</td><td class="k">Yes</td><td class="no">No</td><td>Partly</td><td>Yes</td></tr>
           <tr><td>A git worktree per agent</td><td class="k">Yes</td><td>Yes</td><td>Yes</td><td class="no">No</td></tr>
           <tr><td>Agents message each other and delegate</td><td class="k">Yes</td><td class="no">No</td><td>Partly</td><td>Partly</td></tr>
           <tr><td>A browser per agent you can take over</td><td class="k">Yes</td><td class="no">No</td><td>Partly</td><td>Yes</td></tr>
-          <tr><td>Diff review, line comments, PR, merge</td><td class="k">Yes</td><td>Partly</td><td>Yes</td><td class="no">No</td></tr>
-          <tr><td>Per-turn checkpoints with revert</td><td class="k">Yes</td><td class="no">No</td><td>Partly</td><td class="no">No</td></tr>
-          <tr><td>Several Claude and Codex accounts</td><td class="k">Yes</td><td class="no">No</td><td class="no">No</td><td class="no">No</td></tr>
+          <tr><td>Diff review, line comments, PR, merge</td><td class="k">Yes</td><td>Partly</td><td>Yes</td><td>Diff and comments</td></tr>
+          <tr><td>Per-turn checkpoints with revert</td><td class="k">Yes</td><td class="no">No</td><td>Partly</td><td>Conversation only</td></tr>
+          <tr><td>Several Claude and Codex accounts</td><td class="k">Yes</td><td class="no">No</td><td>Paradev</td><td>Hosted router</td></tr>
           <tr><td>License</td><td class="k">MIT</td><td>Open source</td><td>Varies</td><td>GPL</td></tr>
         </tbody>
       </table>
     </div>
-    <p class="note">"Partly" means partial support, or only some tools in the group. "No" means not offered or not documented. From each tool's own README and site, October 2026; if something is out of date, <a href="https://github.com/nikshepsvn/tako/issues">open an issue</a>.</p>
-    <p class="else"><b>When to use something else.</b> On Linux or Windows, or working over SSH in tmux, use Claude Squad or Emdash. If you mostly run other agents (Gemini, Amp, OpenCode), the workspace apps support more of them. If you want every agent in a container, try Sculptor.</p>
+    <p class="note">"Partly" means partial support, or only some tools in the group. "No" means not offered or not documented. From each tool's own README and site, December 2026; if something is out of date, <a href="https://github.com/nikshepsvn/tako/issues">open an issue</a>.</p>
+    <p class="else"><b>When to use something else.</b> On Linux or Windows, or working over SSH in tmux, use Claude Squad or Emdash. If you mostly run other agents (Gemini, Amp, OpenCode), the workspace apps support more of them. If you want agents in containers, try Sculptor.</p>
   </section>
 
   <section id="install">

@@ -161,23 +161,23 @@ Embedded **Chromium**, right next to the terminal. Each agent gets its own (`@ap
 
 There are three kinds of tools for running agents in parallel. Tako takes the best of each:
 
-| | **Tako** | tmux managers<br><sub>Claude Squad, dmux</sub> | Workspace apps<br><sub>Conductor, Emdash, Superset</sub> | Agent terminals<br><sub>cmux</sub> |
+| | **Tako** | tmux managers<br><sub>Claude Squad, dmux</sub> | Workspace apps<br><sub>Conductor, Emdash, Paradev</sub> | Agent terminals<br><sub>cmux</sub> |
 |---|:-:|:-:|:-:|:-:|
 | Real agent CLI in a real terminal (your config, skills, MCP) | ✅ | ✅ | ◐ often a chat UI | ✅ |
 | Native app, GPU terminal | ✅ Swift + libghostty | — terminal UI | ◐ mostly Electron | ✅ |
-| Live state from the agents' own hooks | ✅ | ◐ | ✅ | ◐ notifications |
-| Approve the exact command from a card, notification or CLI | ✅ | ✗ | ◐ | ✗ |
+| Live state from the agents' own hooks | ✅ | ◐ | ✅ | ✅ |
+| Approve the exact command from a card, notification or CLI | ✅ | ✗ | ◐ | ✅ |
 | A git worktree per agent | ✅ | ✅ | ✅ | ✗ |
 | Agents message each other by name and delegate subtasks | ✅ | ✗ | ◐ | ◐ |
 | A real browser per agent that you can watch and take over | ✅ | ✗ | ◐ | ✅ |
-| Diff review, line comments, PR, merge | ✅ | ◐ | ✅ | ✗ |
-| Per-turn checkpoints with revert | ✅ | ✗ | ◐ | ✗ |
-| Several Claude and Codex accounts, move an agent across | ✅ | ✗ | ✗ | ✗ |
+| Diff review, line comments, PR, merge | ✅ | ◐ | ✅ | ◐ diff and comments |
+| Per-turn checkpoints with revert | ✅ | ✗ | ◐ | ◐ conversation only |
+| Several Claude and Codex accounts, move an agent across | ✅ | ✗ | ◐ Paradev | ◐ hosted router |
 | Open source | ✅ MIT | ✅ | ◐ varies | ✅ GPL |
 
-<sub>✅ yes · ◐ partly, or only some tools in the group · ✗ not offered or not documented. Each tool's own README and site, as of October 2026. Something out of date? Open an issue and we'll fix it.</sub>
+<sub>✅ yes · ◐ partly, or only some tools in the group · ✗ not offered or not documented. Each tool's own README and site, as of December 2026. Something out of date? Open an issue and we'll fix it.</sub>
 
-**When something else fits better.** On Linux or Windows, or living entirely in tmux over SSH: Claude Squad or Emdash. If you mostly use agents other than Claude Code and Codex (Gemini, Amp, OpenCode), the workspace apps cover more of them today. If you want every agent sealed in a container, look at Sculptor. Tako is for the person on a Mac running Claude Code and Codex hard, who wants one fast, native place to steer all of it.
+**When something else fits better.** On Linux or Windows, or living entirely in tmux over SSH: Claude Squad or Emdash. If you mostly use agents other than Claude Code, Codex and Antigravity (Gemini, Amp, OpenCode), the workspace apps cover more of them today. If you want agents in containers, look at Sculptor. Tako is for the person on a Mac running Claude Code and Codex hard, who wants one fast, native place to steer all of it.
 
 ## Install
 
