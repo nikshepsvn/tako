@@ -461,7 +461,7 @@ private let sumiToolDefinitions: [[String: Any]] = toolDefinitions.filter {
             "properties": [
                 "terminal": ["type": "string", "description": "Label, e.g. \"@api\""],
                 "mode": ["type": "string", "enum": ["supervised", "acceptEdits", "plan", "fullAccess"]],
-                "user_approved": ["type": "boolean", "description": "Needed for fullAccess: the user said yes when you asked them"],
+                "user_approved": ["type": "boolean", "description": "Needed to allow more: the user said yes when you asked them"],
             ],
             "required": ["terminal", "mode"],
         ],

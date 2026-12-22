@@ -98,6 +98,29 @@ final class SumiConsentTests: XCTestCase {
         XCTAssertEqual(refused.count, 3, "one yes, one switch")
     }
 
+    func testAModeThatAllowsMoreNeedsAYesAndAStricterOneDoesNot() {
+        let (store, sumi) = fixture()
+        let api = store.sessions[0]
+        store.setPhoneMode(true)
+        defer { store.setPhoneMode(false) }
+        var refused: [String] = []
+        func set(_ mode: PermissionMode, approved: Bool = false) {
+            store.setModeForSumi(api, mode: mode, userApproved: approved) { if case .failure(let error) = $0 { refused.append(error.description) } }
+        }
+        set(.acceptEdits)
+        XCTAssertTrue(refused.last?.contains("from Ask First to Accept Edits") == true, refused.last ?? "allowed unasked")
+        XCTAssertNil(api.spec.options?.mode)
+        hook(store, sumi, "yes")
+        set(.acceptEdits, approved: true)
+        XCTAssertEqual(api.spec.options?.mode, .acceptEdits)
+        set(.plan)
+        XCTAssertEqual(api.spec.options?.mode, .plan, "stricter is free")
+        XCTAssertEqual(refused.count, 1)
+        set(.acceptEdits, approved: true)
+        XCTAssertEqual(refused.count, 2, "one yes, one switch")
+        XCTAssertEqual(api.spec.options?.mode, .plan)
+    }
+
     func testAnAnsweredRequestTakesItsYesWithIt() {
         let (store, sumi) = fixture()
         let api = store.sessions[0]

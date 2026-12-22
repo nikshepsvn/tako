@@ -435,15 +435,7 @@ extension SessionStore {
     func setModeForSumi(_ session: TerminalSession, mode: PermissionMode, userApproved: Bool = false,
                         completion: @escaping (Result<String, DelegationError>) -> Void) {
         if let refusal = sumiMayAct(on: session) { return completion(.failure(refusal)) }
-        // Full Access stops every permission prompt for the rest of the session: the user's call.
-        if mode == .fullAccess {
-            let ask = SumiAsk(key: "\(session.id)|fullAccess", what: "Full Access for @\(session.label)",
-                              question: "Give @\(session.label) Full Access? It would never ask before running anything.",
-                              then: "set_mode again with user_approved true")
-            if let refusal = consentRefusal(ask, userApproved: userApproved, session: session) { return completion(.failure(refusal)) }
-            // One yes, one switch: going back to it later is a new question.
-            sumiConsent.forget(prefix: ask.key)
-        }
+        if let refusal = modeRefusal(session, to: mode, userApproved: userApproved) { return completion(.failure(refusal)) }
         var options = session.spec.options ?? AgentOptions()
         options.mode = mode
         session.spec.options = options
