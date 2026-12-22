@@ -68,7 +68,10 @@ extension SessionStore {
                 let new = try await move.run(interrupting: interrupting)
                 session.record(.note, toBox ? "Moved to the cloud with its conversation and its work. Its folder on this Mac stays as it is"
                     : "Moved to this Mac with its conversation and its work, into \(abbreviateHome(new.workPath))")
-                if !toBox { self.warmWorktree(session) }
+                if !toBox {
+                    self.recordWorktree(session.spec)
+                    self.warmWorktree(session)
+                }
             } catch {
                 let why = "\(error)", place = toBox ? "on this Mac" : "in the cloud"
                 session.record(.note, "Not moved, it goes on \(place): \(why)")
