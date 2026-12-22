@@ -124,8 +124,8 @@ final class SumiControlCenterTests: XCTestCase {
         guard case .failure(let atMac) = store.answerForSumi(api, .always, reason: nil, userApproved: true) else { return XCTFail() }
         XCTAssertTrue(atMac.description.contains("needs the user's yes"))
         store.setPhoneMode(true)
-        api.pendingRequest = "Bash: pnpm deploy"
-        api.apply(.processStarted, source: "test", force: .needsInput("Bash: pnpm deploy"))
+        api.pendingRequest = "Bash: pnpm lint"
+        api.apply(.processStarted, source: "test", force: .needsInput("Bash: pnpm lint"))
         guard case .failure(let unasked) = store.answerForSumi(api, .always, reason: nil) else { return XCTFail() }
         XCTAssertTrue(unasked.description.contains("Always allow @api"))
     }

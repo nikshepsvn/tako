@@ -31,6 +31,15 @@ final class DelegationTests: XCTestCase {
         XCTAssertEqual(store.sumiDigest.events.last?.line, "stopped handling @api: it finished its task")
     }
 
+    func testTurnScopeLastsWhileTheAgentWaitsOnItsOwnJob() {
+        let (store, api, _) = fixture()
+        _ = store.delegate(api, scope: .turn, note: nil)
+        set(api, .working, store)
+        api.backgroundJobs["b1"] = BackgroundJob(what: "npm test", startedAt: Date())
+        set(api, .idle, store)
+        XCTAssertNotNil(api.delegation, "it goes on when the job ends")
+    }
+
     func testUntilScopeEndsAtItsTime() {
         let (store, api, _) = fixture()
         let now = Date()

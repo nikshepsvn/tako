@@ -150,7 +150,7 @@ extension SessionStore {
             stopDelegating(session, why: "it exited", tellSumi: !(isPhoneModeOn && delegation.scope == .phoneMode))
         } else if delegation.isUsedUp(at: now) {
             stopDelegating(session, why: "scope used up", tellSumi: true)
-        } else if delegation.scope == .turn, session.state == .idle, previous == .working {
+        } else if delegation.scope == .turn, session.state == .idle, previous == .working, ownJob(session, now: now) == nil {
             stopDelegating(session, why: "it finished its task", tellSumi: true)
         }
     }
