@@ -15,3 +15,38 @@ if [ -n "$hits" ]; then
   exit 1
 fi
 echo "design tokens: ok"
+
+# A button or menu drawn as a bare symbol says nothing to VoiceOver, which reads the symbol's file
+# name at best. `.help` is not a name: every one needs an accessibilityLabel.
+python3 - <<'PY'
+import glob, re, sys
+
+unnamed = []
+for path in sorted(glob.glob("Sources/Tako/**/*.swift", recursive=True)):
+    source = open(path, encoding="utf-8").read()
+    for match in re.finditer(r"\blabel:\s*\{", source):
+        depth, end = 1, match.end()
+        while depth and end < len(source):
+            depth += {"{": 1, "}": -1}.get(source[end], 0)
+            end += 1
+        label = source[match.end():end - 1]
+        if "Image(systemName" not in label or re.search(r"\b(Text|Label|SectionHeader)\(", label):
+            continue
+        # The control's modifiers: lines that start with a dot, and whatever those lines leave open.
+        rest, modifiers, still_open = source[end:].split("\n"), [], 0
+        for number, line in enumerate(rest):
+            text = line.strip()
+            if number and not still_open and not text.startswith((".", "//", "}")):
+                break
+            if text.startswith("}") and not still_open:
+                break
+            modifiers.append(text)
+            still_open += sum(line.count(c) for c in "{(") - sum(line.count(c) for c in "})")
+        if "accessibilityLabel" not in label + "\n".join(modifiers):
+            unnamed.append(f"{path}:{source.count(chr(10), 0, match.start()) + 1}")
+if unnamed:
+    print("Symbol-only controls without an .accessibilityLabel:")
+    print("\n".join(unnamed))
+    sys.exit(1)
+print("control names: ok")
+PY

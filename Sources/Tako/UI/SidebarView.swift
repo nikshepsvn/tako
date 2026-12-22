@@ -19,6 +19,11 @@ struct SidebarView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Space.xxs) {
+                        if !store.interruptedSessions.isEmpty {
+                            InterruptedRow(labels: store.interruptedSessions.map(\.label),
+                                           resume: { store.continueInterrupted() }, dismiss: { store.dismissInterrupted() })
+                                .padding(.top, Space.m)
+                        }
                         ForEach(store.projects, id: \.name) { project in
                             header(project.name, count: project.agents.count)
                             ForEach(project.agents) { session in
@@ -38,7 +43,7 @@ struct SidebarView: View {
                             ForEach(store.utilities) { UtilityRow(session: $0, store: store, actions: actions).id($0.id) }
                         }
                         if !store.recentlyClosed.isEmpty { recentlyClosed }
-                        if store.sessions.isEmpty && store.recentlyClosed.isEmpty {
+                        if store.sessions.isEmpty && store.recentlyClosed.isEmpty && !store.restoration.isUnderWay {
                             Text("Agents you start appear here, grouped by project.")
                                 .font(Typeface.callout)
                                 .foregroundStyle(Tone.muted)
@@ -118,6 +123,7 @@ private struct RowChrome: ViewModifier {
     var waiting = false
     let action: () -> Void
     @State private var hovering = false
+    @FocusState private var focused: Bool
 
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: Radius.row, style: .continuous) }
     private var rowFill: Color { selected || waiting ? Tone.raised : hovering ? Tone.surface : .clear }
@@ -137,6 +143,16 @@ private struct RowChrome: ViewModifier {
             .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
             .onHover { hovering = $0 }
             .onTapGesture(perform: action)
+            // Reached with Tab like a button, when macOS has keyboard navigation on. A click never
+            // takes the focus, which belongs to the terminal.
+            .focusable(interactions: .activate)
+            .focused($focused)
+            .focusEffectDisabled()
+            .overlay(shape.strokeBorder(focused ? Tone.focus : .clear))
+            .onKeyPress(keys: [.return, .space], phases: .down) { _ in
+                action()
+                return .handled
+            }
             .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction(.default, action)
     }
@@ -146,6 +162,7 @@ struct AgentRow: View {
     @ObservedObject var session: TerminalSession
     let store: SessionStore
     let actions: SessionActions
+    @State private var answerError: String?
 
     private var selected: Bool { store.selectedID == session.id }
 
@@ -183,7 +200,7 @@ struct AgentRow: View {
                     if let expired = session.expiredRequest {
                         ExpiredRequestNote(expired: expired, compact: true) { store.select(session) }
                     }
-                    ApprovalStrip(session: session, store: store, actions: actions)
+                    ApprovalStrip(session: session, store: store, actions: actions, error: answerError, answer: answer)
                 } else if let line = detailLine {
                     Text(line.text)
                         .font(line.mono ? Typeface.codeSmall : Typeface.callout)
@@ -202,7 +219,29 @@ struct AgentRow: View {
         .opacity(session.isMinimized ? 0.6 : 1)
         .help(tooltip)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(session.label), \(session.statusWord)")
+        .accessibilityLabel(session.spokenReadout)
+        .accessibilityActions {
+            if asksPermission {
+                Button(session.pendingPlan != nil ? "Approve Plan" : session.asksTrust ? "Trust Folder" : "Allow") { answer(.approve) }
+                Button(session.pendingPlan != nil ? "Keep Planning" : "Deny") { answer(.deny) }
+                Button("Show") { store.select(session) }
+            }
+        }
+    }
+
+    /// The row shows Allow and Deny: waiting, and not on a question or a dead start.
+    private var asksPermission: Bool {
+        session.state.needsAttention && startupExit == nil && (session.pendingQuestion == nil || session.pendingPlan != nil || session.asksTrust)
+    }
+
+    private func answer(_ choice: PromptAnswer) {
+        let reason = choice == .deny && session.pendingPlan != nil ? "Keep planning; the user wants to refine the plan before you start." : nil
+        switch store.pressAnswer(session, choice, reason: reason) {
+        case .success: answerError = nil
+        case .failure(let failure):
+            answerError = failure.description
+            store.select(session)
+        }
     }
 
     private var isExited: Bool {
@@ -471,16 +510,26 @@ private struct ApprovalStrip: View {
     @ObservedObject var session: TerminalSession
     let store: SessionStore
     let actions: SessionActions
-    @State private var error: String?
+    let error: String?
+    let answer: (PromptAnswer) -> Void
 
-    private var asksTrust: Bool { session.state == .needsInput(TerminalSession.trustReason) }
+    private var asksTrust: Bool { session.asksTrust }
 
     var body: some View {
-        // A question shows what was asked; only permission requests get Allow / Deny.
-        if let question = session.pendingQuestion, session.pendingPlan == nil, !asksTrust {
-            QuestionCard(session: session, store: store, question: question)
-        } else {
-            permissionCard
+        VStack(alignment: .leading, spacing: Space.xs) {
+            if let place = session.approvalPlace?.text {
+                Text(place)
+                    .font(Typeface.micro.monospacedDigit())
+                    .foregroundStyle(Palette.attention)
+                    .help("This agent has more than one request waiting. The next appears when you answer this one.")
+            }
+            // A question shows what was asked; only permission requests get Allow / Deny.
+            if let question = session.pendingQuestion, session.pendingPlan == nil, !asksTrust {
+                QuestionCard(session: session, store: store, question: question)
+            } else {
+                // The row speaks the request and carries these buttons as its own named actions.
+                permissionCard.accessibilityHidden(true)
+            }
         }
     }
 
@@ -491,15 +540,20 @@ private struct ApprovalStrip: View {
                     .font(Typeface.callout)
                     .foregroundStyle(Tone.text)
                     .lineLimit(2)
-            } else if let request = session.pendingRequest {
-                Text(request)
-                    .font(Typeface.codeSmall)
-                    .foregroundStyle(Tone.text)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                    .help(request)
+                ShowMoreButton(title: "Read the plan (\(lineCount(plan)))") { actions.showPlan(session) }
+            } else if let request = session.pendingDetail {
+                RequestText(request: request, open: Binding(
+                    get: { session.openedRequest?.id == request.id },
+                    set: { session.openedRequest = $0 ? OpenedRequest(id: request.id) : nil }))
             } else {
-                Text(session.state.detail ?? "Waiting for you").font(Typeface.callout).foregroundStyle(Tone.muted)
+                Text(session.pendingRequest ?? session.state.detail ?? "Waiting for you")
+                    .font(Typeface.callout)
+                    .foregroundStyle(Tone.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                // Read off the agent's screen or its notice, which can say less than it is asking.
+                if !TerminalSession.isUsersOwn(session.state.detail ?? "") {
+                    ShowMoreButton(title: "Only the terminal shows the whole request") { store.select(session) }
+                }
             }
             HStack(spacing: Space.xs) {
                 Button(session.pendingPlan != nil ? "Approve Plan" : asksTrust ? "Trust Folder" : "Allow") { answer(.approve) }
@@ -524,6 +578,10 @@ private struct ApprovalStrip: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .help("More")
+                .accessibilityLabel("More answers")
+            }
+            if let opened = session.openedRequest, opened.byAllow != nil, opened.id == session.pendingDetail?.id {
+                Text(SessionStore.readFirst).font(Typeface.caption).foregroundStyle(Palette.attention)
             }
             if let error {
                 Text(error).font(Typeface.caption).foregroundStyle(Tone.muted)
@@ -537,14 +595,9 @@ private struct ApprovalStrip: View {
         return "Plan ready: " + title
     }
 
-    private func answer(_ choice: PromptAnswer) {
-        let reason = choice == .deny && session.pendingPlan != nil ? "Keep planning; the user wants to refine the plan before you start." : nil
-        switch store.answer(session, choice, reason: reason) {
-        case .success: error = nil
-        case .failure(let failure):
-            error = failure.description
-            store.select(session)
-        }
+    private func lineCount(_ text: String) -> String {
+        let count = text.split(separator: "\n", omittingEmptySubsequences: false).count
+        return "\(count) line\(count == 1 ? "" : "s")"
     }
 }
 
@@ -770,8 +823,7 @@ private struct Composer: View {
     @ObservedObject var store: SessionStore
     let actions: SessionActions
     @State private var text = ""
-    @State private var claude = 1
-    @State private var codex = 0
+    @State private var agents = ComposerAgents()
     @State private var mode: PermissionMode? = AppSettings.defaultMode
     @State private var folder: String?
     @FocusState private var focused: Bool
@@ -785,21 +837,9 @@ private struct Composer: View {
         return Array(NSOrderedSet(array: roots).array as? [String] ?? [])
     }
 
-    private var kinds: [SessionKind] {
-        Array(repeating: SessionKind.claude, count: claude) + Array(repeating: SessionKind.codex, count: codex)
-    }
+    private var kinds: [SessionKind] { agents.kinds }
 
     private var canSend: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !kinds.isEmpty }
-
-    private var agentTitle: String {
-        switch (claude, codex) {
-        case (1, 0): return "Claude"
-        case (0, 1): return "Codex"
-        case (_, 0): return "\(claude) × Claude"
-        case (0, _): return "\(codex) × Codex"
-        default: return "Claude + Codex"
-        }
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s) {
@@ -812,18 +852,16 @@ private struct Composer: View {
                 .accessibilityLabel("Task for a new agent")
             HStack(spacing: Space.xs) {
                 Menu {
-                    Button("Claude Code") { claude = 1; codex = 0 }
-                    Button("Codex") { claude = 0; codex = 1 }
-                    Button("Claude and Codex, Side by Side") { claude = 1; codex = 1 }
+                    Button("Claude Code") { agents = ComposerAgents() }
+                    Button("Codex") { agents = ComposerAgents(claude: 0, codex: 1) }
+                    Button("Antigravity") { agents = ComposerAgents(claude: 0, agy: 1) }
+                    Button("Claude and Codex, Side by Side") { agents = ComposerAgents(codex: 1) }
                     Divider()
-                    Picker("Claude Agents", selection: $claude) {
-                        ForEach(0...4, id: \.self) { Text($0 == 0 ? "None" : "\($0)").tag($0) }
-                    }
-                    Picker("Codex Agents", selection: $codex) {
-                        ForEach(0...4, id: \.self) { Text($0 == 0 ? "None" : "\($0)").tag($0) }
-                    }
+                    countPicker("Claude Agents", $agents.claude)
+                    countPicker("Codex Agents", $agents.codex)
+                    countPicker("Antigravity Agents", $agents.agy)
                 } label: {
-                    Text(agentTitle).foregroundStyle(kinds.count == 1 ? kinds[0].tint : Tone.text)
+                    Text(agents.title).foregroundStyle(kinds.count == 1 ? kinds[0].tint : Tone.text)
                 }
                 .tint(kinds.count == 1 ? kinds[0].tint : Tone.text)
                 .fixedSize()
@@ -841,6 +879,7 @@ private struct Composer: View {
                 .tint(mode == nil ? Tone.faint : Tone.text)
                 .fixedSize()
                 .help(mode.map { "\($0.title): \($0.detail)" } ?? "Permissions: as configured in the agent")
+                .accessibilityLabel("Permissions: " + (mode?.title ?? "as configured"))
                 Menu {
                     ForEach(folders, id: \.self) { dir in Button(abbreviateHome(dir)) { folder = dir } }
                     if !folders.isEmpty { Divider() }
@@ -883,8 +922,18 @@ private struct Composer: View {
     private func submit() {
         let task = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !task.isEmpty, !kinds.isEmpty else { return }
-        actions.dispatch(task, kinds, targetFolder, mode.map { AgentOptions(mode: $0) })
+        let sent = text
         text = ""
+        actions.dispatch(task, kinds, targetFolder, mode.map { AgentOptions(mode: $0) }) { started in
+            // Nothing took the task, so it goes back, in front of anything typed since.
+            if !started { text = text.isEmpty ? sent : sent + "\n" + text }
+        }
+    }
+
+    private func countPicker(_ title: String, _ count: Binding<Int>) -> some View {
+        Picker(title, selection: count) {
+            ForEach(0...4, id: \.self) { Text($0 == 0 ? "None" : "\($0)").tag($0) }
+        }
     }
 
     private func chooseFolder() {
@@ -1293,8 +1342,8 @@ struct SessionActions {
     var showPlan: (TerminalSession) -> Void = { _ in }
     /// Keeps one racing agent's work and closes the others, after confirming.
     var pickWinner: (TerminalSession) -> Void = { _ in }
-    /// Starts agents on a task from the sidebar composer: (task, kinds, folder, options).
-    var dispatch: (String, [SessionKind], String, AgentOptions?) -> Void = { _, _, _, _ in }
+    /// Starts agents on a task from the sidebar composer: (task, kinds, folder, options, whether any started).
+    var dispatch: (String, [SessionKind], String, AgentOptions?, @escaping @MainActor (Bool) -> Void) -> Void = { _, _, _, _, _ in }
     /// The sidebar footer's and top bar's window controls.
     var toggleSidebar: () -> Void = {}
     var toggleInspector: () -> Void = {}

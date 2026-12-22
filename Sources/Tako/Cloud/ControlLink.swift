@@ -248,15 +248,8 @@ final class ControlLink {
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
             task.arguments = args
-            let pipe = Pipe()
-            task.standardOutput = pipe
-            task.standardError = FileHandle.nullDevice
-            task.standardInput = FileHandle.nullDevice
-            guard (try? task.run()) != nil else { return nil }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            task.waitUntilExit()
-            guard task.terminationStatus == 0 else { return nil }
-            return ControlLink.liveSessions(String(decoding: data, as: UTF8.self))
+            guard let result = try? ChildProcess.run(task), result.succeeded else { return nil }
+            return ControlLink.liveSessions(String(decoding: result.output, as: UTF8.self))
         }.value
     }
 }

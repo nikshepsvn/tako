@@ -24,15 +24,25 @@ func runBrowserMCP(port: Int) -> Never {
 private final class BrowserProxy: @unchecked Sendable {
     /// Where chrome-devtools-mcp attaches; follows the browser if it had to take another port.
     private var browserURL: String
-    /// The agent's handshake, replayed to each server that is started.
-    private var handshake: [String] = []
     private var staticTools: [String: Any] = [:]
     private let outputLock = NSLock()
     private let stateLock = NSLock()
     /// Held while the browser and server are started, so concurrent first calls start one.
     private let startLock = NSLock()
 
+    /// Writes to the server come from the read loop (cancellations) and from the call queue.
+    private let inputLock = NSLock()
+    /// Tool calls run here, one after another, so the read loop stays free for pings and
+    /// cancellations while one waits for Chromium or the server.
+    private let calls = DispatchQueue(label: "dev.tako.browser-mcp.calls")
+    private let running = DispatchGroup()
+
     // Guarded by stateLock.
+    /// The agent's handshake, replayed to each server that is started.
+    private var handshake: [String] = []
+    /// Calls waiting their turn, and those among them the agent has cancelled.
+    private var queued: Set<String> = []
+    private var cancelled: Set<String> = []
     private var child: Process?
     private var toChild: FileHandle?
     /// Agent requests the running server hasn't answered, by id key; failed if it exits.
@@ -40,7 +50,7 @@ private final class BrowserProxy: @unchecked Sendable {
     private var hiddenReplies: [String: [String: Any]] = [:]
     private var hiddenWaiters: [String: DispatchSemaphore] = [:]
     private var rewrites: [String: Rewrite] = [:]
-    private var labelsByPage: [Int: String] = [:]
+    private var pages = BrowserPages()
     private var ownLabel: String?
     /// A different endpoint Tako reported while the server was running; the next call restarts there.
     private var movedEndpoint: String?
@@ -57,7 +67,7 @@ private final class BrowserProxy: @unchecked Sendable {
     private static let idleLimit: TimeInterval = 600
     private var mapRefreshedAt = Date.distantPast
 
-    private enum Rewrite { case initialize, toolsList, listPages }
+    private enum Rewrite { case initialize, toolsList, listPages, input(String) }
 
     init(port: Int) {
         browserURL = "http://127.0.0.1:\(port)"
@@ -96,6 +106,8 @@ private final class BrowserProxy: @unchecked Sendable {
         while let line = readLine(strippingNewline: false) {
             handleAgentLine(line, capture: capture)
         }
+        // Whoever pipes calls in and closes its end still gets them sent.
+        _ = running.wait(timeout: .now() + 20)
         idle.cancel()
         watch.cancel()
         shutDown(grace: 3)
@@ -144,7 +156,7 @@ private final class BrowserProxy: @unchecked Sendable {
         Thread.detachNewThread { [self] in relayChildOutput(from: output, of: process) }
         // Their replies are ours to swallow: the agent already got them. The first start may
         // include npx downloading the package.
-        for line in handshake {
+        for line in withState({ self.handshake }) {
             guard var message = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }
             guard message["id"] != nil else {
                 sendToChild(line)
@@ -206,7 +218,7 @@ private final class BrowserProxy: @unchecked Sendable {
             let orphans = Array(self.pending.values), waiters = Array(self.hiddenWaiters.values)
             for key in self.pending.keys { self.rewrites[key] = nil }
             // A new server numbers its pages afresh.
-            self.labelsByPage = [:]
+            self.pages.current = [:]
             self.pending = [:]
             self.hiddenWaiters = [:]
             return (orphans, waiters)
@@ -225,8 +237,11 @@ private final class BrowserProxy: @unchecked Sendable {
             sendToChild(line)
             return
         }
-        if ["initialize", "notifications/initialized", "logging/setLevel"].contains(method) { handshake.append(line) }
+        if ["initialize", "notifications/initialized", "logging/setLevel"].contains(method) {
+            withState { self.handshake.append(line) }
+        }
         guard let id = message["id"] else {
+            if method == "notifications/cancelled", let request = (message["params"] as? [String: Any])?["requestId"] { cancel(request) }
             sendToChild(line)
             return
         }
@@ -242,7 +257,7 @@ private final class BrowserProxy: @unchecked Sendable {
         case "ping":
             writeToAgent(["jsonrpc": "2.0", "id": id, "result": [String: Any]()])
         case "tools/call":
-            handleToolCall(message, id: id)
+            enqueue(message, id: id)
         default:
             if serverRunning {
                 forward(message, id: id)
@@ -254,15 +269,47 @@ private final class BrowserProxy: @unchecked Sendable {
         }
     }
 
+    private func enqueue(_ message: [String: Any], id: Any) {
+        let key = mcpRequestKey(id)
+        withState { _ = self.queued.insert(key) }
+        calls.async(group: running) { [self] in
+            let dropped = withState { () -> Bool in
+                self.queued.remove(key)
+                return self.cancelled.remove(key) != nil
+            }
+            if !dropped { handleToolCall(message, id: id) }
+        }
+    }
+
+    /// A call still waiting its turn is dropped. One already with the server is no longer waited
+    /// for; the server is told too, and never answers it.
+    private func cancel(_ id: Any) {
+        let key = mcpRequestKey(id)
+        withState {
+            if self.queued.contains(key) { self.cancelled.insert(key) }
+            self.pending[key] = nil
+            self.rewrites[key] = nil
+        }
+    }
+
     private func handleToolCall(_ message: [String: Any], id: Any) {
         var message = message
         var params = message["params"] as? [String: Any] ?? [:]
+        switch BrowserToolList.unfolded(params) {
+        case .success(let known): params = known
+        case .failure(let error): return replyError(id: id, error.message)
+        }
+        message["params"] = params
         let tool = params["name"] as? String ?? ""
         startLock.lock()
-        guard let (own, fresh) = ensureBrowser(tool: tool) else {
+        let own: String, fresh: Bool
+        switch ensureBrowser(tool: tool) {
+        case .success(let browser):
+            own = browser.label
+            fresh = browser.fresh
+        case .failure(let error):
             startLock.unlock()
-            replyError(id: id, "Tako's browser isn't available right now. Ask the user to check the browser in Tako.")
-            return
+            return replyError(id: id, "Tako's browser isn't available: \(error.message)")
         }
         guard serverRunning || startServer() else {
             startLock.unlock()
@@ -290,16 +337,24 @@ private final class BrowserProxy: @unchecked Sendable {
             if staleMap() || ownPage(active) == nil { untagged = refreshPageMap() }
             // The refresh's mark names the agent's browser anew (another one if the user closed it).
             let mine = withState { self.ownLabel } ?? own
-            let requested = arguments["pageId"] as? Int
+            var requested: Int?
+            if let given = arguments["pageId"], !(given is NSNull) {
+                switch withState({ self.pages.resolve(given) }) {
+                case .success(let page): requested = page
+                case .failure(let error): return replyError(id: id, error.message)
+                }
+            }
             // Selecting another agent's browser is allowed (like naming it in any call), but only
             // the agent's own tabs become its default page.
             if tool == "select_page", let requested, let chosen = label(ofPage: requested),
                chosen == mine || withState({ self.openedLabels.contains(chosen) }) {
                 withState { self.activeLabel = chosen }
             }
-            // Explicitly naming another Tako browser is allowed; anything else means "mine"
-            // (the tab the agent last opened or selected, else its first browser).
-            if requested == nil || label(ofPage: requested!) == nil {
+            // Naming another Tako browser is allowed; without a pageId it's the agent's own (the
+            // tab it last opened or selected, else its first browser).
+            if let requested {
+                arguments["pageId"] = requested
+            } else {
                 var found = ownPage(active) ?? ownPage(mine)
                 // A page mid-load has no tag yet: give it a moment rather than restarting the server.
                 if found == nil, untagged > 0 {
@@ -322,6 +377,7 @@ private final class BrowserProxy: @unchecked Sendable {
             }
             params["arguments"] = arguments
             message["params"] = params
+            track(id, .input(tool))
         }
         forward(message, id: id)
     }
@@ -332,10 +388,12 @@ private final class BrowserProxy: @unchecked Sendable {
         req.from = callerSession
         req.text = "new_tab"
         req.command = arguments["url"] as? String
-        guard let response = try? sendControlRequest(req, timeout: 30), response.ok, let label = response.text else {
-            replyError(id: id, "Couldn't open a tab in Tako. Ask the user to check the browser.")
-            return
+        let response: ControlResponse
+        switch askTako(req, timeout: 30) {
+        case .success(let reply): response = reply
+        case .failure(let error): return replyError(id: id, "Couldn't open a tab: \(error.message)")
         }
+        guard let label = response.text else { return replyError(id: id, "Tako didn't say which tab it opened; see list_pages.") }
         withState {
             self.openedLabels.insert(label)
             self.closedLabels.remove(label)
@@ -348,17 +406,27 @@ private final class BrowserProxy: @unchecked Sendable {
             return
         }
         refreshPageMap(alreadyMarked: true)
-        let page = ownPage(label).map { " (pageId \($0))" } ?? ""
-        replyText(id: id, "Opened a new tab @\(label)\(page). It is now your default page; tools act on it unless you pass another pageId.")
+        // The server numbered every page again, so the agent is told all the numbers again.
+        let listing = withState { () -> String in
+            self.pages.tell()
+            return self.pages.listing
+        }
+        replyText(id: id, (["Opened a new tab @\(label). It is now your default page. Page numbers now: \(listing)."]
+            + [response.note].compactMap { $0 }).joined(separator: "\n"))
     }
 
     /// close_page: only tabs this agent opened. Its first browser and other agents' stay.
     private func closeTab(_ arguments: [String: Any], id: Any, own: String) {
         refreshPageMap()
-        guard let page = arguments["pageId"] as? Int, let label = label(ofPage: page) else {
-            replyError(id: id, "Pass the pageId of a tab you opened (see list_pages).")
-            return
+        guard let given = arguments["pageId"], !(given is NSNull) else {
+            return replyError(id: id, "Pass the pageId of a tab you opened (see list_pages).")
         }
+        let page: Int
+        switch withState({ self.pages.resolve(given) }) {
+        case .success(let found): page = found
+        case .failure(let error): return replyError(id: id, error.message)
+        }
+        guard let label = label(ofPage: page) else { return replyError(id: id, "That page just closed.") }
         guard label != own, withState({ self.openedLabels.contains(label) }) else {
             replyError(id: id, label == own
                 ? "That's your main browser; it stays open. Close only tabs you opened with new_page."
@@ -369,9 +437,8 @@ private final class BrowserProxy: @unchecked Sendable {
         req.from = callerSession
         req.text = "close_tab"
         req.target = label
-        guard let response = try? sendControlRequest(req, timeout: 10), response.ok else {
-            replyError(id: id, "Tako couldn't close @\(label).")
-            return
+        if case .failure(let error) = askTako(req, timeout: 10) {
+            return replyError(id: id, "Tako couldn't close @\(label): \(error.message)")
         }
         withState {
             self.openedLabels.remove(label)
@@ -403,10 +470,20 @@ private final class BrowserProxy: @unchecked Sendable {
 
     // MARK: - Tako
 
+    /// Tako's reply, or its own words for why not.
+    private func askTako(_ request: ControlRequest, timeout: Int) -> Result<ControlResponse, MCPToolError> {
+        do {
+            let response = try sendControlRequest(request, timeout: timeout)
+            return response.ok ? .success(response) : .failure(MCPToolError(message: response.error ?? "Tako refused"))
+        } catch {
+            return .failure(MCPToolError(message: (error as? SocketClientError)?.advice ?? "\(error)"))
+        }
+    }
+
     /// Starts Chromium and this agent's browser when there is no server yet (blocking only that
     /// call), learning its endpoint; afterwards just reports the action for the
     /// "@agent · click" indicator. `fresh` means the page map has to be learned again.
-    private func ensureBrowser(tool: String) -> (label: String, fresh: Bool)? {
+    private func ensureBrowser(tool: String) -> Result<(label: String, fresh: Bool), MCPToolError> {
         var req = ControlRequest(cmd: .browser)
         req.from = callerSession
         req.text = tool
@@ -426,14 +503,14 @@ private final class BrowserProxy: @unchecked Sendable {
                     withState { self.movedEndpoint = endpoint }
                 }
             }
-            return (ownLabel, false)
+            return .success((ownLabel, false))
         }
-        guard let response = try? sendControlRequest(req, timeout: 30), response.ok, let label = response.text else {
-            return nil
+        return askTako(req, timeout: 30).flatMap { response in
+            guard let label = response.text else { return .failure(MCPToolError(message: "Tako didn't name your browser")) }
+            if let endpoint = response.endpoint { browserURL = endpoint }
+            withState { self.ownLabel = label }
+            return .success((label, true))
         }
-        if let endpoint = response.endpoint { browserURL = endpoint }
-        withState { self.ownLabel = label }
-        return (label, true)
     }
 
     /// Learns which chrome-devtools-mcp page number is which Tako browser: Tako tags
@@ -451,7 +528,7 @@ private final class BrowserProxy: @unchecked Sendable {
             }
         }
         guard let listing = hiddenCall("list_pages", [:]) else { return 0 }
-        let previous = withState { self.labelsByPage }
+        let previous = withState { self.pages.current }
         var map: [Int: String] = [:]
         var untagged = 0
         for page in pageNumbers(in: listing) {
@@ -464,15 +541,15 @@ private final class BrowserProxy: @unchecked Sendable {
             if let known = previous[page] { map[page] = known }
         }
         withState {
-            self.labelsByPage = map
+            self.pages.current = map
             self.mapRefreshedAt = Date()
         }
         return untagged
     }
 
     private func staleMap() -> Bool { withState { Date().timeIntervalSince(self.mapRefreshedAt) > 15 } }
-    private func ownPage(_ label: String) -> Int? { withState { self.labelsByPage.first { $0.value == label }?.key } }
-    private func label(ofPage page: Int) -> String? { withState { self.labelsByPage[page] } }
+    private func ownPage(_ label: String) -> Int? { withState { self.pages.number(of: label) } }
+    private func label(ofPage page: Int) -> String? { withState { self.pages.current[page] } }
     private func pageScoped(_ tool: String) -> Bool { withState { self.pageScopedTools.contains(tool) } }
 
     // MARK: - Hidden calls
@@ -538,48 +615,20 @@ private final class BrowserProxy: @unchecked Sendable {
         guard var result = message["result"] as? [String: Any] else { return message }
         switch rewrite {
         case .initialize:
-            let note = "Each Tako agent has its own browser, shown to the user as a session. Tools act on yours by default, so leave out pageId. new_page opens another tab (a browser under you in Tako) and makes it the default; close_page closes only tabs you opened. list_pages names every Tako browser by @label; pass another browser's pageId only when you mean to use it."
+            let note = BrowserToolList.instructions
             let existing = result["instructions"] as? String
             result["instructions"] = existing.map { note + "\n\n" + $0 } ?? note
         case .toolsList:
-            var tools = result["tools"] as? [[String: Any]] ?? []
-            var scoped: Set<String> = []
-            for index in tools.indices {
-                guard var schema = tools[index]["inputSchema"] as? [String: Any],
-                      var properties = schema["properties"] as? [String: Any], properties["pageId"] != nil else { continue }
-                let name = tools[index]["name"] as? String ?? ""
-                // close_page keeps pageId required: defaulting it would close your own browser.
-                if name == "close_page" { continue }
-                scoped.insert(name)
-                schema["required"] = (schema["required"] as? [String] ?? []).filter { $0 != "pageId" }
-                if var pageId = properties["pageId"] as? [String: Any] {
-                    pageId["description"] = "Optional. Defaults to your own Tako browser; pass another page's id (see list_pages) to use that browser."
-                    properties["pageId"] = pageId
-                }
-                schema["properties"] = properties
-                tools[index]["inputSchema"] = schema
-            }
-            for index in tools.indices {
-                switch tools[index]["name"] as? String {
-                case "new_page":
-                    tools[index]["description"] = "Open a new tab in your own Tako browser (shown under you in Tako) and load a URL. It becomes your default page."
-                    if var schema = tools[index]["inputSchema"] as? [String: Any], var properties = schema["properties"] as? [String: Any] {
-                        properties["background"] = nil
-                        properties["isolatedContext"] = nil
-                        schema["properties"] = properties
-                        tools[index]["inputSchema"] = schema
-                    }
-                case "close_page":
-                    tools[index]["description"] = "Close a tab you opened with new_page. Your first browser and other agents' browsers can't be closed."
-                default: break
-                }
-            }
-            withState { self.pageScopedTools = scoped }
-            result["tools"] = tools
+            let offered = BrowserToolList.offered(result["tools"] as? [[String: Any]] ?? [])
+            withState { self.pageScopedTools = offered.pageScoped }
+            result["tools"] = offered.tools
         case .listPages:
             let own = withState { self.ownLabel }
             let (opened, closed) = withState { (self.openedLabels, self.closedLabels) }
-            let labels = withState { self.labelsByPage }
+            let labels = withState { () -> [Int: String] in
+                self.pages.tell()
+                return self.pages.current
+            }
             if var content = result["content"] as? [[String: Any]] {
                 for index in content.indices {
                     guard let text = content[index]["text"] as? String else { continue }
@@ -591,6 +640,12 @@ private final class BrowserProxy: @unchecked Sendable {
                 }
                 result["content"] = content
             }
+        case .input(let tool):
+            guard result["isError"] as? Bool == true, var content = result["content"] as? [[String: Any]],
+                  let advice = BrowserToolList.inputAdvice(tool: tool, error: content.compactMap { $0["text"] as? String }.joined(separator: "\n"))
+            else { return message }
+            content.append(["type": "text", "text": advice])
+            result["content"] = content
         }
         message["result"] = result
         return message
@@ -616,6 +671,8 @@ private final class BrowserProxy: @unchecked Sendable {
     @discardableResult
     private func sendToChild(_ line: String) -> Bool {
         guard let handle = withState({ self.toChild }) else { return false }
+        inputLock.lock()
+        defer { inputLock.unlock() }
         return (try? handle.write(contentsOf: Data(line.utf8))) != nil
     }
 

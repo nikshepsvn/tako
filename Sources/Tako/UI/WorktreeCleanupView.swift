@@ -25,6 +25,16 @@ struct WorktreeContext: Sendable {
 }
 
 enum WorktreeScanner {
+    /// Every repository that may hold an agent's worktree: the open sessions', those Tako recorded
+    /// making one in, and the closed agents'. Runs Git, so off the main thread.
+    static func roots(open: [String], ledger: [WorktreeRecord], closed: [LaunchSpec]) -> [String] {
+        var roots = Set(open).union(ledger.compactMap(\.root))
+        for spec in closed where spec.isWorktree && !roots.contains(expandTilde(spec.cwd)) {
+            if let root = SessionStore.repositoryRoot(of: spec) { roots.insert(root) }
+        }
+        return roots.sorted()
+    }
+
     static func scan(repoRoots: [String], inUse: Set<String>, context: WorktreeContext = WorktreeContext(),
                      ledger: [WorktreeRecord] = [], now: Date = Date()) -> [WorktreeEntry] {
         var entries: [WorktreeEntry] = []
@@ -61,6 +71,8 @@ enum WorktreeScanner {
 
 struct WorktreeCleanupView: View {
     let repoRoots: [String]
+    /// Closed agents, whose projects may have no session open any more.
+    var closed: [LaunchSpec] = []
     let inUse: Set<String>
     /// Worktree path → ids of the sessions that ran there, so archiving drops their checkpoints.
     var sessionIDs: [String: [String]] = [:]
@@ -165,9 +177,11 @@ struct WorktreeCleanupView: View {
 
     private func reload() async {
         loading = true
-        let roots = repoRoots, used = inUse, context = context
+        let open = repoRoots, closed = closed, used = inUse, context = context
         let scanned = await Task.detached { () -> ([WorktreeEntry], [(date: Date, text: String)]) in
-            let entries = WorktreeScanner.scan(repoRoots: roots, inUse: used, context: context, ledger: WorktreeLedger.load())
+            let ledger = WorktreeLedger.load()
+            let roots = WorktreeScanner.roots(open: open, ledger: ledger, closed: closed)
+            let entries = WorktreeScanner.scan(repoRoots: roots, inUse: used, context: context, ledger: ledger)
             let recent = WorktreeJanitor.recentActions(since: Date().addingTimeInterval(-WorktreeJanitor.keepFor))
             return (entries, recent)
         }.value

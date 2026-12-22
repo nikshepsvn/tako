@@ -158,6 +158,8 @@ struct PendingApproval {
     let summary: String
     /// The whole request (full command, absolute path), which Sumi's guard checks.
     var request = ""
+    /// Set when the agent didn't say what it asks to run or which file to change.
+    var unnamed: String?
     let suggestions: Any?
     let createdAt = Date()
     let reply: ControlServer.Reply

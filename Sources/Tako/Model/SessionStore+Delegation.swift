@@ -268,10 +268,12 @@ extension SessionStore {
         }
         let request = approval?.request ?? pending ?? waiting
         let summary = approval?.summary ?? waiting
-        if answer != .deny, let why = RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) {
+        let detail = session.pendingDetail, whole = detail?.forSumi
+        let unnamed = approval?.unnamed ?? detail?.unnamed
+        if answer != .deny, let why = unnamed ?? RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) {
             if phoneModeSince != nil {
                 guard userApproved else {
-                    return .failure(DelegationError("\(why): ask the user on their phone about exactly this request (\(summary)); "
+                    return .failure(DelegationError("\(why): ask the user on their phone about exactly this request (\(whole?.text ?? summary)); "
                         + "if they say yes, call answer_prompt again with user_approved true, otherwise deny"))
                 }
                 session.record(.note, "Approved from your phone: \(why) (\(summary))")
@@ -279,6 +281,14 @@ extension SessionStore {
                 escalate(session, why: "\(why) (\(summary))")
                 return .failure(DelegationError("left for the user: \(why)"))
             }
+        } else if answer != .deny, !(userApproved && phoneModeSince != nil), let detail, let whole, !whole.isWhole || !detail.isComplete {
+            let why = whole.isWhole ? "the agent didn't say what it would change" : "it's too long to show Sumi whole"
+            if phoneModeSince != nil {
+                return .failure(DelegationError("\(why): tell the user on their phone that part of it is missing and ask about this request (\(whole.text)); "
+                    + "if they say yes, call answer_prompt again with user_approved true, otherwise deny"))
+            }
+            escalate(session, why: "\(why) (\(summary))")
+            return .failure(DelegationError("left for the user: \(why), and nobody approves what they haven't read"))
         }
         let denial = answer == .deny ? (reason ?? "Sumi denied this on the user's behalf.") : nil
         // Sumi's own judgment isn't the user's to learn from; a yes it relays from their phone is.
@@ -509,8 +519,9 @@ extension SessionStore {
         guard approving, !userApproved, case .needsInput(let waiting) = session.state else { return nil }
         let approval = approvals[session.id]
         let request = approval?.request ?? session.pendingRequest ?? waiting
-        guard let why = RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) else { return nil }
-        return DelegationError("@\(session.label) is asking about \(why) (\(approval?.summary ?? waiting)): ask the user on their phone; if they say yes, call again with user_approved true")
+        guard let why = approval?.unnamed ?? session.pendingDetail?.unnamed
+            ?? RiskyRequest.reason(tool: approval?.toolName, request: request, workspace: session.spec.workPath) else { return nil }
+        return DelegationError("@\(session.label) is asking about \(why) (\(session.pendingDetail?.forSumi.text ?? approval?.summary ?? waiting)): ask the user on their phone; if they say yes, call again with user_approved true")
     }
 
     /// The normal needs-you, for a wait Sumi didn't take or left.
@@ -518,17 +529,20 @@ extension SessionStore {
         guard case .needsInput(let reason) = session.state else { return }
         if !userIsLooking(at: session) { session.unread = true }
         guard notifiesUser else { return }
-        notifier.post(session: session, title: "@\(session.label) needs you", body: reason, foreground: true, kind: .needsYou)
-        if let approval = approvals[session.id] {
-            notifier.postApproval(session: session, request: approval.summary, alwaysRule: alwaysRuleText(for: session))
+        // One wait, one banner: a held request's own says more, and has the buttons.
+        if approvals[session.id] != nil {
+            postApprovalBanner(session)
+        } else {
+            notifier.post(session: session, title: "@\(session.label) needs you", body: reason, foreground: true, kind: .needsYou)
         }
     }
 
-    /// The reason, plus the pending request when it says more, kept short for the digest.
+    /// The reason, plus the pending request when it says more: whole, since Sumi may approve it.
     func waitDescription(_ session: TerminalSession, reason: String) -> String {
         var text = reason
-        if let request = approvals[session.id]?.request ?? session.pendingRequest, !reason.contains(request) {
-            text += " · request: " + (request.count > 300 ? String(request.prefix(299)) + "…" : request)
+        if session.pendingQuestion?.mode != .options, let request = session.pendingDetail?.forSumi.text ?? session.pendingRequest,
+           !reason.contains(request) {
+            text += " · request: " + request
         }
         if let question = session.pendingQuestion, question.mode == .options {
             let item = question.items[0]

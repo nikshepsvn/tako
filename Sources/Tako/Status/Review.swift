@@ -10,28 +10,51 @@ enum Review {
         let patch: String
     }
 
-    /// The commit the agent's work is measured against: the merge-base with its base branch for
-    /// worktrees, otherwise HEAD (uncommitted changes only).
+    /// The commit the agent's work is measured against: where it left the branches it is meant to
+    /// land on (`OwnWork`) for worktrees, otherwise HEAD (uncommitted changes only).
     static func baseCommit(at path: String, base: String?) -> String? {
-        if let base, base != "HEAD", let mergeBase = runGit(["-C", path, "merge-base", "HEAD", base]), !mergeBase.isEmpty { return mergeBase }
-        return runGit(["-C", path, "rev-parse", "HEAD"])
+        if base == nil || base == "HEAD" { return runGit(["-C", path, "rev-parse", "HEAD"]) }
+        return ownWork(at: path, base: base)?.work.baseCommit
     }
 
+    private static func ownWork(at path: String, base: String?) -> (head: String, work: OwnWork)? {
+        guard let place = GitPlace.find(path),
+              let lines = runGit(["-C", path, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])?.split(separator: "\n").map(String.init),
+              lines.count == 2 else { return nil }
+        let branch = lines[1].hasPrefix("refs/heads/") ? String(lines[1].dropFirst("refs/heads/".count)) : nil
+        return OwnWork.read(at: path, place: place, head: lines[0], branch: branch, base: base).map { (lines[0], $0) }
+    }
+
+    /// The agent's own commits, newest first, one line each. Nil without a base to compare with.
+    static func ownCommits(at path: String, base: String?, limit: Int = 30) -> [String]? {
+        guard let base, base != "HEAD", let (head, work) = ownWork(at: path, base: base) else { return nil }
+        let known = work.targets.map(\.commit) + [work.baseCommit].compactMap { $0 }
+        return runGit(["-C", path, "log", "--oneline", "--no-decorate", "-n", "\(limit)", head, "--not"] + known)?
+            .split(separator: "\n").map(String.init)
+    }
+
+    /// Nil when git can't tell.
     static func diffStat(at path: String, base: String?) -> DiffStat? {
-        guard FileManager.default.fileExists(atPath: path), let commit = baseCommit(at: path, base: base) else { return nil }
-        let numstat = runGit(["-C", path, "diff", "--numstat", commit]) ?? ""
-        var added = 0, removed = 0, files = 0
+        guard let place = GitPlace.find(path), let status = WorkspaceStatus.read(at: path),
+              let work = OwnWork.read(at: path, place: place, head: status.head, branch: status.branch, base: base) else { return nil }
+        return diffStat(at: path, root: place.root, status: status, baseCommit: work.baseCommit, git: runGit)
+    }
+
+    /// The same from what was already read.
+    static func diffStat(at path: String, root: String, status: WorkspaceStatus, baseCommit: String?, git: GitRunner) -> DiffStat? {
+        guard let baseCommit else { return nil }
+        var stat = DiffStat(added: untrackedLines(status.untracked, at: root), removed: 0, files: status.untracked.count)
+        // Nothing committed since and nothing edited: git would only confirm it.
+        if baseCommit == status.head, status.changed.isEmpty { return stat }
+        guard let numstat = git(["-C", path, "diff", "--numstat", baseCommit]) else { return nil }
         for line in numstat.split(separator: "\n") {
             let parts = line.split(separator: "\t")
             guard parts.count >= 3 else { continue }
-            added += Int(parts[0]) ?? 0
-            removed += Int(parts[1]) ?? 0
-            files += 1
+            stat.added += Int(parts[0]) ?? 0
+            stat.removed += Int(parts[1]) ?? 0
+            stat.files += 1
         }
-        let untracked = untrackedFiles(at: path)
-        files += untracked.count
-        added += untrackedLines(untracked, at: path)
-        return DiffStat(added: added, removed: removed, files: files)
+        return stat
     }
 
     /// Lines in new files, for the ~10 s poll: only the first `maxFiles` files under `maxBytes`
@@ -53,26 +76,35 @@ enum Review {
     }
 
     static func fileDiffs(at path: String, base: String?, scope: Scope = .branch, ignoreWhitespace: Bool = false) -> [FileDiff] {
+        (try? changes(at: path, base: base, scope: scope, ignoreWhitespace: ignoreWhitespace).get()) ?? []
+    }
+
+    /// `fileDiffs`, or why git couldn't read them, so a failure never shows as "no changes".
+    static func changes(at path: String, base: String?, scope: Scope = .branch, ignoreWhitespace: Bool = false) -> Result<[FileDiff], ReviewError> {
         if case .turn(let from, let to) = scope {
-            return files(fromPatch: Checkpoints.diff(at: path, from: from, to: to, ignoreWhitespace: ignoreWhitespace))
+            return .success(files(fromPatch: Checkpoints.diff(at: path, from: from, to: to, ignoreWhitespace: ignoreWhitespace)))
         }
         let commit = scope == .uncommitted ? runGit(["-C", path, "rev-parse", "HEAD"]) : baseCommit(at: path, base: base)
-        guard let commit else { return [] }
+        // Not a repository, or one with no commit yet: there is nothing to compare with.
+        guard let commit, let root = GitPlace.find(path)?.root else { return .success([]) }
         // Renames off: each side is its own file, so every numstat path names a real file.
         var diff = ["-c", "core.quotePath=false", "-C", path, "diff", "--no-renames"]
         if ignoreWhitespace { diff.append("-w") }
-        let numstat = runGit(diff + ["--numstat", commit]) ?? ""
+        let listing = gitResult(diff + ["--numstat", commit], timeout: 60)
+        guard listing.succeeded else { return .failure(.git("Couldn't read the changes: " + listing.reason)) }
         // One process for every patch, split per file, instead of one `git diff` per file.
-        let patches = splitPatch(runGit(diff + [commit]) ?? "")
-        var result: [FileDiff] = numstat.split(separator: "\n").compactMap { line in
+        let whole = gitResult(diff + [commit], timeout: 60)
+        guard whole.succeeded else { return .failure(.git("Couldn't read the changes: " + whole.reason)) }
+        let patches = splitPatch(whole.output)
+        var result: [FileDiff] = listing.output.split(separator: "\n").compactMap { line in
             let parts = line.split(separator: "\t", maxSplits: 2)
             guard parts.count == 3 else { return nil }
             let file = String(parts[2])
             let patch = patches[file] ?? runGit(diff + [commit, "--", file]) ?? ""
             return FileDiff(path: file, added: Int(parts[0]) ?? 0, removed: Int(parts[1]) ?? 0, patch: patch)
         }
-        for file in untrackedFiles(at: path).prefix(200) {
-            let full = (path as NSString).appendingPathComponent(file)
+        for file in untrackedFiles(at: path).prefix(untrackedLimit) {
+            let full = (root as NSString).appendingPathComponent(file)
             let size = (try? FileManager.default.attributesOfItem(atPath: full))?[.size] as? Int ?? 0
             let content = size > 1_000_000 ? "(file too large to show)"
                 : (try? String(contentsOfFile: full, encoding: .utf8)) ?? "(binary or unreadable file)"
@@ -81,7 +113,7 @@ enum Review {
             if content.isEmpty || content.hasSuffix("\n") { lines.removeLast() }
             result.append(FileDiff(path: file, added: lines.count, removed: 0, patch: "new file\n@@ -0,0 +1,\(lines.count) @@\n" + lines.joined(separator: "\n")))
         }
-        return result
+        return .success(result)
     }
 
     /// Per-file diffs from one multi-file patch, counting lines as Git's numstat would.
@@ -126,15 +158,6 @@ enum Review {
         fileDiffs(at: path, base: base, scope: scope).map(\.patch).joined(separator: "\n")
     }
 
-    /// Pushes the current branch, setting its upstream the first time.
-    static func push(at path: String) -> Result<String, ReviewError> {
-        guard let branch = currentBranch(at: path), branch != "HEAD" else { return .failure(.git("not on a branch")) }
-        guard runGit(["-C", path, "push", "-u", "origin", branch]) != nil else {
-            return .failure(.git("git push failed (is there an origin remote?)"))
-        }
-        return .success("pushed \(branch)")
-    }
-
     /// Splits a multi-file unified diff into per-file patches keyed by path. A path git had to
     /// quote (tabs, newlines, quotes) is left out; callers fall back to diffing that file alone.
     static func splitPatch(_ patch: String) -> [String: String] {
@@ -170,62 +193,14 @@ enum Review {
         runGit(["-C", path, "rev-parse", "--abbrev-ref", "HEAD"])
     }
 
-    /// Commits everything in the workspace. Returns the short hash.
-    static func commit(at path: String, message: String) -> Result<String, ReviewError> {
-        guard runGit(["-C", path, "add", "-A"]) != nil else { return .failure(.git("git add failed")) }
-        guard commitStaged(at: path, message: message) else {
-            return .failure(.git("nothing to commit, or git commit failed"))
-        }
-        return .success(runGit(["-C", path, "rev-parse", "--short", "HEAD"]) ?? "")
-    }
-
-    /// Pushes the branch and opens a PR with `gh`. Returns the PR URL.
-    static func openPullRequest(at path: String, base: String?, title: String,
-                                body: String = "Opened from Tako.") -> Result<String, ReviewError> {
-        guard let branch = currentBranch(at: path), branch != "HEAD" else { return .failure(.git("not on a branch")) }
-        guard runGit(["-C", path, "push", "-u", "origin", branch]) != nil else { return .failure(.git("git push failed (is there an origin remote?)")) }
-        let gh = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"].first { FileManager.default.isExecutableFile(atPath: $0) }
-        guard let gh else { return .failure(.git("GitHub CLI (gh) not found")) }
-        var args = ["pr", "create", "--title", title, "--body", body, "--head", branch]
-        if let base { args += ["--base", base] }
-        guard let url = runProcess(gh, args, timeout: 60, environment: ProcessInfo.processInfo.environment.merging(["GIT_DIR": ""]) { a, _ in a }),
-              let line = url.split(separator: "\n").last else {
-            return .failure(.git("gh pr create failed"))
-        }
-        return .success(String(line))
-    }
-
-    /// Commits what's staged as the user, or, when Git has no identity for them, as Tako (the
-    /// identity checkpoints use), so a machine without user.email can still commit.
-    private static func commitStaged(at path: String, message: String) -> Bool {
-        Git.run(["commit", "-m", message], at: path) != nil
-            || Git.run(["commit", "-m", message], at: path, environment: Git.identity) != nil
-    }
-
-    /// Merges the agent's branch into its base in the main checkout. Refuses when the main
-    /// checkout is on another branch or has uncommitted work.
-    static func merge(branch: String, into base: String, mainRoot: String) -> Result<String, ReviewError> {
-        // A detached HEAD isn't a branch: "merging into HEAD" would land on whatever is checked out.
-        guard base != "HEAD" else { return .failure(.git("there's no base branch to merge into")) }
-        guard currentBranch(at: mainRoot) == base else { return .failure(.git("the main checkout isn't on \(base)")) }
-        guard (runGit(["-C", mainRoot, "status", "--porcelain"]) ?? "x").isEmpty else {
-            return .failure(.git("the main checkout has uncommitted changes"))
-        }
-        guard runGit(["-C", mainRoot, "merge", "--no-ff", "-m", "Merge \(branch) (Tako)", branch]) != nil else {
-            _ = runGit(["-C", mainRoot, "merge", "--abort"])
-            return .failure(.git("merge conflicts; resolve them in the main checkout"))
-        }
-        return .success("merged \(branch) into \(base)")
-    }
-
     /// Snapshots any work as a commit on the workspace branch, then removes the worktree. The
     /// branch stays, so nothing is lost. Git's own check stays on: no `--force`.
     static func archive(worktree path: String, mainRoot: String) -> Result<String, ReviewError> {
+        if let loose = commitsOnNoBranch(at: path) { return .failure(.git(loose)) }
         if !(runGit(["-C", path, "status", "--porcelain"]) ?? "").isEmpty {
             // A failed snapshot stops here with the reason, instead of a vague "worktree remove failed".
-            guard runGit(["-C", path, "add", "-A"]) != nil,
-                  commitStaged(at: path, message: "Tako snapshot before archiving") else {
-                return .failure(.git("couldn't commit the leftover work, so the worktree was kept"))
+            if case .failure(let error) = commit(at: path, message: "Tako snapshot before archiving") {
+                return .failure(.git("couldn't commit the leftover work, so the worktree was kept: \(error.description)"))
             }
         }
         let branch = currentBranch(at: path) ?? "?"
@@ -240,10 +215,18 @@ enum Review {
             }
             _ = runGit(["-C", mainRoot, "worktree", "unlock", path])
         }
-        guard runGit(["-C", mainRoot, "worktree", "remove", path]) != nil else {
-            return .failure(.git("git worktree remove failed"))
-        }
+        let removed = gitResult(["-C", mainRoot, "worktree", "remove", path], timeout: 60)
+        guard removed.succeeded else { return .failure(.git("couldn't remove the worktree: \(removed.reason)")) }
         return .success("archived; work kept on branch \(branch)")
+    }
+
+    /// Why a worktree whose HEAD is on no branch can't go: the branch is what keeps its work, and
+    /// there is none. Nil when there is a branch, or nothing that only this folder holds.
+    private static func commitsOnNoBranch(at path: String) -> String? {
+        guard currentBranch(at: path) == "HEAD" else { return nil }
+        let holders = runGit(["-C", path, "for-each-ref", "--contains", "HEAD", "--count=1", "refs/heads", "refs/remotes", "refs/tags"])
+        guard holders?.isEmpty != false || (uncommittedFiles(at: path) ?? 1) > 0 else { return nil }
+        return "it isn't on a branch, so removing it would lose its work; run `git switch -c <name>` in it first"
     }
 
     private static func lockReason(path: String, mainRoot: String) -> String? {
@@ -261,8 +244,20 @@ enum Review {
         runGit(["-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"]).map { ($0 as NSString).deletingLastPathComponent }
     }
 
+    /// New files `fileDiffs` reads at most.
+    private static let untrackedLimit = 200
+
+    /// How many new files `fileDiffs` leaves out, or nil when it has them all.
+    static func untrackedBeyondLimit(at path: String) -> Int? {
+        let count = untrackedFiles(at: path).count
+        return count > untrackedLimit ? count - untrackedLimit : nil
+    }
+
+    /// New files in the whole checkout, as paths from its root. NUL-separated, so git never quotes
+    /// a name ("é.txt") into one that doesn't exist.
     private static func untrackedFiles(at path: String) -> [String] {
-        (runGit(["-C", path, "ls-files", "--others", "--exclude-standard"]) ?? "").split(separator: "\n").map(String.init)
+        (runGit(["-C", path, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/"]) ?? "")
+            .split(separator: "\0").map(String.init)
     }
 
     private static func lineCount(_ file: String, maxBytes: Int) -> Int {

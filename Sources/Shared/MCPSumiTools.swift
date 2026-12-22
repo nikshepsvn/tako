@@ -70,7 +70,7 @@ clear: standup, plan, recall.
 let sumiBoardToolDefinitions: [[String: Any]] = [
     [
         "name": "standup",
-        "description": "Everything about every terminal in one compact call: state and for how long, current action, todo progress, diff vs base and uncommitted files (read fresh from git), last test result, cost and context, last turn's summary, blockers (waiting on approval, failed, idle with uncommitted work), files overlapping another agent, the plan, steward warnings and account limits. Use it instead of reading terminals one by one.",
+        "description": "Every terminal in one compact call: state and for how long, current action, todos, diff vs base and uncommitted files (fresh from git), last test result, cost and context, last summary, blockers, files overlapping another agent, the plan, steward warnings and account limits. Use it instead of reading terminals one by one.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -81,13 +81,7 @@ let sumiBoardToolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "plan",
-        "description": """
-        Your task board, kept across restarts. Tasks have an owner (an agent's label) or a folder, deps, and a brief. \
-        Tako runs it: when a task's deps are done it sends the brief to its owner, or starts a new agent in its folder \
-        with the brief; when the owner finishes the turn the task ran in, the task is done and the next ones start. \
-        You hear each step. A task with an owner and no brief just runs (the owner was briefed when you started it). \
-        Mark a task done, failed or blocked yourself with update when Tako can't tell.
-        """,
+        "description": "Your task board, kept across restarts. Tasks have an owner (an agent's label) or a folder, deps, and a brief. When a task's deps are done, Tako sends the brief to its owner, or starts a new agent in its folder with it; when the owner finishes that turn, the task is done and the next ones start. You hear each step. A task with an owner and no brief just runs. Mark one done, failed or blocked yourself with update when Tako can't tell.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -121,7 +115,7 @@ let sumiBoardToolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "remember",
-        "description": "Keep a durable fact across conversations: a project's stack, test/build/run command or convention (section project, with its folder and a topic; a new command replaces the old one), a user preference, or a lesson learned. Each section is capped and the oldest entries drop out. forget true removes entries containing text (for project, text \"*\" forgets the user's learned approvals there). Never secrets.",
+        "description": "Keep a durable fact across conversations: a project's stack, command or convention (section project, with its folder and a topic; a new command replaces the old one), a user preference, or a lesson. The oldest entries of a full section drop out. forget true removes entries containing text (for project, text \"*\" forgets the user's learned approvals there). Never secrets.",
         "inputSchema": [
             "type": "object",
             "properties": [

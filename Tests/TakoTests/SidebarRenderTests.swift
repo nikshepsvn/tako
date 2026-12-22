@@ -66,5 +66,13 @@ final class SidebarRenderTests: XCTestCase {
         print("SidebarRenderTests: rows redrawn after one session changed: \(own) of \(sessions.count)")
         XCTAssertGreaterThanOrEqual(own, 1, "the changed row redrew")
         XCTAssertLessThanOrEqual(own, 2, "another session's change redrew unrelated rows")
+
+        // A whole request laid out in one row leaves the others alone.
+        SidebarRenderCounter.agentRows = 0
+        let call = PendingToolCall(tool: "Bash", input: ["command": "make\nmake test"], cwd: nil, workspace: nil)
+        sessions[4].pendingRequest = call.summary
+        sessions[4].pendingCall = call
+        settle(host)
+        XCTAssertLessThanOrEqual(SidebarRenderCounter.agentRows, 2, "one session's request redrew unrelated rows")
     }
 }

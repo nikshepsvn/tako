@@ -28,6 +28,7 @@ usage: ht <command>
   heavy -- <command…>              wait for a heavy-job slot (builds, tests), then run the command
   doctor                           health checks: a day of hooks, messages and gc, memory, helpers, channels
   sumi                             start Sumi if it isn't running
+  quit [--now]                     quit Tako; refuses while an agent is mid-turn, unless --now
   link [status|on|off|name <n>|pair <peer>|confirm|cancel|unpair <peer>|approve <id> [text]|deny <id>
        |add <name> <fingerprint> <host:port>]
                                    Tako Link: friends' Takos on this network (status prints JSON)
@@ -272,6 +273,10 @@ case "browser":
 
 case "doctor":
     print(requireOK(request(.doctor) { $0.from = callerSession }).text ?? "")
+
+case "quit":
+    let now = args.contains("--now")
+    print(requireOK(request(.quit) { $0.from = callerSession; $0.submit = now }).text ?? "quitting")
 
 case "sumi":
     print(requireOK(request(.sumi) { $0.text = "start" }).text ?? "ok")

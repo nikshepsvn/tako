@@ -16,6 +16,10 @@ struct MachineReadout {
     var topAgents: [(label: String, bytes: UInt64)] = []
     /// Tako's MCP helpers per agent, most first.
     var helpers: [(label: String, count: Int)] = []
+    var diskFree: UInt64 = 0
+    var diskTotal: UInt64 = 0
+    /// Set while the disk is short: how bad, and what Tako could free.
+    var diskWarning: Escalation?
 
     /// Tako's footprint over the last day, from the hourly lines in events.jsonl.
     struct Trend: Equatable {
@@ -42,6 +46,9 @@ extension SessionStore {
         readout.pressure = status.pressure
         readout.freeBytes = status.freeBytes
         readout.totalBytes = status.totalBytes
+        readout.diskFree = status.diskFreeBytes
+        readout.diskTotal = status.diskTotalBytes
+        readout.diskWarning = steward.diskWarning
         readout.browser = (AgentBrowser.shared.isRunning, status.browserProcesses, status.browserBytes)
         let agents = sessions.filter(\.kind.isAgent)
         let ids = Set(agents.map(\.id.uuidString))

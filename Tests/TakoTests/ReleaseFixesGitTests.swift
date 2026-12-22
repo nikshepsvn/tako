@@ -254,7 +254,8 @@ final class ReleaseFixesGitTests: XCTestCase {
         let gitDir = try XCTUnwrap(Git.run(["rev-parse", "--absolute-git-dir"], at: tree))
         let lock = (gitDir as NSString).appendingPathComponent("index.lock")
         XCTAssertTrue(FileManager.default.createFile(atPath: lock, contents: Data()))
-        guard case .failure = Review.archive(worktree: tree, mainRoot: repo) else { return XCTFail("archived anyway") }
+        guard case .failure(let error) = Review.archive(worktree: tree, mainRoot: repo) else { return XCTFail("archived anyway") }
+        XCTAssertTrue(error.description.contains("index.lock"), "git's own reason: \(error.description)")
         XCTAssertTrue(FileManager.default.fileExists(atPath: tree + "/work.txt"))
         try FileManager.default.removeItem(atPath: lock)
         XCTAssertNoThrow(try Review.archive(worktree: tree, mainRoot: repo).get())

@@ -27,8 +27,11 @@ extension SessionStore {
 
     /// Continues scheduled before Tako last quit. One whose reset passed meanwhile goes out as
     /// soon as the agent is back at its prompt.
-    func rearmContinues() {
-        for session in sessions where session.resumeAt != nil { armContinue(session) }
+    func rearmContinues() { sessions.forEach(rearmContinue) }
+
+    /// For one that came back after the others, its old copy having outlived the last Tako.
+    func rearmContinue(_ session: TerminalSession) {
+        if session.resumeAt != nil { armContinue(session) }
     }
 
     private func armContinue(_ session: TerminalSession, retryIn: TimeInterval? = nil) {

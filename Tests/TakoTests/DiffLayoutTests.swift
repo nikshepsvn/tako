@@ -26,6 +26,24 @@ final class DiffLayoutTests: XCTestCase {
         XCTAssertEqual(lines[5].newNumber, 3)
     }
 
+    func testTheKeyboardReachesTheLinesACommentCanGoOn() {
+        let lines = PatchLine.parse(patch)
+        let view = DiffTextView(usingTextLayoutManager: false)
+        view.lineByID = Dictionary(uniqueKeysWithValues: lines.map { ($0.id, $0) })
+        view.textStorage?.setAttributedString(DiffDocument.unified(lines))
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        var commented: [String] = []
+        view.onComment = { commented.append($0.text) }
+        XCTAssertFalse(view.commentOnSelectedLine(), "nothing selected yet")
+        for _ in 0..<4 {
+            view.selectLine(forward: true)
+            XCTAssertTrue(view.commentOnSelectedLine())
+        }
+        view.selectLine(forward: false)
+        XCTAssertTrue(view.commentOnSelectedLine())
+        XCTAssertEqual(commented, ["let a = 1", "let b = 20", "let d = 4", "let d = 4", "let b = 20"])
+    }
+
     func testSplitRowsPairRemovalsWithAdditions() {
         let rows = SplitRow.rows(from: PatchLine.parse(patch))
         XCTAssertNotNil(rows[0].header)

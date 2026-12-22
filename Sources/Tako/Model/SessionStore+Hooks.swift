@@ -5,6 +5,11 @@ extension SessionStore {
     /// Payloads can be large (PostToolUse carries whole tool output), so they're parsed on a
     /// serial background queue and applied on main in arrival order.
     private nonisolated static let parseQueue = DispatchQueue(label: "dev.tako.hook-parse", qos: .userInitiated)
+    /// Usage has a queue of its own: `agy usage` starts a CLI that can take seconds, and on
+    /// `parseQueue` every agent's hooks, "needs you" included, waited behind it.
+    private nonisolated static let usageQueue = DispatchQueue(label: "dev.tako.usage", qos: .utility)
+    /// Asks a CLI for a conversation's usage. Replaced in tests.
+    nonisolated(unsafe) static var readUsage: (AgentAdapter, String, URL) -> CodexUsage.Reading? = { $0.usage(id: $1, root: $2) }
 
     private func parseOffMain(_ payload: String, then apply: @escaping @MainActor ([String: Any]) -> Void) {
         Self.parseQueue.async {
@@ -101,7 +106,7 @@ extension SessionStore {
             }
             session.apply(.codexTurnComplete, source: "codex notify")
             checkpoint(session, phase: .end, prompt: "")
-            refreshReview(session)
+            refreshReview(session, turnEnded: true)
         default:
             break
         }
@@ -121,11 +126,14 @@ extension SessionStore {
         // So does the held call's own PreToolUse, which can arrive after its PermissionRequest.
         let toolEvent = ["PreToolUse", "PostToolUse", "PostToolUseFailure"].contains(event)
         let held = toolEvent && session.hasHookApproval ? session.heldToolCall : nil
-        let parallelTool = held.map { $0.matches(json) ? event == "PreToolUse" : $0.runsAlongside(json) } ?? false
+        // Nor does the end of a call allowed a moment ago, while the next request is held.
+        let allowedOneEnded = toolEvent && event != "PreToolUse" && session.finishAllowedCall(json)
+        let parallelTool = held.map { allowedOneEnded || ($0.matches(json) ? event == "PreToolUse" : $0.runsAlongside(json)) } ?? false
         // A tool call moving on means a prompt held open was answered in the terminal itself.
         if !parallelTool, held != nil || ["PostToolUse", "PostToolUseFailure", "Stop", "StopFailure", "UserPromptSubmit"].contains(event) {
             // A turn ending or a new prompt means nothing in line is still waiting either.
             if ["Stop", "StopFailure", "UserPromptSubmit"].contains(event) { dropAllApprovals(for: session) } else { dropApproval(for: session) }
+            if event == "Stop" || event == "UserPromptSubmit" { session.allowedToolCalls = [] }
             session.pendingQuestion = nil
         }
 
@@ -152,6 +160,7 @@ extension SessionStore {
                 }
             }
             session.readyForReview = false
+            session.editedThisTurn = false
             session.agentStatus = nil
         case "PreToolUse":
             // Claude's own wait for the reset can go on without a new prompt. A subagent still
@@ -159,14 +168,17 @@ extension SessionStore {
             if json["agent_id"] as? String == nil { session.forgetFailure() }
             if let tool = json["tool_name"] as? String {
                 let input = json["tool_input"] as? [String: Any] ?? [:]
-                let text = AgentText.describeTool(name: tool, input: input, cwd: cwd)
+                let call = PendingToolCall(tool: tool, input: input, cwd: cwd, workspace: session.spec.workPath)
+                let text = call.summary
                 session.activity = text
                 if !parallelTool {
                     session.pendingRequest = text
+                    session.pendingCall = call
                     question = tool == "AskUserQuestion" ? PendingQuestion.parse(toolInput: input) : nil
                     session.pendingQuestion = question
                 }
                 let isEdit = ["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"].contains(tool)
+                if isEdit { session.editedThisTurn = true }
                 if tool != "Read" && tool != "Glob" && tool != "Grep" { session.record(isEdit ? .edit : .tool, text) }
             }
         case "PostToolUse", "PostToolUseFailure":
@@ -179,7 +191,7 @@ extension SessionStore {
                 session.summary = summarize(last)
                 session.record(.done, summarize(last, limit: 200) ?? "Turn complete")
             }
-            refreshReview(session)
+            refreshReview(session, turnEnded: true)
         case "StopFailure":
             session.activity = nil
             let failure = json["error"] as? String
@@ -275,17 +287,20 @@ extension SessionStore {
         }
     }
 
-    /// After a turn: recompute the diff and mark the agent ready for review when it changed files.
-    func refreshReview(_ session: TerminalSession) {
+    /// Recomputes the diff and, after a turn, marks the agent ready for review when it changed files.
+    func refreshReview(_ session: TerminalSession, turnEnded: Bool = false) {
         guard !session.spec.isCloud else { return }
-        let path = session.spec.workPath
-        let base = session.spec.baseBranch
-        DispatchQueue.global(qos: .utility).async {
-            let stat = Review.diffStat(at: path, base: base)
+        let path = session.spec.workPath, id = session.id.uuidString
+        let target = WorkspaceStats.Target(session.spec)
+        let turn = OwnChanges.Turn(ownFolder: session.spec.isWorktree, edited: session.editedThisTurn,
+                                   fromMessage: session.turnIsMessage, checkpointed: AppSettings.checkpointsEnabled)
+        // Behind the turn's closing checkpoint, which shares this queue.
+        checkpointQueue(for: session).async {
+            let stat = WorkspaceStats.shared.reading(target, fresh: true).diff
+            let changed = turnEnded && OwnChanges.happened(in: turn, at: path, session: id)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    session.diffStat = stat
-                    if let stat, !stat.isEmpty, session.state == .idle { session.readyForReview = true }
+                    session.takeDiff(stat, changed: changed, turnEnded: turnEnded)
                 }
             }
         }
@@ -351,8 +366,8 @@ extension SessionStore {
         // A cloud agent's thread id comes from its box: never looked up on this Mac's disk.
         guard !session.spec.isCloud, let adapter = session.kind.adapter, let thread = session.spec.agentSessionId else { return }
         let root = AccountStore.shared.given(session.spec.account, kind: session.kind).homeDirectory
-        Self.parseQueue.async {
-            let reading = adapter.usage(id: thread, root: root)
+        Self.usageQueue.async {
+            let reading = Self.readUsage(adapter, thread, root)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self, weak session] in
                     guard let self, let session, let reading else { return }

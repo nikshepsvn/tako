@@ -11,9 +11,12 @@ struct MachineButton: View {
 
     var body: some View {
         let heavy = steward.takoBytes >= TakoFootprint.warnBytes
+        let disk = steward.diskWarning
         Button { showing.toggle() } label: {
             Group {
-                if heavy {
+                if let disk, disk.kind == .diskCritical || !heavy {
+                    Tag(text: DiskWatch.size(disk.footprintBytes) + " free", tint: Self.diskTint(disk))
+                } else if heavy {
                     Tag(text: "Tako " + ByteCountFormatter.string(fromByteCount: Int64(steward.takoBytes), countStyle: .memory),
                         tint: Palette.attention)
                 } else {
@@ -28,14 +31,16 @@ struct MachineButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(heavy ? "Tako itself is using a lot of memory. Restart it when nothing is mid-task; agents pick up where they left off. Click for the machine."
-                    : "Machine: Tako's memory, the browser, agents, MCP helpers and stray processes")
+        .help(disk.map { $0.message + " Click for the machine." } ?? (heavy ? "Tako itself is using a lot of memory. Restart it when nothing is mid-task; agents pick up where they left off. Click for the machine."
+                    : "Machine: Tako's memory, the browser, agents, MCP helpers and stray processes"))
         .accessibilityLabel("Machine")
-        .accessibilityValue(heavy ? "Tako is using a lot of memory" : "")
+        .accessibilityValue(disk?.message ?? (heavy ? "Tako is using a lot of memory" : ""))
         .popover(isPresented: $showing, arrowEdge: .top) {
             MachinePopover(store: store)
         }
     }
+
+    static func diskTint(_ warning: Escalation) -> Color { warning.kind == .diskCritical ? Palette.failed : Palette.attention }
 }
 
 /// Tako, the browser, the agents and the Mac's memory on one card, read once as it opens. It
@@ -58,6 +63,7 @@ struct MachinePopover: View {
             VStack(alignment: .leading, spacing: Space.m) {
                 header(shown)
                 Hairline()
+                if let disk = shown.diskWarning { diskSection(shown, disk) }
                 takoSection(shown, trend: trend)
                 browserSection(shown)
                 agentsSection(shown)
@@ -117,6 +123,16 @@ struct MachinePopover: View {
                     .font(Typeface.caption).foregroundStyle(Palette.attention)
                     .padding(.leading, Self.labelWidth + Space.s)
             }
+        }
+    }
+
+    private func diskSection(_ shown: MachineReadout, _ warning: Escalation) -> some View {
+        VStack(alignment: .leading, spacing: Space.xs) {
+            row("Disk", DiskWatch.size(shown.diskFree) + " free", tint: MachineButton.diskTint(warning), detail: "of " + DiskWatch.size(shown.diskTotal))
+            Text(warning.message)
+                .font(Typeface.caption).foregroundStyle(MachineButton.diskTint(warning))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, Self.labelWidth + Space.s)
         }
     }
 

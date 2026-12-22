@@ -104,23 +104,29 @@ enum SurfacePtys {
 
     /// Assigns the pending surface its master, waiting up to `settleTimeout` for it to appear.
     private static func settle() {
-        guard let current = pending else { return }
-        pending = nil
-        guard let view = current.view else { return }
+        let deadline = Date().addingTimeInterval(settleTimeout)
+        while !hasSettled() {
+            guard Date() < deadline else { pending = nil; return }
+            usleep(1_000)
+        }
+    }
+
+    /// One look for the pending surface's master, without waiting: true once nothing is pending,
+    /// so whoever makes several surfaces can come back later instead of holding the main thread.
+    static func hasSettled() -> Bool {
+        guard let current = pending else { return true }
+        guard let view = current.view else { pending = nil; return true }
         // A view that went without `destroy` leaves its entry behind.
         assigned = assigned.filter { $0.value.view != nil }
-        let deadline = Date().addingTimeInterval(settleTimeout)
-        repeat {
-            // Masters made before this surface were in `before`, so a new one is its own.
-            let fresh = PtyMaster.all().subtracting(current.before)
-            if fresh.count == 1, let master = fresh.first {
-                assigned[ObjectIdentifier(view)] = Assigned(view: view, master: master)
-                return
-            }
-            // More than one can't be told apart; better unknown than another terminal's.
-            if fresh.count > 1 { return }
-            usleep(1_000)
-        } while Date() < deadline
+        // Masters made before this surface were in `before`, so a new one is its own.
+        let fresh = PtyMaster.all().subtracting(current.before)
+        guard !fresh.isEmpty else { return false }
+        pending = nil
+        // More than one can't be told apart; better unknown than another terminal's.
+        if fresh.count == 1, let master = fresh.first {
+            assigned[ObjectIdentifier(view)] = Assigned(view: view, master: master)
+        }
+        return true
     }
 }
 

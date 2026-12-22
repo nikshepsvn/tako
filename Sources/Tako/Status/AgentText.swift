@@ -2,35 +2,41 @@ import Foundation
 
 /// Human-readable lines from agent hook payloads and terminal screens.
 enum AgentText {
-    /// "Bash: pnpm test", "Edit: src/auth/refresh.ts", "tako: send_message".
+    /// "Bash: pnpm test", "Edit: src/auth/refresh.ts", "tako: send_message". One line: what it
+    /// leaves out it says ("+2 more lines"), and `RequestDetail` holds the whole.
     static func describeTool(name: String, input: [String: Any], cwd: String?) -> String {
+        let label = toolLabel(name)
+        guard let detail = toolSubject(name: name, input: input, cwd: cwd), !detail.isEmpty else { return label }
+        let lines = detail.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard let first = lines.first else { return label }
+        let more = lines.count - 1
+        return "\(label): \(first.count > 120 ? String(first.prefix(119)) + "…" : first)"
+            + (more > 0 ? " (+\(more) more line\(more == 1 ? "" : "s"))" : "")
+    }
+
+    /// "Bash", or "tako: send_message" for an MCP tool.
+    static func toolLabel(_ name: String) -> String {
+        guard name.hasPrefix("mcp__") else { return name }
+        let parts = name.split(separator: "_", omittingEmptySubsequences: true)
+        return parts.count >= 3 ? "\(parts[1]): \(parts.dropFirst(2).joined(separator: "_"))" : name
+    }
+
+    /// What a tool call is about, uncut: the command, the file, the search.
+    static func toolSubject(name: String, input: [String: Any], cwd: String?) -> String? {
         func path(_ key: String) -> String? {
             guard let raw = input[key] as? String else { return nil }
             if let cwd, raw.hasPrefix(cwd + "/") { return String(raw.dropFirst(cwd.count + 1)) }
             return abbreviateHome(raw)
         }
-        func firstLine(_ text: String?) -> String? {
-            text?.split(whereSeparator: \.isNewline).first.map { String($0).trimmingCharacters(in: .whitespaces) }
-        }
-        let detail: String?
         switch name {
-        case "Bash": detail = firstLine(input["command"] as? String)
-        case "Edit", "MultiEdit", "Write", "Read", "NotebookEdit": detail = path("file_path") ?? path("notebook_path")
-        case "Grep", "Glob": detail = input["pattern"] as? String
-        case "WebFetch": detail = (input["url"] as? String).flatMap { URL(string: $0)?.host }
-        case "WebSearch": detail = input["query"] as? String
-        case "Task", "Agent": detail = input["description"] as? String
-        default: detail = nil
+        case "Bash": return input["command"] as? String ?? (input["command"] as? [String])?.joined(separator: " ")
+        case "Edit", "MultiEdit", "Write", "Read", "NotebookEdit": return path("file_path") ?? path("notebook_path")
+        case "Grep", "Glob": return input["pattern"] as? String
+        case "WebFetch": return (input["url"] as? String).flatMap { URL(string: $0)?.host }
+        case "WebSearch": return input["query"] as? String
+        case "Task", "Agent": return input["description"] as? String
+        default: return nil
         }
-        let label: String
-        if name.hasPrefix("mcp__") {
-            let parts = name.split(separator: "_", omittingEmptySubsequences: true)
-            label = parts.count >= 3 ? "\(parts[1]): \(parts.dropFirst(2).joined(separator: "_"))" : name
-        } else {
-            label = name
-        }
-        guard let detail, !detail.isEmpty else { return label }
-        return "\(label): \(detail.count > 120 ? String(detail.prefix(119)) + "…" : detail)"
     }
 
     private static let chromeMarkers = [
