@@ -210,25 +210,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startInspector() {
-        inspector.start(interval: Self.activePollInterval) { [weak self] snapshots in
+        inspector.start { [weak self] snapshots in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { self?.apply(snapshots) }
             }
         }
-        // In the background, ports and foreground commands go unseen and "needs you" arrives
-        // through hooks, so the poll can halve its rate and save battery.
-        let center = NotificationCenter.default
-        let inspector = self.inspector
-        center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
-            inspector.setInterval(Self.activePollInterval)
-        }
-        center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
-            inspector.setInterval(Self.backgroundPollInterval)
-        }
+        inspectorPace = InspectorPace(inspector: inspector, store: store)
     }
 
-    nonisolated private static let activePollInterval: TimeInterval = 2.5
-    nonisolated private static let backgroundPollInterval: TimeInterval = 5
+    private var inspectorPace: InspectorPace?
     /// Focus and layout changes, thermal state and memory pressure still rebalance at once.
     private static let stewardInterval: TimeInterval = 60
 
@@ -275,6 +265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if !session.kind.isAgent, session.state == .starting { session.apply(.processStarted, source: "process") }
         }
+        inspectorPace?.refresh()
     }
 
     /// Claude fires no Stop hook when the user interrupts with Esc; the registry's "idle" then
