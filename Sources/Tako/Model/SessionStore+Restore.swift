@@ -221,6 +221,7 @@ extension SessionStore {
                 held.removeAll { $0 == id }
                 guard let spec = restoration.waiting[id] else { continue }
                 bringBack(await prepareRestore(spec))
+                if let session = sessions.first(where: { $0.id == id }) { rearmContinue(session) }
                 onStatusChange?()
             }
             guard !told, !held.isEmpty, Date().timeIntervalSince(started) >= patience else { continue }

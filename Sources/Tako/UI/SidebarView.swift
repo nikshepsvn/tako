@@ -208,11 +208,7 @@ struct AgentRow: View {
                         .lineLimit(2)
                         .truncationMode(.tail)
                 }
-                if let reset = store.rateLimitReset(for: session), session.resumeAt == nil {
-                    Button("Continue at \(reset.formatted(date: .omitted, time: .shortened))") { store.continueAtReset(session) }
-                        .buttonStyle(.secondaryAction)
-                        .help("Tell the agent to carry on once the usage limit resets")
-                }
+                if session.limitStop != nil || session.signInNeeded { LimitActions(session: session, store: store) }
                 badges
             }
             .padding(.leading, Size.avatar + Space.s)
@@ -264,6 +260,7 @@ struct AgentRow: View {
     private var startupScreen: String? {
         guard inStartup, case .needsInput(let reason) = session.state, TerminalSession.isUsersOwn(reason) else { return nil }
         if reason == TerminalSession.trustReason { return "folder trust" }
+        if reason == TerminalSession.accountReason { return "the account question" }
         if reason.hasPrefix("Sign in to ") { return "sign-in to " + reason.dropFirst("Sign in to ".count) }
         return "a startup screen"
     }
@@ -277,7 +274,9 @@ struct AgentRow: View {
     /// The one line under the name: what it's doing now, else what it last said.
     private var detailLine: (text: String, mono: Bool, color: Color)? {
         switch session.state {
-        case .failed(let reason): return (reason, false, Palette.failed)
+        case .failed(let reason):
+            if let resume = session.resumeAt { return (LimitActions.waiting(until: resume), false, Tone.muted) }
+            return (session.limitStop?.text() ?? reason, false, Palette.failed)
         case .exited(let code):
             return (code == 0 ? "Agent exited · shell open" : "Agent exited (code \(code)) · shell open", false, Tone.faint)
         case .starting: return (session.isWaking ? "Waking…" : "Starting…", false, Tone.faint)
@@ -286,8 +285,9 @@ struct AgentRow: View {
         default: break
         }
         if let resume = session.resumeAt {
-            return ("Continues at \(resume.formatted(date: .omitted, time: .shortened))", false, Tone.muted)
+            return (LimitActions.waiting(until: resume), false, Tone.muted)
         }
+        if let stop = session.limitStop { return (stop.text(), false, Palette.failed) }
         if let text = session.agentStatus ?? session.summary { return (text, false, Tone.muted) }
         guard session.state == .idle else { return nil }
         return ("Ready for a task", false, Tone.faint)
@@ -958,8 +958,7 @@ private struct SidebarFooter: View {
             // button sits at the row's end, where there's room at any sidebar width.
             HStack(alignment: .center, spacing: Space.s) {
                 VStack(alignment: .leading, spacing: Space.s) {
-                    let meters = [("Claude", store.rateLimits), ("Codex", store.codexRateLimits), ("Antigravity", store.agyRateLimits)]
-                        .compactMap { name, limits in limits.map { (name: name, limits: $0) } }
+                    let meters = store.usageMeters
                     ForEach(meters, id: \.name) { meter in
                         UsageMeter(limits: meter.limits, label: meters.count > 1 || meter.name != "Claude" ? meter.name : nil)
                     }
@@ -1157,7 +1156,8 @@ struct CanvasBandControls: View {
     }
 }
 
-/// Account usage windows shared by every agent: the thing that actually caps parallelism.
+/// Account usage windows shared by every agent: the thing that actually caps parallelism. Always
+/// with the reading's age, since it only moves when an agent on that account takes a turn.
 struct UsageMeter: View {
     let limits: RateLimits
     var label: String?
@@ -1167,19 +1167,31 @@ struct UsageMeter: View {
     private static let percentWidth: CGFloat = 32
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.xxs) {
-            if let label {
-                Text(label).font(Typeface.micro.weight(.medium)).foregroundStyle(Tone.muted).lineLimit(1)
+        TimelineView(.everyMinute) { time in
+            // The timeline's date is the start of the minute, which a reading may be newer than.
+            let now = max(time.date, limits.readAt ?? time.date)
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                HStack(spacing: Space.xs) {
+                    if let label { Text(label).fontWeight(.medium).foregroundStyle(Tone.muted) }
+                    Text(limits.age(now: now)).foregroundStyle(Tone.faint)
+                }
+                .font(Typeface.micro)
+                .lineLimit(1)
+                Group {
+                    gauge("5h", limits.fiveHourPercent, limits.fiveHourResets, now: now)
+                    gauge("Week", limits.sevenDayPercent, limits.sevenDayResets, now: now)
+                }
+                .opacity(limits.isStale(now: now) ? 0.6 : 1)
             }
-            gauge("5h", limits.fiveHourPercent, limits.fiveHourResets)
-            gauge("Week", limits.sevenDayPercent, limits.sevenDayResets)
         }
     }
 
-    @ViewBuilder private func gauge(_ title: String, _ percent: Double?, _ reset: Date?) -> some View {
+    @ViewBuilder private func gauge(_ title: String, _ percent: Double?, _ reset: Date?, now: Date) -> some View {
         if let percent {
-            let high = percent > 80
-            let fraction = max(0, min(percent, 100)) / 100
+            // Reset since it was read: what has been used after that isn't known, so not "0%".
+            let isReset = reset.map { $0 <= now } ?? false
+            let high = percent > 80 && !isReset
+            let fraction = isReset ? 0 : max(0, min(percent, 100)) / 100
             HStack(spacing: Space.s) {
                 Text(title).foregroundStyle(Tone.faint)
                     .frame(width: Self.titleWidth, alignment: .leading)
@@ -1191,12 +1203,13 @@ struct UsageMeter: View {
                                 .frame(width: bar.size.width * fraction)
                         }
                     }
-                Text("\(Int(percent))%").monospacedDigit().foregroundStyle(high ? Palette.attention : Tone.faint)
+                Text(isReset ? "reset" : "\(Int(percent))%").monospacedDigit().foregroundStyle(high ? Palette.attention : Tone.faint)
                     .frame(width: Self.percentWidth, alignment: .trailing)
             }
             .font(Typeface.micro)
             .lineLimit(1)
-            .help("\(title == "5h" ? "5-hour" : "Weekly") usage" + (reset.map { " · resets \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""))
+            .help("\(title == "5h" ? "5-hour" : "Weekly") usage"
+                  + (reset.map { " · \(isReset ? "reset" : "resets") \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""))
         }
     }
 }
@@ -1275,13 +1288,13 @@ struct SessionMenu: View {
                 .disabled(session.store?.canSleep(session) != true)
                 .help("Quit the agent to free its memory; its next message resumes the conversation")
         }
-        if session.kind.isAgent, AccountStore.shared.accounts(for: session.kind).count > 1 {
+        if session.kind.isAgent, !session.spec.isCloud, AccountStore.shared.accounts(for: session.kind).count > 1 {
             Menu("Move to Account") {
                 ForEach(AccountStore.shared.accounts(for: session.kind)) { account in
                     let current = (session.spec.account ?? AgentAccount.defaultID) == account.id
                     let email = AccountStore.signedInEmail(account)
                     Button((current ? "✓ " : "") + account.name + (email.map { " · \($0)" } ?? " · not signed in")) {
-                        session.store?.move(session, to: account)
+                        session.store?.requestMove(session, to: account)
                     }
                     .disabled(current || email == nil)
                 }

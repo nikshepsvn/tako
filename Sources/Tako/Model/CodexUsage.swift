@@ -29,24 +29,35 @@ enum CodexUsage {
             reading.contextPercent = min(100, used / window * 100)
         }
         if let limits = payload["rate_limits"] as? [String: Any] {
-            var parsed = RateLimits()
-            // Windows come as primary/secondary; which is which depends on the plan, so sort
-            // them by length: up to a day is the short window, longer is the weekly one.
-            for key in ["primary", "secondary"] {
-                guard let entry = limits[key] as? [String: Any], let percent = entry["used_percent"] as? Double else { continue }
-                let reset = (entry["resets_at"] as? Double).map { Date(timeIntervalSince1970: $0) }
-                if (entry["window_minutes"] as? Double ?? 0) <= 1440 {
-                    parsed.fiveHourPercent = percent
-                    parsed.fiveHourResets = reset
-                } else {
-                    parsed.sevenDayPercent = percent
-                    parsed.sevenDayResets = reset
-                }
-            }
-            if parsed != RateLimits() { reading.limits = parsed }
+            reading.limits = windows(limits, percent: "used_percent", resets: "resets_at", minutes: "window_minutes")
             reading.limitReached = limits["rate_limit_reached_type"] is String
         }
         return reading
+    }
+
+    /// A `RateLimitSnapshot` from the app-server: the same windows as the log's, in camelCase. Nil
+    /// for a separate limit of one model or feature, which isn't the account's.
+    static func limits(fromSnapshot snapshot: [String: Any]) -> RateLimits? {
+        guard (snapshot["limitId"] as? String ?? "codex") == "codex" else { return nil }
+        return windows(snapshot, percent: "usedPercent", resets: "resetsAt", minutes: "windowDurationMins")
+    }
+
+    /// Windows come as primary/secondary; which is which depends on the plan, so sort them by
+    /// length: up to a day is the short window, longer is the weekly one.
+    private static func windows(_ limits: [String: Any], percent: String, resets: String, minutes: String) -> RateLimits? {
+        var parsed = RateLimits()
+        for key in ["primary", "secondary"] {
+            guard let entry = limits[key] as? [String: Any], let used = entry[percent] as? Double else { continue }
+            let reset = (entry[resets] as? Double).map { Date(timeIntervalSince1970: $0) }
+            if (entry[minutes] as? Double ?? 0) <= 1440 {
+                parsed.fiveHourPercent = used
+                parsed.fiveHourResets = reset
+            } else {
+                parsed.sevenDayPercent = used
+                parsed.sevenDayResets = reset
+            }
+        }
+        return parsed == RateLimits() ? nil : parsed
     }
 
     /// The session log for a thread, under the account's `sessions/YYYY/MM/DD/`. Recent days are

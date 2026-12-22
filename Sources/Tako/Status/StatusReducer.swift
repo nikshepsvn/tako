@@ -9,6 +9,12 @@ enum StatusEvent: Equatable {
     case registryStatus(String)
     case childExited(Int)
     case processStarted
+
+    /// The CLI is up with a conversation, new or resumed.
+    var startsConversation: Bool {
+        if case .claudeHook("SessionStart", _, _) = self { return true }
+        return false
+    }
 }
 
 /// Pure state transition. Evidence strength: hooks > terminal notifications > registry > keystrokes.

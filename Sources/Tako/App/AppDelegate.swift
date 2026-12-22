@@ -130,6 +130,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let store = self.store
         Task { @MainActor in
             await store.restoreSessions(oldCopies: oldCopies)
+            store.rearmContinues()
+            // Once restoring has settled: it runs the CLI once per account.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { store.watchSignIns() }
             LaunchTiming.watchRestore(store.sessions)
             // Git over every repository: not while the agents are coming up.
             try? await Task.sleep(for: .seconds(10))

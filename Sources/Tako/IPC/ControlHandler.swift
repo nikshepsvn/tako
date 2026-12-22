@@ -365,10 +365,10 @@ struct ControlHandler {
             guard AccountStore.shared.account(account, kind: kind) != nil else {
                 return reply(.failure("no \(kind.displayName) account named \(account); add it in Accounts"))
             }
-            if account != AgentAccount.defaultID { spec.account = account }
+            spec.account = account
         } else if let parent = callerAgent, parent.kind == kind {
             // An agent's helpers bill the same subscription it does.
-            spec.account = parent.spec.account
+            spec.account = parent.spec.account ?? AgentAccount.defaultID
         }
         func respond(_ session: TerminalSession) {
             var response = ControlResponse.success(text: "@\(session.label)")
@@ -443,7 +443,7 @@ struct ControlHandler {
             var spec = LaunchSpec(label: request.label ?? "", kind: kind, cwd: cwd)
             if spec.labelSource == .user { spec.labelSource = .agent }
             if parent.kind == kind {
-                spec.account = parent.spec.account
+                spec.account = parent.spec.account ?? AgentAccount.defaultID
                 spec.options = parent.spec.options
             }
             let brief = task + "\n\n(Delegated by @\(parent.label) through Tako. When you finish, use send_message to tell @\(parent.label) what you did and where.)"
@@ -498,7 +498,8 @@ struct ControlHandler {
         // A folder the CLI doesn't trust stops every agent at its trust prompt before any hook
         // runs: ask the user once for the folder, however many start calls name it, then let
         // Tako answer each agent's prompt.
-        let trusted = FolderTrust.isTrusted(path, kind: kind, account: AccountStore.shared.preferredID(for: kind)) ?? true
+        let account = AccountStore.shared.startingID(chosen: nil, project: ProjectAccounts.account(folder: path, kind: kind), kind: kind)
+        let trusted = FolderTrust.isTrusted(path, kind: kind, account: account) ?? true
         if trusted { return launch(false) }
         if store.startupGate.isApproved(path) { return launch(true) }
         let place = abbreviateHome(path)
@@ -1067,8 +1068,7 @@ struct ControlHandler {
         let shown = screen.split(separator: "\n", omittingEmptySubsequences: false).count
         guard !target.spec.isCloud, lines > shown + 1, target.kind.adapter != nil,
               let id = target.spec.agentSessionId else { return screen }
-        let root = (AccountStore.shared.account(target.spec.account, kind: target.kind)
-            ?? AgentAccount(id: AgentAccount.defaultID, kind: target.kind, name: "Default")).homeDirectory
+        let root = AccountStore.shared.given(target.spec.account, kind: target.kind).homeDirectory
         let conversation = AgentTranscript.conversation(
             kind: target.kind, id: id, cwds: [target.spec.workPath, expandTilde(target.spec.cwd)], root: root)
         return AgentTranscript.compose(conversation: conversation, screen: screen, lines: lines)

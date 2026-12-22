@@ -50,6 +50,24 @@ enum LazyMCP {
         return wrapped
     }
 
+    /// The folder among `places` Claude keeps a project entry for, else the last.
+    static func claudeProject(_ config: [String: Any], among places: [String]) -> String {
+        let projects = config["projects"] as? [String: Any] ?? [:]
+        return places.first { projects[$0] != nil } ?? places.last ?? ""
+    }
+
+    /// The default account's stdio servers that `own`, another account's config, has nothing of the
+    /// same name for. One that account turned off stays off. Servers reached by URL are left out:
+    /// their sign-in belongs to the account it was made on.
+    static func sharedClaudeServers(from shared: [String: Any], to own: [String: Any], places: [String], ht: String) -> [String: Any] {
+        let project = (own["projects"] as? [String: Any])?[claudeProject(own, among: places)] as? [String: Any]
+        let known = Set((own["mcpServers"] as? [String: Any] ?? [:]).keys)
+            .union((project?["mcpServers"] as? [String: Any] ?? [:]).keys)
+            .union(project?["disabledMcpServers"] as? [String] ?? [])
+        return claudeServers(config: shared, projectPath: claudeProject(shared, among: places), ht: ht, eager: [])
+            .filter { !known.contains($0.key) }
+    }
+
     // MARK: - Codex
 
     /// `-c` overrides that run each stdio server in Codex's config.toml through `ht`; its env, cwd

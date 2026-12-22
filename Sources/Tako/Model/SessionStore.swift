@@ -425,10 +425,9 @@ final class SessionStore: ObservableObject {
         if let error = prepared.error { lastError = error }
         // Port reservation stays on the main actor, beside session insertion: overlapping
         // preparations can never assign the same workspace port.
-        // New agents start on the account picked for new agents; resumed ones keep theirs.
-        if spec.kind.isAgent, spec.account == nil, !resume {
-            let preferred = AccountStore.shared.preferredID(for: spec.kind)
-            if preferred != AgentAccount.defaultID { spec.account = preferred }
+        // Settled once and saved, "default" included; resumed agents keep theirs.
+        if spec.kind.isAgent, !resume {
+            spec.account = AccountStore.shared.startingID(chosen: spec.account, project: prepared.projectAccount, kind: spec.kind)
         }
         // Sessions still to be restored keep their ports: they count as taken already.
         let others = knownSpecs.filter { $0.id != spec.id }
@@ -871,6 +870,8 @@ struct PreparedSessionLaunch {
     let error: UserFacingError?
     /// Why the agent has no worktree though one was asked for.
     var isolationFailure: String? = nil
+    /// The account its project's agents use, when the user set one.
+    var projectAccount: String? = nil
 }
 
 /// Git worktree operations must be serialized, and none of this preparation touches UI state.
@@ -931,7 +932,8 @@ enum SessionLaunchPreparation {
             spec.cloud = CloudSettings.isCloud(folder: original.cwd) || CloudSettings.isCloud(folder: spec.cwd)
         }
         let config = !resume || spec.port == nil ? loadConfig(expandTilde(spec.cwd)) : nil
-        return PreparedSessionLaunch(spec: spec, config: config, error: errorMessage, isolationFailure: isolationFailure)
+        let account = !resume && spec.account == nil ? ProjectAccounts.account(folder: original.cwd, kind: spec.kind) : nil
+        return PreparedSessionLaunch(spec: spec, config: config, error: errorMessage, isolationFailure: isolationFailure, projectAccount: account)
     }
 }
 

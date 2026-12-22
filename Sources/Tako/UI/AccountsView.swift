@@ -12,7 +12,7 @@ struct AccountsView: View {
         VStack(alignment: .leading, spacing: 22) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Accounts").font(Typeface.title)
-                Text("Each account signs in separately and keeps its own history. Agents stay on the account they started with; move one from its menu when it hits a limit.")
+                Text("Each account signs in separately and keeps its own history. Agents stay on the account they started with; you move one from its card or menu when it hits a limit. Add only accounts that are yours: your provider's terms apply to each.")
                     .font(Typeface.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -65,8 +65,38 @@ private struct AccountSection: View {
     }
 }
 
+/// What agents moved to this account may bring from the others. Off until turned on: a client's
+/// notes or a server's key may be in either.
+private struct AccountTakes: View {
+    let account: AgentAccount
+    @State private var memory = false
+    @State private var servers = false
+
+    var body: some View {
+        HStack(spacing: Space.m) {
+            Text("Also bring here")
+            Toggle("Project memory", isOn: $memory)
+                .help("Copies a moved agent's project memory notes, only those this account doesn't have")
+                .onChange(of: memory) { AccountSharing.set(memory, .memory, for: account) }
+            if !account.isDefault {
+                Toggle("My MCP servers", isOn: $servers)
+                    .help("Agents on this account also get the local MCP servers set up in the default account, with their keys")
+                    .onChange(of: servers) { AccountSharing.set(servers, .mcpServers, for: account) }
+            }
+        }
+        .toggleStyle(.checkbox)
+        .font(Typeface.caption)
+        .foregroundStyle(Tone.muted)
+        .onAppear {
+            memory = AccountSharing.isOn(.memory, for: account)
+            servers = AccountSharing.isOn(.mcpServers, for: account)
+        }
+    }
+}
+
 private struct AccountRow: View {
     let account: AgentAccount
+    @ObservedObject private var accounts = AccountStore.shared
     let isPreferred: Bool
     let makePreferred: () -> Void
     let signIn: () -> Void
@@ -96,6 +126,12 @@ private struct AccountRow: View {
                 if let limits {
                     UsageMeter(limits: limits)
                 }
+                if let ending = SignInCheck.warning(endsAt: accounts.signInEnds[account.key]) {
+                    Text(ending + ". Sign in again before agents on it stop.")
+                        .font(Typeface.callout)
+                        .foregroundStyle(Palette.attention)
+                }
+                if account.kind == .claude, accounts.accounts(for: .claude).count > 1 { AccountTakes(account: account) }
             }
             Spacer()
             if !isPreferred {
@@ -116,7 +152,7 @@ private struct AccountRow: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             email = AccountStore.signedInEmail(account)
         }
-        .onReceive(limitsPublisher) { limits = $0["\(account.kind.rawValue)/\(account.id)"] }
+        .onReceive(limitsPublisher) { limits = $0[account.key] }
     }
 
     private var limitsPublisher: AnyPublisher<[String: RateLimits], Never> {
@@ -168,10 +204,19 @@ final class AccountsController: NSObject, NSMenuDelegate {
             item.target = self
             item.representedObject = account.id
             item.state = account.id == current ? .on : .off
-            item.isEnabled = account.id != current && email != nil
+            item.isEnabled = account.id != current && email != nil && !session.spec.isCloud
             menu.addItem(item)
         }
         menu.addItem(.separator())
+        if let git = session.git {
+            // The current account, for every new agent in this repository; again to clear it.
+            let name = AccountStore.shared.given(current, kind: session.kind).name
+            let item = NSMenuItem(title: "Use \(name) for New \(session.kind.displayName) Agents in \(git.project)",
+                                  action: #selector(useForProject(_:)), keyEquivalent: "")
+            item.target = self
+            item.state = ProjectAccounts.account(root: git.mainRoot, kind: session.kind) == current ? .on : .off
+            menu.addItem(item)
+        }
         let manage = NSMenuItem(title: "Accounts…", action: #selector(showAccounts(_:)), keyEquivalent: "")
         manage.target = self
         menu.addItem(manage)
@@ -181,7 +226,12 @@ final class AccountsController: NSObject, NSMenuDelegate {
         guard let store = TerminalSessionFactory.store, let session = store.selected,
               let id = sender.representedObject as? String,
               let account = AccountStore.shared.account(id, kind: session.kind) else { return }
-        store.move(session, to: account)
+        store.requestMove(session, to: account)
+    }
+
+    @objc private func useForProject(_ sender: NSMenuItem) {
+        guard let session = TerminalSessionFactory.store?.selected, let root = session.git?.mainRoot else { return }
+        ProjectAccounts.set(sender.state == .on ? nil : session.spec.account ?? AgentAccount.defaultID, root: root, kind: session.kind)
     }
 
     @objc func showAccounts(_ sender: Any?) { show() }
