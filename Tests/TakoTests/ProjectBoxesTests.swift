@@ -1,0 +1,234 @@
+import XCTest
+@testable import Tako
+
+/// Several boxes for one project: who goes where, what a yes covers, and that each box lives by
+/// its own clock while the money is counted for all of them.
+@MainActor
+final class ProjectBoxesTests: XCTestCase {
+    nonisolated(unsafe) private var directory: URL!
+    nonisolated(unsafe) private var provider: FakeBoxProvider!
+    nonisolated(unsafe) private var clock: TestClock!
+    /// The project's agents by box, as the app counts its sessions.
+    nonisolated(unsafe) private var agents: [String: Int] = [:]
+    nonisolated(unsafe) private var account: BoxAccountLimits?
+    nonisolated private let project = CloudProject(root: "/Users/me/Code/web", name: "web")
+
+    override func setUp() {
+        super.setUp()
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("project-boxes-\(UUID().uuidString)")
+        provider = FakeBoxProvider()
+        clock = TestClock()
+        agents = [:]
+        account = nil
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: directory)
+        super.tearDown()
+    }
+
+    private func manager(dollars: Double = 1) -> BoxManager {
+        let clock = clock!
+        return BoxManager(provider: provider, directory: directory, now: { clock.now }, pause: { _ in },
+                          limits: { BoxLimits(idleMinutes: 20, silentMinutes: 60, dailyDollars: dollars) },
+                          publicKey: { "ssh-ed25519 AAAApub me@mac" }, macID: "mac1")
+    }
+
+    private func places(_ manager: BoxManager, isShort: @escaping @MainActor (String) -> Bool = { _ in false }) -> BoxPlaces {
+        let clock = clock!
+        return BoxPlaces(machines: { await manager.machines }, agents: { [unowned self] _ in self.agents }, limits: { [unowned self] in self.account },
+                         isShort: isShort, now: { clock.now })
+    }
+
+    private func box(_ number: Int) -> CloudProject { CloudProject(root: project.root, name: project.name, box: number) }
+
+    /// Places one agent and lets it arrive.
+    private func start(_ places: BoxPlaces, atMost: Int) async -> BoxPlaces.Answer {
+        let answer = await places.place(project, atMost: atMost)
+        if case .box(let slot) = answer {
+            places.arrived(on: slot.key)
+            agents[slot.key, default: 0] += 1
+        }
+        return answer
+    }
+
+    func testTheFirstBoxKeepsTheProjectsKey() {
+        XCTAssertEqual(box(1).key, project.projectKey)
+        XCTAssertEqual(box(3).key, project.projectKey + "-3")
+        XCTAssertEqual(CloudProject.projectKey(of: box(3).key), project.key)
+        XCTAssertEqual([box(1), box(3)].map { CloudProject.number(of: $0.key) }, [1, 3])
+        XCTAssertEqual(CloudProject.number(of: "abc-x"), 1)
+        XCTAssertEqual([1, 4, 5, 12, 500].map(ProjectBoxPlacing.boxes), [1, 1, 2, 3, CloudProject.mostBoxes])
+    }
+
+    func testTwelveAgentsSpreadOverThreeBoxesFromOneYesAndTheNextBoxAsks() async throws {
+        let manager = manager(), places = places(manager)
+        // All at once, as a swarm does it: none has arrived when the next is placed.
+        let answers = await withTaskGroup(of: BoxPlaces.Answer.self) { group in
+            for _ in 0..<12 { group.addTask { [project] in await places.place(project, atMost: 3) } }
+            return await group.reduce(into: [BoxPlaces.Answer]()) { $0.append($1) }
+        }
+        var counts: [String: Int] = [:]
+        for case .box(let slot) in answers { counts[slot.key, default: 0] += 1 }
+        XCTAssertEqual(counts, [box(1).key: 4, box(2).key: 4, box(3).key: 4])
+        XCTAssertEqual(provider.calls, [], "placing asks nothing of boat and starts nothing")
+
+        for (key, count) in counts {
+            for _ in 0..<count { places.arrived(on: key) }
+            agents[key] = count
+        }
+        for number in 1...3 { _ = try await manager.ensureRunning(box(number), .start) }
+        XCTAssertEqual(provider.created, 3)
+        XCTAssertEqual(provider.requests.map(\.name), ["tako-web", "tako-web-2", "tako-web-3"])
+        XCTAssertEqual(provider.requests.map { $0.labels[BoxManager.labelKey] }, [1, 2, 3].map { box($0).key })
+
+        let next = await places.place(project, atMost: 3)
+        XCTAssertEqual(next, .full(3), "a fourth box takes another yes")
+        let agreed = await places.place(project, atMost: 4)
+        XCTAssertEqual(agreed, .box(BoxSlot(key: box(4).key, isRunning: false)))
+        XCTAssertTrue(ProjectBoxPlacing.refusal(full: 3, atMost: 3).contains("3 boxes are full"))
+    }
+
+    func testARunningBoxWithRoomComesBeforeAnotherOne() async throws {
+        let manager = manager(), places = places(manager)
+        _ = try await manager.ensureRunning(box(2), .start)
+        let first = await start(places, atMost: 1)
+        XCTAssertEqual(first, .box(BoxSlot(key: box(2).key, isRunning: true)), "the first box is stopped, and would cost more")
+        agents[box(2).key] = 4
+        let full = await places.place(project, atMost: 1)
+        XCTAssertEqual(full, .full(1))
+        agents[box(2).key] = 3
+        let again = await places.place(project, atMost: 1)
+        XCTAssertEqual(again, .box(BoxSlot(key: box(2).key, isRunning: true)), "an agent was closed")
+    }
+
+    func testWithoutTheUserOnlyRunningBoxesAreUsed() async throws {
+        let manager = manager(), places = places(manager)
+        let none = await places.place(project, atMost: 0)
+        XCTAssertEqual(none, .full(0))
+        _ = try await manager.ensureRunning(project, .start)
+        for _ in 0..<4 {
+            let answer = await start(places, atMost: 0)
+            XCTAssertEqual(answer, .box(BoxSlot(key: project.key, isRunning: true)))
+        }
+        let full = await places.place(project, atMost: 0)
+        XCTAssertEqual(full, .full(1))
+        let shared = await places.crowd(project)
+        XCTAssertEqual(shared, BoxSlot(key: project.key, isRunning: true))
+        XCTAssertEqual(provider.created, 1)
+    }
+
+    func testABiggerBoxTakesMoreAndOneShortOfMemoryNone() async throws {
+        XCTAssertEqual([0.5, 1, 2, 5.556].map { BoxMachine(multiplier: $0).room }, [2, 4, 8, 16])
+        let manager = manager()
+        _ = try await manager.ensureRunning(project, .start)
+        let short = places(manager) { $0 == "bx_newa2345" }
+        let answer = await short.place(project, atMost: 1)
+        XCTAssertEqual(answer, .full(1), "its agents already use what it has")
+    }
+
+    func testBoatsOwnLimitIsSaidInWords() async throws {
+        let manager = manager(), places = places(manager)
+        account = BoxAccountLimits(mostBoxes: 2, activeBoxes: 1)
+        for _ in 0..<4 { _ = await start(places, atMost: 5) }
+        _ = try await manager.ensureRunning(project, .start)
+        let second = await start(places, atMost: 5)
+        XCTAssertEqual(second, .box(BoxSlot(key: box(2).key, isRunning: false)))
+        agents[box(2).key] = 4
+        let third = await places.place(project, atMost: 5)
+        XCTAssertEqual(third, .unavailable("your boat plan runs 2 boxes at once, and 2 are in use. Stop one, or change the plan at boat"),
+                       "the second one counts though it hasn't started yet")
+    }
+
+    func testAPlaceNobodyTookIsFreeAgain() async {
+        let places = places(manager())
+        for _ in 0..<4 { _ = await places.place(project, atMost: 1) }
+        let full = await places.place(project, atMost: 1)
+        XCTAssertEqual(full, .full(1))
+        clock.advance(minutes: 11)
+        let free = await places.place(project, atMost: 1)
+        XCTAssertEqual(free, .box(BoxSlot(key: project.key, isRunning: false)))
+    }
+
+    func testAYesHoldsForTheProjectAndTheDay() {
+        let places = places(manager()), other = CloudProject(root: "/Users/me/Code/api", name: "api")
+        XCTAssertEqual(places.allowance(project), 1)
+        places.allow(3, project)
+        places.allow(2, project)
+        XCTAssertEqual([places.allowance(project), places.allowance(other)], [3, 1])
+        clock.advance(minutes: 24 * 60)
+        XCTAssertEqual(places.allowance(project), 1)
+    }
+
+    func testFilesFromWhenAProjectHadOneBoxStillHold() async throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let key = project.projectKey, at = clock.now.timeIntervalSinceReferenceDate
+        try Data(#"{"\#(key)":{"boxID":"bx_abcd2345","bootstrapVersion":1}}"#.utf8).write(to: directory.appendingPathComponent(CloudFile.boxes))
+        try Data(#"{"runs":[{"box":"bx_abcd2345","project":"\#(key)","start":\#(at - 60),"deadline":\#(at + 1140),"multiplier":1}],"creating":{}}"#.utf8)
+            .write(to: directory.appendingPathComponent(CloudFile.usage))
+        provider.boxes["bx_abcd2345"] = BoxInfo(id: "bx_abcd2345", name: "tako-web", state: .ready, ip: "2001:db8::7", sshEndpoint: nil,
+                                                labels: [BoxManager.labelKey: key, BoxManager.macKey: "mac1"])
+        let manager = manager()
+        let running = await manager.running
+        XCTAssertEqual(running, [project.key])
+        let endpoint = try await manager.ensureRunning(project, .attach)
+        XCTAssertEqual(endpoint.boxID, "bx_abcd2345")
+        XCTAssertEqual(provider.created, 0)
+        // Its second box is another one, not the one there was.
+        _ = try await manager.ensureRunning(box(2), .start)
+        XCTAssertEqual(provider.created, 1)
+        let ledger = await manager.ledger
+        XCTAssertEqual(Set(ledger.runs.map(\.project)), [key], "what they cost is counted for the project")
+    }
+
+    func testTodaysLimitHoldsForAllBoxesTogether() async throws {
+        // 45 minutes of one box: two get their 20 minutes, the third what is left, which is too little to start.
+        let manager = manager(dollars: 0.027 * 42 / 45)
+        _ = try await manager.ensureRunning(box(1), .start)
+        _ = try await manager.ensureRunning(box(2), .start)
+        do {
+            _ = try await manager.ensureRunning(box(3), .start)
+            XCTFail("started past today's limit")
+        } catch BoxError.dailyLimit { }
+        XCTAssertEqual(provider.created, 2)
+    }
+
+    func testEachBoxStopsByItsOwnClock() async throws {
+        let manager = manager()
+        for number in 1...2 { _ = try await manager.ensureRunning(box(number), .start) }
+        var stopped: [String: BoxStop] = [:]
+        for _ in 0..<21 {
+            clock.advance(minutes: 1)
+            let report = await manager.heartbeat([box(1).key: BoxActivity(working: true, lastSign: clock.now), box(2).key: BoxActivity()])
+            stopped.merge(report.stopped) { first, _ in first }
+        }
+        XCTAssertEqual(stopped, [box(2).key: .idle(minutes: 20)])
+        let running = await manager.running
+        XCTAssertEqual(running, [box(1).key])
+    }
+
+    func testOneBoxLostLeavesTheOthersAlone() async throws {
+        let manager = manager()
+        for number in 1...3 {
+            _ = try await manager.ensureRunning(box(number), .start)
+            await manager.markBootstrapped(box(number), version: 1)
+        }
+        await manager.note(BoxWork(unpushed: 2, changed: 0, checkedAt: clock.now), project: box(2).key)
+        provider.boxes["bx_newb2345"] = nil
+        do {
+            _ = try await manager.ensureRunning(box(2), .attach)
+            XCTFail("the box is gone")
+        } catch BoxError.lost(let message) {
+            XCTAssertTrue(message.contains("bx_newb2345") && message.contains("2 unpushed commits"), message)
+        }
+        let working = Dictionary(uniqueKeysWithValues: (1...3).map { (box($0).key, BoxActivity(working: true, lastSign: clock.now)) })
+        let report = await manager.heartbeat(working)
+        XCTAssertEqual(report.stopped, [box(2).key: .itself])
+        let running = await manager.running
+        XCTAssertEqual(running, [box(1).key, box(3).key])
+        let others = [try await manager.ensureRunning(box(1), .attach).boxID, try await manager.ensureRunning(box(3), .attach).boxID]
+        XCTAssertEqual(others, ["bx_newa2345", "bx_newc2345"])
+        _ = try await manager.ensureRunning(box(2), .replace)
+        XCTAssertEqual(provider.requests.last?.name, "tako-web-2", "a new one takes its place")
+    }
+}

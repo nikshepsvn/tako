@@ -153,7 +153,7 @@ final class CloudTransportTests: XCTestCase {
             XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: repo).sorted(), before)
             XCTAssertEqual(runGit(["-C", repo, "worktree", "list"])?.split(separator: "\n").count, 1)
 
-            let name = "site-" + spec.id.uuidString.lowercased().prefix(4)
+            let name = "site-" + spec.id.uuidString.lowercased().prefix(8)
             let plan = try CloudTransport.plan(for: prepared.spec, resume: false, task: nil).get()
             if kind == .codex {
                 XCTAssertEqual(plan.worktreePath, ".tako/worktrees/" + name)

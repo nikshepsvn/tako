@@ -7,9 +7,14 @@ struct CloudProject: Hashable, Sendable {
     var root: String
     /// The repository's folder name; the clone lives at ~/work/<name> on the box.
     var name: String
+    /// Which of the project's boxes, from 1 (`BoxPlaces`).
+    var box = 1
+
+    /// The box's key in Tako's files and boat's labels: the project's own for its first box.
+    var key: String { Self.key(projectKey, box: box) }
 
     /// Stable across renames of the label and safe in boat labels and file names.
-    var key: String {
+    var projectKey: String {
         let digest = SHA256.hash(data: Data(root.utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
@@ -27,7 +32,7 @@ struct BoxEndpoint: Equatable, Sendable {
     var knownHostsPath: String
 }
 
-/// What Tako remembers per project in `cloud/boxes.json`.
+/// What Tako remembers per box in `cloud/boxes.json`, by `CloudProject.key`.
 struct BoxRecord: Codable, Equatable {
     var boxID: String
     /// The `BoxBootstrap.version` last run on this box; nil until it has run.
@@ -89,8 +94,8 @@ struct BoxLimits: Equatable, Sendable {
     }
 }
 
-/// One box per project: resumes or creates it on demand, keeps it alive while its agents work,
-/// and stops it when they don't, when they go silent, or when the day's limit is reached. Every
+/// A project's boxes, each by its own key: resumes or creates one on demand, keeps it alive while its
+/// agents work, and stops it when they don't, when they go silent, or when the day's limit is reached. Every
 /// decision to stop is taken from Tako's own clock and ledger, never from an answer of boat's,
 /// and boat is never asked for more time than today's limit has left.
 actor BoxManager {
@@ -181,6 +186,18 @@ actor BoxManager {
 
     func record(for project: CloudProject) -> BoxRecord? { records[project.key] }
     var allRecords: [String: BoxRecord] { records }
+
+    /// Every box Tako has or is starting, by key, for choosing where an agent goes.
+    var machines: [String: BoxMachine] {
+        let starting = inFlight.keys.filter { $0.hasSuffix("+start") }.map { String($0.dropLast("+start".count)) }
+        let keys = Set(records.keys).union(running).union(starting)
+        return Dictionary(uniqueKeysWithValues: keys.map { key in
+            let record = records[key]
+            return (key, BoxMachine(id: record?.boxID, runs: (running.contains(key) && stopping[key] == nil) || starting.contains(key),
+                                    isGone: record?.expired == true,
+                                    multiplier: ledger.runs.last { $0.box == record?.boxID }?.multiplier ?? 1))
+        })
+    }
 
     func markBootstrapped(_ project: CloudProject, version: Int) {
         guard var record = records[project.key] else { return }
@@ -337,7 +354,7 @@ actor BoxManager {
         if let old = pending, now().timeIntervalSince(old.at) > 23 * 3600 { pending = nil }
         let ttl = try allowance(project.key, box: pending?.request.idempotencyKey, multiplier: nil, wanted: pending?.request.ttlSeconds ?? ttlSeconds)
         let request = pending?.request ?? BoxCreateRequest(
-            name: "tako-\(project.name)", ttlSeconds: ttl,
+            name: project.boxName, ttlSeconds: ttl,
             labels: [Self.labelKey: project.key, Self.macKey: macID, "tako": "1"])
         // A repeated request asks for the same time as before; there must still be room for it.
         guard ttl >= request.ttlSeconds else { throw BoxError.dailyLimit(spent: ledger.spentToday(now: now()), limit: limits().dailyDollars) }

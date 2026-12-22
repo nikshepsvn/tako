@@ -29,6 +29,7 @@ final class CloudSessions {
     /// box: they join a running one, or wait in their pane for Return.
     private static var joining: Set<UUID> = []
     static func startsNoBox(_ id: UUID) { joining.insert(id) }
+    static func isJoining(_ id: UUID) -> Bool { joining.contains(id) }
     /// Replaced before first use by drivers that run the coordinator outside the app.
     nonisolated(unsafe) static var makeProvider: () -> BoxProvider = { BoatProvider() }
 
@@ -48,7 +49,7 @@ final class CloudSessions {
     private var lastTick = Date.distantPast
     private var tickInFlight = false
     private var plans: [UUID: CloudSessionPlan] = [:]
-    /// Box id per project key, from the last attach.
+    /// Box id per box key (`CloudProject.key`), from the last attach.
     private var boxIDs: [String: String] = [:]
     private var links: [String: ControlLink] = [:]
     /// The agents' dev servers, opened on this Mac.
@@ -102,7 +103,7 @@ final class CloudSessions {
             return refuse(spec, "couldn't write the session plan: \(error.localizedDescription)")
         }
         cloudIDs.insert(spec.id)
-        CloudRegistry.add(spec.id, project: plan.project.key)
+        CloudRegistry.add(spec.id, project: plan.project.projectKey)
         plans[spec.id] = plan
         pulses[spec.id] = nil
         startWatching()
@@ -332,7 +333,7 @@ final class CloudSessions {
                          show: { [weak session] ports in if let session, session.ports != ports { session.ports = ports } },
                          note: { [weak session] in session?.record(.note, $0) })
         }
-        ports.look(snapshot.listeners, box: box, project: project.key, name: project.name, agents: agents)
+        ports.look(snapshot.listeners, box: box, project: project.projectKey, name: project.name, agents: agents)
     }
 
     /// Ports of this Mac that belong to someone who may not listen yet: Tako's own browser, whose

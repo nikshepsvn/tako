@@ -12,6 +12,7 @@ struct BoxLedger: Codable, Equatable {
     struct Run: Codable, Equatable {
         /// The box's id, or the create request's key until boat has answered with one.
         var box: String
+        /// The project's key, the same for all its boxes.
         var project: String
         var start: Date
         /// When Tako saw it stop; nil while it runs.
@@ -26,7 +27,7 @@ struct BoxLedger: Codable, Equatable {
     }
 
     var runs: [Run] = []
-    /// Create requests whose outcome isn't known yet, by project, to repeat rather than redo.
+    /// Create requests whose outcome isn't known yet, by the box's key, to repeat rather than redo.
     var creating: [String: Pending] = [:]
 
     struct Pending: Codable, Equatable {
@@ -45,7 +46,7 @@ struct BoxLedger: Codable, Equatable {
             if let multiplier { runs[index].multiplier = multiplier }
             return
         }
-        runs.append(Run(box: box, project: project, start: now, end: nil, deadline: deadline,
+        runs.append(Run(box: box, project: CloudProject.projectKey(of: project), start: now, end: nil, deadline: deadline,
                         multiplier: multiplier ?? runs.last { $0.box == box }?.multiplier ?? 1))
     }
 

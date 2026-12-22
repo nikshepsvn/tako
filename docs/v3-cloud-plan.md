@@ -38,7 +38,7 @@ Phase 0 results (same day):
 ## Architecture
 
 ```
-Mac (Tako.app)                                   boat box (one per project)
+Mac (Tako.app)                                   boat box (one or more per project)
 ┌──────────────────────────────┐                 ┌───────────────────────────────────┐
 │ UI: sidebar, panes, approvals│                 │ ~/work/<repo>        (main clone) │
 │ libghostty pane ──mosh/ssh───┼── per pane ────►│ ~/work/<repo>/.tako/worktrees/<n> │
@@ -54,7 +54,7 @@ Mac (Tako.app)                                   boat box (one per project)
 
 ### 1. Boxes (`Cloud/BoatClient.swift`, `Cloud/BoxManager.swift`)
 - `BoxProvider` protocol: create, fork, resume, stop, delete, info, extend. `BoatProvider` implements it over `https://boat.dev/api/v1` with the API key from the Keychain (`tako-boat-api-key`). The protocol keeps a second provider possible (Hetzner/Fly in Asia) if latency demands it.
-- One box per project (repo). Agents in that project share it: one clone, a git worktree per agent, a tmux session per agent. This is today's model (a worktree per agent) moved onto the box, and it lets dev servers and caches be shared.
+- One box per project (repo) until it is full, then more (see "Several boxes per project"). Agents on a box share it: one clone, a git worktree per agent, a tmux session per agent. This is today's model (a worktree per agent) moved onto the box, and it lets dev servers and caches be shared.
 - Golden box: one stopped box with logins, dotfiles, mosh, tmux.conf and Tako's wrappers. New projects `fork` it, so they start signed in.
 - Lifecycle: opening a project resumes its box. Tako extends the box while any agent is working and stops it after N idle minutes (setting, default 20). Stopped boxes cost nothing; disk is kept 14 days, longer with a named snapshot.
 
@@ -131,7 +131,7 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
 
 ## Decisions taken (change any)
 - Provider: boat first, behind a provider protocol.
-- One box per project, worktree per agent on the box. (As built, the Mac makes no worktree for a cloud agent.)
+- One box per project at first, worktree per agent on the box. (As built, the Mac makes no worktree for a cloud agent.)
 - mosh first for latency; local composer only if needed.
 - Local is the default everywhere; Cloud is chosen per project or per agent.
 - Secrets live in the Mac Keychain and reach boxes as env at attach; only Codex/agy logins and project `.env` sit on box disk.
@@ -322,6 +322,31 @@ Tests before it ships: round trips between two temporary repositories with stage
 renamed, binary, executable, symlinked and untracked files; a transfer cut off at each step; a file
 changed during packing. Then one signed-in resume each way on a real box. Open: submodules and Git LFS
 (refuse, in words, at first).
+
+## Several boxes per project
+
+Code: `Cloud/ProjectBoxes.swift` (who goes where), `Model/SessionStore+Boxes.swift` (the question), and
+the box's number in `CloudProject`. Tests: `ProjectBoxesTests`.
+
+- **Keys.** A box's key is the project's key for the first box, as before, then `<key>-2`, `<key>-3`.
+  It keys `boxes.json`, create requests, links, stops and the `tako-project` label at boat, so each box
+  has its own idle clock, setup, warnings and lost-work notes. `BoxLedger.Run.project`, the bridge's
+  registry and sizes use the project's key, `CloudProject.projectKey`. Old files load unchanged.
+- **An agent stays on its box.** Chosen once, before it is among the sessions, and saved
+  (`LaunchSpec.cloudBox`, `CloudSessionPlan.box`). Restart, reattach and reopen go back to it.
+- **Full** is one agent for each CPU: 4 on the default box, 2, 8 or 16 on the others. Running boxes fill
+  first, lowest number first, then one that isn't running. Places are handed out one at a time and
+  kept for 10 minutes until the agent arrives. At most 10 boxes per project.
+- **Another box takes a yes** with the price and what today's limit has left. The user's own agents ask
+  when the boxes are full, and that yes holds for the project until midnight or until Tako quits; "Don't
+  Allow" puts the agent on the running box with the fewest. A task's helpers use the number of boxes in
+  their own yes. When nobody was asked, only running boxes are used.
+- **Money is counted for all boxes together**: today's limit has one ledger, and a new box gets only
+  the time that the others' auto-stops leave.
+- **boat's own limit** (`GET /limits`) is asked before a second or later box and said in words; boxes
+  about to start count too.
+- **One team.** Agents of a project see and message each other across its boxes, through the Mac.
+  Branches carry eight characters of the session's id, so two boxes never push to the same one.
 
 ## What a box may do
 

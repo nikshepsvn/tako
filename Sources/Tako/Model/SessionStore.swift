@@ -412,6 +412,7 @@ final class SessionStore: ObservableObject {
         }
         let prepared = await SessionLaunchPreparation.prepare(spec, resume: resume, worktree: worktree,
                                                              isolateIfPossible: isolateIfPossible)
+        if !resume, prepared.spec.isCloud { return await finishOnBox(prepared) { finishLaunch($0, resume: false, select: select, task: task) } }
         return finishLaunch(prepared, resume: resume, select: select, task: task)
     }
 
@@ -426,6 +427,7 @@ final class SessionStore: ObservableObject {
         }
         let prepared = await SessionLaunchPreparation.prepare(spec, worktree: true)
         guard prepared.spec.hasOwnWorktree else { return .failure(RaceRefusal(why: prepared.isolationFailure ?? "no worktree was made")) }
+        if prepared.spec.isCloud { return .success(await finishOnBox(prepared) { finishLaunch($0, resume: false, select: select, task: task) }) }
         return .success(finishLaunch(prepared, resume: false, select: select, task: task))
     }
 
@@ -912,7 +914,7 @@ struct SessionLabelReservations {
 }
 
 struct PreparedSessionLaunch {
-    let spec: LaunchSpec
+    var spec: LaunchSpec
     let config: ProjectConfig?
     let error: UserFacingError?
     /// Why the agent has no worktree though one was asked for.

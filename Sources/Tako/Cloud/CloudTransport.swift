@@ -26,8 +26,10 @@ struct CloudSessionPlan: Codable, Equatable {
     /// The agent hasn't run on the box yet; false once it has. A plan from before this was kept
     /// has none, and counts as new at worst: one more look at this Mac's git state.
     var firstStart: Bool?
+    /// Which of the project's boxes it is on; nil for the first.
+    var box: Int?
 
-    var project: CloudProject { CloudProject(root: projectRoot, name: projectName) }
+    var project: CloudProject { CloudProject(root: projectRoot, name: projectName, box: box ?? 1) }
 
     /// The plan for setting the session up again. Codex and agy name their conversation only once
     /// they run, so a command written before the first start would begin a new one; `spec` is the
@@ -258,6 +260,7 @@ enum CloudTransport {
                                     command: RemoteAgentCommand.line(for: spec, resume: resume, task: nil))
         if let task, !task.isEmpty { plan.firstCommand = RemoteAgentCommand.line(for: spec, resume: resume, task: task) }
         if resume { plan.firstStart = false }
+        plan.box = spec.cloudBox.map(CloudProject.number(of:)).flatMap { $0 > 1 ? $0 : nil }
         plan.label = spec.label
         plan.channels = spec.kind == .claude && SessionStore.channelsEnabled
         let cwd = expandTilde(spec.cwd)
