@@ -89,6 +89,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         store.loadUsage()
         store.notifier.onLinkActivate = { [weak store] in store?.onShowSumi?() }
+        store.notifier.onCloudLimitRaised = { CloudSessions.active?.limitChanged() }
         // Off by default: nothing listens or browses until the user turns Link on.
         store.startLink()
         NSApp.activate(ignoringOtherApps: true)

@@ -15,6 +15,7 @@ enum CloudDoctor {
         var sharesCodex = false
         var sharesGitHub = false
         var hasMosh = false
+        var times = StartTimes()
     }
 
     /// Nil while cloud isn't set up or used: nothing to report on.
@@ -25,6 +26,7 @@ enum CloudDoctor {
         guard facts.hasBoatKey || used || CloudSettings.anyCloud else { return nil }
         facts.records = try? CloudFile.read(directory.appendingPathComponent(CloudFile.boxes), empty: [:])
         facts.ledger = try? CloudFile.read(directory.appendingPathComponent(CloudFile.usage), empty: BoxLedger())
+        facts.times = (try? CloudFile.read(directory.appendingPathComponent(StartTimes.file), empty: StartTimes())) ?? StartTimes()
         facts.hasSSHKey = BoxSSHKey().state == .ready
         facts.hasClaudeToken = CloudSettings.usesClaudeToken && Vault.has(Vault.claudeTokenService)
         facts.sharesGitHub = CloudSettings.sharesGitHub
@@ -34,7 +36,7 @@ enum CloudDoctor {
     }
 
     static func lines(_ facts: Facts) -> [String] {
-        [setup(facts), signIns(facts), money(facts)] + boxes(facts)
+        [setup(facts), signIns(facts), money(facts)] + (facts.times.line.map { [line(true, $0)] } ?? []) + golden(facts) + boxes(facts)
     }
 
     private static func line(_ ok: Bool, _ text: String) -> String { (ok ? "✓ " : "! ") + "cloud: " + text }
@@ -62,9 +64,16 @@ enum CloudDoctor {
         return line(spent < facts.limits.dailyDollars, text)
     }
 
+    /// The prepared box, which belongs to no project.
+    private static func golden(_ facts: Facts) -> [String] {
+        guard let record = facts.records?[GoldenBox.project.key], let state = record.golden else { return [] }
+        if let unfit = state.unfit { return [line(false, "the base box \(record.boxID) isn't used, so new boxes are set up from scratch: \(unfit)")] }
+        return [line(true, "new projects' boxes are copied from the stopped base box \(record.boxID)")]
+    }
+
     private static func boxes(_ facts: Facts) -> [String] {
         guard let records = facts.records else { return [line(false, "boxes.json can't be read, so Tako starts no box. Fix or delete it and restart Tako")] }
-        return records.values.sorted { $0.boxID < $1.boxID }.compactMap { record in
+        return records.filter { $0.key != GoldenBox.project.key }.values.sorted { $0.boxID < $1.boxID }.compactMap { record in
             if record.expired == true { return line(false, "box \(record.boxID): its disk is gone. Opening its project offers a new one") }
             guard let work = record.work, !work.isEmpty else { return nil }
             let left = record.stoppedAt.map { BoxManager.diskKeptDays - Int(facts.now.timeIntervalSince($0) / 86_400) }

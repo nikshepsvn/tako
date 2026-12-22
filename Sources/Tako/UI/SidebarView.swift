@@ -320,8 +320,9 @@ struct AgentRow: View {
         case .exited(let code):
             return (code == 0 ? "Agent exited · shell open" : "Agent exited (code \(code)) · shell open", false, Tone.faint)
         case .starting: return (session.isWaking ? "Waking…" : "Starting…", false, Tone.faint)
-        case .working:
-            if let activity = session.activity { return (activity, true, Tone.muted) }
+        case .idle, .working:
+            if let note = session.boxNote { return (note, false, Palette.failed) }
+            if session.state == .working, let activity = session.activity { return (activity, true, Tone.muted) }
         default: break
         }
         if let resume = session.resumeAt {
