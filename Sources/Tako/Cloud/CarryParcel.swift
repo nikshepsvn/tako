@@ -84,6 +84,11 @@ struct CarryUpload: Sendable {
     var boxID: String
     var retry = BoxRetry()
 
+    /// One copy for all the agents that start together: BoxCarry leaves its parts for the others.
+    func share(_ parcel: CarryParcel) async throws -> String {
+        try await send(parcel, session: "shared-" + parcel.digest) + ":shared"
+    }
+
     /// Returns what the setup script needs to know: "<kind>:<sha256>:<number of parts>".
     func send(_ parcel: CarryParcel, session: String) async throws -> String {
         let folder = "\"${TAKO_SHM_DIR:-/dev/shm}/tako-carry/\(session)/\(parcel.kind.rawValue)\""

@@ -8,8 +8,11 @@ final class LocalBox: BoxProvider, @unchecked Sendable {
     struct Call { var command: String; var env: [String: String]; var stdin: String? }
 
     let root: URL
-    var home: URL { root.appendingPathComponent("home") }
-    var shm: URL { root.appendingPathComponent("shm") }
+    var home: URL { home(of: "bx") }
+    var shm: URL { shm(of: "bx") }
+    /// Each box id has a disk and RAM of its own.
+    func home(of id: String) -> URL { root.appendingPathComponent("home-" + id) }
+    func shm(of id: String) -> URL { root.appendingPathComponent("shm-" + id) }
     private var bin: URL { root.appendingPathComponent("bin") }
     private let lock = NSLock()
     private var _calls: [Call] = []
@@ -22,7 +25,7 @@ final class LocalBox: BoxProvider, @unchecked Sendable {
 
     init(_ root: URL) {
         self.root = root
-        for dir in [home, shm, bin] { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        for dir in [home, shm, home(of: "bx2"), shm(of: "bx2"), bin] { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
         FlockStub.install(in: bin)
         for name in ["sudo", "ufw", "sleep", "mosh-server"] { stub(name, "exit 0") }
         stub("sha256sum", "exec /usr/bin/shasum -a 256 \"$@\"")
@@ -54,7 +57,7 @@ final class LocalBox: BoxProvider, @unchecked Sendable {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", command]
-        process.environment = env.merging(["HOME": home.path, "TAKO_SHM_DIR": shm.path, "ROOT": root.path, "PATH": bin.path + ":/usr/bin:/bin",
+        process.environment = env.merging(["HOME": home(of: id).path, "TAKO_SHM_DIR": shm(of: id).path, "ROOT": root.path, "PATH": bin.path + ":/usr/bin:/bin",
                                            "GIT_CONFIG_NOSYSTEM": "1"]) { $1 }
         let result = try ChildProcess.run(process, input: Data((stdin ?? "").utf8), capturesErrors: true, timeout: 120)
         let answer = BoxCommandResult(exitCode: result.exitCode.map(Int.init), stdout: String(decoding: result.output, as: UTF8.self),
@@ -120,13 +123,19 @@ final class CarryScene {
 
     /// What CloudSessions.prepare does around the box's own start.
     @discardableResult
-    func start(_ plan: CloudSessionPlan, attended: Bool = true) async throws -> BoxCommandResult {
+    func start(_ plan: CloudSessionPlan, attended: Bool = true, on id: String = "bx") async throws -> BoxCommandResult {
         notes = []
+        return try await startBesides(plan, attended: attended, on: id)
+    }
+
+    /// `start` among others, whose notes stay.
+    @discardableResult
+    func startBesides(_ plan: CloudSessionPlan, attended: Bool = true, on id: String = "bx") async throws -> BoxCommandResult {
         let note: CloudCarry.Note = { [weak self] in self?.notes.append($0) }
         let load = await carry.gather(plan, attended: attended, note: note)
-        let sent = await carry.send(load, plan: plan, to: "bx", note: note)
+        let sent = await carry.send(load, plan: plan, to: id, note: note)
         let env = BoxBootstrap.environment(for: plan, secrets: [:]).merging(BoxCarry.environment(sent.parcels)) { $1 }
-        let result = try await box.run("bx", command: BoxBootstrap.script, env: env, stdin: BoxBootstrap.launcher(for: plan), timeoutSeconds: 600)
+        let result = try await box.run(id, command: BoxBootstrap.script, env: env, stdin: BoxBootstrap.launcher(for: plan), timeoutSeconds: 600)
         XCTAssertTrue(result.succeeded, result.stderr + result.stdout)
         notes += BoxBootstrap.notes(in: result.stdout)
         carry.finish(plan, sent: sent, output: result.stdout, note: note)
