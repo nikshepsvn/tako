@@ -96,16 +96,14 @@ final class Stage {
 
     // MARK: Keyboard
 
-    /// A key by its place on the keyboard; the layout chosen makes the characters of it. As the app
-    /// hands a key on: the view and the menu first when Command is held, then the view in focus.
+    /// A key by its place on the keyboard; the layout chosen makes the characters of it. It goes the way
+    /// of a real one: through the app's queue, which the window, the menus and the key bindings follow.
     func key(_ code: Int, _ flags: CGEventFlags = []) {
         let source = CGEventSource(stateID: .privateState)
         for isDown in [true, false] {
             guard let raw = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: isDown) else { continue }
             raw.flags = flags
-            guard let event = NSEvent(cgEvent: raw) else { continue }
-            if isDown, flags.contains(.maskCommand), window.performKeyEquivalent(with: event) || NSApp.mainMenu?.performKeyEquivalent(with: event) == true { continue }
-            window.sendEvent(event)
+            if let event = NSEvent(cgEvent: raw) { NSApp.postEvent(event, atStart: false) }
         }
     }
 
@@ -154,10 +152,16 @@ final class Stage {
     }
 }
 
-/// Says what macOS makes of a key.
+/// Says what macOS makes of a key, and when.
 final class KeyProbe: NSTextView {
-    private(set) var commands: [String] = []
-    override func doCommand(by selector: Selector) { commands.append(NSStringFromSelector(selector)) }
+    private(set) var seen: [String] = []
+    override func keyDown(with event: NSEvent) {
+        seen.append("keyDown")
+        super.keyDown(with: event)
+    }
+    override func doCommand(by selector: Selector) {
+        seen.append(NSStringFromSelector(selector) + (NSApp.currentEvent?.type == .keyDown ? "" : " without its event"))
+    }
 }
 
 extension NSView {

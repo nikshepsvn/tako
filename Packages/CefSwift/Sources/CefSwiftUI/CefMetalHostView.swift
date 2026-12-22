@@ -592,8 +592,13 @@ extension CefMetalHostView: @preconcurrency NSTextInputClient {
     /// insert (Tab, Return) are the page's to decide on, as in Chromium's own view.
     public override func doCommand(by selector: Selector) {
         let name = NSStringFromSelector(selector)
-        guard keyInput.handlingKeyDown, name.hasSuffix(":"), !name.hasPrefix("insert"), !["noop:", "cancelOperation:"].contains(name) else { return }
-        keyInput.commands.append(String(name.dropLast()))
+        guard name.hasSuffix(":"), !name.hasPrefix("insert"), !["noop:", "cancelOperation:"].contains(name) else { return }
+        if keyInput.handlingKeyDown { return keyInput.commands.append(String(name.dropLast())) }
+        // A Command key no menu took: the app makes the command of it itself, and keyDown never comes.
+        guard let event = NSApp.currentEvent, event.type == .keyDown, (event.window ?? NSApp.keyWindow) === window else { return }
+        var key = makeKeyEvent(event)
+        key.type = KEYEVENT_KEYDOWN
+        osrBrowser?.sendKeyDown(key, commands: [String(name.dropLast())])
     }
 
     public func selectedRange() -> NSRange {
