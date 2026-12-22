@@ -413,6 +413,20 @@ a twelfth of a box's memory is free, its cards say so with the numbers. Tako nev
 number of boxes. "Raise for Today" on the notification, or the Run menu, adds one more daily limit until
 midnight. When the limit stops boxes, one notification says so for all of them, with the same button. No tool, `ht` command or agent can do it.
 
+**A slow setup says why.** Things that used to be waited for in silence are now shown in the pane:
+
+- A clone that fails is tried 4 times: "The clone failed, trying again (2 of 4)". A try that has heard nothing from
+  the server after 10 s is ended, with git's helper processes. One that has had its first answer is left to
+  git's own limit, a minute without data. The fetch on a box that has its clone still has only that limit.
+- When boat asks Tako to come back later the panes say "boat is busy, trying again", or that the box is still starting,
+  or that boat can't be reached. Sending carried files is retried without words.
+- A box that is set up gets its script in one request, which has no output until it is over. After 3 s Tako looks
+  beside it, every 3 s, at the step the script wrote down in RAM. A faster setup costs no extra request.
+- The firewall rule and sshd's new settings get 10 s each. If they don't make it, the agent starts and a note says so.
+- The script prints how long each part took and how often the clone was tried. `timings.json` keeps both, and
+  `ht doctor` shows them for the last start: "In its setup: clone 19.0 s in 3 tries, boat and waiting 3.8 s". "boat and waiting" is
+  what the script didn't see: boat's own time and another agent's setup.
+
 **Times** (`StartTimes`). `cloud/timings.json` keeps the last 50 starts: step names, milliseconds, and
 whether the box was running, stopped, copied or new. `ht doctor` shows the last start with its slowest
 step, and the median of each kind.

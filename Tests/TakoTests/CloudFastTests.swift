@@ -1343,4 +1343,70 @@ final class CloudFastTests: XCTestCase {
         XCTAssertEqual(saved.line, "last start took 6.7 s to the prompt on a stopped box; slowest step: box, 3.0 s. Median: 6.7 s on a stopped box (50)")
         XCTAssertNil(StartTimes().line)
     }
+
+    /// Where a slow setup spent its time, and what is left for boat.
+    func testTheSetupsOwnTimesAreKept() async throws {
+        let clock = clock!
+        let watch = StartClock(now: { clock.now })
+        await watch.time(.setup) { clock.advance(minutes: 0.4) }
+        watch.setUp("took: queue 20\ncloned\nclone-tries: 3\ntook: clone 19000\ntook: worktree 1200\ncreated\n")
+        let ready = clock.now
+        let entry = watch.finished(.created, ready: ready, attached: ready, prompt: nil)
+        XCTAssertEqual(entry.setup, ["queue": 20, "clone": 19_000, "worktree": 1200])
+        let line = try XCTUnwrap(StartTimes(starts: [entry]).line)
+        XCTAssertTrue(line.hasSuffix("In its setup: clone 19.0 s in 3 tries, boat and waiting 3.8 s, worktree 1.2 s"), line)
+        // An entry from before they were kept.
+        let old = #"{"starts":[{"at":0,"kind":"running","total":900,"steps":{"setup":500},"sawPrompt":true}]}"#
+        let read = try JSONDecoder().decode(StartTimes.self, from: Data(old.utf8))
+        XCTAssertEqual(read.line, "last start took 0.9 s to the prompt on a running box; slowest step: setup, 0.5 s")
+    }
+
+    // MARK: - What a slow start is waiting for
+
+    func testAWaitForBoatIsSaidInThePane() async throws {
+        provider.onRun = { _, _, _ in Self.result("box-ready\ncreated\n") }
+        provider.failures = ["create": [.temporary(code: "no_ready_machine", message: "", retryAfter: nil)],
+                             "start": [.temporary(code: "sandbox_starting", message: "", retryAfter: nil)],
+                             "run": [.transport("offline")]]
+        let told = told
+        let start = BoxStart(boxes: manager(), provider: provider, gate: SetupGate(), pause: { _ in })
+        var one = request(1)
+        one.tellAll = { told.add($0) }
+        _ = try await start.run(one)
+        XCTAssertTrue(told.steps.contains("boat is busy, trying again"), "\(told.steps)")
+        XCTAssertTrue(told.steps.contains("The box is still starting, trying again"), "\(told.steps)")
+        // A box that is set up already gets its script in one request.
+        var two = request(2)
+        two.tellAll = one.tellAll
+        _ = try await start.run(two)
+        XCTAssertTrue(told.steps.contains("Couldn't reach boat, trying again"), "\(told.steps)")
+    }
+
+    /// One request has no output until it is over, so a slow one is looked at from beside.
+    func testASlowSetupOfABoxThatIsSetUpShowsItsStep() async throws {
+        let heard = Door(), told = told, look = BoxBootstrap.look(session: "tako-agent1")
+        provider.onRun = { script, env, _ in
+            if script == look {
+                XCTAssertEqual(env, [:])
+                return Self.result("step: The clone failed, trying again (2 of 4)\n")
+            }
+            await heard.pass()
+            return Self.result("created\n")
+        }
+        let setup = BoxSetup(provider: provider, boxID: "bx_abcd2345", pause: { _ in }, onStep: { text in
+            told.add(.step(text))
+            Task { await heard.open() }
+        }, look: look, lookPause: { _ in await Task.yield() })
+        let result = try await setup.run("x", env: [:], stdin: "", isSetUp: true)
+        XCTAssertEqual(result.stdout, "created\n")
+        XCTAssertEqual(told.steps.first, "The clone failed, trying again (2 of 4)")
+        let after = told.steps.count
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(told.steps.count, after, "nothing is said once it is over")
+    }
+
+    func testAFailedSetupGivesItsReasonAndNotWhatWentWell() {
+        let result = BoxCommandResult(exitCode: 1, stdout: String(repeating: "took: clone 1\n", count: 40), stderr: "git clone failed\n", timedOut: false)
+        XCTAssertThrowsError(try BoxSetup.checked(result)) { XCTAssertEqual("\($0)", "preparing the box failed: git clone failed") }
+    }
 }

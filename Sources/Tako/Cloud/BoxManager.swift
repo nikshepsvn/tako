@@ -266,6 +266,8 @@ actor BoxManager {
     var ttlSeconds: Int { max(Self.minTTL, min(Self.maxTTL, limits().idleMinutes * 60)) }
 
     private var retry: BoxRetry { BoxRetry(pause: pause) }
+    /// The same, with its waits said in the panes that wait for this project's box.
+    private func retry(for key: String) -> BoxRetry { BoxRetry(pause: pause, onWait: { [tell] in tell(key, .step($0)) }) }
 
     func record(for project: CloudProject) -> BoxRecord? { records[project.key] }
     var allRecords: [String: BoxRecord] { records }
@@ -402,7 +404,8 @@ actor BoxManager {
         if !fresh, let known = reached[box.id], known.box.ip == box.ip, known.box.sshEndpoint == box.sshEndpoint { return known.endpoint }
         if let task = reaching[box.id] { return try await task.value }
         guard let key = publicKey() else { throw Self.noKey }
-        let task = Task { [provider, retry] in
+        let retry = box.labels[Self.labelKey].map { self.retry(for: $0) } ?? self.retry
+        let task = Task { [provider] in
             let access = try await retry { try await provider.authorizeSSH(box.id, publicKey: key) }
             return try self.endpoint(box: box, access: access)
         }
@@ -492,7 +495,7 @@ actor BoxManager {
             records[project.key] = nil
             saveRecords()
         }
-        let found = try await retry { [provider] in try await provider.list(label: Self.labelKey, value: project.key) }
+        let found = try await retry(for: project.key)({ [provider] in try await provider.list(label: Self.labelKey, value: project.key) })
         // One that runs already comes first, so a duplicate is never started beside it.
         let usable = found.filter { $0.id != gone && $0.labels[Self.macKey] == macID && Self.lossReason($0, macID: macID) == nil }
             .min { (Self.rank($0.state), $0.id) < (Self.rank($1.state), $1.id) }
@@ -558,10 +561,10 @@ actor BoxManager {
         try openRun(request.idempotencyKey, project: project.key, ttl: request.ttlSeconds, multiplier: size?.multiplier)
         let box: BoxInfo
         do {
-            box = try await retry { [provider] in
+            box = try await retry(for: project.key)({ [provider] in
                 if let source = request.forkOf { return try await provider.fork(source, request) }
                 return try await provider.create(request)
-            }
+            })
         } catch {
             let uncertain = (error as? BoxError)?.isUncertain == true
             if !uncertain {
@@ -720,7 +723,7 @@ actor BoxManager {
             let wait = Self.wait(after: waited)
             await pause(wait)
             waited += wait
-            box = try await retry { [provider, id = box.id] in try await provider.info(id) }
+            box = try await retry(for: project.key)({ [provider, id = box.id] in try await provider.info(id) })
         }
         try watch(box, project: project.key)
         return box
@@ -741,13 +744,13 @@ actor BoxManager {
         records[project.key]?.stoppedAt = nil
         saveRecords()
         do {
-            try await retry { [provider] in
+            try await retry(for: project.key)({ [provider] in
                 do {
                     try await provider.resume(box.id, ttlSeconds: ttl, size: size)
                 } catch BoxError.conflict(let code, _) where code == "sandbox_resuming" {
                     // Already on its way; keep polling.
                 }
-            }
+            })
         } catch {
             if (error as? BoxError)?.isUncertain != true {
                 ledger.cancel(box: box.id, openedAt: opened)
