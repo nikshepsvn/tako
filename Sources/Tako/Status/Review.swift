@@ -103,7 +103,7 @@ enum Review {
             let patch = patches[file] ?? runGit(diff + [commit, "--", file]) ?? ""
             return FileDiff(path: file, added: Int(parts[0]) ?? 0, removed: Int(parts[1]) ?? 0, patch: patch)
         }
-        for file in untrackedFiles(at: path).prefix(200) {
+        for file in untrackedFiles(at: path).prefix(untrackedLimit) {
             let full = (root as NSString).appendingPathComponent(file)
             let size = (try? FileManager.default.attributesOfItem(atPath: full))?[.size] as? Int ?? 0
             let content = size > 1_000_000 ? "(file too large to show)"
@@ -242,6 +242,15 @@ enum Review {
 
     static func mainRoot(of path: String) -> String? {
         runGit(["-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"]).map { ($0 as NSString).deletingLastPathComponent }
+    }
+
+    /// New files `fileDiffs` reads at most.
+    private static let untrackedLimit = 200
+
+    /// How many new files `fileDiffs` leaves out, or nil when it has them all.
+    static func untrackedBeyondLimit(at path: String) -> Int? {
+        let count = untrackedFiles(at: path).count
+        return count > untrackedLimit ? count - untrackedLimit : nil
     }
 
     /// New files in the whole checkout, as paths from its root. NUL-separated, so git never quotes

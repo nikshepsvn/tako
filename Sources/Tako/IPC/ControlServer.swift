@@ -12,6 +12,8 @@ final class ControlServer: @unchecked Sendable {
     typealias Identify = @Sendable (pid_t) -> CallerIdentity
 
     private static let maxRequestBytes = 1_000_000
+    /// Commands whose reply can wait on the user or on another terminal.
+    private static let held: Set<ControlCommand> = [.new, .wait]
 
     private let path: String
     private let handler: Handler
@@ -77,10 +79,11 @@ final class ControlServer: @unchecked Sendable {
     private func serve(_ client: Int32, peer: pid_t?) {
         let caller = peer.map(identify) ?? .unknown
         guard let raw = readRequestLine(fd: client, limit: Self.maxRequestBytes),
-              let request = try? JSONDecoder().decode(ControlRequest.self, from: raw) else {
+              var request = try? JSONDecoder().decode(ControlRequest.self, from: raw) else {
             respond(client, .failure("malformed or oversized request"))
             return
         }
+        request.call = nil
         let handler = self.handler
         // Hook and statusline replies carry nothing: answer now so the agent never waits on main.
         let immediate = request.cmd == .hook || request.cmd == .statusline
@@ -89,9 +92,18 @@ final class ControlServer: @unchecked Sendable {
             respond(client, .success())
             reply = { _ in }
         } else {
-            reply = { [weak self] response in self?.respond(client, response) }
+            // Work the user or another agent must finish first ends when its caller hangs up.
+            let watch = Self.held.contains(request.cmd) ? CallerWatch(client: client, queue: ioQueue) : nil
+            request.call = watch?.call
+            let answered = OnceFlag()
+            // A second reply would write to, and close, a socket that may be someone else's by now.
+            reply = { [weak self] response in
+                guard answered.take() else { return }
+                watch?.stop()
+                self?.respond(client, response)
+            }
         }
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [request] in
             MainActor.assumeIsolated { handler(request, caller, peer, reply) }
         }
     }

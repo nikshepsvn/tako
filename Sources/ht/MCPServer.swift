@@ -11,11 +11,10 @@ func runMCPServer() -> Never {
         selfLabel: ProcessInfo.processInfo.environment["HT_LABEL"],
         cwd: FileManager.default.currentDirectoryPath,
         heavyCommand: heavyCommand,
-        send: { request, completion in
-            completion(Result { try sendControlRequest(request, timeout: agentToolSocketTimeout(request)) })
-        })
+        send: { request, completion in completion(askTako(request, cancel: nil)) })
     let me: (@escaping (SessionInfo?) -> Void) -> Void = { $0(lookUpSelf(sessionID).info) }
     let emit: ([String: Any]?) -> Void = { reply in if let reply { write(reply) } }
+    let calls = MCPCallRunner(emit: { write($0) })
     var isSumi = false
     // Tako couldn't say who this is yet, so the next request that needs it asks again.
     var unsure = false
@@ -28,7 +27,11 @@ func runMCPServer() -> Never {
               let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
         let method = message["method"] as? String ?? ""
         let params = message["params"] as? [String: Any] ?? [:]
-        guard message["id"] != nil else { continue } // notifications need no reply
+        guard let id = message["id"] else {
+            // The only notification that asks for anything; the others need no reply.
+            if method == "notifications/cancelled", let request = params["requestId"] { calls.cancel(id: request) }
+            continue
+        }
 
         if method == "initialize" {
             if ProcessInfo.processInfo.environment["HT_CHANNELS"] == "1" { startChannelLoop() }
@@ -43,15 +46,22 @@ func runMCPServer() -> Never {
             isSumi = info?.sumi == true
             unsure = !answered
         }
-        // A wait holds its call for minutes; other calls (and pings) go on meanwhile.
-        // start_agent too: it waits for its agents to come up, and Sumi starts several at once.
-        if method == "tools/call", mcpToolBlocks(params["name"] as? String ?? "") {
+        // Every call leaves this loop: one that waits must not hold up the others, or a ping.
+        if method == "tools/call" {
             let sumi = isSumi
-            Thread.detachNewThread { core.handle(message, isSumi: sumi, me: me, respond: emit) }
+            calls.start(id: id, lane: mcpToolLane(params["name"] as? String ?? "")) { cancel in
+                var asking = core
+                asking.send = { request, completion in completion(askTako(request, cancel: cancel)) }
+                // `send` answers before it returns, so the reply is here when `handle` is done.
+                var answer: [String: Any]?
+                asking.handle(message, isSumi: sumi, me: me) { answer = $0 }
+                return answer
+            }
             continue
         }
         core.handle(message, isSumi: isSumi, me: me, respond: emit)
     }
+    calls.drain(seconds: 5)
     parentWatch.cancel()
     exit(0)
 }
@@ -62,6 +72,10 @@ private func lookUpSelf(_ sessionID: String?) -> (info: SessionInfo?, answered: 
     guard let sessionID else { return (nil, true) }
     guard let response = try? sendControlRequest(ControlRequest(cmd: .list), timeout: 2) else { return (nil, false) }
     return (response.sessions?.first { $0.id == sessionID }, true)
+}
+
+private func askTako(_ request: ControlRequest, cancel: ControlRequestCancel?) -> Result<ControlResponse, Error> {
+    Result { try sendControlRequest(request, timeout: agentToolSocketTimeout(request), cancel: cancel) }
 }
 
 /// `ht heavy --` by the path this server runs from: agents' shells may not have `ht` on PATH.

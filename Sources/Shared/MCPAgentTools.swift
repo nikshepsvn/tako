@@ -23,7 +23,7 @@ let agentToolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "agent_changes",
-        "description": "An agent's work as Git sees it, to review or build on: workspace, branch, commits since its base, changed files with +/− counts. scope uncommitted: only uncommitted work. patch adds the diff; paths limits it. Omit terminal for your own.",
+        "description": "An agent's work as Git sees it: folder, branch, commits since its base, changed files with +/− counts. scope uncommitted: only that. patch adds the diff (up to 12,000 characters); paths limits it. Omit terminal for your own.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -36,7 +36,7 @@ let agentToolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "team_board",
-        "description": "Board shared by the agents in this repo, across worktrees. read: notes and file claims (since n skips n notes). note: post a decision or API contract (text). claim: reserve paths (files, folders, globs; repo-relative) before editing; ones someone else holds are refused and the holder asked to release. release: drop claims (paths, or all). Claims end when you exit or after minutes (default 120).",
+        "description": "Board shared by this repo's agents, across worktrees. read: file claims, then recent notes, shortened (since: all after that number, in full). note: post a decision or API contract (text, up to 1,000 characters). claim: reserve paths (files, folders, globs; repo-relative) before editing; ones another agent holds are refused, and it is asked to release them. release: drop claims (paths, or all). Claims end when you exit or after minutes (default 120).",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -51,7 +51,7 @@ let agentToolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "server_logs",
-        "description": "A server's (or agent's) recent output, filtered: grep (regex), errors (error lines with stack traces), since (cursor from a previous call: newer lines only), lines (default 100, max 500). Cheaper than read_terminal for logs.",
+        "description": "A server's recent output. grep: regex; errors: error lines with stack traces; since: cursor from a previous call, for newer lines only; lines: default 100, max 500. Ends with its state and the next cursor.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -66,7 +66,7 @@ let agentToolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "notify_user",
-        "description": "Notify the user now (macOS notification, mark on your card) without ending your turn: a result to check, a decision you're blocked on. Not for routine progress.",
+        "description": "Notify the user now (macOS notification, mark on your card) without ending your turn: a result to check, a decision you're blocked on. Not for progress.",
         "inputSchema": [
             "type": "object",
             "properties": ["text": ["type": "string"]],
@@ -79,9 +79,6 @@ let agentToolDefinitions: [[String: Any]] = [
 /// a stdio tool call.
 let agentWaitDefault = 600
 let agentWaitMax = 1500
-
-/// wait_for holds its call open for minutes, so the MCP server answers it off its read loop.
-func agentToolBlocks(_ name: String) -> Bool { name == "wait_for" }
 
 /// The control request behind one of these tools, or nil when `name` isn't one of them.
 func agentToolRequest(_ name: String, _ arguments: [String: Any]) -> ControlRequest? {
@@ -125,12 +122,16 @@ func agentToolRequest(_ name: String, _ arguments: [String: Any]) -> ControlRequ
     return req
 }
 
-/// How long the MCP server waits on Tako's reply: past a wait's own timeout, and long enough
-/// for Git on a big repository. Nil waits as long as the reply takes.
-func agentToolSocketTimeout(_ request: ControlRequest) -> Int? {
+/// How long the MCP server waits on Tako's reply, in seconds. Every request has a limit, so a call
+/// Tako lost can't hold an agent for good; each is longer than what Tako itself allows the work.
+func agentToolSocketTimeout(_ request: ControlRequest) -> Int {
     switch request.cmd {
     case .wait: return min(max(request.timeout ?? agentWaitDefault, 1), agentWaitMax) + 15
-    case .changes: return 120
-    default: return nil
+    // The user may be asked first, and Sumi may wait for agents to come up.
+    case .new, .close: return agentWaitMax + 60
+    case .act, .orphans: return 300
+    case .changes, .sumi, .history, .doctor, .machine: return 120
+    case .browser, .restart: return 60
+    default: return 30
     }
 }

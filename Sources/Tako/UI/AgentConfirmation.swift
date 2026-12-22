@@ -64,6 +64,9 @@ final class AgentConfirmation: NSObject {
     @objc private func allowed() { finish(true) }
     @objc private func denied() { finish(false) }
 
+    /// The agent that asked gave up, so there is nothing left to answer.
+    func takeBack() { finish(false) }
+
     private func finish(_ answer: Bool) {
         guard let completion else { return }
         self.completion = nil
@@ -96,7 +99,9 @@ final class AgentConfirmations {
         self.window = window
     }
 
-    func ask(_ title: String, _ message: String, completion: @escaping (Bool) -> Void) {
+    /// Returns what takes the question down again, unanswered, wherever it is in line.
+    @discardableResult
+    func ask(_ title: String, _ message: String, completion: @escaping (Bool) -> Void) -> () -> Void {
         var id: UUID?
         let confirmation = AgentConfirmation(title: title, message: message) { [weak self] answer in
             if let id { self?.answered(id) }
@@ -105,9 +110,11 @@ final class AgentConfirmations {
         id = confirmation.id
         waiting.append(confirmation)
         if waiting.count == 1 { confirmation.show(over: window()) }
-        guard !NSApp.isActive else { return }
+        let takeBack: () -> Void = { [weak confirmation] in confirmation?.takeBack() }
+        guard !NSApp.isActive else { return takeBack }
         notifier.postConfirmation(id: confirmation.id, title: title, body: message)
         if !TestHost.isActive { NSApp.requestUserAttention(.criticalRequest) }
+        return takeBack
     }
 
     /// The user came to answer: from a banner, or by bringing the window back.

@@ -294,7 +294,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         store.onStatusChange = { [weak self] in self?.arrange(takeFocus: false) }
         store.confirmHandler = { [weak self] title, message, completion in
             guard let self else { completion(false); return }
-            self.agentConfirmations.ask(title, message, completion: completion)
+            // Taken back when the agent that asked gives up (SessionStore+HeldQuestion).
+            self.store.agentTools.dismissQuestion = self.agentConfirmations.ask(title, message, completion: completion)
         }
         store.notifier.onConfirmationActivate = { [weak self] in
             guard let self else { return }
