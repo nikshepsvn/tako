@@ -224,6 +224,22 @@ final class CloudBrowserToolTests: XCTestCase {
         XCTAssertEqual(chromium.openCount, 0, "a closed page keeps no connection")
     }
 
+    /// What finding a page rests on, piece by piece: its address, and that no message is lost.
+    func testAnEmptyPagesAddressAndTheNewsOfItArrive() async throws {
+        XCTAssertEqual(CloudPageGuard.address(nonce: "A").absoluteString, "about:blank#tako-a")
+        let chromium = try StubChromium(), browser = try await chromium.start(), heard = Held<[String]>(), queue = DispatchQueue(label: "heard")
+        defer { chromium.stop() }
+        let socket = DevToolsSocket(url: browser, queue: queue)
+        socket.onText = { heard.value = (heard.value ?? []) + [String(decoding: $0, as: UTF8.self)] }
+        queue.async {
+            socket.start()
+            socket.send(Data(#"{"id":1,"method":"Target.setDiscoverTargets","params":{"discover":true}}"#.utf8))
+        }
+        for _ in 0..<100 where (heard.value?.count ?? 0) < 5 { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(heard.value?.filter { $0.contains("Target.targetCreated") }.count, 4, "\(heard.value ?? [])")
+        socket.close()
+    }
+
     /// Chromium answers before it tells of a page that is being made, and a busy Mac makes one late.
     func testAPageIsFoundInWhateverOrderChromiumTellsOfIt() async throws {
         for order in [StubChromium.Order.afterTheAnswer, .oneAtATime, .onceMade(after: 7)] {

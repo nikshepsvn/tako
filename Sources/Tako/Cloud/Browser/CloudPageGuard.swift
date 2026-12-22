@@ -17,8 +17,8 @@ final class CloudPageGuard: @unchecked Sendable {
     /// The tag of the browser each session belongs to.
     private var tags: [String: String] = [:]
     private var waiting: [Int: CheckedContinuation<[String: Any]?, Never>] = [:]
-    /// The address looked for, and the ids of what shows it, by type.
-    private var search: (address: String, found: [String: String])?
+    /// The word looked for, and the ids of what shows it in its address, by type.
+    private var search: (word: String, found: [String: String])?
     private var closed = false
     /// Called when the connection is lost, and with it what was set on the page.
     private let onLost: @Sendable () -> Void
@@ -26,14 +26,15 @@ final class CloudPageGuard: @unchecked Sendable {
     init(onLost: @escaping @Sendable () -> Void) { self.onLost = onLost }
 
     /// In lower case, as Tako's Chromium shows it whatever it was given.
-    static func address(nonce: String) -> URL { URL(string: "about:blank#tako-" + nonce.lowercased())! }
+    static func address(nonce: String) -> URL { URL(string: "about:blank#" + word(nonce))! }
+    private static func word(_ nonce: String) -> String { "tako-" + nonce.lowercased() }
 
     /// The browser showing `address(nonce:)`, with `tag` and the rules set on its page; nil when
     /// it isn't there in time or a rule can't be set. `browser` is Chromium's DevTools address.
     /// On a busy Mac Chromium can take many seconds to make a page.
     func adopt(nonce: String, tag: String, browser: URL, within seconds: Double = 20) async -> DevToolsGate.Tab? {
         connect(browser)
-        guard let tab = await find(Self.address(nonce: nonce).absoluteString, within: seconds) else { return nil }
+        guard let tab = await find(Self.word(nonce), within: seconds) else { return nil }
         guard let session = (await call("Target.attachToTarget", ["targetId": tab.page, "flatten": true]))?["sessionId"] as? String,
               await setRules(tag: tag, session) else { return nil }
         queue.sync { tags[session] = tag }
@@ -92,9 +93,10 @@ final class CloudPageGuard: @unchecked Sendable {
     /// and a few very long ones would make it too long to take. It tells of each as it is when
     /// asked, and not of a tab whose address changed since, so it is asked again until both showed it.
     /// What it tells counts whenever it comes, also after its answer: only this page has the address.
-    private func find(_ address: String, within seconds: Double) async -> DevToolsGate.Tab? {
+    /// The word is enough: how the rest of the address is written is up to macOS and Chromium.
+    private func find(_ word: String, within seconds: Double) async -> DevToolsGate.Tab? {
         let filter = [["type": "tab"], ["type": "page"]], clock = SuspendingClock(), end = clock.now + .seconds(seconds)
-        queue.sync { search = (address, [:]) }
+        queue.sync { search = (word, [:]) }
         defer { queue.sync { search = nil } }
         while clock.now < end, !Task.isCancelled {
             _ = await call("Target.setDiscoverTargets", ["discover": true, "filter": filter])
@@ -108,8 +110,8 @@ final class CloudPageGuard: @unchecked Sendable {
     }
 
     private func noticed(_ info: [String: Any]) {
-        guard info["url"] as? String == search?.address, let type = info["type"] as? String, let id = info["targetId"] as? String else { return }
-        search?.found[type] = id
+        guard let search, (info["url"] as? String)?.hasSuffix(search.word) == true, let type = info["type"] as? String, let id = info["targetId"] as? String else { return }
+        self.search?.found[type] = id
     }
 
     // MARK: - Connection
