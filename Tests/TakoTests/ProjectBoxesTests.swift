@@ -58,7 +58,7 @@ final class ProjectBoxesTests: XCTestCase {
         XCTAssertEqual(CloudProject.projectKey(of: box(3).key), project.key)
         XCTAssertEqual([box(1), box(3)].map { CloudProject.number(of: $0.key) }, [1, 3])
         XCTAssertEqual(CloudProject.number(of: "abc-x"), 1)
-        XCTAssertEqual([1, 4, 5, 12, 500].map(ProjectBoxPlacing.boxes), [1, 1, 2, 3, CloudProject.mostBoxes])
+        XCTAssertEqual([1, 4, 5, 12, 500, .max, 0, .min].map(ProjectBoxPlacing.boxes), [1, 1, 2, 3, CloudProject.mostBoxes, CloudProject.mostBoxes, 1, 1])
     }
 
     func testTwelveAgentsSpreadOverThreeBoxesFromOneYesAndTheNextBoxAsks() async throws {

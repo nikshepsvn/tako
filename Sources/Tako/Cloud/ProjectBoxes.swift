@@ -175,7 +175,8 @@ struct ProjectBoxPlacing: BoxPlacing {
     /// How many default boxes that many helpers fill.
     static func boxes(for helpers: Int) -> Int {
         let room = BoxMachine().room
-        return min(CloudProject.mostBoxes, max(1, (helpers + room - 1) / room))
+        // Bounded first: the number comes from an agent.
+        return (min(max(helpers, 1), CloudProject.mostBoxes * room) + room - 1) / room
     }
 
     func place(_ project: CloudProject, wanting: Int, atMost boxes: Int) async -> BoxPlacement {
