@@ -245,12 +245,13 @@ final class Wire {
 
     func close() { socket.cancel() }
 
+    /// To the page, or to the browser as a whole.
     @discardableResult
-    func send(_ method: String, _ parameters: [String: Any] = [:], seconds: Double = 20) async -> [String: Any] {
+    func send(_ method: String, _ parameters: [String: Any] = [:], toBrowser: Bool = false, seconds: Double = 20) async -> [String: Any] {
         last += 1
         let id = last
         var message: [String: Any] = ["id": id, "method": method, "params": parameters]
-        message["sessionId"] = session
+        message["sessionId"] = toBrowser ? nil : session
         guard let data = try? JSONSerialization.data(withJSONObject: message) else { return [:] }
         return await withCheckedContinuation { continuation in
             waiting[id] = continuation

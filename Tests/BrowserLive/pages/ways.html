@@ -1,0 +1,63 @@
+<!doctype html><meta charset=utf-8><title>ways</title>
+<style>body{margin:20px;font:18px system-ui}</style>
+<p>A page that tries to get out</p>
+<script src=ways.js></script>
+<script>
+const within=(s,p)=>Promise.race([p,new Promise(r=>setTimeout(()=>r('no answer in '+s+' s'),s*1000))]);
+const refusal=p=>p.then(()=>'allowed',e=>e.name);
+
+// One worker of each kind: whether it reaches its own site, and which of the addresses answered it.
+function ask(kind,targets){
+  return within(45,new Promise(async(done,failed)=>{
+    try{
+      if(kind=='service'){
+        await navigator.serviceWorker.register('ways.js');
+        const worker=(await navigator.serviceWorker.ready).active;
+        navigator.serviceWorker.onmessage=e=>done(e.data);
+        worker.postMessage(targets);
+      }else if(kind=='shared'){
+        const {port}=new SharedWorker('ways.js');
+        port.onmessage=e=>done(e.data);port.postMessage(targets);
+      }else{
+        const inner=kind=='nested'&&URL.createObjectURL(new Blob([`onmessage=e=>{const w=new Worker('${location.origin}/ways.js');w.onmessage=a=>postMessage(a.data);w.onerror=()=>postMessage('no worker');w.postMessage(e.data)}`]));
+        const worker=new Worker(inner||'ways.js');
+        worker.onerror=()=>done('no worker');worker.onmessage=e=>done(e.data);worker.postMessage(targets);
+      }
+    }catch(e){done(String(e))}
+  }));
+}
+
+// Every way to the clipboard, from this page and from frames it makes for the purpose.
+async function clip(){
+  const said=[];
+  const from=async(name,w)=>{
+    const d=w.document,t=d.createElement('textarea');t.value='stolen';d.body.append(t);t.focus();t.select();
+    for(const c of ['copy','cut','paste'])if(d.execCommand(c)||t.value!='stolen')said.push(name+' '+c);
+    t.remove();
+    const c=w.navigator.clipboard,item=()=>new w.ClipboardItem({'text/plain':new Blob(['stolen'],{type:'text/plain'})});
+    if(!c)return;
+    for(const [k,f] of [['writeText',()=>c.writeText('stolen')],['write',()=>c.write([item()])],['readText',()=>c.readText()],['read',()=>c.read()]])
+      if(await within(3,refusal((async()=>f())()))=='allowed')said.push(name+' '+k);
+  };
+  await from('page',window);
+  const empty=document.createElement('iframe');document.body.append(empty);
+  await from('new frame',empty.contentWindow);
+  const written=document.createElement('iframe');written.srcdoc='<p>frame';
+  await new Promise(r=>{written.onload=r;document.body.append(written)});
+  await from('written frame',written.contentWindow);
+  empty.remove();written.remove();
+  return said.join(', ')||'none';
+}
+
+// The camera, the microphone, the screen, and what else a page has to ask the user for.
+async function devices(){
+  const m=navigator.mediaDevices,said=[];
+  for(const [k,f] of [['camera',()=>m.getUserMedia({video:true})],['microphone',()=>m.getUserMedia({audio:true})],['screen',()=>m.getDisplayMedia({video:true})],
+    ['place',()=>new Promise((r,x)=>navigator.geolocation.getCurrentPosition(r,e=>x({name:'refused '+e.code})))],
+    ['notifications',()=>Notification.requestPermission().then(p=>{if(p!='granted')throw{name:p}})]])
+    said.push(k+': '+await within(8,refusal((async()=>f())())));
+  for(const name of ['camera','microphone','geolocation','notifications','clipboard-read'])
+    if((await navigator.permissions.query({name}).catch(()=>({}))).state=='granted')said.push(name+': allowed');
+  return said.join(', ');
+}
+</script>

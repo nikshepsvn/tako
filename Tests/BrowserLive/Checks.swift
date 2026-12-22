@@ -26,6 +26,7 @@ final class Checks {
         case "cost": await cost(arguments.dropFirst().first ?? "none", arguments.dropFirst(2).first ?? "still")
         case "input": await input()
         case "fence": await fence()
+        case "ways": await ways()
         case "stay": await stay(quits: arguments.last == "quit")
         default: print("FAIL unknown check")
         }
