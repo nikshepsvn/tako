@@ -61,6 +61,14 @@ final class Checks {
         return await Wire(port: AgentBrowser.port) { ($0["url"] as? String)?.hasPrefix("http://127.0.0.1") == true }
     }
 
+    /// The page as its agent's tools reach it.
+    func gated(_ browser: BrowserSurfaceView) async -> (gate: DevToolsGateServer, wire: Wire)? {
+        guard let port = await CloudChromium.shared.devToolsPort(), let tab = browser.cloudPage?.tab,
+              let address = await DevToolsSocket.browserAddress(port: port) else { return nil }
+        let gate = DevToolsGateServer(tabs: [tab], browser: address)
+        return await Wire(port: port, gate: gate) { $0["targetId"] as? String == tab.page }.map { (gate, $0) }
+    }
+
     func half(_ index: Int) -> CGRect { CGRect(x: CGFloat(index) * 500, y: 0, width: 500, height: Stage.size.height) }
     let whole = CGRect(origin: .zero, size: Stage.size)
 
@@ -181,7 +189,34 @@ final class Checks {
         check(await until(3) { ProcessUsage.children(of: getpid()).contains(next) == false } != nil, "stuck: the process is gone")
         check(await ownWire.run("1+1") == "2", "stuck: the user's own page goes on")
 
+        await floodTheGate(first, second)
         for flood in ["console", "title", "frames"] { await floodIt(flood, first, second, stage, ownWire) }
+    }
+
+    /// A page logs as much as Chromium can still pass on, and its agent's tools have stopped reading.
+    private func floodTheGate(_ first: BrowserSurfaceView, _ second: BrowserSurfaceView) async {
+        for tile in [first, second] where tile.cloudPage?.tab == nil { tile.cloudPage?.reload() }
+        guard await until(30, { first.cloudPage?.tab != nil && second.cloudPage?.tab != nil }) != nil,
+              let stuck = await gated(first), let other = await gated(second) else { return check(false, "flood of the gate: two agents' tools are on their pages") }
+        await stuck.wire.send("Runtime.enable")
+        stuck.wire.isDeaf = true
+        first.model.load(URL(string: "http://localhost:\(Self.onBox)/flood.html?lines")!)
+        let before = ProcessUsage.read(getpid())?.footprint ?? 0, start = Date()
+        var most = before, theirs: UInt64 = 0, longest = 0.0, isAnswered = true
+        while Date().timeIntervalSince(start) < 30 {
+            await rest(0.5)
+            most = max(most, ProcessUsage.read(getpid())?.footprint ?? 0)
+            if let pid = CloudChromium.shared.pid { theirs = max(theirs, ProcessUsage.read(pid)?.footprint ?? 0) }
+            let asked = Date()
+            isAnswered = await other.wire.run("1+1") == "2" && isAnswered
+            longest = max(longest, Date().timeIntervalSince(asked))
+        }
+        let grown = Double(most - before) / 1_048_576
+        check(grown < 100, "flood of the gate: Tako keeps none of it", String(format: "grew by %.0f MB, the browser process at most %.0f MB", grown, Double(theirs) / 1_048_576))
+        check(isAnswered && longest < 1, "flood of the gate: another agent's tools go on", ms(longest) + " at most")
+        for tools in [stuck, other] { tools.wire.close(); tools.gate.close() }
+        first.model.load(URL(string: "http://localhost:\(Self.onBox)/hello.html")!)
+        await rest(2)
     }
 
     private func floodIt(_ kind: String, _ first: BrowserSurfaceView, _ second: BrowserSurfaceView, _ stage: Stage, _ ownWire: Wire) async {

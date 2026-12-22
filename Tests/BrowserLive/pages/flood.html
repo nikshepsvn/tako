@@ -2,5 +2,6 @@
 const kind=location.search.slice(1),long='x'.repeat(4000);
 // Another site, so in a process of its own: each message goes through the browser's.
 if(kind==='frames'){const f=document.createElement('iframe');f.src='http://other.localhost:'+location.port+'/still.html';document.body.append(f);f.onload=()=>setInterval(()=>{for(let i=0;i<20000;i++)f.contentWindow.postMessage(long,'*')},1)}
+else if(kind==='lines')setInterval(()=>{for(let i=0;i<250;i++)console.log(i,'line')},10)
 else setTimeout(()=>setInterval(()=>{for(let i=0;i<20000;i++)kind==='title'?document.title=i+long:console.log(i,long)},1),500);
 </script>

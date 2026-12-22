@@ -206,9 +206,17 @@ final class Wire {
     /// Takes nothing more off the connection, as an agent's tool that is stuck.
     var isDeaf = false
 
-    init?(port: Int, target isTarget: ([String: Any]) -> Bool) async {
-        guard let address = await DevToolsSocket.browserAddress(port: port) else { return nil }
-        socket = URLSession.shared.webSocketTask(with: address)
+    /// Through a `gate`, as an agent's tools go, or straight to Chromium.
+    init?(port: Int, gate: DevToolsGateServer? = nil, target isTarget: ([String: Any]) -> Bool) async {
+        if let gate {
+            guard let port = await gate.start(), let address = URL(string: "ws://127.0.0.1:\(port)/") else { return nil }
+            var request = URLRequest(url: address)
+            request.setValue(gate.secret, forHTTPHeaderField: DevToolsGateServer.secretHeader)
+            socket = URLSession.shared.webSocketTask(with: request)
+        } else {
+            guard let address = await DevToolsSocket.browserAddress(port: port) else { return nil }
+            socket = URLSession.shared.webSocketTask(with: address)
+        }
         socket.maximumMessageSize = 64 << 20
         socket.resume()
         receive()

@@ -107,7 +107,7 @@ LEFT=0
 
 go 90 page
 go 180 keep
-go 260 death
+go 320 death
 
 echo "== cost (12 seconds each; app is Tako, own is the user's browsers' way today)" | say
 go 40 cost none
