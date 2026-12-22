@@ -588,6 +588,13 @@ with the Mac's, and goes back to where it was if either differs.
 - Left out and named: files over 5 MB, files that look like secrets by name or gained one by content,
   submodules and repositories inside the project. Nothing goes if an unpushed commit holds a secret, if a
   merge or rebase is in progress, or above 25 MB in all.
+- Too much is refused by its size alone, before a file is read: over 25 MB or 10,000 changed files by
+  `git status` and their sizes, or unpushed commits that take over 100 MB in `.git` (a bundle of them is
+  often far smaller, so between 25 and 100 MB they are packed to find out).
+- All of it ends after 15 seconds, git included. The agent then starts from GitHub's version, and the pane
+  says so and that pushing brings the rest.
+- Files are read 4 MB at a time. The patterns for secrets take time that grows with a file and no faster:
+  each starts at something files have few of, and no two starts read the same run of characters.
 - Claude's worktree is made by Tako at the path Claude would use, so the work and env files are in it
   before Claude starts.
 
