@@ -1,9 +1,17 @@
 // Prints when (seconds since 1970) a process first has a real window on screen, asking the window
 // server every 5 ms. measure.py uses it to check Tako's own launch timing.
 //   window-watch <pid> <timeout seconds>
+// Without arguments, names the display and the GPU.
 import CoreGraphics
 import Foundation
+import Metal
 
+if CommandLine.arguments.count < 3 {
+    let mode = CGDisplayCopyDisplayMode(CGMainDisplayID())
+    print("\(mode?.width ?? 0)x\(mode?.height ?? 0) points, \(mode?.pixelWidth ?? 0)x\(mode?.pixelHeight ?? 0) pixels, "
+        + "\(mode?.refreshRate ?? 0) Hz, GPU \(MTLCreateSystemDefaultDevice()?.name ?? "none")")
+    exit(0)
+}
 let pid = Int(CommandLine.arguments[1])!
 let deadline = Date().addingTimeInterval(Double(CommandLine.arguments[2])!)
 while Date() < deadline {

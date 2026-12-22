@@ -11,7 +11,7 @@ A change is called real ("better", "worse") only when all of these hold:
     range is often luck);
   - the difference is over 2%, and over what two copies of the same app once differed by
     (noise.json, written from an A/A run with --write-noise).
-A difference that passes only the first is "maybe": run it again. Sizes don't vary between runs,
+A difference over 2% that passes the first but not the rest is "maybe": run it again. Sizes don't vary between runs,
 so any difference in them is real. Exits 0 whatever it finds; 2 when the files can't be compared.
 """
 import json, os, sys
@@ -34,10 +34,10 @@ def verdict(name, a, b, noise):
         return "too few runs"
     change = abs(new - old)
     apart = a["max"] < b["min"] or b["max"] < a["min"]
-    if not apart or change == 0:
+    if not apart or change <= MINIMUM * abs(old):
         return "no difference shown"
     factor = 1.5 if runs == 3 else 1 if runs == 4 else 0.5
-    needed = max(factor * max(a["spread"], b["spread"]), MINIMUM * abs(old), noise.get(name, 0))
+    needed = max(factor * max(a["spread"], b["spread"]), noise.get(name, 0))
     if change <= needed:
         return "maybe"
     return "better" if new < old else "worse"

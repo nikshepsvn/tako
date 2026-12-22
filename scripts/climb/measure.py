@@ -22,7 +22,7 @@ clean_env = {k: v for k, v in os.environ.items() if not k.startswith("HT_")}
 METRICS = {
     "launch_window_ms": ("ms", "process start to the main window visible with its contents, no saved sessions"),
     "launch_ready_ms": ("ms", "process start to the control socket answering, no saved sessions"),
-    "launch_restored_window_ms": ("ms", "process start to the window visible, 12 saved sessions"),
+    "launch_restored_window_ms": ("ms", "process start to the window visible with its contents, 12 saved sessions (a bare window shows earlier; see detail.cross_check)"),
     "launch_restored_ms": ("ms", "process start to every restored terminal running its command, 12 saved sessions"),
     "launch_agents_up_ms": ("ms", "process start to the last restored agent's CLI itself running (seen from the CLI)"),
     "launch_stall_ms": ("ms", "longest main-thread block from process start until 12 sessions are restored"),
@@ -114,6 +114,9 @@ class Bench:
         (self.work / "zdot").mkdir(parents=True)
         (self.work / "bin").mkdir()
         (self.work / "zdot/.zshrc").write_text(f"export PATH=\"{self.work}/bin:$PATH\"\nPS1='%~ %# '\nunset HISTFILE\n")
+        # Not http.server: its name lookup makes macOS ask about the local network, over the window.
+        (self.work / "server.py").write_text(f"import socket\ns = socket.create_server(('127.0.0.1', {SERVER_PORT}))\n"
+                                             "print('listening', flush=True)\nwhile True:\n    s.accept()[0].close()\n")
         claude = self.work / "bin/claude"
         claude.write_text(f"#!/bin/bash\n# argv[0] is how Tako recognises the CLI.\nexec -a claude '{self.python}' -I -S '{HERE}/agent.py' \"$@\"\n")
         claude.chmod(0o755)
@@ -181,7 +184,7 @@ class Bench:
             for i in range(1, SHELLS + 1):
                 run.check_ht("new", "shell", f"@s{i}", "--cwd", str(self.repos))
             run.check_ht("new", "server", "@web", "--cwd", str(self.repos), "--",
-                         f"'{self.python}' -m http.server {SERVER_PORT} --bind 127.0.0.1")
+                         f"'{self.python}' -I -S '{self.work}/server.py'")
             run.wait_agents([f"a{i}" for i in range(1, AGENTS + 1)], 90)
             run.wait_at_rest(SESSIONS)
             time.sleep(8)  # checkpoints and the debounced sessions.json land
@@ -676,20 +679,20 @@ def result(side, machine, self_test, conditions):
 def machine_facts():
     def read(*command):
         return subprocess.run(command, capture_output=True, text=True, check=False).stdout.strip()
-    displays = read("system_profiler", "SPDisplaysDataType")
+    watcher = os.environ.get("CLIMB_WINDOW_WATCHER")
     return {"model": read("sysctl", "-n", "hw.model"), "cpu": read("sysctl", "-n", "machdep.cpu.brand_string"),
             "cores": int(read("sysctl", "-n", "hw.ncpu") or 0), "memory_gb": int(read("sysctl", "-n", "hw.memsize") or 0) / 2**30,
             "macos": read("sw_vers", "-productVersion"), "virtual": read("sysctl", "-n", "kern.hv_vmm_present") == "1",
             "login_shell": read("dscl", ".", "-read", f"/Users/{os.environ.get('USER', '')}", "UserShell").split(" ")[-1],
-            "displays": [line.strip() for line in displays.splitlines() if re.search(r"Chipset|Metal|Resolution|Looks like", line)]}
+            "display": read(watcher) if watcher else "unknown"}
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("apps", nargs="+", metavar="name=Tako.app")
     parser.add_argument("--out", required=True)
-    parser.add_argument("--launches", type=int, default=5)
-    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--launches", type=int, default=8)
+    parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--idle", type=float, default=60)
     parser.add_argument("--busy", type=float, default=40)
     parser.add_argument("--probes", type=int, default=120)
@@ -705,6 +708,7 @@ def main():
     self_test = proc.self_test()
     log(f"counters: {self_test}")
     conditions = {"sessions": f"{AGENTS} stand-in claude, {SHELLS} shells, 1 server", "working_agents": AGENTS + EXTRA,
+                  "pace": "compressed: each agent takes a turn about every 4 s and a tool call every 0.3 s, far faster than a real one",
                   "layout": "grid", "configuration": "Release", "idle_window_s": options.idle, "busy_window_s": options.busy,
                   "probes_per_round": options.probes, "launch_runs": options.launches, "steady_rounds": options.rounds,
                   "launches_are_warm": "one launch of each side runs first and isn't counted; a cold disk cache isn't measured",
