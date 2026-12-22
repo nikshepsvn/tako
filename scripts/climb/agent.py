@@ -103,7 +103,7 @@ SPINNER = "✳✶✻✽"
 frame = 0
 
 
-def pause(seconds):
+def pause(seconds, stopping=lambda: False):
     """Waits as a working Claude does: the spinner line and the title move about 8 times a second."""
     global frame
     end = time.monotonic() + seconds
@@ -113,7 +113,7 @@ def pause(seconds):
         sys.stdout.write(f"\033]2;{mark} {LABEL}\007\r\033[2K{mark} Working… {frame // 8}s")
         sys.stdout.flush()
         left = end - time.monotonic()
-        if left <= 0:
+        if left <= 0 or stopping():
             break
         time.sleep(min(0.12, left))
 
@@ -130,27 +130,45 @@ def tool(name, tool_input, response):
     post("PostToolUse", tool_name=name, tool_input=tool_input, tool_use_id=use, tool_response=response)
 
 
+def one_tool():
+    kind = rng.random()
+    path = os.path.join(CWD, f"src/file{rng.randint(0, 6)}.txt")
+    if kind < 0.4:
+        out = blob(rng.randint(1, 16))
+        show(out)
+        tool("Bash", {"command": rng.choice(["npm test", "ls -la", "rg TODO", "git status"]), "description": words(5)},
+             {"stdout": out, "stderr": "", "interrupted": False})
+    elif kind < 0.65:
+        tool("Read", {"file_path": path}, {"type": "text", "file": {"filePath": path, "content": blob(rng.randint(2, 16))}})
+    else:
+        with open(path, "a") as f:
+            f.write(blob(1) + "\n")
+        tool("Edit", {"file_path": path, "old_string": words(30), "new_string": blob(1)},
+             {"filePath": path, "oldString": words(30), "newString": blob(1), "structuredPatch": [{"lines": blob(2).splitlines()}]})
+
+
 def turn(n, tools, stopping=lambda: False):
     post("UserPromptSubmit", prompt=f"Turn {n}: " + words(rng.randint(20, 200)))
     statusline(n)
     for _ in range(tools):
         if stopping():
             break
-        kind = rng.random()
-        path = os.path.join(CWD, f"src/file{rng.randint(0, 6)}.txt")
-        if kind < 0.4:
-            out = blob(rng.randint(1, 16))
-            show(out)
-            tool("Bash", {"command": rng.choice(["npm test", "ls -la", "rg TODO", "git status"]), "description": words(5)},
-                 {"stdout": out, "stderr": "", "interrupted": False})
-        elif kind < 0.65:
-            tool("Read", {"file_path": path}, {"type": "text", "file": {"filePath": path, "content": blob(rng.randint(2, 16))}})
-        else:
-            with open(path, "a") as f:
-                f.write(blob(1) + "\n")
-            tool("Edit", {"file_path": path, "old_string": words(30), "new_string": blob(1)},
-                 {"filePath": path, "oldString": words(30), "newString": blob(1), "structuredPatch": [{"lines": blob(2).splitlines()}]})
+        one_tool()
         pause(rng.uniform(0.05, 0.3))
+    post("Stop", stop_hook_active=False, last_assistant_message="Done. " + blob(rng.randint(1, 4)))
+    statusline(n)
+    show("Done. " + words(12))
+    show("❯ ")
+
+
+def real_turn(n, stopping, first):
+    """A turn at the pace of a real agent: a tool call every few seconds, for a minute or two."""
+    post("UserPromptSubmit", prompt=f"Turn {n}: " + words(rng.randint(20, 200)))
+    for _ in range(rng.randint(1, 30) if first else rng.randint(12, 30)):
+        pause(rng.uniform(1.5, 6), stopping)
+        if stopping():
+            break
+        one_tool()
     post("Stop", stop_hook_active=False, last_assistant_message="Done. " + blob(rng.randint(1, 4)))
     statusline(n)
     show("Done. " + words(12))
@@ -180,10 +198,15 @@ write("agents", {"pid": os.getpid(), "started": STARTED, "ready": time.time(), "
 while True:
     signal.sigwait({signal.SIGUSR1})
     stopping = lambda: signal.SIGUSR2 in signal.sigpending()
+    real, first = os.path.exists(os.path.join(STATE, "real-pace")), True
     while not stopping():
         turns += 1
-        turn(turns, rng.randint(4, 12), stopping)
-        end = time.monotonic() + rng.uniform(1, 4)
+        if real:
+            real_turn(turns, stopping, first)
+        else:
+            turn(turns, rng.randint(4, 12), stopping)
+        first = False
+        end = time.monotonic() + (rng.uniform(5, 40) if real else rng.uniform(1, 4))
         while time.monotonic() < end and not stopping():
             time.sleep(0.1)
     signal.sigwait({signal.SIGUSR2})

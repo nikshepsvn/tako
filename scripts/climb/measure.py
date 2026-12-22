@@ -57,9 +57,16 @@ METRICS = {
     "mcp_sumi_bytes": ("bytes", "`ht mcp` instructions and tools Sumi is given"),
     "mcp_browser_bytes": ("bytes", "`ht browser-mcp` instructions and tools"),
 }
+# After the compressed load, the same 12 agents at the pace of real ones (agent.py, real_turn).
+METRICS.update({
+    "real_cpu_pct": ("% of a core", "app CPU with 12 agents at a real pace: a tool call every few seconds, a turn every minute or two"),
+    "real_children_cpu_pct": ("% of a core", "CPU of the short-lived programs the app ran meanwhile"),
+    "real_main_busy_pct": ("%", "share of that time the main thread was busy in stretches over 0.5 ms"),
+    "real_main_stall_p99_ms": ("ms", "how long a key press waits for the main thread then, 99th percentile"),
+})
 # Not worth comparing on their own; they say whether two sides were offered the same conditions.
 CONTEXT = {"busy_hooks_per_s", "machine_busy_idle_pct", "machine_busy_load_pct", "launch_main_ms",
-           "launch_did_finish_ms", "launch_restored_shells_ms", "launch_restored_sessions_ms"}
+           "launch_did_finish_ms", "launch_restored_shells_ms", "launch_restored_sessions_ms", "real_hooks_per_s"}
 
 
 def log(text):
@@ -277,6 +284,15 @@ class Instance:
         for agent in self.agents().values():
             os.kill(agent["pid"], sig)
 
+    def sample(self, name, seconds):
+        """Every thread's stacks, once a millisecond. It slows Tako down, so nothing is measured meanwhile."""
+        out = self.bench.out / f"{self.side.name}-{name}.sample.txt"
+        subprocess.run(["sudo", "-n", "/usr/bin/sample", str(self.pid), str(seconds), "1", "-mayDie", "-file", str(out)],
+                       capture_output=True, check=False)
+        subprocess.run(["sudo", "-n", "chmod", "644", str(out)], capture_output=True, check=False)
+        if not out.exists():
+            raise RuntimeError("sample wrote nothing")
+
     # --- ending it -----------------------------------------------------------------------------------
 
     def quit(self):
@@ -487,6 +503,8 @@ def record_launch(side, run, saved):
 
 
 def launches(bench, sides, count):
+    if count == 0:
+        return
     for saved in (False, True):
         kind = "restored" if saved else "empty"
         for side in sides:  # not counted: the first run after a build reads the bundle from disk
@@ -567,10 +585,14 @@ def steady(bench, side, index, options):
         side.add("main_thread_stall_p99_ms", press_wait(blocks, busy["seconds"], 0.99))
         side.add("main_thread_busy_pct", 100 * sum(length for _, length in blocks) / 1000 / busy["seconds"])
         side.note("longest_blocks_ms", sorted((round(length, 1) for _, length in blocks), reverse=True)[:20])
+        if options.sample:
+            run.sample(f"busy-{index}", options.sample)
         run.signal_agents(signal.SIGUSR2)
         wait_for("agents at rest", 30, lambda: len(list((bench.state / "rested").glob("*.json"))) == AGENTS + EXTRA, 0.2)
         time.sleep(5)
         side.add("footprint_after_load_mb", run.footprint_mb())
+        if options.real:
+            real_pace(bench, side, run, index, options)
         errors = bench.state / "hook-errors.txt"
         if errors.exists():
             side.note("hook_errors", errors.read_text().splitlines()[:20])
@@ -587,6 +609,22 @@ def steady(bench, side, index, options):
             if (bench.home / name).exists():
                 shutil.copy(bench.home / name, bench.out / f"{side.name}-{index}-{name}")
         run.stop()
+
+
+def real_pace(bench, side, run, index, options):
+    (bench.state / "real-pace").touch()
+    run.signal_agents(signal.SIGUSR1)
+    time.sleep(10)
+    real = run.window(options.real)
+    blocks = run.main_blocks(real["start"], real["end"])
+    side.add("real_cpu_pct", real["cpu_pct"])
+    side.add("real_children_cpu_pct", real["children_cpu_pct"])
+    side.add("real_main_busy_pct", 100 * sum(length for _, length in blocks) / 1000 / real["seconds"])
+    side.add("real_main_stall_p99_ms", press_wait(blocks, real["seconds"], 0.99))
+    side.add("real_hooks_per_s", real["hooks_per_s"])
+    side.note("real_windows", real)
+    if options.sample:
+        run.sample(f"real-{index}", options.sample)
 
 
 def front_app():
@@ -696,6 +734,8 @@ def main():
     parser.add_argument("--idle", type=float, default=60)
     parser.add_argument("--busy", type=float, default=40)
     parser.add_argument("--probes", type=int, default=120)
+    parser.add_argument("--real", type=float, default=60, help="seconds at a real pace (0: skip)")
+    parser.add_argument("--sample", type=int, default=0, help="seconds to profile Tako after each busy window (0: don't)")
     parser.add_argument("--late-idle", action="store_true")
     options = parser.parse_args()
     out = pathlib.Path(options.out)
@@ -710,7 +750,7 @@ def main():
     conditions = {"sessions": f"{AGENTS} stand-in claude, {SHELLS} shells, 1 server", "working_agents": AGENTS + EXTRA,
                   "pace": "compressed: each agent takes a turn about every 4 s and a tool call every 0.3 s, far faster than a real one",
                   "layout": "grid", "configuration": "Release", "idle_window_s": options.idle, "busy_window_s": options.busy,
-                  "probes_per_round": options.probes, "launch_runs": options.launches, "steady_rounds": options.rounds,
+                  "real_window_s": options.real, "probes_per_round": options.probes, "launch_runs": options.launches, "steady_rounds": options.rounds,
                   "launches_are_warm": "one launch of each side runs first and isn't counted; a cold disk cache isn't measured",
                   "idle_window_starts": "15 s after launch, within the two minutes Tako watches new agents' startup screens"}
     # A short path: the control socket's must fit in 104 bytes. Resolved: Tako compares real paths.
