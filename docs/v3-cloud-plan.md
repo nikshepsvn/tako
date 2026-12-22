@@ -373,12 +373,21 @@ boat doesn't refuse at 12: it takes $0.03 or more per extra start from the accou
   spend, then boat is asked, so today's limit and the numbers shown cover it. A start by an agent or Sumi, or
   in Phone Mode, is refused in words, and the base box is never paid for this way.
 - Starts of Tako's own that boat may not have counted yet are waited for when they could use up what is left.
-- When the numbers can't be read (a key for boxes only, or an error) boxes start as before and the log says so.
-  The price is then not counted. `boat billing extra-starts fail` makes boat refuse extra starts instead.
-- A slow answer holds a start up for 10 s at most, counted from the question, and the start then goes ahead without
-  it. It is 2 s when an answer from the last 10 minutes showed clear room: no price, and more starts left in every
-  window than Tako has made since. The base box isn't started without an answer.
-- A price that comes after its start is added to today's spend and noted in the pane. Nobody was asked about that one.
+- A slow answer holds a start up for 10 s at most, counted from when Tako asked. An error is asked about once more in that time.
+  It is 2 s when nobody has to be asked: an answer from the last 10 minutes showed clear room (no price, and more
+  starts left in every window than Tako has made since), or the user has already said yes. With clear room the start goes ahead.
+- Without an answer or clear room the user is asked: "boat hasn't said whether this start costs extra. It can be up to
+  $0.07. Start anyway?" The price is the highest in boat's last answer, or $0.07. A yes covers all starts on this Mac, by
+  agents too, until boat answers, for 10 minutes at most. A no, nobody to ask (a start by an agent or Sumi, or Phone
+  Mode) or no answer in 9 minutes starts nothing, and the pane says why. Agents that start together share the question.
+- Tako asks boat again every 15 s while the question is open. When boat answers, the question goes away: an included start
+  goes ahead, and one with a price is asked about with that price.
+- Until boat has said the price of a start agreed to this way, today's limit keeps room for the highest one. The real price
+  then goes on that day's spend, with a note in the pane. If boat's answer to the first request never comes, Tako reads the price
+  from boat's counts, for up to an hour, and otherwise says in the pane that it isn't counted. Tako forgets such a price when it quits.
+- A boat key for boxes only can't read the numbers. The user is asked once a day, and the yes covers that day's starts, also after a
+  restart. Their price isn't counted, and the question says so. `boat billing extra-starts fail` makes boat refuse extra starts instead.
+- The base box is never started without a price, so a key that can't read the numbers gets none.
 - Between Tako's look and its start, a start made elsewhere can take the last included one. Tako doesn't see that price.
 
 **A pane closed while its agent starts.** Tako looks before the box, the files, the link and each setup

@@ -45,6 +45,8 @@ struct BoxAccountLimits: Equatable, Sendable {
     var day = Window()
     /// What the next start costs: 0 while it is included, nil when boat would refuse it.
     var nextStartDollars: Double?
+    /// The most a start costs on this plan.
+    var highestStartDollars: Double?
 }
 
 extension BoxProvider {
@@ -157,6 +159,8 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
     case dailyLimit(spent: Double, limit: Double)
     /// The start costs extra at boat, and the user hasn't agreed to it: they said no, or nobody could ask them.
     case extraStart(dollars: Double, reason: String, declined: Bool)
+    /// Nobody knows what the start costs, and the user hasn't agreed to that. `dollars`: the most it can be.
+    case unpricedStart(dollars: Double, gap: PriceGap, StartRefusal)
     /// The project's box is gone with what was on it. A new, empty one needs the user's yes.
     case lost(String)
 
@@ -184,6 +188,14 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
         case .extraStart(let dollars, let reason, let declined):
             let what = "starting this box costs \(CloudSettings.dollars(dollars)) extra, because \(reason). Nothing was started. "
             return what + (declined ? "You can try again later" : "Only the user can agree to that, on this Mac and not in Phone Mode: press Return in this pane to be asked")
+        case .unpricedStart(let dollars, let gap, let refusal):
+            let what = (gap == .noAnswer ? "boat hasn't said whether starting this box costs extra" : "this boat key can't read whether starting this box costs extra")
+                + ". It can be up to \(CloudSettings.dollars(dollars)). Nothing was started. "
+            switch refusal {
+            case .declined: return what + "You can try again later"
+            case .nobody: return what + "Only the user can agree to that, on this Mac and not in Phone Mode: press Return in this pane to be asked"
+            case .unanswered: return what + "The question wasn't answered: press Return in this pane to be asked again"
+            }
         case .lost(let message): return message
         }
     }

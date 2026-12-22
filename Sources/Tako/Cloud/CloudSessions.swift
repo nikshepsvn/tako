@@ -463,7 +463,7 @@ final class CloudSessions {
     private func mayPay(_ project: CloudProject, _ offer: ExtraStartOffer) async -> Bool? {
         guard !isPhoneModeOn, let store = TerminalSessionFactory.store, store.confirmHandler != nil,
               attended.contains(where: { plan($0)?.project.key == project.key }) else { return nil }
-        guard await store.confirmed(offer.title(project.name), offer.question) else { return false }
+        guard await store.confirmedUnlessCancelled(offer.title(project.name), offer.question) else { return false }
         return isPhoneModeOn ? nil : true
     }
 
