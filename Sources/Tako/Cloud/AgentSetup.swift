@@ -106,57 +106,78 @@ struct AgentSetup: Equatable, Sendable {
                 return leftOut.append(LeftOut(path: item.shown, why: "a link into a folder of credentials"))
             }
         }
-        var found: [CarryFile] = []
-        var kept: [LeftOut] = []
         let isFolder = Self.type(of: real) == .typeDirectory
+        var entries: [Entry] = []
         if isFolder {
-            guard Self.walk(real, as: item.path, limits: limits, where: wanted, into: &found, leftOut: &kept) else {
+            guard Self.walk(real, as: item.path, limits: limits, where: wanted, into: &entries) else {
                 return leftOut.append(LeftOut(path: item.shown, why: "too big"))
             }
         } else if wanted(real) {
-            Self.read(real, as: item.path, limits: limits, into: &found, leftOut: &kept)
+            entries = [Entry(full: real, path: item.path, limits: limits)]
         }
-        if isFolder, kept.contains(where: { $0.path == item.shown + "/SKILL.md" }) { found = [] }
-        let size = found.reduce(0) { $0 + $1.contents.count }
-        guard files.reduce(size, { $0 + $1.contents.count }) <= limits.total, files.count + found.count <= limits.count else {
+        // By their sizes, before one is read: there can be any number of skills after the last that fits.
+        let size = entries.reduce(0) { $0 + $1.size }
+        guard files.reduce(size, { $0 + $1.contents.count }) <= limits.total, files.count + entries.count <= limits.count else {
             return leftOut.append(LeftOut(path: item.shown, why: "no room left"))
         }
+        var found: [CarryFile] = []
+        var kept: [LeftOut] = []
+        for entry in entries { Self.read(entry, limits: limits, into: &found, leftOut: &kept) }
+        if isFolder, kept.contains(where: { $0.path == item.shown + "/SKILL.md" }) { found = [] }
         files += found
         leftOut += kept
     }
 
+    /// A file of an item, before it is read.
+    private struct Entry {
+        var full: String
+        /// Under the home folder, on the box.
+        var path: String
+        /// Why it stays, as far as its name and size tell.
+        var stays: String?
+        /// 0 for one that stays.
+        var size = 0
+        var runs = false
+
+        init(full: String, path: String, limits: Limits) {
+            (self.full, self.path) = (full, path)
+            let attributes = try? FileManager.default.attributesOfItem(atPath: full)
+            if attributes?[.type] as? FileAttributeType == .typeSymbolicLink { stays = "a link"; return }
+            stays = CarryFile.isSafePath(path) ? CarrySecrets.name(path) : "a name Tako can't send"
+            guard stays == nil else { return }
+            guard let size = attributes?[.size] as? Int, size <= limits.file else { stays = "over \(LocalWork.size(limits.file))"; return }
+            self.size = size
+            runs = ((attributes?[.posixPermissions] as? Int) ?? 0) & 0o100 != 0
+        }
+    }
+
     /// False when the folder is over the limits. Links inside it are named, not followed: they can
     /// lead anywhere.
-    private static func walk(_ folder: String, as path: String, limits: Limits, where wanted: (String) -> Bool,
-                             into found: inout [CarryFile], leftOut: inout [LeftOut]) -> Bool {
+    private static func walk(_ folder: String, as path: String, limits: Limits, where wanted: (String) -> Bool, into entries: inout [Entry]) -> Bool {
         for name in names(in: folder) {
             let full = folder + "/" + name, inside = path + "/" + name
             switch type(of: full) {
             case .typeDirectory:
-                guard walk(full, as: inside, limits: limits, where: wanted, into: &found, leftOut: &leftOut) else { return false }
-            case .typeRegular where wanted(name):
-                read(full, as: inside, limits: limits, into: &found, leftOut: &leftOut)
-            case .typeSymbolicLink where wanted(name):
-                leftOut.append(LeftOut(path: "~/" + inside, why: "a link"))
+                guard walk(full, as: inside, limits: limits, where: wanted, into: &entries) else { return false }
+            case .typeRegular where wanted(name), .typeSymbolicLink where wanted(name):
+                entries.append(Entry(full: full, path: inside, limits: limits))
             default:
                 break
             }
-            guard found.count <= limits.count, found.reduce(0, { $0 + $1.contents.count }) <= limits.item else { return false }
+            guard entries.count <= limits.count, entries.reduce(0, { $0 + $1.size }) <= limits.item else { return false }
         }
         return true
     }
 
-    private static func read(_ full: String, as path: String, limits: Limits, into found: inout [CarryFile], leftOut: inout [LeftOut]) {
-        func leave(_ why: String) { leftOut.append(LeftOut(path: BoxText.printable("~/" + path), why: why)) }
-        guard CarryFile.isSafePath(path) else { return leave("a name Tako can't send") }
-        if let why = CarrySecrets.name(path) { return leave(why) }
-        let attributes = try? FileManager.default.attributesOfItem(atPath: full)
-        guard let size = attributes?[.size] as? Int, size <= limits.file else { return leave("over \(LocalWork.size(limits.file))") }
-        guard let contents = FileManager.default.contents(atPath: full) else { return leave("can't be read") }
+    private static func read(_ entry: Entry, limits: Limits, into found: inout [CarryFile], leftOut: inout [LeftOut]) {
+        func leave(_ why: String) { leftOut.append(LeftOut(path: BoxText.printable("~/" + entry.path), why: why)) }
+        if let why = entry.stays { return leave(why) }
+        guard let contents = FileManager.default.contents(atPath: entry.full) else { return leave("can't be read") }
+        // It may have grown since.
+        guard contents.count <= limits.file else { return leave("over \(LocalWork.size(limits.file))") }
         if let what = CarrySecrets.added(contents) { return leave("holds \(what)") }
         if hasMacHooks(contents) { return leave("its hooks run programs of this Mac") }
-        let runs = ((attributes?[.posixPermissions] as? Int) ?? 0) & 0o100 != 0
-        found.append(CarryFile(path: path, contents: contents, mode: runs ? 0o755 : 0o644))
+        found.append(CarryFile(path: entry.path, contents: contents, mode: entry.runs ? 0o755 : 0o644))
     }
 
     /// Skills and agents can set hooks in their front matter; one that names a program here would
