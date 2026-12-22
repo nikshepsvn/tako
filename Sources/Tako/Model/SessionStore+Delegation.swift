@@ -73,54 +73,6 @@ struct Delegation: Equatable {
     }
 }
 
-/// Requests Sumi never approves on the user's behalf. The list lives here, in one
-/// place, and the app checks it: Sumi's instructions alone are not the guard.
-enum RiskyRequest {
-    /// Each pattern (case-insensitive, against the full request) with what it means.
-    static let patterns: [(pattern: String, why: String)] = [
-        (#"\brm\b[^|;&\n]*\s(-[a-z]*r|--recursive)"#, "a recursive delete"),
-        (#"\bsudo\b"#, "sudo"),
-        (#"\bgit\b[^|;&\n]*\bpush\b"#, "a git push"),
-        (#"\bgit\b[^|;&\n]*\breset\b[^|;&\n]*--hard\b"#, "git reset --hard"),
-        (#"\bgit\b[^|;&\n]*\bclean\b"#, "git clean"),
-        (#"\bchmod\b[^|;&\n]*\s(-[a-z]*r|--recursive)"#, "a recursive chmod"),
-        (#"\b(curl|wget)\b[^;&\n]*\|\s*(sudo\s+)?(ba|z|da|k)?sh\b"#, "piping a download into a shell"),
-        (#"\bdeploy"#, "a deploy"),
-        (#"\b(npm|pnpm|yarn|cargo)\s+publish\b"#, "publishing a package"),
-        (#"\bdrop\s+(table|database|schema)\b"#, "dropping a table or database"),
-        (#"(^|[^a-z0-9_])\.env\b|secret|credential|keychain|\.ssh/|\.aws/|\.netrc\b|\bid_(rsa|ed25519)\b"#, "secrets or credentials"),
-        (#"\bkill\s+(-9|-kill|-sigkill|-s\s+kill)\b|\bkillall\b|\bpkill\b"#, "force-killing processes"),
-    ]
-
-    static let fileWriteTools: Set<String> = ["Edit", "Write", "MultiEdit", "NotebookEdit"]
-
-    private static let compiled: [(NSRegularExpression, String)] = patterns.compactMap { entry in
-        (try? NSRegularExpression(pattern: entry.pattern, options: [.caseInsensitive])).map { ($0, entry.why) }
-    }
-
-    /// Why Sumi must leave this request for the user, or nil when it may approve it.
-    static func reason(tool: String?, request: String, workspace: String?) -> String? {
-        let range = NSRange(request.startIndex..., in: request)
-        if let hit = compiled.first(where: { $0.0.firstMatch(in: request, range: range) != nil }) { return hit.1 }
-        if let tool, fileWriteTools.contains(tool), let workspace, request.hasPrefix("/") {
-            let path = (request as NSString).standardizingPath
-            let root = (expandTilde(workspace) as NSString).standardizingPath
-            if path != root && !path.hasPrefix(root.hasSuffix("/") ? root : root + "/") { return "a write outside its workspace" }
-        }
-        return nil
-    }
-
-    /// The whole request a permission hook asks about, not the one-line summary: the full
-    /// command, the absolute path, or the tool's input.
-    static func text(tool: String, input: [String: Any]) -> String {
-        if let command = input["command"] as? String { return command }
-        if let parts = input["command"] as? [String] { return parts.joined(separator: " ") }
-        if let path = (input["file_path"] ?? input["notebook_path"]) as? String { return path }
-        let data = (try? JSONSerialization.data(withJSONObject: input, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
-        return tool + " " + String(decoding: data, as: UTF8.self)
-    }
-}
-
 extension SessionStore {
     /// handle_waiting: replaces any earlier handoff. A session already waiting is Sumi's
     /// from now; the reply describes that wait.
