@@ -7,14 +7,14 @@ extension RiskyCommand {
         static let deletesData = "deleting data from a database", unreadSQL = "running SQL from a file nobody has read"
 
         static func reason(_ program: String, _ args: [String], command: ShellCommand, place: Place) -> String? {
-            if asksForHelp(args) { return nil }
+            if asksForHelp(args) || (args.last == "--help" && explains(program)) { return nil }
             switch program {
             case "sudo", "doas": return "sudo"
             case "git": return git(args, place: place)
             case "gh": return gh(args)
             case "curl", "wget": return transfer(program, args)
             case "scp", "sftp", "rsync": return copy(program, args)
-            case "find": return find(args)
+            case "find", "fd": return find(args)
             case "vercel", "vc": return vercel(args)
             case "aws": return aws(args)
             case "docker", "podman", "docker-compose": return docker(program, args)
@@ -42,8 +42,14 @@ extension RiskyCommand {
             "dropdb", "rm", "rimraf", "chmod", "chown", "kill", "killall", "pkill", "security",
         ]).union(runners)
 
-        /// Asking for help or a version runs nothing.
-        static func asksForHelp(_ args: [String]) -> Bool { args.contains("--help") || args == ["-h"] || args.contains("--version") }
+        /// Asking for help or a version runs nothing. With anything else beside it, `--version 1.4.2` is
+        /// what to deploy, and `--help` is up to the script.
+        static func asksForHelp(_ args: [String]) -> Bool { [["--help"], ["-h"], ["--version"]].contains(args) }
+
+        /// These print help for a subcommand instead of running it. `rm -rf src --help` deletes src.
+        private static func explains(_ program: String) -> Bool {
+            !runners.contains(program) && (subcommands[program] != nil || ["git", "vercel", "vc", "docker-compose"].contains(program))
+        }
 
         /// A rehearsal changes nothing.
         static func isRehearsal(_ args: [String]) -> Bool {
@@ -133,6 +139,11 @@ extension RiskyCommand {
             switch (args[at], rest.first) {
             case ("submodule", "foreach"), ("bisect", "run"): return [rest.dropFirst().filter { $0 != "--recursive" }.joined(separator: " ")]
             case ("rebase", _): return rest.indices.dropLast().filter { ["-x", "--exec"].contains(rest[$0]) }.map { rest[$0 + 1] }
+                + rest.filter { $0.hasPrefix("--exec=") }.map { String($0.dropFirst(7)) }
+            // An alias is judged when it is made: nothing shows what it runs later.
+            case ("config", _):
+                guard let name = rest.firstIndex(where: { $0.lowercased().hasPrefix("alias.") }), name + 1 < rest.count else { return [] }
+                return [rest[name + 1].hasPrefix("!") ? String(rest[name + 1].dropFirst()) : "git " + rest[name + 1]]
             default: return []
             }
         }
@@ -147,7 +158,7 @@ extension RiskyCommand {
             case "push", "send-pack": return "a git push"
             case "lfs", "subtree": return names.first == "push" ? "a git push" : nil
             case "svn": return names.first == "dcommit" ? "a git push" : nil
-            case "clean": return has(rest, "--dry-run") || hasShort(rest, "n") ? nil : "git clean"
+            case "clean": return has(rest, "--dry-run") || hasShort(rest.map { String($0.prefix { $0 != "e" }) }, "n") ? nil : "git clean"
             case "rm": return !has(rest, "--cached") && (has(rest, "--force") || hasShort(rest, "f")) ? discards : nil
             case "credential": return Secrets.why
             case "reset": return has(rest, "--hard", "--merge", "--keep") ? "git reset --hard" : nil
@@ -165,6 +176,11 @@ extension RiskyCommand {
             // An alias of the user's own: `git ship`.
             default: return action.contains("$") ? "a git command under another name" : ScriptName.reason(action)
             }
+        }
+
+        /// `env -C ..`, `pnpm --dir ../web`: where the wrapper runs its command.
+        static func moved(_ place: Place, by args: [String]) -> Place {
+            ["--chdir", "--dir", "--cwd", "--prefix"].lazy.compactMap { value(args, "-C", $0) }.first.map { moved(place, to: $0) } ?? place
         }
 
         private static func moved(_ place: Place, to folder: String) -> Place {
@@ -251,7 +267,7 @@ extension RiskyCommand {
         }
 
         private static func isLocal(_ address: String) -> Bool {
-            address.range(of: #"^(https?://)?(localhost|[a-z0-9.-]+\.localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])([:/?]|$)"#,
+            address.range(of: #"^(https?://)?(localhost|[a-z0-9.-]+\.localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?([/?]|$)"#,
                           options: [.regularExpression, .caseInsensitive]) != nil
         }
 
@@ -265,13 +281,13 @@ extension RiskyCommand {
 
         private static func find(_ args: [String]) -> String? {
             if args.contains("-delete") { return "a recursive delete" }
-            return commandInFind(args).map { programName($0[0]) == "rm" } == true ? "a recursive delete" : nil
+            return commandsInFind(args).contains { programName($0[0]) == "rm" } ? "a recursive delete" : nil
         }
 
-        /// What `find -exec` runs on each file.
-        static func commandInFind(_ args: [String]) -> [String]? {
-            guard let exec = args.firstIndex(where: { ["-exec", "-execdir", "-ok", "-okdir"].contains($0) }), exec + 1 < args.count else { return nil }
-            return Array(args[(exec + 1)...].prefix { $0 != ";" && $0 != "+" })
+        /// What `find -exec` and `fd -x` run on each file.
+        static func commandsInFind(_ args: [String]) -> [[String]] {
+            args.indices.filter { ["-exec", "-execdir", "-ok", "-okdir", "-x", "-X", "--exec", "--exec-batch"].contains(args[$0]) }
+                .map { Array(args[($0 + 1)...].prefix { $0 != ";" && $0 != "+" }) }.filter { !$0.isEmpty }
         }
 
         // MARK: - Secrets, SQL files and containers
@@ -386,7 +402,7 @@ extension RiskyCommand {
                 "helmfile": [("apply|sync|destroy|delete", infrastructure)],
                 "gcloud": [("** delete|create|update|set-iam-policy|add-iam-policy-binding|reset|resize|patch", infrastructure),
                            ("storage cp|mv|rm|rsync", "an upload"), ("builds submit", "an upload")],
-                "az": [("** delete|create|update|purge|up", infrastructure), ("storage ** upload|upload-batch", "an upload")],
+                "az": [("** config-zip", deploy), ("** delete|create|update|purge|up", infrastructure), ("storage ** upload|upload-batch", "an upload")],
                 "doctl": [("** delete|create|update|rm", infrastructure)],
                 "supabase": [("db push|reset", infrastructure), ("migration repair", infrastructure), ("projects delete", infrastructure)],
                 "prisma": [("migrate reset", deletesData), ("db push", "changing a database")],
@@ -454,7 +470,8 @@ extension RiskyCommand {
         /// `go run ./cmd/deploy`, `swift run release`, `cargo run --bin deploy`, `cargo xtask release`.
         private static func builtTarget(_ program: String, _ args: [String]) -> String? {
             let words = positional(args, valueFlags: ["--package-path", "-p", "--package", "--manifest-path", "--features", "-c"])
-            guard let action = words.first, action == "run" || action == "xtask", !isRehearsal(args) else { return nil }
+            if program == "swift", words.first == "package" { return ScriptName.reason(ofSubcommands: Array(words.dropFirst())) }
+            guard let action = words.first, ["run", "xtask", "make"].contains(action), !isRehearsal(args) else { return nil }
             let target = program == "cargo" && action == "run" ? value(args, "--bin", "--bin") : words.dropFirst().first
             return target.flatMap(ScriptName.reason(ofFile:))
         }
@@ -470,7 +487,9 @@ extension RiskyCommand {
 
         static func runner(_ program: String, _ args: [String]) -> String? {
             // `make -n deploy` prints what it would do.
-            if isRehearsal(args) || (["make", "gmake", "just"].contains(program) && (has(args, "--just-print") || hasShort(args, "n"))) { return nil }
+            let makes = ["make", "gmake", "just"].contains(program)
+            if isRehearsal(args), makes || ["turbo", "nx", "rake", "gradle", "gradlew"].contains(program) { return nil }
+            if makes, has(args, "--just-print") || hasShort(args, "n") { return nil }
             var words = withoutFlags(args).filter { !isAssignment($0) }
             if program == "bazel", words.first != "run" { return nil }
             if program == "composer", ["require", "remove", "update", "install"].contains(words.first ?? "") { return nil }
@@ -600,11 +619,15 @@ extension RiskyCommand {
 
         static func reason(_ program: String, _ args: [String], source: ShellCommand?) -> String? {
             // `echo $CLIENT_SECRET` prints it, whichever program the word is given to.
-            if args.contains(where: { $0.range(of: #"\$\{?\w*(secret|credential)"#, options: [.regularExpression, .caseInsensitive]) != nil }) { return why }
+            if args.contains(where: { isExpanded(in: $0) }) { return why }
             if program == "printenv", args.contains(where: isNamed) { return why }
             if searches.contains(program), prints(source), args.contains(where: isNamed) { return why }
             if namesOnly.contains(program) { return nil }
             return files(program, args).contains { isFile($0, isPath: readers.contains(program)) } ? why : nil
+        }
+
+        static func isExpanded(in text: String) -> Bool {
+            text.range(of: #"\$\{?\w*(secret|credential)"#, options: [.regularExpression, .caseInsensitive]) != nil
         }
 
         /// `env | grep SECRET`
@@ -620,17 +643,18 @@ extension RiskyCommand {
             var args = args
             if program == "git" || program == "gh" || program == "glab" { args = withoutText(program, args) }
             if program == "git", args.first(where: { !$0.hasPrefix("-") }).map(opensFiles) == false { return [] }
+            if program == "git", let grep = args.firstIndex(of: "grep"), let pattern = args[(grep + 1)...].firstIndex(where: { !$0.hasPrefix("-") }) { args.remove(at: pattern) }
             if searches.contains(program), !args.contains("-e"), let pattern = args.firstIndex(where: { !$0.hasPrefix("-") }) { args.remove(at: pattern) }
             var previous = ""
             return args.filter { arg in
                 defer { previous = arg }
-                let excludes = ["--exclude", "--ignore", "--glob", "-g", "--iglob"]
-                return !arg.hasPrefix("!") && !excludes.contains(previous) && !excludes.contains { $0.count > 2 && arg.hasPrefix($0) }
+                let excludes = ["--exclude", "--ignore"]
+                return !arg.hasPrefix("!") && !excludes.contains(previous) && !excludes.contains { arg.hasPrefix($0) } && !arg.contains("=!")
             }
         }
 
         private static func opensFiles(_ action: String) -> Bool {
-            ["add", "show", "diff", "commit", "rm", "mv", "checkout", "restore", "cat-file", "blame", "stage", "-C"].contains(action)
+            ["add", "show", "diff", "commit", "rm", "mv", "checkout", "restore", "cat-file", "blame", "stage", "log", "grep"].contains(action)
         }
 
         private static func withoutText(_ program: String, _ args: [String]) -> [String] {
@@ -662,8 +686,9 @@ extension RiskyCommand {
             if kind == "env", name != "process.env", !name.hasSuffix("meta.env"), !name.contains("(") { return true }
             let stores: Set = ["secret", "secrets", ".secrets", "credentials", ".credentials"]
             let holdsData = ["", "json", "yml", "yaml", "toml", "txt", "ini", "conf", "cfg", "plist", "enc", "gpg", "age", "tfvars", "csv", "xml", "properties", "pem", "key", "p12"]
+            if stores.contains(kind) { return true }
             guard holdsData.contains(kind), isPath || path.contains("/") || !kind.isEmpty else { return false }
-            if kind.isEmpty { return stores.contains(name) || (parts.dropLast().contains { [".secrets", "secrets"].contains($0) } && isPath) }
+            if kind.isEmpty { return (isPath ? isNamed(name) : stores.contains(name)) || (parts.dropLast().contains { [".secrets", "secrets"].contains($0) } && isPath) }
             return isNamed(name) || !stores.isDisjoint(with: parts.dropLast())
         }
     }
@@ -775,7 +800,7 @@ extension RiskyCommand {
         scp curl wget git gh glab docker podman docker-compose kubectl oc k helm helmfile aws vercel vc security openssl \
         eslint prettier tsc vitest jest mocha ava playwright cypress pytest mypy ruff black isort flake8 pylint pyright shellcheck shfmt swift swiftc swiftlint \
         swiftformat xcodebuild xcodegen xcrun codesign simctl clang gcc g++ cc cmake ninja meson cargo rustc rustup rustfmt go gofmt golangci-lint java javac kotlinc \
-        dotnet brew pip pip3 apt apt-get conda nvm fnm corepack rbenv lsb_release vite webpack rollup esbuild next nuxt astro storybook tailwindcss postcss biome \
+        dotnet brew pip pip3 apt apt-get conda nvm fnm corepack rbenv lsb_release vite webpack rollup esbuild storybook tailwindcss postcss biome \
         oxlint knip markdownlint actionlint hadolint yamllint gitleaks rspec rubocop phpunit phpstan ktlint detekt ffmpeg convert magick tako
         """.split(separator: " ").map(String.init)).union(Rules.runners)
     }

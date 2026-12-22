@@ -9,6 +9,8 @@ struct ShellCommand: Equatable {
     var inputs: [String] = []
     /// Text handed to it inline: a heredoc's body, or a here-string.
     var input: String?
+    /// That text can hold `$A`: its delimiter wasn't quoted.
+    var expandsInput = false
     /// It reads another command's output through a pipe.
     var piped = false
 }
@@ -61,6 +63,7 @@ struct ShellCommands {
             case "<", ">": redirect(depth: depth)
             case "&" where peek(1) == ">": index += 1; redirect(depth: depth)
             case "\n": index += 1; endCommand(); readHeredocs(depth: depth)
+            case "(" where !inWord && peek(1) == "(" && skipArithmetic(): continue
             case ";", "(", ")": index += 1; endCommand()
             case "&": index += peek(1) == "&" ? 2 : 1; endCommand()
             case "|":
@@ -142,6 +145,8 @@ struct ShellCommands {
             // `$((n + 1))` only counts.
             if inner.hasPrefix("("), inner.hasSuffix(")"), !inner.contains(where: { "$`;\n".contains($0) }) { word += "$(…)"; inWord = true; return }
             nest(inner, depth: depth)
+        } else if peek(1) == "{" {
+            braces(depth: depth)
         } else {
             index += 1
             // `$'…'` is a quoted string whose dollar isn't part of it.
@@ -149,8 +154,31 @@ struct ShellCommands {
         }
     }
 
-    private mutating func nest(_ inner: String, depth: Int) {
-        let read = Self.read(inner, depth: depth + 1)
+    /// `${line%% #*}` is part of a word, whatever spaces, quotes and `#` it holds.
+    private mutating func braces(depth: Int) {
+        append("$"); append("{")
+        index += 2
+        while let next = peek(), next != "}" {
+            if next == "$" || next == "`" { substitution(depth: depth, inQuotes: true) } else if next == "\\" { escaped() } else { append(next); index += 1 }
+        }
+        if peek() != nil { append("}") }
+        close()
+    }
+
+    /// `(( n = 1 << 2 ))` counts; it opens no heredoc and runs nothing.
+    private mutating func skipArithmetic() -> Bool {
+        let start = index
+        index += 1
+        if skipToClosingParen(isArithmetic: true), text[index - 2] == ")", !text[start..<index].contains(where: { "`;\n".contains($0) }),
+           !zip(text[start..<index], text[(start + 1)..<index]).contains(where: { $0 == "$" && $1 == "(" }) { return true }
+        index = start
+        return false
+    }
+
+    /// `isPiped`: `tee >(bash)` feeds what it runs.
+    private mutating func nest(_ inner: String, depth: Int, isPiped: Bool = false) {
+        var read = Self.read(inner, depth: depth + 1)
+        if isPiped, !read.commands.isEmpty { read.commands[0].piped = true }
         nested += read.commands
         if !read.isWhole { isBroken = true }
         inWord = true
@@ -170,6 +198,7 @@ struct ShellCommands {
     }
 
     private mutating func skipToClosingParen(isArithmetic: Bool = false) -> Bool {
+        let start = index
         var depth = 1, startsWord = true
         var ends: [(end: String, strip: Bool)] = []
         while let next = peek() {
@@ -180,6 +209,7 @@ struct ShellCommands {
             case "\\": index += 1
             case "'", "`": if !skip(to: next) { return false }
             case "\"": if !skipDoubleQuoted() { return false }
+            case "$" where peek() == "{": while let after = peek(), after != "}" { index += 1 }
             case "#" where isStart: while let after = peek(), after != "\n" { index += 1 }
             case "<" where !isArithmetic && peek() == "<":
                 index += 1
@@ -188,6 +218,8 @@ struct ShellCommands {
                 for heredoc in ends where readLines(until: heredoc.end, strip: heredoc.strip) == nil { return false }
                 ends = []
             case "(": depth += 1
+            // The bracket after a pattern: `case $x in a) …`.
+            case ")" where depth == 1 && isInCase(from: start): continue
             case ")":
                 depth -= 1
                 if depth == 0 { return true }
@@ -195,6 +227,11 @@ struct ShellCommands {
             }
         }
         return false
+    }
+
+    private func isInCase(from start: Int) -> Bool {
+        let words = String(text[start..<(index - 1)]).split { $0.isWhitespace || $0 == ";" }
+        return words.contains("case") && words.filter { $0 == "case" }.count > words.filter { $0 == "esac" }.count
     }
 
     private mutating func skip(to quote: Character) -> Bool {
@@ -254,7 +291,7 @@ struct ShellCommands {
         index += 1
         if peek() == "(" {
             index += 1
-            nest(untilClosingParen(), depth: depth)
+            nest(untilClosingParen(), depth: depth, isPiped: isOutput)
             return
         }
         if isOutput {
@@ -283,7 +320,7 @@ struct ShellCommands {
         // `>&2` points at a stream, not a file.
         case .output: if !word.allSatisfy(\.isNumber), word != "-" { current.outputs.append(word) }
         case .input: if !word.allSatisfy(\.isNumber), word != "-", word != "/dev/null" { current.inputs.append(word) }
-        case .hereString: current.input = word
+        case .hereString: (current.input, current.expandsInput) = (word, true)
         case .heredoc(let strip): heredocs.append((word, strip, wordWasQuoted, found.count))
         }
     }
@@ -292,7 +329,9 @@ struct ShellCommands {
         endWord()
         target = .word
         let opensHeredoc = heredocs.contains { $0.command == found.count }
-        if !current.words.isEmpty || !current.outputs.isEmpty || opensHeredoc { found.append(current) }
+        // A pipe at the end of a line, or before a bracket or comment, still feeds the next command.
+        if current.words.isEmpty, current.outputs.isEmpty, current.inputs.isEmpty, !opensHeredoc { return }
+        found.append(current)
         current = ShellCommand()
     }
 
@@ -303,7 +342,10 @@ struct ShellCommands {
             let body = readLines(until: heredoc.end, strip: heredoc.strip)
             if body == nil { isBroken = true }
             let input = body?.joined(separator: "\n") ?? String(text[min(start, text.count)...])
-            if found.indices.contains(heredoc.command) { found[heredoc.command].input = input }
+            if found.indices.contains(heredoc.command) {
+                found[heredoc.command].input = input
+                found[heredoc.command].expandsInput = !heredoc.quoted
+            }
             // Unquoted, its `$(…)` still run.
             if !heredoc.quoted { readSubstitutions(in: input, depth: depth + 1) }
         }
