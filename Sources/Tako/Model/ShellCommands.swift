@@ -99,7 +99,8 @@ struct ShellCommands {
             case "\"": index += 1; doubleQuoted(depth: depth)
             case "\\": escaped()
             case "`", "$": substitution(depth: depth)
-            case "#" where !inWord:
+            // In `[[ $line =~ ^(#|$) ]]` it is a character like any other.
+            case "#" where !inWord && !inTest:
                 while let next = peek(), next != "\n" { index += 1 }
                 comments.append(span(wordStart, index))
             case "<", ">": redirect(depth: depth)
@@ -381,12 +382,16 @@ struct ShellCommands {
         }
     }
 
+    /// Between `[[` and `]]`.
+    private var inTest = false
+
     private mutating func endWord() {
         guard inWord else { return }
         defer { word = ""; inWord = false; wordWasQuoted = false; target = .word }
         let place = span(wordStart, wordEnd)
         switch target {
         case .word:
+            if word == "[[" { inTest = true } else if word == "]]" { inTest = false }
             current.words.append(word)
             current.spans.append(place)
         // `>&2` points at a stream, not a file.

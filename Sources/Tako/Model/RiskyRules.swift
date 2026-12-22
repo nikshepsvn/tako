@@ -11,7 +11,7 @@ extension RiskyCommand {
             switch program {
             case "sudo", "doas": return "sudo"
             // The name it is run by afterwards says nothing.
-            case "alias": return args.contains { $0.contains("=") } ? "an alias, which hides what it runs" : nil
+            case "alias": return args.allSatisfy(isPlainAlias) ? nil : "an alias, which hides what it runs"
             case "git": return git(args, place: place)
             case "gh": return gh(args)
             case "curl", "wget": return transfer(program, args)
@@ -288,6 +288,13 @@ extension RiskyCommand {
             return commandsInFind(args).contains { programName($0[0]) == "rm" } ? "a recursive delete" : nil
         }
 
+        /// `ll='ls -la'`: a program that can only open the files it is given.
+        private static func isPlainAlias(_ arg: String) -> Bool {
+            guard let equals = arg.firstIndex(of: "=") else { return true }
+            let body = arg[arg.index(after: equals)...], first = body.split(separator: " ").first.map(String.init) ?? ""
+            return !body.contains { ";|&$`(\n".contains($0) } && ["ls", "cat", "bat", "grep", "rg", "head", "tail", "cd"].contains(first)
+        }
+
         /// `-exec`, `-X`, and fd's short flags in one word, as in `-HIx`.
         private static func runsFiles(_ arg: String) -> Bool {
             if ["-exec", "-execdir", "-ok", "-okdir", "--exec", "--exec-batch"].contains(arg) { return true }
@@ -496,11 +503,18 @@ extension RiskyCommand {
             "npm-run-all2", "run-s", "run-p", "rushx",
         ]
 
+        /// `make -n`, `make -kn`, but not `make -Cinfra`: after such a letter comes its value.
+        static func onlyPrints(_ args: [String]) -> Bool {
+            args.contains { arg in
+                arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.dropFirst().prefix { !"CfIjloWE".contains($0) }.contains("n")
+            }
+        }
+
         static func runner(_ program: String, _ args: [String]) -> String? {
             // `make -n deploy` prints what it would do.
             let makes = ["make", "gmake", "just"].contains(program)
             if isRehearsal(args), makes || ["turbo", "nx", "rake", "gradle", "gradlew"].contains(program) { return nil }
-            if makes, has(args, "--just-print") || hasShort(args, "n") { return nil }
+            if makes, has(args, "--just-print") || onlyPrints(args) { return nil }
             var words = withoutFlags(args).filter { !isAssignment($0) }
             if program == "bazel", words.first != "run" { return nil }
             if program == "composer", ["require", "remove", "update", "install"].contains(words.first ?? "") { return nil }
@@ -791,7 +805,7 @@ extension RiskyCommand {
             "npx", "pnpx", "bunx", "uvx", "time", "nohup", "command", "xargs", "nice", "caffeinate", "stdbuf", "env", "timeout", "gtimeout", "corepack", "ht",
         ]
         /// Programs that open, build or test the files they are given, and do nothing else with a name.
-        static let fileTools: Set<String> = ordinary.subtracting(Rules.runners).subtracting([
+        static let fileTools: Set<String> = ordinary.subtracting(Rules.runners).subtracting(wrappers).subtracting([
             "swift", "cargo", "go", "docker", "podman", "docker-compose", "kubectl", "oc", "k", "helm", "helmfile", "aws", "vercel", "vc", "security", "git", "gh",
             "glab", "xcrun", "dotnet", "tako", "xcodebuild", "cmake", "ninja", "java", "find", "fd", "curl", "wget", "rm", "echo", "printf", "vim", "vi",
             "for", "case", "select", "in", "export", "read", "set", "local", "declare", "typeset", "readonly", "return", "kill", "history", "done", "fi", "esac",
@@ -808,7 +822,8 @@ extension RiskyCommand {
             "xargs", "parallel", "watch", "entr", "ht", "npx", "pnpx", "bunx", "uvx", "dotenv", "cross-env", "corepack", "ssh",
         ])
         /// They run something only after `run` or `exec`; `uv add`, `poetry install` don't.
-        static let needsRun: Set<String> = ["uv", "poetry", "bundle", "mise", "asdf", "direnv", "doppler", "op", "infisical", "pipx", "nvm", "fnm", "railway", "heroku", "pdm", "hatch"]
+        static let needsRun: Set<String> = ["uv", "poetry", "bundle", "mise", "asdf", "direnv", "doppler", "op", "infisical", "pipx", "nvm", "fnm", "railway", "heroku", "pdm", "hatch",
+                                             "conda", "mamba", "micromamba", "rbenv", "pyenv", "nodenv", "goenv", "jenv", "rustup", "rvm", "volta", "pixi"]
         /// Words of the wrapper's own before the command.
         static let wrapperWords: Set<String> = ["run", "exec", "x", "tool", "compose", "heavy", ".", "{}"]
 

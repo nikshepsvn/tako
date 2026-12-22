@@ -24,6 +24,8 @@ enum RiskyCommand {
         /// None of the words a file of secrets goes by is in it.
         let namesNoSecret: Bool
         private var steps = 1_500
+        private let start = DispatchTime.now().uptimeNanoseconds
+        private static let time: UInt64 = 400_000_000
 
         init(whole: String) {
             self.whole = whole
@@ -37,7 +39,7 @@ enum RiskyCommand {
         /// False once there is nothing left.
         func spend(_ cost: Int = 1) -> Bool {
             steps -= cost
-            return steps > 0
+            return steps > 0 && DispatchTime.now().uptimeNanoseconds - start < Self.time
         }
     }
 
@@ -52,6 +54,7 @@ enum RiskyCommand {
         for (index, command) in commands.enumerated() {
             let texts = Judged(place: place)
             judged.append(texts)
+            guard script.canFill(command.words), script.canFill(command.outputs + command.inputs) else { return tooLong }
             if let why = redirectReason(command, script, texts) { return why }
             for words in script.readings(of: command.words) {
                 guard work.spend() else { return tooLong }
@@ -67,11 +70,15 @@ enum RiskyCommand {
 
     /// `curl … | (cd /tmp && bash)`: every command of a block reads what is piped into the block.
     private static func runsDownloadInBlock(_ line: String, _ commands: [ShellCommand]) -> Bool {
-        func program(_ command: ShellCommand) -> String { withoutPrefixes(command.words).first.map(Programs.name(of:)) ?? "" }
+        /// Behind `exec`, `env A=1` and the like.
+        func words(_ command: ShellCommand) -> [String] {
+            Array(command.words.drop { keywords.contains($0) || isAssignment($0) || $0.hasPrefix("-") || Programs.wrappers.contains(Programs.name(of: $0)) })
+        }
+        func program(_ command: ShellCommand) -> String { words(command).first.map(Programs.name(of:)) ?? "" }
         guard let from = commands.firstIndex(where: { ["curl", "wget"].contains(program($0)) }),
               line.range(of: #"\|&?\s*([({]|(while|until|if|for)\b)"#, options: .regularExpression) != nil else { return false }
         return commands[(from + 1)...].contains { command in
-            Programs.shells.contains(program(command)) && withoutPrefixes(command.words).dropFirst().allSatisfy { $0.hasPrefix("-") }
+            Programs.shells.union(Programs.interpreters).contains(program(command)) && words(command).dropFirst().allSatisfy { $0.hasPrefix("-") }
         }
     }
 
@@ -83,7 +90,6 @@ enum RiskyCommand {
         // What a block is given goes to a command inside it: `{ psql; } <<EOF`.
         if let input = command.input, ["}", "done", "fi", nil].contains(command.words.first) {
             if let why = Code.reason(input) ?? (deletesData(input) ? Rules.deletesData : nil) { return why }
-            judged.texts.insert(input)
         }
         return outputs.contains(where: Rules.isDatabaseFile) ? Rules.deletesData : nil
     }
@@ -202,6 +208,13 @@ enum RiskyCommand {
                 let pattern = #"\$(\{"# + variable.key + #"\}|"# + variable.key + #"\b)"#
                 return readings.flatMap { reading in variable.value.map { Self.fill(reading, pattern, $0) } }
             }
+        }
+
+        /// Each value of each variable makes a reading of its own.
+        func canFill(_ words: [String]) -> Bool {
+            guard words.count > 20 else { return true }
+            let named = variables.filter { variable in words.contains { $0.contains("$" + variable.key) || $0.contains("${" + variable.key) } }
+            return named.reduce(words.count) { min($0, 1_000_000) * max(1, $1.value.count) } <= 5_000
         }
 
         private static func fill(_ words: [String], _ pattern: String, _ value: String) -> [String] {

@@ -12,7 +12,8 @@ extension RiskyCommand {
             var blank = [Bool](repeating: false, count: text.count)
             func set(_ span: Range<Int>, _ value: Bool) { for index in span.clamped(to: 0..<text.count) { blank[index] = value } }
 
-            reading.comments.forEach { set($0, true) }
+            // A `#` in a test may be no comment, whatever the parser made of it.
+            if !line.contains("[[") { reading.comments.forEach { set($0, true) } }
             // The commands inside a `$(…)` come after the one it is part of, and excuse themselves.
             // What they print is part of that one's text: `git commit -m "$(cat <<EOF …)"`.
             var quiet: [Range<Int>] = []
@@ -73,15 +74,17 @@ extension RiskyCommand {
                (command.outputs + command.inputs).allSatisfy({ !Secrets.isFile($0, isPath: true) }) {
                 spans += command.fileSpans.map { ($0, "") }
             }
-            if let input = command.input, judged.texts.contains(input) || isInertInput(input) { spans.append((command.inputSpan, input)) }
+            if let input = command.input, isJudgedScript(input) || isInertInput(input) { spans.append((command.inputSpan, input)) }
             return spans
         }
 
         // MARK: Words
 
+        /// Read as a script of its own, with its own net. Code in another language has none: its words count.
+        private func isJudgedScript(_ text: String) -> Bool { judged.texts.contains(text) && !judged.codes.contains(text) }
+
         private func inertWords(_ words: [String]) -> Set<Int> {
-            // Read as a script or as code of its own, with its own net.
-            var inert = Set(words.indices.filter { judged.texts.contains(words[$0]) || isTestFile(words[$0]) })
+            var inert = Set(words.indices.filter { isJudgedScript(words[$0]) || isTestFile(words[$0]) })
             let start = words.count - withoutPrefixes(words).count
             guard let (program, first) = Self.effective(words, from: start) else { return inert }
             let args = Array(words[first...]), all = Set(first..<words.count), whole = Set(start..<words.count)
@@ -98,7 +101,11 @@ extension RiskyCommand {
                 // Folders a tool makes again: `Rules.delete` has looked at each.
                 let isJudged = Rules.reason(program, args, command: command, place: Rules.moved(judged.place, by: Array(words[start..<first]))) == nil
                 inert.formUnion(isJudged && !args.isEmpty ? (names.count == all.count ? whole : names) : [])
-            case "find", "fd": if Rules.commandsInFind(args).isEmpty { inert.formUnion(names) }
+            case "find", "fd": if Rules.commandsInFind(args).isEmpty, !args.contains(where: { $0.hasPrefix("--exec") }) { inert.formUnion(names) }
+            // `system("…")` and `print | "…"` run what they are given.
+            case "awk", "gawk": inert.formUnion(names.filter { index in !["system", "getline", "|", "@"].contains { words[index].contains($0) } })
+            // What runs in the folder goes by a name that says less than the folder's.
+            case "cd", "pushd": if commands.indices.allSatisfy({ $0 == index || onlyReads(commands[$0]) }) { inert.formUnion(all) }
             case "vim", "vi", "nvim": inert.formUnion(names.filter { !words[$0].contains("!") })
             case "curl", "wget": inert.formUnion(names.filter { words[$0].contains("://") })
             case "ssh": inert.formUnion(names.filter { words[$0].range(of: #"^[\w.-]+@[\w.-]+$"#, options: .regularExpression) != nil })
@@ -107,7 +114,7 @@ extension RiskyCommand {
                 if ["test", "build", "check", "vet", "fmt", "clippy", "bench", "add", "doc", "get"].contains(args.first ?? "") { inert.formUnion(names) }
                 if program == "cargo", args.first == "publish", Rules.isRehearsal(args) { return whole }
             case "docker", "podman", "docker-compose", "kubectl", "oc", "k", "helm": if onlyLooks(program, args) { inert.formUnion(names) }
-            case "make", "gmake", "just": if Rules.isRehearsal(args) || Rules.hasShort(args, "n") { inert.formUnion(names) }
+            case "make", "gmake", "just": if Rules.isRehearsal(args) || Rules.onlyPrints(args) { inert.formUnion(names) }
             case "uv", "poetry", "pipx": if ["add", "remove", "install"].contains(args.first ?? "") { inert.formUnion(names) }
             case "sh", "bash", "zsh", "dash", "ksh", "python", "node", "ruby", "tsx":
                 if Rules.asksForHelp(Array(args.dropFirst())) { return whole }
@@ -115,7 +122,7 @@ extension RiskyCommand {
                 if checks.contains(args.first ?? "") { inert.formUnion(names) }
             default:
                 if Programs.searches.contains(program) { inert.formUnion(shifted(search(args))) }
-                if Programs.namesOnly.contains(program) { inert.formUnion(all) } else if Programs.fileTools.contains(program) {
+                if program != "pushd", Programs.namesOnly.contains(program) { inert.formUnion(all) } else if Programs.fileTools.contains(program) {
                     let isEditor = program == "sed" || program == "gsed", isCode = program == "jq" || program == "yq"
                     inert.formUnion(names.filter { isCode || !Self.couldRun(words[$0]) || (isEditor && Self.onlyEdits(words[$0])) })
                 }
@@ -238,9 +245,23 @@ extension RiskyCommand {
             let rest = commands[(index + 1)...], readers = isGrouped ? rest.filter(\.piped) : Array(rest.prefix(while: \.piped))
             let isBlockSaved = isGrouped && rest.contains { ["}", "done", "fi", nil].contains($0.words.first) && !$0.outputs.isEmpty }
             return !isBlockSaved && readers.allSatisfy { reader in
-                guard let first = withoutPrefixes(reader.words).first.map(Programs.name(of:)) else { return false }
-                return Programs.fileTools.contains(first) && first != "tee" && reader.outputs.isEmpty
+                Self.isPlainReader(reader) && reader.outputs.isEmpty
             }
+        }
+
+        /// They show or count what they are given and can start nothing with it, unlike `awk`, `sed` and `less`.
+        private static let plainReaders: Set<String> = [
+            "cat", "bat", "head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "sort", "uniq", "cut", "tr", "jq", "column", "fold", "nl", "pbcopy", "diff", "cmp",
+        ]
+        private static func isPlainReader(_ command: ShellCommand) -> Bool {
+            withoutPrefixes(command.words).first.map(Programs.name(of:)).map(plainReaders.contains) == true
+        }
+
+        /// Runs nothing out of the folder it is in.
+        private func onlyReads(_ other: ShellCommand) -> Bool {
+            guard let first = withoutPrefixes(other.words).first else { return true }
+            let program = Programs.name(of: first)
+            return !first.contains("/") && (Self.plainReaders.contains(program) || Programs.namesOnly.contains(program) || ["git", "gh", "echo", "sed", "find"].contains(program))
         }
 
         /// A heredoc for a commit message, for the screen, or for a document.
@@ -265,7 +286,7 @@ extension RiskyCommand {
                 let name = programName(file).lowercased(), kind = (name as NSString).pathExtension
                 let isUsed = commands.enumerated().contains { other, command in
                     other != index && (command.words + command.inputs).contains { $0.lowercased().contains(name) }
-                        && !Programs.fileTools.contains(command.words.first.map(Programs.name(of:)) ?? "") && command.words.first != "git"
+                        && !Self.isPlainReader(command) && command.words.first != "git"
                 }
                 guard !name.isEmpty, !isUsed, !file.contains(".git/") else { return false }
                 return Self.quietNames.contains(name) || Self.quietKinds.contains(kind) || (Self.codeKinds.contains(kind) && Code.reason(text) == nil)
