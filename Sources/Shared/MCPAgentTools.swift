@@ -8,7 +8,7 @@ import Foundation
 let agentToolDefinitions: [[String: Any]] = [
     [
         "name": "wait_for",
-        "description": "Wait for another terminal instead of polling read_terminal. until done (default): it has answered everything sent to it (idle, failed, exited) or waits on the user; at once if already at rest. pattern: instead wait for a new output line matching this regex (e.g. \"ready|error\"). Returns its state and final reply, or the line. terminals: wait on several, until all (default) or any is done; returns each one's outcome.",
+        "description": "Wait for another terminal instead of polling. until done (default): it has answered everything sent to it (idle, failed, exited) or waits on the user; at once if already at rest. pattern: instead wait for a new output line matching this regex (e.g. \"ready|error\"). Returns its state and final reply, or the line. terminals: several, until all (default) or any is done.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -36,7 +36,7 @@ let agentToolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "team_board",
-        "description": "Board shared by this repo's agents, across worktrees. read: file claims, then recent notes, shortened (since: all after that number, in full). note: post a decision or API contract (text, up to 1,000 characters). claim: reserve paths (files, folders, globs; repo-relative) before editing; ones another agent holds are refused, and it is asked to release them. release: drop claims (paths, or all). Claims end when you exit or after minutes (default 120).",
+        "description": "Board shared by this repo's agents. read: file claims, then recent notes, shortened (since: all after that number, in full). note: post a decision or API contract (text, up to 1,000 characters). claim: reserve paths (files, folders, globs; repo-relative) before editing; ones another agent holds are refused, and it is asked to release them. release: drop claims (paths, or all). Claims end when you exit or after minutes (default 120).",
         "inputSchema": [
             "type": "object",
             "properties": [

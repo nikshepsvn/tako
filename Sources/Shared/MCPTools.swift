@@ -137,14 +137,14 @@ private let toolDefinitions: [[String: Any]] = [
             "type": "object",
             "properties": [
                 "to": ["type": "string", "description": "Target label, e.g. \"@api\" or \"api\""],
-                "message": ["type": "string", "description": "What to tell the other agent"],
+                "message": ["type": "string"],
             ],
             "required": ["to", "message"],
         ],
     ],
     [
         "name": "read_terminal",
-        "description": "Read another terminal: its state, then its last lines (an agent's earlier ones come from its conversation, above `── screen ──`). last_reply gives only an agent's last answer, the cheapest way to learn what it concluded. For a server, server_logs filters. Shells are private to the user.",
+        "description": "Read another terminal: its state, then its last lines (an agent's earlier ones come from its conversation, above `── screen ──`). last_reply: only an agent's last answer, the cheapest way to learn what it concluded. For a server, server_logs filters. Shells are private to the user.",
         "inputSchema": [
             "type": "object",
             "properties": [
@@ -209,7 +209,7 @@ private let toolDefinitions: [[String: Any]] = [
     ],
     [
         "name": "open_in_browser",
-        "description": "Show the user a page in your Tako browser, next to you, instead of their own Chrome: an HTML file or report you made, or your dev server. Use it whenever you'd otherwise open a page or tell the user to. Replies with the page that loaded, or why it didn't.",
+        "description": "Show the user a page in your Tako browser, next to you: an HTML file or report you made, or your dev server. Use it whenever you'd otherwise open a page in Chrome or tell the user to. Replies with the page that loaded, or why it didn't.",
         "inputSchema": [
             "type": "object",
             "properties": ["target": ["type": "string", "description": "A URL (https://…, localhost:3000) or a file path, absolute or relative to your folder"]],
