@@ -338,6 +338,11 @@ final class Scenario {
               let pane = (session.surface as? PaneSurface)?.pty, pane.pid > 0 else { throw Stop("\(name) has no plan or no pane") }
         plan.command = StandIn.install(before: plan.command)
         try JSONEncoder().encode(plan).write(to: file, options: .atomic)
+        // Tako's own shells say when they are at their prompt, and this plain one doesn't: without
+        // this, Tako types only after 2.5 s. The app begins the start before the shell is up.
+        _ = try await wait(5) { !pane.text().isEmpty }
+        session.surfacePwdChanged(clone.path)
+        say("     \(name): Tako took \(seconds(clicked, Date())) from the click to the pane's first line")
         let agent = Agent(session: session, pane: pane, clicked: clicked)
         agents.append(agent)
         return agent
