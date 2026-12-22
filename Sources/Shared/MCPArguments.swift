@@ -75,9 +75,13 @@ private func typedValue(_ value: Any, type: String, key: String, items: [String:
     let text = (value as? String)?.trimmingCharacters(in: .whitespaces)
     switch type {
     case "integer":
-        return isBool ? nil : (value as? Int ?? text.flatMap(Int.init))
+        let parsed: Int? = isBool ? nil : value as? Int ?? text.flatMap { Int($0) }
+        return parsed
     case "boolean":
-        return isBool ? value : text.flatMap { ["true": true, "false": false][$0.lowercased()] }
+        if isBool { return value }
+        // Typed, so that no match stays nil: inside an `Any` it would count as a value.
+        let parsed: Bool? = text.flatMap { ["true": true, "false": false][$0.lowercased()] }
+        return parsed
     case "string":
         return value as? String ?? (value as? NSNumber).map { isBool ? "\($0.boolValue)" : $0.stringValue }
     case "array":
