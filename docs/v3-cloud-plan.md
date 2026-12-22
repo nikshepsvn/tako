@@ -228,7 +228,7 @@ yes nothing is sent, and the pane says so.
 |---|---|---|---|---|
 | Codex, ChatGPT plan | the access token, never the refresh token | as the token says | this Mac, with half its life or 4 hours left | device-code sign-in, once per box |
 | Codex, API key | the key; the question says it is billed by use | until deleted at OpenAI | nobody | the same |
-| Claude | a `claude setup-token` token, one per account | up to a year | the user, with a new one | default account: its own sign-in on the box; others are refused |
+| Claude | a `claude setup-token` token, one per account | up to a year | the user, with a new one | `claude auth login`, once per box and account |
 | agy | nothing: its sign-in is in the Mac's Keychain only | | | `agy login --no-browser`, once per box |
 
 - **Codex on this Mac.** Tako asks the account's own Codex (`getAuthStatus` on its app-server) and never
@@ -243,12 +243,20 @@ yes nothing is sent, and the pane says so.
 - **Claude.** The token is in the agent's environment, as before, but only in Claude's, and only its own
   account's. It can't do Remote Control or claude.ai connectors. A running Claude can't take a new one:
   saving a token starts refused agents again on the same conversation.
+- **Claude without a token** signs in with its own `claude auth login`: the card opens the page and the
+  user pastes the code it gives into the pane. The login stays on that box, in `~/.claude` or, for
+  other accounts, `~/.tako/accounts/claude-box/<account>`, whose conversations, skills and settings are
+  `~/.claude`'s. That Claude renews it by itself until the login's end date (`claude auth status --text`).
+- **This Mac's own Claude login is never read or sent.** Anthropic's [legal page](https://code.claude.com/docs/en/legal-and-compliance)
+  says developers "may not collect, store, or intermediate Claude.ai credentials or session tokens", and
+  allows a user "signing in to the unmodified Claude Code binary with their own Claude subscription",
+  also on a machine a platform hosts. Keeping a `setup-token` token for the user is close to that line.
 - **Where it is kept.** Per-command env to the box, then memory only. The file goes when the account's last
   agent on the box ends. A box that boat suspends rather than stops may keep its memory. A stopped one
   gets everything again with the next start. `BoxSignIn.scrubScript` clears a box that is to be
   copied, and fails if a sign-in is on its disk.
 - **Moving an agent** ends it on the box and starts it on the other account; the conversation is shared on
-  the box. A Claude account without a token is refused, with the reason.
+  the box. An account that isn't signed in there asks first.
 - **Usage.** An agent on a sent sign-in shows its account's limits; Codex accounts in use are read again
   every ten minutes on this Mac. What a box reports stays on its own card and steers nothing.
 - **On the card.** A sign-in that is missing, refused or can't be renewed shows one button: open the

@@ -224,7 +224,7 @@ final class CloudSessions {
 
         // Off the main thread: the first token reads the Keychain, and `gh` is a process.
         let credentials = Task.detached { [id = plan.sessionID] in (token: HookServer.remoteToken(for: id), secrets: Self.secrets()) }
-        let signingIn = try await startSignIn(plan, nonce: nonce, ask)
+        let signingIn = await startSignIn(plan, nonce: nonce, ask)
         let starts = plan.firstStart != false
         let localState = starts ? noteLocalState(plan, nonce: nonce) : nil
         let endpoint = try await boxes.ensureRunning(project, ask)
@@ -266,8 +266,8 @@ final class CloudSessions {
         plan.kind.map { AccountStore.shared.given(plan.account, kind: $0) }
     }
 
-    /// The agent's sign-in, read beside the box's start; a question or a refusal comes before it.
-    private func startSignIn(_ plan: CloudSessionPlan, nonce: String, _ ask: BoxManager.Ask) async throws -> Task<BoxSignIn?, Never> {
+    /// The agent's sign-in, read beside the box's start; a question comes before it.
+    private func startSignIn(_ plan: CloudSessionPlan, nonce: String, _ ask: BoxManager.Ask) async -> Task<BoxSignIn?, Never> {
         guard let account = account(plan) else { return Task { nil } }
         let store = TerminalSessionFactory.store
         let attended = isAttended(plan, nonce: nonce, ask) && store?.confirmHandler != nil
@@ -279,9 +279,7 @@ final class CloudSessions {
         let signIn = Task<BoxSignIn?, Never> { [signIns] in
             await signIns.signIn(account, session: UUID(uuidString: plan.sessionID), ask: attended ? question : nil, note: say)
         }
-        // Only an agent that may be running already is worth reaching without a sign-in.
-        if signIns.decidesFirst(account, attended: attended), let refusal = await signIn.value?.refusal,
-           ask != .attach || plan.firstStart != false || plan.replace != nil { throw BoxError.command(refusal) }
+        if signIns.decidesFirst(account, attended: attended) { _ = await signIn.value }
         return signIn
     }
 

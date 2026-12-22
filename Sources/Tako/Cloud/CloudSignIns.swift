@@ -68,10 +68,8 @@ final class CloudSignIns: ObservableObject {
 
     // MARK: - An agent starts
 
-    /// Whether `signIn` may end in a question or a refusal, which should come before a box starts.
-    func decidesFirst(_ account: AgentAccount, attended: Bool) -> Bool {
-        (attended && grants[account] == nil) || (account.kind == .claude && !account.isDefault)
-    }
+    /// Whether `signIn` may end in a question, which should come before a box starts.
+    func decidesFirst(_ account: AgentAccount, attended: Bool) -> Bool { attended && grants[account] == nil }
 
     /// How an agent on `account` signs in on its box. `ask` is nil when the user isn't there: then
     /// nothing is sent that they haven't agreed to before.
@@ -110,8 +108,8 @@ final class CloudSignIns: ObservableObject {
         return found.signIn
     }
 
-    /// Nil when Claude signs in on the box instead: only the default account, whose sign-in the
-    /// box may have. Another account would silently run on that one, so it is refused.
+    /// Nil when Claude signs in on the box instead, each account in a folder of its own there.
+    /// Never this Mac's own Claude login: Anthropic doesn't let other apps pass that on.
     private func claude(_ account: AgentAccount, ask: Ask?, note: Note) async -> BoxSignIn? {
         let sources = sources
         let has = await Task.detached { sources.hasClaudeToken(account) }.value
@@ -128,11 +126,7 @@ final class CloudSignIns: ObservableObject {
                 why = "you haven't agreed to send its token to boxes"
             }
         }
-        guard account.isDefault else {
-            let refusal = "Claude's “\(account.name)” account can't be used on a box: \(why). See Settings › Accounts, then press Return here"
-            return BoxSignIn(kind: .claude, account: account.id, way: .box, refusal: refusal)
-        }
-        note("Claude signs in on the box itself: \(why). See Settings › Accounts.")
+        note("Claude signs in on the box itself, once: \(why). See Settings › Accounts.")
         return nil
     }
 
@@ -370,7 +364,7 @@ final class CloudSignIns: ObservableObject {
             return CloudSignInStatus(title: "Signs in on each box", detail: "agy keeps its sign-in in the Mac's Keychain and has no way to pass it on. A box asks once, and keeps it.")
         }
         if account.kind == .claude, !claudeTokens.contains(account.key) {
-            return CloudSignInStatus(title: "Needs a token", detail: "Claude's own sign-in can't be on two machines. A token from claude setup-token can, for up to a year; it takes a Claude subscription.")
+            return CloudSignInStatus(title: "Signs in on each box", detail: "A box asks once, and keeps it. With a token from claude setup-token no box asks, for up to a year; it takes a Claude subscription.")
         }
         if let trouble = trouble[account.key] { return CloudSignInStatus(title: "Needs a sign-in on this Mac", detail: trouble, isTrouble: true) }
         switch grants[account] {

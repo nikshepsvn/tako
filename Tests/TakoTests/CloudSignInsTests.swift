@@ -242,18 +242,20 @@ final class CloudSignInsTests: XCTestCase {
 
     // MARK: - Claude
 
-    func testAClaudeAccountRunsOnItsOwnTokenOrNotAtAll() async {
+    func testAClaudeAccountRunsOnItsOwnTokenOrSignsInOnTheBox() async {
         let main = AgentAccount(id: "default", kind: .claude, name: "Default"), other = AgentAccount(id: "work", kind: .claude, name: "Work")
         let signIns = make(claude: ["default": "sk-ant-oat01-main"])
         let given = await signIn(signIns, main, answer(true))
         XCTAssertEqual(given.environment["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-main")
-        let refused = await signIn(signIns, other, answer(true))
-        XCTAssertNil(refused.secret)
-        XCTAssertTrue(refused.refusal?.contains("“Work” account") == true, "never another account in its place")
-        XCTAssertTrue(signIns.decidesFirst(other, attended: false), "said before a box starts")
+        let own = await signIn(signIns, other, answer(true))
+        XCTAssertNil(own.secret, "never another account's")
+        XCTAssertEqual(own.environment, ["TAKO_CLAUDE_HOME": ".tako/accounts/claude-box/work", "TAKO_LOGIN": "claude"])
+        XCTAssertEqual(questions.count, 1, "nothing of it is sent, so nothing is asked")
+        let id = UUID()
+        signIns.started(id, own, account: other, box: "box-1")
+        XCTAssertEqual(signIns.fix(for: id, kind: .claude, account: other), .signInOnBox)
         let without = await signIn(make(), main, answer(true))
         XCTAssertEqual(without.way, .box)
-        XCTAssertNil(without.refusal)
         XCTAssertNotEqual(CloudSignIns.service(main), CloudSignIns.service(other))
     }
 
@@ -287,6 +289,9 @@ final class CloudSignInsTests: XCTestCase {
         XCTAssertEqual(BoxLogin(device)?.code, "ABCD-EF123")
         let wrapped = "\(BoxSignIn.loginMarker)\n\nhttps://accounts.google.com/o/oau\nth2/auth?client_id=1&scope=openid\n%20email\n\nPaste the code:"
         XCTAssertEqual(BoxLogin(wrapped)?.page.absoluteString, "https://accounts.google.com/o/oauth2/auth?client_id=1&scope=openid%20email")
+        let claude = "\(BoxSignIn.loginMarker)\n\nIf the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?code=true&state=x\nPaste code here if prompted > "
+        XCTAssertEqual(BoxLogin(claude)?.page.absoluteString, "https://claude.ai/oauth/authorize?code=true&state=x")
+        XCTAssertNil(BoxLogin(claude)?.code)
         XCTAssertNil(BoxLogin("\(BoxSignIn.loginMarker)\nhttps://openai.com.example.org/device"), "only the services' own pages")
         XCTAssertNil(BoxLogin("https://auth.openai.com/codex/device"), "words in a conversation aren't a sign-in")
     }

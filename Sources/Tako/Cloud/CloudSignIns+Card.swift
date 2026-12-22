@@ -42,7 +42,8 @@ extension CloudSignIns {
         if let login = logins[id] { return .openPage(login) }
         let sent = isOnAccount(id)
         switch kind {
-        case .claude: return !sent && claudeTokens.contains(account.key) ? .share : .addToken
+        case .claude where sent: return .addToken
+        case .claude: return claudeTokens.contains(account.key) && grants[account] != .declined ? .share : .signInOnBox
         case .codex where sent: return trouble[account.key] == nil ? .sendAgain : .signInOnMac
         case .codex: return grants[account] == .declined ? .signInOnBox : .share
         default: return .signInOnBox
@@ -103,7 +104,7 @@ extension CloudSignIns {
     /// Every process poll, for each cloud agent. Its hooks can't say that a sign-in is waited for
     /// or was refused; its screen does. Read while it starts, and once when a turn ends.
     func look(at session: TerminalSession) {
-        guard let use = uses[session.id], use.account.kind != .claude else { return }
+        guard let use = uses[session.id], use.account.kind != .claude || use.way == .box else { return }
         if session.lastHookAt == .distantPast, session.state == .starting || session.state.needsAttention || flagged[session.id] == .waiting {
             return lookForLogin(session, use)
         }
@@ -160,27 +161,7 @@ extension SessionStore {
     /// A cloud agent's conversation is on the box, where every account finds it: the move ends the
     /// agent there and starts it again on the other account's sign-in. False when nothing moves.
     func moveOnBox(_ session: TerminalSession, to account: AgentAccount) -> Bool {
-        if account.kind == .claude {
-            let sources = CloudSignIns.shared.sources
-            Task { [weak self, weak session] in
-                let has = await Task.detached { sources.hasClaudeToken(account) }.value
-                guard let self, let session else { return }
-                guard has else {
-                    CloudSignIns.shared.addingToken = account.key
-                    self.report(UserFacingError(headline: "@\(session.label) wasn't moved.",
-                                                detail: "“\(account.name)” has no token for cloud boxes. Add one in Settings › Accounts, then move the agent."))
-                    return
-                }
-                self.finishMoveOnBox(session, to: account)
-            }
-            return true
-        }
-        finishMoveOnBox(session, to: account)
-        return true
-    }
-
-    private func finishMoveOnBox(_ session: TerminalSession, to account: AgentAccount) {
-        guard sessions.contains(where: { $0 === session }), !session.isMoving else { return }
+        guard sessions.contains(where: { $0 === session }), !session.isMoving else { return false }
         let carryOn = session.limitStop != nil
         keepChosenModes(session)
         session.spec.account = account.isDefault ? nil : account.id
@@ -191,5 +172,6 @@ extension SessionStore {
         persist()
         CloudSignIns.shared.startAgain(session)
         if carryOn { _ = session.deliver(Self.continueAfterMove, from: nil) }
+        return true
     }
 }
