@@ -254,6 +254,20 @@ final class CarryWorkTests: XCTestCase {
         XCTAssertTrue(sizes.allSatisfy { $0 < 5_000_000 }, "\(sizes)")
     }
 
+    /// Whoever starts a cloud agent for the user is told in the reply, to push first.
+    func testTheReplyToAStartNamesTheWorkThatStaysBehind() throws {
+        let scene = try CarryScene()
+        XCTAssertNil(LocalState.reply(folder: scene.root), "nothing stays, so nothing is said")
+        let linked = scene.mac.worktree("linked", branch: "topic")
+        scene.mac.commit(linked, "mine.txt")
+        scene.mac.write(linked, "new.txt", "x\n")
+        XCTAssertEqual(LocalState.reply(folder: linked), "It starts from what is on GitHub, without this Mac's 1 unpushed commit, 1 new file "
+            + "on branch topic: if it needs them, commit and push, then tell it to fetch.")
+        XCTAssertNil(LocalState.reply(folder: scene.root), "another checkout's work isn't this one's")
+        XCTAssertEqual(LocalState.reply(folder: linked, isFromBox: true)?.contains("push what it needs from your work"), true)
+        XCTAssertEqual(LocalState.reply(folder: scene.mac.folder + "/missing")?.contains("couldn't read"), true)
+    }
+
     /// Only the user's own starts send work that isn't pushed.
     func testAnAgentSomebodyElseStartedGetsNoUncommittedWork() async throws {
         let scene = try CarryScene()

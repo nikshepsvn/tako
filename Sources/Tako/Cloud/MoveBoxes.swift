@@ -18,6 +18,8 @@ final class MoveBoxes {
         var note: (CloudSessionPlan, String) -> Void
         /// How the agent's account signs in on a box; may ask, so it comes before a box starts.
         var signIn: (LaunchSpec) async -> BoxSignIn?
+        /// The last look before a sign-in goes to a box: the user may have stopped sharing it.
+        var lastCheck: (CloudSessionPlan, BoxSignIn?, String) -> BoxSignIn? = { _, signIn, _ in signIn }
         /// The agent runs on that box with that sign-in.
         var signedIn: (CloudSessionPlan, BoxSignIn, String) -> Void
         /// Somebody is at the Mac to be asked about env files.
@@ -33,8 +35,8 @@ final class MoveBoxes {
     private let boxes: BoxManager
     private let carry: CloudCarry
     private let host: Host
-    /// Boat's id of each box a move has reached, by the box's key.
-    private var reached: [String: String] = [:]
+    /// Each box a move has reached, by the box's key.
+    private var reached: [String: BoxEndpoint] = [:]
 
     init(provider: BoxProvider, boxes: BoxManager, carry: CloudCarry, host: Host) {
         (self.provider, self.boxes, self.carry, self.host) = (provider, boxes, carry, host)
@@ -58,7 +60,7 @@ final class MoveBoxes {
 
     private func box(_ project: CloudProject) throws -> String {
         guard let box = reached[project.key] else { throw MoveFailure("the box isn't up") }
-        return box
+        return box.boxID
     }
 
     /// The box up and linked. Pair with `release`, also after a failure.
@@ -70,7 +72,7 @@ final class MoveBoxes {
             throw MoveFailure("its cloud box is stopped, and you haven't agreed to what starting it costs")
         }
         let shell = try await host.link(endpoint, project)
-        reached[project.key] = endpoint.boxID
+        reached[project.key] = endpoint
         return shell
     }
 
@@ -78,6 +80,7 @@ final class MoveBoxes {
     /// agent, and nothing started. Throws when the agent couldn't sign in there.
     private func fill(_ plan: CloudSessionPlan, with work: LocalWork, signIn: BoxSignIn?) async throws -> BoxCommandResult {
         let box = try box(plan.project), host = host
+        let signIn = host.lastCheck(plan, signIn, box)
         let say: CloudCarry.Note = { host.note(plan, BoxText.printable($0)) }
         let load = await carry.gather(plan, attended: host.isAttended(), note: say)
         var sent: CloudCarry.Sent?, output: String?
@@ -108,14 +111,19 @@ final class MoveBoxes {
 
     private func start(_ plan: CloudSessionPlan, signIn: BoxSignIn?) async throws {
         guard let id = UUID(uuidString: plan.sessionID) else { throw MoveFailure("there is no session to start") }
+        let box = try box(plan.project), agreed = signIn
+        let signIn = host.lastCheck(plan, agreed, box)
+        if signIn?.way != agreed?.way { try await checkSignIn(signIn, on: box) }
         host.admit(id, plan.project)
         _ = try await setUp(plan, signIn: signIn)
-        if let signIn { host.signedIn(plan, signIn, try box(plan.project)) }
+        if let signIn { host.signedIn(plan, signIn, box) }
     }
 
     /// Never starts a box: the move has reached it, and one that stopped since is a failure.
     private func setUp(_ plan: CloudSessionPlan, signIn: BoxSignIn?, extra: [String: String] = [:], ending: String? = nil) async throws -> BoxCommandResult {
-        let endpoint = try await boxes.ensureRunning(plan.project, .attach)
+        guard let endpoint = reached[plan.project.key] else { throw MoveFailure("the box isn't up") }
+        // Asks boat: what Tako remembers may be older than the box's end.
+        guard try await boxes.up(plan.project, .attach, fresh: true).id == endpoint.boxID else { throw MoveFailure("the project has another box now") }
         let mine = await Task.detached { [id = plan.sessionID, token = host.token, secrets = host.secrets] in (token: token(id), secrets: secrets()) }.value
         let record = await boxes.record(for: plan.project), home = host.home(endpoint)
         // What this run is asked to end, and so all it may be taken to have ended.

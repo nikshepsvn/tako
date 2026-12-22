@@ -72,6 +72,16 @@ final class MoveBoxesTests: XCTestCase {
         XCTAssertFalse(scene.log.contains { $0.hasPrefix("admit") })
     }
 
+    /// It was shared when the move began, and isn't any more.
+    func testASignInTheUserStoppedSharingIsntSent() async throws {
+        let scene = try MoveScene()
+        scene.lastCheck = { _ in BoxSignIn(kind: .claude, account: AgentAccount.defaultID, way: .box) }
+        scene.agreedSignIn = BoxSignIn(kind: .claude, account: AgentAccount.defaultID, way: .sent, secret: Secret("kept-here"))
+        _ = try await scene.move()
+        XCTAssertFalse(scene.box.calls.contains { call in call.env.values.contains { $0.contains("kept-here") } || call.stdin?.contains("kept-here") == true })
+        XCTAssertGreaterThan(scene.askedToSignIn().count, 1, "and the box's own sign-in was looked at before the agent started")
+    }
+
     func testAnotherAccountsHistoryGoesToItsOwnFolder() async throws {
         let scene = try MoveScene()
         scene.agent.spec.account = "work"
@@ -160,14 +170,14 @@ final class MoveBoxProvider: BoxProvider, @unchecked Sendable {
         lock.withLock { done = result }
         return 1
     }
-    func result(_ id: String, process: Int) async throws -> BoxCommandResult? { lock.withLock { done } }
+    func status(_ id: String, process: Int) async throws -> BoxCommandStatus { lock.withLock { done.map { .done($0) } ?? .running(stdout: "") } }
     func cancel(_ id: String, process: Int) async throws {}
 
     func create(_ request: BoxCreateRequest) async throws -> BoxInfo { try await boat.create(request) }
     func info(_ id: String) async throws -> BoxInfo { try await boat.info(id) }
-    func resume(_ id: String, ttlSeconds: Int) async throws { try await boat.resume(id, ttlSeconds: ttlSeconds) }
+    func resume(_ id: String, ttlSeconds: Int, size: BoxSize?) async throws { try await boat.resume(id, ttlSeconds: ttlSeconds, size: size) }
     func stop(_ id: String) async throws { try await boat.stop(id) }
-    func fork(_ id: String) async throws -> BoxInfo { try await boat.fork(id) }
+    func fork(_ id: String, _ request: BoxCreateRequest) async throws -> BoxInfo { try await boat.fork(id, request) }
     func extend(_ id: String, ttlSeconds: Int) async throws { try await boat.extend(id, ttlSeconds: ttlSeconds) }
     func delete(_ id: String) async throws { try await boat.delete(id) }
     func list(label: String, value: String) async throws -> [BoxInfo] { try await boat.list(label: label, value: value) }

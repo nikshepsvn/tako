@@ -675,10 +675,18 @@ struct ControlHandler {
                 let labels = ordered.map { "@" + $0.label }.joined(separator: ", ")
                 let head = "started \(labels) in \(abbreviateHome(folder))"
                 let brief = store.projectBrief(for: folder)
-                @MainActor func send(_ text: String, ok: Bool) {
+                @MainActor func answer(_ text: String, ok: Bool) {
                     var response = ok ? ControlResponse.success(text: text) : ControlResponse.failure(text)
                     response.session = ordered.first?.info()
                     reply(response)
+                }
+                @MainActor func send(_ text: String, ok: Bool) {
+                    guard ok, permit.cloud else { return answer(text, ok: ok) }
+                    // Sumi has to know which work the agents on the box don't have.
+                    Task { @MainActor in
+                        let stays = await Task.detached { LocalState.reply(folder: folder) }.value
+                        answer([text, stays].compactMap { $0 }.joined(separator: "\n"), ok: true)
+                    }
                 }
                 guard waitSeconds > 0 else { return send(head + brief, ok: true) }
                 store.awaitStartup(ordered, timeout: TimeInterval(waitSeconds)) { lines in

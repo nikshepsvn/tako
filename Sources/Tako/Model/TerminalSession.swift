@@ -32,6 +32,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Not published: agent TUIs animate their title many times a second and no view shows it.
     private(set) var title: String = ""
     @Published var ports: [Int] = []
+    /// Ports it listens on at its box that aren't open on this Mac, so `ports` doesn't have them.
+    @Published var boxPorts: [BoxPort] = []
     /// Whether `ports` are those of the process it runs now.
     var portsSeen = PortsSeen()
     @Published var foregroundProcess: String?
@@ -48,6 +50,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published var activity: String?
     /// The agent's own one-line status, posted with the set_status tool.
     @Published var agentStatus: String?
+    /// What is wrong with the cloud box it runs on, while it lasts (`BoxRoom`).
+    @Published var boxNote: String?
     /// The request an agent is blocked on ("Bash: pnpm prisma migrate dev"), when known.
     @Published var pendingRequest: String? {
         // The call belongs to the line describing it; set it after this one.
@@ -353,6 +357,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         guardTyping()
         scheduleInitialInput(resume: true)
         ports = []
+        boxPorts = []
         agentProcessSeen = false
         createdAt = Date()
         lastHookSentAt = 0

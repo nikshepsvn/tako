@@ -111,7 +111,7 @@ enum BoxStop: Equatable, Sendable {
         case .silent(let minutes):
             return "This project's box stopped: its agent was marked as working, but nothing on the box moved for \(minutes) minutes."
         case .dailyLimit(let dollars):
-            return "This project's box stopped: today's limit for cloud boxes (\(CloudSettings.dollars(dollars))) is reached. " + CloudSettings.raiseLimitHint
+            return "This project's box stopped: today's limit for cloud boxes (\(CloudSettings.dollars(dollars))) is reached. " + CloudSettings.raiseTodayHint + CloudSettings.raiseLimitHint
         case .swarmLimit(let dollars):
             return "This project's box stopped: the \(CloudSettings.dollars(dollars)) you allowed for its cloud helpers today is spent. Its files are kept."
         case .noPanes: return "This project's box stopped: none of its agents was open."
@@ -126,7 +126,7 @@ enum BoxStop: Equatable, Sendable {
         switch self {
         case .idle: return soon + ": its agents are waiting. Answer one to keep it running; its files are kept either way."
         case .silent(let minutes): return soon + ": nothing on it will have moved for \(minutes) minutes. Send the agent a message to keep it running."
-        case .dailyLimit(let dollars): return soon + ": today's limit (\(CloudSettings.dollars(dollars))) is nearly used. " + CloudSettings.raiseLimitHint
+        case .dailyLimit(let dollars): return soon + ": today's limit (\(CloudSettings.dollars(dollars))) is nearly used. " + CloudSettings.raiseTodayHint + CloudSettings.raiseLimitHint
         case .swarmLimit(let dollars): return soon + ": the \(CloudSettings.dollars(dollars)) you allowed for its cloud helpers is nearly spent. Its files are kept."
         case .noPanes, .byUser, .itself: return soon + "."
         }

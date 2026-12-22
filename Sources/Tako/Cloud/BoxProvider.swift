@@ -6,9 +6,11 @@ import Foundation
 protocol BoxProvider: Sendable {
     func create(_ request: BoxCreateRequest) async throws -> BoxInfo
     func info(_ id: String) async throws -> BoxInfo
-    func resume(_ id: String, ttlSeconds: Int) async throws
+    /// `size`: the machine to come back on; nil keeps the one it had.
+    func resume(_ id: String, ttlSeconds: Int, size: BoxSize?) async throws
     func stop(_ id: String) async throws
-    func fork(_ id: String) async throws -> BoxInfo
+    /// A new box with everything on `id`'s disk, under the request's own labels.
+    func fork(_ id: String, _ request: BoxCreateRequest) async throws -> BoxInfo
     /// Moves the auto-stop to now + ttl, never earlier than it already is.
     func extend(_ id: String, ttlSeconds: Int) async throws
     func delete(_ id: String) async throws
@@ -20,8 +22,8 @@ protocol BoxProvider: Sendable {
     func run(_ id: String, command: String, env: [String: String], stdin: String?, timeoutSeconds: Int) async throws -> BoxCommandResult
     /// Starts one command that may take longer than a request can wait, and returns its id.
     func start(_ id: String, command: String, env: [String: String], stdin: String?) async throws -> Int
-    /// A started command's result, or nil while it still runs.
-    func result(_ id: String, process: Int) async throws -> BoxCommandResult?
+    /// A started command's result, or what it has printed so far.
+    func status(_ id: String, process: Int) async throws -> BoxCommandStatus
     /// Stops a started command.
     func cancel(_ id: String, process: Int) async throws
     /// How many boxes the account may run at once; nil when the provider doesn't say.
@@ -39,6 +41,21 @@ struct BoxAccountLimits: Equatable, Sendable {
     var reason: String?
 }
 
+extension BoxProvider {
+    func resume(_ id: String, ttlSeconds: Int) async throws { try await resume(id, ttlSeconds: ttlSeconds, size: nil) }
+
+    /// A started command's result, or nil while it still runs.
+    func result(_ id: String, process: Int) async throws -> BoxCommandResult? {
+        guard case .done(let result) = try await status(id, process: process) else { return nil }
+        return result
+    }
+}
+
+enum BoxCommandStatus: Equatable {
+    case running(stdout: String)
+    case done(BoxCommandResult)
+}
+
 /// Saved until its outcome is known: sending the same request again, key and all, returns the
 /// box the first one made instead of billing a second.
 struct BoxCreateRequest: Codable, Equatable {
@@ -47,6 +64,10 @@ struct BoxCreateRequest: Codable, Equatable {
     var labels: [String: String]
     var env: [String: String] = [:]
     var idempotencyKey = UUID().uuidString
+    /// The machine to start on; nil is boat's default, or the source's for a fork.
+    var size: BoxSize?
+    /// The stopped box this one is a copy of; nil for a new, empty one.
+    var forkOf: String?
 }
 
 enum BoxState: String, Equatable {
@@ -81,6 +102,7 @@ struct BoxInfo: Equatable {
     var failure: String?
     /// Set while the box is stopped, by whatever stopped it.
     var stoppedAt: Date?
+    var size: BoxSize?
 
     /// Stopped as boat documents it: archived, removed for good, or not up and saying since when.
     var hasStopped: Bool {
@@ -146,7 +168,7 @@ enum BoxError: Error, Equatable, CustomStringConvertible {
         case .stopped: return "this project's box is stopped"
         case .dailyLimit(let spent, let limit):
             return "today's limit for cloud boxes is reached (\(CloudSettings.dollars(spent)) of \(CloudSettings.dollars(limit))). "
-                + "It starts again at midnight. " + CloudSettings.raiseLimitHint
+                + "It starts again at midnight. " + CloudSettings.raiseTodayHint + CloudSettings.raiseLimitHint
         case .lost(let message): return message
         }
     }

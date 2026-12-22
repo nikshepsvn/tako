@@ -34,6 +34,9 @@ final class ControlLink {
     private var errors = ErrorTail()
     /// Polls in a row that got no answer from a link that looks up.
     private var missed = 0
+    /// The look at the box under way, for everyone who asks meanwhile: each one is a session on
+    /// this connection, and sshd allows ten.
+    private var looking: Task<BoxSnapshot?, Never>?
     private let ssh: String
     private(set) var connected = false {
         didSet { if oldValue, !connected { onDrop() } }
@@ -268,8 +271,17 @@ final class ControlLink {
     }
 
     /// A look at the box, or nil when the link is down or gave no answer in ten seconds. Two
-    /// misses in a row end the connection and dial again.
+    /// misses in a row end the connection and dial again. One look at a time: a second caller gets
+    /// the answer of the first, which may be one without the work.
     func poll(work: Bool = false) async -> BoxSnapshot? {
+        if let looking { return await looking.value }
+        let look = Task { await self.look(work: work) }
+        looking = look
+        defer { looking = nil }
+        return await look.value
+    }
+
+    private func look(work: Bool) async -> BoxSnapshot? {
         guard connected, let current = process else { return nil }
         let args = Self.pollArguments(configPath: configPath, socketPath: socketPath, alias: alias, work: work)
         let ssh = ssh

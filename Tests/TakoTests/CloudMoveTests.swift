@@ -349,6 +349,8 @@ final class MoveScene {
     var project: CloudProject
     var mayStart = true
     var linkFails = false
+    var agreedSignIn: BoxSignIn?
+    var lastCheck: (BoxSignIn?) -> BoxSignIn? = { $0 }
     /// What CloudSessions was asked for, and how often the box is still held up.
     var log: [String] = []
     var held = 0
@@ -487,7 +489,8 @@ final class MoveScene {
             admit: { [self] in log.append("admit \($1.projectKey)") },
             forget: { [self] _ in log.append("forget") },
             note: { _, _ in },
-            signIn: { BoxSignIn(kind: .claude, account: $0.account ?? AgentAccount.defaultID, way: .box) },
+            signIn: { [self] in agreedSignIn ?? BoxSignIn(kind: .claude, account: $0.account ?? AgentAccount.defaultID, way: .box) },
+            lastCheck: { [self] _, signIn, _ in lastCheck(signIn) },
             signedIn: { [self] _, _, _ in log.append("signed in") },
             isAttended: { true },
             token: { _ in "token" },

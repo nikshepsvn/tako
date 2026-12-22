@@ -321,8 +321,9 @@ struct AgentRow: View {
         case .exited(let code):
             return (code == 0 ? "Agent exited · shell open" : "Agent exited (code \(code)) · shell open", false, Tone.faint)
         case .starting: return (session.isWaking ? "Waking…" : "Starting…", false, Tone.faint)
-        case .working:
-            if let activity = session.activity { return (activity, true, Tone.muted) }
+        case .idle, .working:
+            if let note = session.boxNote { return (note, false, Palette.failed) }
+            if session.state == .working, let activity = session.activity { return (activity, true, Tone.muted) }
         default: break
         }
         if let resume = session.resumeAt {
@@ -805,7 +806,7 @@ private struct UtilityRow: View {
                 Text("Parked").font(Typeface.micro).foregroundStyle(Tone.faint)
             }
             if session.kind != .browser {
-                PortChips(ports: session.ports, compact: true)
+                PortChips(ports: session.ports, boxPorts: session.boxPorts, compact: true)
                 StateGlyph(state: session.state)
             }
         }
@@ -1330,11 +1331,13 @@ struct UsageBar: View {
 
 struct PortChips: View {
     let ports: [Int]
+    var boxPorts: [BoxPort] = []
     var compact = false
 
     var body: some View {
+        let room = compact ? 2 : 4
         HStack(spacing: Space.xs) {
-            ForEach(ports.prefix(compact ? 2 : 4), id: \.self) { port in
+            ForEach(ports.prefix(room), id: \.self) { port in
                 let server = DevServer(port: port)
                 Button { server.openOutside() } label: {
                     Tag(text: server.label, tint: Palette.running, mono: true)
@@ -1346,8 +1349,10 @@ struct PortChips: View {
                     Button("Open in Tako") {
                         NSApp.sendAction(#selector(AppDelegate.openPreview(_:)), to: nil, from: PortSender(port: port))
                     }
+                    if let there = ForwardedPorts.boxPort(port) { Button("Close on This Mac") { there.close() } }
                 }
             }
+            ForEach(boxPorts.prefix(max(0, room - ports.count)), id: \.self) { BoxPortChip(port: $0) }
         }
     }
 }

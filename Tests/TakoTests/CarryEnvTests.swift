@@ -156,6 +156,129 @@ final class CarryEnvTests: XCTestCase {
         XCTAssertEqual(left.count, 1, "only the commits stay in RAM, for agents still to come: \(left)")
     }
 
+    /// Whatever the box's umask: the store holds the env files' contents and the hashes of all sent before.
+    func testOnlyTheBoxsUserCanReadTheStore() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        scene.mac.write(scene.userHome, ".claude/CLAUDE.md", "mine\n")
+        scene.carry.ask = { $0.ticked }
+        try await scene.start(scene.plan("one"))
+        let store = scene.box.home.path + "/.tako/carry"
+        let paths = try XCTUnwrap(FileManager.default.enumerator(atPath: store)).compactMap { $0 as? String }
+        XCTAssertTrue(["env-repo/parcel", "env-repo/places", "setup/parcel"].allSatisfy { paths.contains($0) }, "\(paths)")
+        XCTAssertEqual(paths.filter { (mode(store + "/" + $0) ?? 0o777) & 0o077 != 0 }, [])
+    }
+
+    // MARK: - Agents that share an upload depend on none of the others
+
+    /// Env files, setup and a commit to send, already agreed to.
+    private func sharing() throws -> CarryScene {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        scene.mac.write(scene.userHome, ".claude/CLAUDE.md", "mine\n")
+        scene.mac.commit(scene.root, "mine.txt")
+        scene.carry.ask = { $0.ticked }
+        return scene
+    }
+
+    private func setupOnBox(_ scene: CarryScene) -> String? {
+        try? String(contentsOfFile: scene.box.home.path + "/.claude/CLAUDE.md", encoding: .utf8)
+    }
+
+    private func waitFor(_ condition: () -> Bool) async throws {
+        for _ in 0..<400 where !condition() { try await Task.sleep(nanoseconds: 50_000_000) }
+    }
+
+    func testAnAgentThatFailsLeavesTheFilesToTheOthers() async throws {
+        let scene = try sharing()
+        let one = await scene.send(scene.plan("one"))
+        let two = await scene.send(scene.plan("two"))
+        XCTAssertEqual(one.parcels, two.parcels)
+        scene.fail(scene.plan("one"))
+        try await scene.setUp(scene.plan("two"), with: two)
+        XCTAssertEqual(scene.onBox(".env", in: "two"), "A=1\n", "\(scene.notes)")
+        XCTAssertNotNil(scene.onBox("mine.txt", in: "two"))
+        XCTAssertEqual(setupOnBox(scene), "mine\n")
+    }
+
+    func testAnUploadThatFailsForOneIsMadeAgainForTheOther() async throws {
+        let scene = try sharing()
+        scene.box.refusesOnce = "shared-env-"
+        let starts = ["one", "two"].map { name in Task { await scene.send(scene.plan(name)) } }
+        var sent: [CloudCarry.Sent] = []
+        for start in starts { sent.append(await start.value) }
+        XCTAssertEqual(sent.filter { $0.digests[.env] != nil }.count, 1, "\(scene.notes)")
+        XCTAssertEqual(scene.notes.filter { $0.contains("couldn't send the env files") }.count, 1)
+        for (name, sent) in zip(["one", "two"], sent) { try await scene.setUp(scene.plan(name), with: sent) }
+        for name in ["one", "two"] { XCTAssertEqual(scene.onBox(".env", in: name), "A=1\n", name) }
+    }
+
+    /// The box was stopped meanwhile, say, which empties its RAM.
+    func testAnAgentThatJoinsAnUploadWhosePartsAreGoneSendsThemAgain() async throws {
+        let scene = try sharing()
+        let one = await scene.send(scene.plan("one"))
+        try FileManager.default.removeItem(at: scene.box.shm.appendingPathComponent("tako-carry"))
+        let two = await scene.send(scene.plan("two"))
+        try await scene.setUp(scene.plan("two"), with: two)
+        try await scene.setUp(scene.plan("one"), with: one)
+        for name in ["one", "two"] {
+            XCTAssertEqual(scene.onBox(".env", in: name), "A=1\n", name)
+            XCTAssertNotNil(scene.onBox("mine.txt", in: name), name)
+        }
+        XCTAssertEqual(setupOnBox(scene), "mine\n")
+        let uploads = scene.box.calls.filter { $0.command.contains("base64 -d") }.count
+        XCTAssertEqual(uploads, 6)
+
+        // Once the files are in place, a third needs neither the parts nor another upload.
+        let three = await scene.send(scene.plan("three"))
+        try await scene.setUp(scene.plan("three"), with: three)
+        XCTAssertEqual(scene.onBox(".env", in: "three"), "A=1\n")
+    }
+
+    func testFilesThatVanishBeforeTheSetupFollowTheAgent() async throws {
+        let scene = try sharing()
+        let sent = await scene.send(scene.plan("one"))
+        try FileManager.default.removeItem(at: scene.box.shm.appendingPathComponent("tako-carry"))
+        let result = try await scene.setUp(scene.plan("one"), with: sent)
+        XCTAssertTrue(BoxBootstrap.said("created", in: result.stdout), "the agent starts all the same")
+        try await waitFor { scene.onBox(".env", in: "one") != nil && setupOnBox(scene) != nil && scene.notes.contains { $0.hasPrefix("Env files sent") } }
+        XCTAssertEqual(scene.onBox(".env", in: "one"), "A=1\n", "\(scene.notes)")
+        XCTAssertEqual(setupOnBox(scene), "mine\n")
+        XCTAssertTrue(scene.notes.contains { $0.contains("unpushed work arrived incomplete, so the agent starts from what is on GitHub") }, "\(scene.notes)")
+    }
+
+    /// The hash is of the parcel itself, and the box computes its own: other files under a known
+    /// hash are not used, whoever put them there.
+    func testABoxUsesNothingThatIsntWhatItsHashSays() async throws {
+        let scene = try sharing()
+        let sent = await scene.send(scene.plan("one"))
+        let digest = try XCTUnwrap(sent.digests[.env])
+        let other = CarryParcel(kind: .env, files: [CarryFile(path: ".env", contents: Data("A=other\n".utf8), mode: 0o600)])
+        let part = scene.box.shm.path + "/tako-carry/" + BoxCarry.sharedFolder(.env, digest) + "/env/part.1"
+        XCTAssertTrue(FileManager.default.fileExists(atPath: part))
+        try other.data.write(to: URL(fileURLWithPath: part))
+        let result = try await scene.setUp(scene.plan("one"), with: sent)
+        XCTAssertTrue(BoxBootstrap.said("missing-env", in: result.stdout), result.stdout)
+        XCTAssertFalse(BoxBootstrap.said("carried-env", in: result.stdout))
+        try await waitFor { scene.onBox(".env", in: "one") != nil }
+        XCTAssertEqual(scene.onBox(".env", in: "one"), "A=1\n", "the real ones, sent again")
+    }
+
+    func testWhateverDiffersInAParcelGivesItAnotherHash() {
+        func digest(_ path: String, _ text: String, _ mode: Int = 0o600) -> String {
+            CarryParcel(kind: .env, files: [CarryFile(path: path, contents: Data(text.utf8), mode: mode)]).digest
+        }
+        let digests = [digest(".env", "A=1"), digest(".env", "A=2"), digest("a/.env", "A=1"), digest(".env", "A=1", 0o644), digest(".env", ""),
+                       CarryParcel(kind: .env, files: []).digest]
+        XCTAssertEqual(Set(digests).count, digests.count)
+        // Nothing to keep in either is the same parcel twice, so the kind is in the folder's name.
+        let none = CarryParcel(kind: .setup, files: []).digest
+        XCTAssertEqual(none, digests.last)
+        XCTAssertNotEqual(BoxCarry.sharedFolder(.setup, none), BoxCarry.sharedFolder(.env, none))
+    }
+
+    // MARK: - Late answers
+
     /// The question stays open: the start doesn't.
     func testAnAnswerThatComesLateStillSendsTheFiles() async throws {
         let scene = try CarryScene()

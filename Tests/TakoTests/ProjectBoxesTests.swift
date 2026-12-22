@@ -247,6 +247,28 @@ final class ProjectBoxesTests: XCTestCase {
         XCTAssertEqual(Array(left.keys), [box(1).key])
     }
 
+    /// One heartbeat stops both; the first is wanted again while the second's stop is still going.
+    func testALateStopReportLeavesABoxStartedAgainAlone() async throws {
+        let manager = manager()
+        for number in 1...2 { _ = try await manager.ensureRunning(box(number), .start) }
+        clock.advance(minutes: 25)
+        final class Restart: @unchecked Sendable { var task: Task<String, Error>? }
+        let restart = Restart(), first = box(1), provider = provider!
+        provider.whileStopping = {
+            guard provider.count("stop") == 2, restart.task == nil else { return }
+            restart.task = Task { try await manager.ensureRunning(first, .start).boxID }
+            while provider.count("resume") == 0 { await Task.yield() }
+        }
+        let report = await manager.heartbeat([:])
+        XCTAssertEqual(Set(report.stopped.keys), [box(1).key, box(2).key])
+        let starting = await manager.stillStopped(report.stopped)
+        XCTAssertEqual(Array(starting.keys), [box(2).key], "it is starting again")
+        let id = try await restart.task?.value
+        XCTAssertEqual(id, "bx_newa2345")
+        let runs = await manager.stillStopped(report.stopped)
+        XCTAssertEqual(Array(runs.keys), [box(2).key], "it runs again")
+    }
+
     func testOneBoxLostLeavesTheOthersAlone() async throws {
         let manager = manager()
         for number in 1...3 {
@@ -270,6 +292,24 @@ final class ProjectBoxesTests: XCTestCase {
         XCTAssertEqual(others, ["bx_newa2345", "bx_newc2345"])
         _ = try await manager.ensureRunning(box(2), .replace)
         XCTAssertEqual(provider.requests.last?.name, "tako-web-2", "a new one takes its place")
+    }
+
+    /// The base box is made only where the question named it with its cost, and only a start of the
+    /// user's own asks that.
+    func testTheQuestionNamesTheBaseBoxOnlyWhenTheUserStartsAndItIsDue() async throws {
+        let boxes = manager()
+        _ = try await boxes.ensureRunning(project, .start)
+        let directory = directory!, project = project, now = clock.now
+        func offer(_ isTheirs: Bool) -> BoxOffer {
+            BoxOffer.read(project, running: 1, isTheirs: isTheirs, directory: directory, limits: BoxLimits(dailyDollars: 1), now: now)
+        }
+        XCTAssertTrue(offer(true).preparesBase)
+        XCTAssertTrue(offer(true).message.contains("about $0.001"), offer(true).message)
+        XCTAssertFalse(offer(false).preparesBase)
+        XCTAssertFalse(offer(false).message.contains("base box"))
+        provider.onRun = { script, _, _ in BoxCommandResult(exitCode: 0, stdout: script == GoldenBox.check ? "checked\n" : "", stderr: "", timedOut: false) }
+        await boxes.prepareBase()
+        XCTAssertFalse(offer(true).preparesBase, "there is one now")
     }
 }
 
