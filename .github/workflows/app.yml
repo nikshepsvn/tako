@@ -82,7 +82,7 @@ jobs:
         run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
           HARNESS_DIR="$RUNNER_TEMP/harness" Tests/CloudHarness/run.sh build
-          mkdir -p out && cp "$RUNNER_TEMP"/harness/.build/debug/{Live,BridgeLive} out/
+          mkdir -p out && cp "$RUNNER_TEMP"/harness/.build/debug/{Live,BridgeLive,FeaturesLive} out/
 
       - uses: actions/upload-artifact@v4
         with:
