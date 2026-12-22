@@ -464,10 +464,12 @@ either: a forward listens on this Mac's 127.0.0.1.
   in an agent's tree, or carries the agent's `HT_SESSION_ID` after leaving it (`nohup`). `ss` names only
   the box user's processes, so sshd, DNS, Docker's published ports and the bridge are left out. Only
   plain numbers from 1024 up, on an address the box's `localhost` reaches, are taken from the box.
-- **Opened** by a click on the chip, *Open Preview* or *New Browser* on that agent (`BoxPort.open`), or from a
-  cloud agent's browser (`ForwardedPorts.lead(to:box:)`). Tako asks the bridge link's ssh (`ssh -O forward -L
+- **Opened** by a click on the chip, *Open Preview* or *New Browser* on that agent (`BoxPort.open`). Tako asks the bridge link's ssh (`ssh -O forward -L
   127.0.0.1:<here>:127.0.0.1:<there>`, or `[::1]` for a server on IPv6 only). A grey chip is not open, a
   coloured one is.
+- **For a cloud agent's browser** a port is opened apart from those (`CloudPorts.browse`), on a random number that
+  only the browser's proxy is told: the page still sees `localhost:3000`, but nothing of this Mac's 3000 is taken,
+  and the user's own browser doesn't find the box's page there. It is on no chip, and closes with the box's last browser.
 - **Closed** (`-O cancel`) when the port closes, its agent or the box ends, or the user picks *Close on This
   Mac*. A server that starts again later needs a new click. Forwards end with the link; the poll after a
   reconnect puts back those that were open, on the same numbers. At most 32 open per box.

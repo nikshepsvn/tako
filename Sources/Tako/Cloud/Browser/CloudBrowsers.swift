@@ -123,6 +123,7 @@ final class CloudBrowsers {
         for (key, fence) in fences where !kept.contains(key) {
             fence.proxy.stop()
             fences[key] = nil
+            CloudSessions.active?.ports.stopBrowsing(box: key)
         }
         CloudChromium.shared.keep(only: Set(fences.values.map(\.port)))
     }

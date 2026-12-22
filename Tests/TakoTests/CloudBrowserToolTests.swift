@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import ImageIO
 import JavaScriptCore
