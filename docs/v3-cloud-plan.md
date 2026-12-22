@@ -443,8 +443,8 @@ with the Mac's, and goes back to where it was if either differs.
 
 Known gaps: what was staged arrives unstaged. Git LFS content isn't sent. Carried commits count as work
 that exists only on the box, until they are pushed. `~/.claude/rules`, plugins and MCP servers stay on
-the Mac. Checked against real git and `/bin/sh` on a Mac with stand-ins for `tmux`, `flock` and boat, not
-yet on a real box. The features live check below is for that; it is written, not run yet.
+the Mac. Checked against real git and `/bin/sh` on a Mac with stand-ins for `tmux`, `flock` and boat, and on two
+real boxes by the features live check below.
 
 ## Moving an agent (design, not built)
 
@@ -505,7 +505,10 @@ the box's number in `CloudProject`. Tests: `ProjectBoxesTests`.
   click does, in a clone of its own of a public repo. A small program takes Claude's place on the box, so
   nobody signs in, and every secret is made up. It checks what travels and that no secret stays anywhere it
   shouldn't, one upload for three agents that start together, a second box with its env files and its cost,
-  a web server opened on the Mac, and a box stopped and started again. It refuses any box it isn't about, deletes
+  a web server opened on the Mac, and a box stopped and started again. boat may keep a stopped box's memory:
+  the check says whether it did, expects the same process and conversation then and a resumed one
+  otherwise, types a line into the pane and waits for its hook, and wants a sent sign-in gone from RAM in
+  both cases. It refuses any box it isn't about, deletes
   the ones it made, also after a failure or Ctrl-C, and asks boat about each. Not covered: Claude,
   Codex and agy themselves, their sign-ins, and Tako's real terminal. CI builds the driver (`cloud-harness` in app.yml); nothing runs it by itself.
 
