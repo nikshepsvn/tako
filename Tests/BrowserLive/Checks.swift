@@ -111,6 +111,25 @@ final class Checks {
         let picture = view.pictureSize ?? .zero, scale = stage.window.backingScaleFactor
         check(picture == CGSize(width: 400 * scale, height: 558 * scale) && isGreen(view), "and so does its picture", "\(Int(picture.width))x\(Int(picture.height))")
         stage.shoot("1-resized")
+        await marks(stage)
+    }
+
+    /// The tile's header says whose browser it is at any width; the address bar does in every picture.
+    private func marks(_ stage: Stage) async {
+        TerminalSessionFactory.store = store
+        var spec = LaunchSpec(label: "docs-site", kind: .browser, cwd: "/")
+        spec.fenced = true
+        let session = TerminalSession(spec: spec, resume: false), model = TileHeaderModel(session: session), nothing: () -> Void = {}
+        model.setVisible(true, session: session)
+        let actions = TileActions(select: nothing, zoom: nothing, minimize: nothing, detach: nothing, close: nothing, wake: nothing, drag: { _ in }, dragEnded: nothing)
+        for (index, width) in [420.0, 200].enumerated() {
+            let header = TileHeaderHost(rootView: TileHeader(model: model, actions: actions))
+            header.frame = CGRect(x: 0, y: 40 * index, width: Int(width), height: 32)
+            stage.window.contentView?.addSubview(header)
+        }
+        await rest(1)
+        stage.shoot("1-marks")
+        check(model.snapshot.cloudMark != nil, "a cloud browser's tile says so", model.snapshot.cloudMark ?? "nothing")
     }
 
     // MARK: 1. Sign-ins

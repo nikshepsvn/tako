@@ -24,6 +24,14 @@ final class CloudChromiumTests: XCTestCase {
     private func tile() -> CloudTile { CloudTile(model: CefWebViewModel(), size: CGSize(width: 100, height: 100), scale: 2) }
     private let address = URL(string: "about:blank")!
 
+    /// The bar above the page says whose it is.
+    func testAPagesDropdownStaysInsideItsPage() {
+        let tile = tile(), view = CefMetalHostView(remote: tile)
+        tile.attach(view)
+        tile.received(.dropdown(BrowserWire.Box(x: 0, y: -60, width: 100, height: 80)))
+        XCTAssertEqual(view.layer?.masksToBounds, true)
+    }
+
     private func wait(_ seconds: Double = 5, until done: () -> Bool) async {
         for _ in 0..<Int(seconds * 50) where !done() { try? await Task.sleep(for: .milliseconds(20)) }
     }

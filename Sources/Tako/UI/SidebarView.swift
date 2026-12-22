@@ -801,6 +801,7 @@ private struct UtilityRow: View {
                 }
             }
             Spacer(minLength: Space.xs)
+            if let cloudMark = session.cloudMark { CloudMark(text: cloudMark) }
             if session.isMinimized {
                 Text("Parked").font(Typeface.micro).foregroundStyle(Tone.faint)
             }

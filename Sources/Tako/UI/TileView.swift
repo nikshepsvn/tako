@@ -379,10 +379,13 @@ struct TileHeaderSnapshot: Equatable {
     let finished: Bool
     /// Sumi handles its waits; the tag's tooltip.
     let delegation: String?
+    /// Set on a cloud agent's browser.
+    let cloudMark: String?
 
     @MainActor init(session: TerminalSession) {
         overlap = session.overlapBadge
         delegation = session.delegation?.help
+        cloudMark = session.cloudMark
         label = session.label
         kind = session.kind
         state = session.state
@@ -468,6 +471,8 @@ struct TileHeader: View {
             if !snapshot.ports.isEmpty || !snapshot.boxPorts.isEmpty, !compact {
                 PortChips(ports: snapshot.ports, boxPorts: snapshot.boxPorts, compact: true)
             }
+            // However narrow the tile is.
+            if let cloudMark = snapshot.cloudMark { CloudMark(text: cloudMark) }
             if snapshot.kind == .browser {
                 BrowserDriverBadge(label: snapshot.label)
             } else if hovering || compact {
@@ -502,7 +507,7 @@ struct TileHeader: View {
         }
         .help("Drag to move · double-click to zoom")
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(snapshot.label), \(snapshot.statusWord)\(model.focused ? ", focused" : "")")
+        .accessibilityLabel("\(snapshot.label), \(snapshot.cloudMark.map { $0 + ", " } ?? "")\(snapshot.statusWord)\(model.focused ? ", focused" : "")")
     }
 
     @ViewBuilder private func controls(compact: Bool) -> some View {

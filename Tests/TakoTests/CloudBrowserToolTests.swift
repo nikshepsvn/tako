@@ -498,6 +498,26 @@ final class CloudBrowserRouteTests: XCTestCase {
         XCTAssertEqual(refused, [401, 401, 403])
     }
 
+    /// A page can look like anything, also like one of the user's own browsers.
+    func testACloudBrowserSaysWhoseItIsWhateverItsPageShows() throws {
+        var spec = LaunchSpec(label: "api", kind: .claude, cwd: "/workspace/atlas")
+        spec.cloud = true
+        let agent = TerminalSession(spec: spec, resume: false)
+        let store = SessionStore(previewSessions: [agent], previewLayout: .grid), before = TerminalSessionFactory.store
+        TerminalSessionFactory.store = store
+        defer { TerminalSessionFactory.store = before }
+        let browser = store.openCloudBrowser(for: agent, url: nil), own = store.openBrowser()
+        XCTAssertEqual(TileHeaderSnapshot(session: browser).cloudMark, "Cloud · @api")
+        XCTAssertNil(TileHeaderSnapshot(session: own).cloudMark)
+        let surface = try XCTUnwrap(browser.surface as? BrowserSurfaceView)
+        surface.model.url = URL(string: "https://bank.test")
+        surface.onNavigate?(surface.model.url, "Your own browser")
+        XCTAssertEqual(browser.cloudMark, "Cloud · @api")
+        _ = store.rename(agent, to: "a-name-far-too-long-for-a-narrow-tile")
+        XCTAssertEqual(TileHeaderSnapshot(session: browser).cloudMark, "Cloud · @a-name-far-too-long…")
+        XCTAssertEqual(CloudMark.text(owner: UUID(), in: store), "Cloud", "its agent is gone")
+    }
+
     func testTheUsersBrowsersAreNeverACloudAgents() {
         var spec = LaunchSpec(label: "api", kind: .claude, cwd: "/workspace/atlas")
         spec.cloud = true

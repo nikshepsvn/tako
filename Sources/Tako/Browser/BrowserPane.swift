@@ -19,7 +19,8 @@ struct BrowserPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            BrowserBar(browser: browser, model: model, label: label, cloudPage: cloudPage)
+            BrowserBar(browser: browser, model: model, label: label, cloudPage: cloudPage,
+                       cloudMark: cloudPage.map { CloudMark.text(owner: $0.owner, in: store) })
             ZStack {
                 if let tile = cloudPage?.tile {
                     CloudTileView(tile: tile).id(ObjectIdentifier(tile))
@@ -66,6 +67,7 @@ private struct BrowserBar: View {
     let model: CefWebViewModel
     let label: String
     var cloudPage: CloudBrowserPage?
+    var cloudMark: String?
     @State private var address = ""
     @State private var editing = false
     @FocusState private var fieldFocused: Bool
@@ -84,6 +86,7 @@ private struct BrowserBar: View {
                 model.isLoading ? model.stopLoading() : cloudPage.map { $0.reload() } ?? model.reload()
             }
             .disabled(currentURL == nil)
+            if let cloudMark { CloudMark(text: cloudMark).padding(.leading, Space.xs) }
             addressField
                 .padding(.horizontal, 6)
             if let activity {
@@ -189,6 +192,25 @@ private struct BrowserBar: View {
             return
         }
         NSWorkspace.shared.open([url], withApplicationAt: chrome, configuration: NSWorkspace.OpenConfiguration())
+    }
+}
+
+/// "Cloud · @api": whose browser this is, drawn by Tako where no page reaches. On every tile,
+/// address bar and sidebar row of a cloud agent's browser, whatever its page shows.
+struct CloudMark: View {
+    let text: String
+
+    @MainActor static func text(owner: UUID?, in store: SessionStore?) -> String {
+        guard let name = store?.sessions.first(where: { $0.id == owner })?.label else { return "Cloud" }
+        // The mark is never cut, so a long name is.
+        return "Cloud · @" + (name.count > 20 ? name.prefix(19) + "…" : name)
+    }
+
+    var body: some View {
+        Tag(text: text, tint: Tone.text)
+            .layoutPriority(2)
+            .help("A cloud agent's browser, not one of yours. What you type or sign in to here, every agent on its box can use.")
+            .accessibilityLabel(text + ", a cloud agent's browser")
     }
 }
 

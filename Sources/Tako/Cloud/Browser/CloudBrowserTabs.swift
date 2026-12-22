@@ -133,6 +133,16 @@ actor CloudBrowserProgram {
 extension TerminalSession {
     /// Set for the browsers of cloud agents.
     var cloudPage: CloudBrowserPage? { (surface as? BrowserSurfaceView)?.cloudPage }
+
+    /// What its tile, its address bar and its row always say of a cloud agent's browser: a page can
+    /// look like anything, also like one of the user's own. nil for those.
+    var cloudMark: String? { cloudPage.map { CloudMark.text(owner: $0.owner, in: store) } }
+
+    /// Its agent goes by another name now.
+    func ownerRenamed() {
+        (surface as? BrowserSurfaceView)?.refreshPane()
+        objectWillChange.send()
+    }
 }
 
 extension SessionStore {

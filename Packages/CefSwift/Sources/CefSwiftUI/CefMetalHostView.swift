@@ -126,6 +126,9 @@ public final class CefMetalHostView: NSView, CefOSRHost {
         popupLayer.isHidden = true
         root.addSublayer(contentLayer)
         root.addSublayer(popupLayer)
+        // Tako patch: a page's dropdown can reach past its view. A cloud agent's must not draw over
+        // the address bar or another tile, which say whose page it is.
+        root.masksToBounds = isRemote
         layer = root
         // Receive indirect (trackpad) touches for raw-touch forwarding.
         allowedTouchTypes = [.indirect]

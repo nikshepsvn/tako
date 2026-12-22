@@ -625,6 +625,7 @@ final class SessionStore: ObservableObject {
             session.spec.label = label
             session.syncNativeName()
             session.labelChanged()
+            browsers(ownedBy: session).forEach { $0.ownerRenamed() }
         }
         session.spec.labelSource = source
         persist()
