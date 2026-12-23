@@ -110,6 +110,67 @@ final class CarryLimitsTests: XCTestCase {
         XCTAssertEqual(try ChildProcess.run(look).output, Data(), "git and what it started have ended")
     }
 
+    /// Return in the pane, or a new agent beside it: the same work is as much too much as before.
+    func testARefusalIsRememberedUntilTheWorkChanges() async throws {
+        let scene = try CarryScene()
+        scene.mac.git(scene.root, "config", "filter.slow.clean", "/bin/sleep 30")
+        scene.mac.write(scene.root, ".gitattributes", "*.slow filter=slow\n")
+        scene.mac.write(scene.root, "one.slow", "x\n")
+        let clock = TestClock()
+        let refusals = LocalWork.Refusals(now: { clock.now })
+        var limits = LocalWork.Limits()
+        limits.seconds = 3
+        func look() -> (outcome: LocalWork.Outcome, seconds: Double) {
+            let begun = ProcessInfo.processInfo.systemUptime
+            return (LocalWork.find(root: scene.root, base: "main", limits: limits, refusals: refusals), ProcessInfo.processInfo.systemUptime - begun)
+        }
+        let first = look(), second = look()
+        guard case .refused = first.outcome else { return XCTFail("\(first)") }
+        XCTAssertGreaterThan(first.seconds, 2.9)
+        XCTAssertEqual(second.outcome, first.outcome)
+        XCTAssertLessThan(second.seconds, 2.9)
+        // Slowness may pass by itself.
+        clock.advance(minutes: 11)
+        XCTAssertGreaterThan(look().seconds, 2.9)
+
+        // Too much, then less of it in the same file: git's list of changes reads the same.
+        try FileManager.default.removeItem(atPath: scene.root + "/one.slow")
+        limits.seconds = 15
+        limits.total = 1000
+        scene.mac.write(scene.root, "new.txt", String(repeating: "x", count: 2000))
+        guard case .refused = look().outcome else { return XCTFail("it was sent") }
+        scene.mac.write(scene.root, "new.txt", "x\n")
+        guard case .work = look().outcome else { return XCTFail("it is little enough now") }
+    }
+
+    /// The pane says what this Mac is busy with; the box does nothing meanwhile.
+    func testWhatThisMacIsDoingIsSaid() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, "new.txt", "x\n")
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        scene.carry.ask = { _ in [] }
+        let plan = scene.plan("one")
+        var doing: [String] = []
+        let load = await scene.carry.gather(plan, attended: true, note: { _ in }, doing: { doing.append($0) })
+        XCTAssertEqual(doing.first, "Looking for this project's env files")
+        XCTAssertTrue(doing.contains("Waiting for your answer about the env files"), "\(doing)")
+        XCTAssertEqual(doing.last, "Checking this Mac's unpushed work")
+        _ = await scene.carry.send(load, plan: plan, to: "bx", note: { _ in }, doing: { doing.append($0) })
+        XCTAssertEqual(doing.last?.hasPrefix("Sending this Mac's unpushed work to the box ("), true, "\(doing)")
+    }
+
+    func testACloneSaysHowMuchThereIsToCopy() {
+        XCTAssertTrue(BoxBootstrap.script.contains(ProjectSize.cloneStep))
+        XCTAssertEqual(ProjectSize.cloning(nil), "Copying the project to the box")
+        XCTAssertEqual(ProjectSize.cloning(ProjectSize.bytes("1400000\n")), "Copying the project to the box (1.4 GB on GitHub)")
+        XCTAssertNil(ProjectSize.bytes("0"))
+        XCTAssertNil(ProjectSize.bytes("Not Found"))
+        XCTAssertEqual(ProjectSize.repository("https://github.com/acme/web.git"), "acme/web")
+        for other in ["https://gitlab.com/acme/web.git", "https://github.com/acme", "https://github.com/acme/web/x", "https://github.com/../x", "/tmp/origin.git"] {
+            XCTAssertNil(ProjectSize.repository(other), other)
+        }
+    }
+
     // MARK: - Memory
 
     private nonisolated static func footprint() -> Int {

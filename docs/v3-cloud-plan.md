@@ -140,7 +140,10 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
 - **Bridge on the box.** Every attach rewrites the bridge's files on the box (`RemoteAgentConfig`: the
   `ht` shim, the claude/codex/agy wrappers, their settings, agy's hooks plugin) and starts agents
   through `~/.tako/bin/<cli>`. Each session's RAM env file adds `HT_SESSION_ID`, `HT_HOOK_TOKEN`,
-  `HT_LABEL`, `TAKO_BRIDGE_PORT` and, for Claude with channels on, `HT_CHANNELS=1`.
+  `HT_LABEL`, `TAKO_BRIDGE_PORT` and, for Claude with channels on, `HT_CHANNELS=1`. A channel works with
+  the HTTP server from `--mcp-config` alone (checked with 2.1.356), but Claude then says "no MCP server
+  configured with that name", so the wrapper once adds the server to the box's own Claude config, with the
+  names of the token's variables and not their values.
 - **ControlLink** (`Cloud/ControlLink.swift`): one `ssh -N -R 127.0.0.1:47830:127.0.0.1:<Bridge.port>`
   per box, reconnecting with backoff (1 s to 30 s, switching IPv6/IPv4 when a try dies early; which of
   the two answers is found out beside the dial, see **Routes** below) and at
@@ -311,7 +314,11 @@ is down. If that file or `boxes.json` can't be read, or can't be written, no box
 
 **What a box is given.** Create, resume and fork send `noEnv: true`, so none of the boat account's
 variables, secret files or sign-ins reach a box. It gets a Codex token only for an account the user agreed
-to share, no Claude sign-in, and the GitHub sign-in only when the Run menu says so. Users, addresses and host keys from boat are
+to share, no Claude sign-in, and the GitHub sign-in only when the Run menu says so. Before a box starts for
+a project it has no clone of, Tako asks GitHub as somebody without an account whether the project can be read
+(`GitHubAccess`, at most 3 seconds; no answer counts as yes). If not, Tako's window asks for the sign-in then,
+and a yes turns the setting on and lets the same start go on. A no, Phone Mode or a helper nobody watches ends
+the start with the reason, and no box is started. Settings › Cloud names the projects that need it. Users, addresses and host keys from boat are
 checked before they become lines of an ssh config.
 
 **When something fails.**
@@ -590,11 +597,19 @@ with the Mac's, and goes back to where it was if either differs.
 - Left out and named: files over 5 MB, files that look like secrets by name or gained one by content,
   submodules and repositories inside the project. Nothing goes if an unpushed commit holds a secret, if a
   merge or rebase is in progress, or above 25 MB in all.
+- The box makes its clone meanwhile: its own part of the setup is a script of its own for a box Tako hasn't
+  set up yet, and the agent's part, which puts the work in place, runs once both are done.
+- What was too much is remembered until the commits, `git status` or a changed file's size or time differ, so
+  another try or another agent in the folder hears it at once. One refused for taking too long is looked at
+  again after ten minutes.
 - Too much is refused by its size alone, before a file is read: over 25 MB or 10,000 changed files by
   `git status` and their sizes, or unpushed commits that take over 100 MB in `.git` (a bundle of them is
   often far smaller, so between 25 and 100 MB they are packed to find out).
 - All of it ends after 15 seconds, git included. The agent then starts from GitHub's version, and the pane
   says so and that pushing brings the rest.
+- The pane has one line: what the box is doing, or what this Mac is (env files, agent setup, unpushed work,
+  sending) while the box has nothing to do, or that the user is asked something. "Setting up the agent on the
+  box" comes only once that has begun, and Return after a failure says "Trying again". A clone says how big the project is on GitHub.
 - Files are read 4 MB at a time. The patterns for secrets take time that grows with a file and no faster:
   each starts at something files have few of, and no two starts read the same run of characters.
 - Claude's worktree is made by Tako at the path Claude would use, so the work and env files are in it

@@ -58,6 +58,9 @@ final class CloudSessions {
     let boxes: BoxManager
     let signIns = CloudSignIns.shared
     let carry: CloudCarry
+    private let github = GitHubConsent()
+    /// By clone address, for one that has been asked for: nil until GitHub answers, or when it doesn't.
+    private var projectSizes: [String: Int?] = [:]
     /// Session ids launched on Cloud this run, so local sessions never touch the file checks.
     private(set) var cloudIDs: Set<UUID> = []
     private var watcher: DispatchSourceFileSystemObject?
@@ -314,6 +317,7 @@ final class CloudSessions {
             if !cloudIDs.contains(id) { endOnBox(plan, mayStillStart: parcels.isSetUpSent && !isOver) }
             if feeds[sessionID] === feed { feeds[sessionID] = nil }
         }
+        try await settleGitHub(plan, again: fresh, ask, feed)
         let signingIn = await startSignIn(plan, again: fresh, ask, feed)
         // The question may have been open for a while.
         guard cloudIDs.contains(id) else { throw StartAbandoned() }
@@ -322,7 +326,16 @@ final class CloudSessions {
         if attended { self.attended.insert(id) }
         let localState = starts && !attended ? noteLocalState(plan, feed) : nil
         let say: CloudCarry.Note = { [weak self] in self?.note($0, feed) }
-        let gathering = Task { [carry, plan] in await carry.gather(plan, attended: attended, note: say) }
+        // Said once the box is up, when the start waits for it; before that the box is the news.
+        let doing: CloudCarry.Note = {
+            parcels.doing = $0
+            if parcels.isBoxUp { feed.showBeside(BoxText.printable($0), asks: $0 == CloudCarry.waitsForAnswer) }
+        }
+        let gathering = Task { [carry, plan] in
+            let load = await carry.gather(plan, attended: attended, note: say, doing: doing)
+            parcels.doing = nil
+            return load
+        }
         var isCarried = false
         defer { if !isCarried { Task { [carry, plan] in _ = await gathering.value; carry.finish(plan, sent: nil, output: nil, note: say) } } }
         let clock = StartClock()
@@ -330,12 +343,17 @@ final class CloudSessions {
         request.isWanted = { [weak self] in await self?.cloudIDs.contains(id) ?? false }
         request.busy = { [weak self] in await self?.setPreparing(project.key, $0) }
         request.carry = { [weak self, carry, plan] box in
+            await self?.boxIsUp(parcels, feed)
             let load = await gathering.value
             guard await self?.cloudIDs.contains(id) == true else { return [:] }
-            let sent = await carry.send(load, plan: plan, to: box.id, note: say)
-            await MainActor.run { parcels.sent = sent }
+            let sent = await carry.send(load, plan: plan, to: box.id, note: say, doing: doing)
+            await MainActor.run {
+                parcels.sent = sent
+                feed.showBeside(nil)
+            }
             return BoxCarry.environment(sent.parcels)
         }
+        request.boxWaits = { Task { @MainActor in feed.boxWaits() } }
         request.lastCheck = { [signIns, account = account(plan)] signIn, box in
             await MainActor.run {
                 let checked = signIns.lastCheck(signIn, account: account, box: box, note: say)
@@ -375,8 +393,20 @@ final class CloudSessions {
     @MainActor private final class Parcels {
         var sent: CloudCarry.Sent?
         var signIn: BoxSignIn?
+        /// What this Mac is busy with for the start, until everything is read.
+        var doing: String?
+        var isBoxUp = false
         /// A setup script is on its way: from here on the agent may start on the box.
         var isSetUpSent = false
+    }
+
+    /// What the start waits for from here on is said: this Mac's part, if that isn't over.
+    private func boxIsUp(_ parcels: Parcels, _ feed: PaneFeed) {
+        parcels.isBoxUp = true
+        tell(feed, .step("Connecting to the box"))
+        guard let doing = parcels.doing else { return }
+        feed.showBeside(BoxText.printable(doing), asks: doing == CloudCarry.waitsForAnswer)
+        feed.boxWaits()
     }
 
     /// A box is at work from when its last question is answered until its setup is over.
@@ -400,7 +430,9 @@ final class CloudSessions {
             },
             link: { [weak self] endpoint in try await self?.connect(endpoint, project: project) },
             tell: { [weak self] progress in Task { @MainActor in self?.tell(feed, progress) } },
-            tellAll: { [weak self] progress in Task { @MainActor in self?.tellAll(project.key, progress) } },
+            tellAll: { [weak self, url = plan.repoURL] progress in
+                Task { @MainActor in self?.tellAll(project.key, self?.withSize(progress, of: url) ?? progress) }
+            },
             clock: clock)
     }
 
@@ -424,6 +456,20 @@ final class CloudSessions {
         }
     }
 
+    /// A clone says how much there is to copy, once GitHub has told. Asked at the first word of a
+    /// clone, which is said again every few seconds.
+    private func withSize(_ progress: BoxProgress, of url: String) -> BoxProgress {
+        guard case .step(let text) = progress, text == ProjectSize.cloneStep else { return progress }
+        if projectSizes[url] == nil {
+            projectSizes[url] = .some(nil)
+            Task { [weak self] in
+                let size = await Task.detached { ProjectSize.onGitHub(url) }.value
+                self?.projectSizes[url] = .some(size)
+            }
+        }
+        return .step(ProjectSize.cloning(projectSizes[url] ?? nil))
+    }
+
     /// What concerns a box is said in the pane of every agent waiting for it.
     private func tellAll(_ project: String, _ progress: BoxProgress) {
         let open = feeds.values.filter { $0.project == project }
@@ -437,6 +483,25 @@ final class CloudSessions {
 
     private func account(_ plan: CloudSessionPlan) -> AgentAccount? {
         plan.kind.map { AccountStore.shared.given(plan.account, kind: $0) }
+    }
+
+    /// A project the box can't read is found out about before there is a box, and the user asked then.
+    /// One whose box has its clone needs no look.
+    private func settleGitHub(_ plan: CloudSessionPlan, again: Bool, _ ask: BoxManager.Ask, _ feed: PaneFeed) async throws {
+        guard ask.mayStart, !CloudSettings.sharesGitHub, await boxes.record(for: plan.project)?.bootstrapVersion == nil else { return }
+        tell(feed, .step("Checking whether a box can read this project"))
+        let store = TerminalSessionFactory.store
+        let question: GitHubConsent.Ask = { [weak self] title, text in
+            let isYes = await store?.confirmedUnlessCancelled(title, text, buttons: (GitHubConsent.allow, GitHubConsent.deny)) ?? false
+            return isYes && self?.isPhoneModeOn == false
+        }
+        let isThere = isAttended(plan, again: again, ask) && store?.confirmHandler != nil
+        do {
+            try await github.settle(plan.projectName, url: plan.repoURL, agent: plan.sessionID, ask: isThere ? question : nil) { note($0, feed) }
+        } catch {
+            guard UUID(uuidString: plan.sessionID).map(cloudIDs.contains) == true else { throw StartAbandoned() }
+            throw error
+        }
     }
 
     /// The agent's sign-in, read beside the box's start; a question comes before it.
@@ -924,6 +989,7 @@ final class CloudSessions {
         early[spec.id] = nil
         ports.closed(spec.id)
         signIns.ended(spec.id)
+        github.closed(spec.id.uuidString)
         unrecorded[spec.id] = nil
         if let key = plan?.project.key, !cloudIDs.contains(where: { self.plan($0)?.project.key == key }) { stopLink(project: key) }
         for suffix in [".json", ".stopped"] {

@@ -120,16 +120,20 @@ struct CloudSettingsView: View {
             + (running == 0 ? "with no box running." : "with \(running) box\(running == 1 ? "" : "es") running.")
     }
 
+    private var githubNeed: String? { github ? nil : GitHubAccess.settingsNote(setup.privateProjects) }
+
     private var githubRow: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
             HStack(alignment: .firstTextBaseline, spacing: Space.m) {
                 Text("GitHub").font(Typeface.body)
+                if let need = githubNeed { Tag(text: CloudSetupRow.State.missing.word, tint: tint(.missing)).help(need) }
                 Spacer(minLength: Space.m)
                 Toggle(CloudSettings.githubTitle, isOn: $github)
                     .labelsHidden().toggleStyle(.inkSwitch)
                     .onChange(of: github) { CloudSettings.sharesGitHub = github }
             }
             detail(CloudSettings.githubTitle + ". " + CloudSettings.githubWarning + ".")
+            if let need = githubNeed { detail(need, tint: Palette.attention) }
             if setup.facts?.hasGitHubCLI == false {
                 detail("GitHub's gh isn't installed on this Mac, so there is no sign-in to send.", tint: github ? Palette.attention : Tone.muted)
             }
