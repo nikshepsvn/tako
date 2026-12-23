@@ -270,7 +270,8 @@ final class MoveBoxes {
             if await clear(record.session, on: record.project) { host.journal.forget(record) }
             return
         }
-        let lives = spec?.isCloud == true
+        // On another of the project's boxes it is no reason to keep this one's copy, whatever its folder is called.
+        let lives = spec?.isCloud == true && (spec?.cloudBox.map(CloudProject.number(of:)) ?? 1) == record.project.box
         if let spec, lives, CloudTransport.worktreeFolder(for: spec) == record.copied?.path { return host.journal.forget(record) }
         switch await takeBack(record, isAgentThere: lives) {
         case .unknown: return

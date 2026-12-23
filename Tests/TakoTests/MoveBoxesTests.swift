@@ -390,6 +390,20 @@ final class MoveBoxesTests: XCTestCase {
         XCTAssertTrue(scene.box.isRunning(scene.tmux))
     }
 
+    /// The second box has a folder of the same name for it, and the first one's was forgotten.
+    func testACopyOnAnotherBoxIsTakenAwayToo() async throws {
+        let scene = try MoveScene(), first = scene.project, (record, folder) = try await leavesItsCopy(scene)
+        scene.project.box = 2
+        let cloud = try await scene.move()
+        XCTAssertEqual(CloudTransport.worktreeFolder(for: cloud), record.copied?.path)
+        scene.agent.spec = cloud
+        scene.box.refuses = nil
+        await scene.moves?.tidy(first)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
+        XCTAssertEqual(scene.journal.leftBehind(), [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scene.box.home(of: "bx2").path + "/work/repo/" + (record.copied?.path ?? "?")))
+    }
+
     /// The agent has moved there since, into another folder. Cleaning up the first must not end it.
     func testCleaningUpNeverEndsTheAgent() async throws {
         let scene = try MoveScene(), (_, folder) = try await leavesItsCopy(scene)
