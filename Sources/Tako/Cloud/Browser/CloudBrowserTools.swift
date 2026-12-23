@@ -75,8 +75,8 @@ enum CloudBrowserTools {
             return refuse("only http and https pages can be opened (in this browser, localhost is your box)")
         }
         if let wait = arguments["timeout"] as? NSNumber { arguments["timeout"] = min(max(0, wait.intValue), longestWait) }
-        if tool == "press_key", let key = arguments["key"] as? String, pastes(combination: key) {
-            return refuse("pasting would take what the user copied on their Mac. Use fill or type_text")
+        if tool == "press_key", let key = arguments["key"] as? String, usesClipboard(combination: key) {
+            return refuse(clipboardIsTheUsers + ". Read text with evaluate_script or take_snapshot, and write it with fill or type_text")
         }
         if tool == "take_screenshot", arguments["format"] == nil {
             arguments["format"] = "jpeg"
@@ -91,20 +91,25 @@ enum CloudBrowserTools {
         return address == "about:blank" || address.hasPrefix("http://") || address.hasPrefix("https://")
     }
 
-    static func pastes(combination: String) -> Bool {
+    static let clipboardIsTheUsers = "copy, cut and paste would use the clipboard of the user's Mac"
+
+    static func usesClipboard(combination: String) -> Bool {
         let parts = combination.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
         func holds(_ names: String...) -> Bool { parts.dropLast().contains { part in names.contains { part.hasPrefix($0) } } }
-        return pastes(key: parts.last ?? "", modifiers: (holds("control") ? 2 : 0) | (holds("meta") ? 4 : 0) | (holds("shift") ? 8 : 0))
+        return usesClipboard(key: parts.last ?? "", modifiers: (holds("control") ? 2 : 0) | (holds("meta") ? 4 : 0) | (holds("shift") ? 8 : 0))
     }
 
+    /// Whether Chromium may copy, cut or paste at this key, past what the page is kept from
+    /// (CloudPageGuard). It goes by a key's number (Windows' own) or by its name, whichever says so:
+    /// on a Mac Insert with Control or Shift, Delete with Shift, and the keys Copy, Cut and Paste.
     /// `modifiers` as DevTools counts them: 1 Alt, 2 Control, 4 Meta, 8 Shift.
-    static func pastes(key: String, modifiers: Int) -> Bool {
-        switch key.lowercased() {
-        case "v", "keyv": return modifiers & 6 != 0
-        case "insert": return modifiers & 8 != 0
-        case "paste": return true
-        default: return false
-        }
+    static func usesClipboard(key: String, number: Int = 0, modifiers: Int) -> Bool {
+        let key = key.lowercased()
+        if ["copy", "cut", "paste"].contains(key) { return true }
+        // The keypad's 0 and full stop are Insert and Delete.
+        if number == 45 || ["insert", "numpad0"].contains(key) { return modifiers & 14 != 0 }
+        if number == 46 || ["delete", "numpaddecimal"].contains(key) { return modifiers & 8 != 0 }
+        return (number == 86 || ["v", "keyv"].contains(key)) && modifiers & 6 != 0
     }
 
     // MARK: - An answer

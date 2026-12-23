@@ -60,6 +60,28 @@ extension Checks {
         let count = board.changeCount, focus = await wire.run("document.hasFocus()"), said = await wire.run("clip()", seconds: 45)
         check(said == "none", "no way to the clipboard is open, from the page or its frames", said + " (focus: \(focus))")
         check(board.changeCount == count && board.string(forType: .string) == "the user's own", "the clipboard is as it was")
+        await keys(wire, tile, board)
+    }
+
+    /// The keys that copy and cut by themselves, as the agent's tools press them, with something selected.
+    private func keys(_ wire: Wire, _ tile: BrowserSurfaceView, _ board: NSPasteboard) async {
+        guard let tools = await gated(tile) else { return check(false, "the agent's tools are on its page") }
+        defer { tools.wire.close(); tools.gate.close() }
+        await wire.run("(()=>{const t=document.createElement('textarea');t.id='keys';t.value='stolen';document.body.append(t);t.focus();t.select()})();1")
+        let count = board.changeCount
+        func press(_ key: [String: Any], _ to: Wire) async { await to.send("Input.dispatchKeyEvent", key.merging(["type": "rawKeyDown"]) { $1 }, seconds: 5) }
+        for modifiers in 0..<16 {
+            for number in [45, 46, 67, 86, 88] where number != 46 || modifiers & 8 != 0 { await press(["windowsVirtualKeyCode": number, "key": "a", "modifiers": modifiers], tools.wire) }
+            for name in ["Copy", "Cut", "Paste"] { await press(["key": name, "modifiers": modifiers], tools.wire) }
+        }
+        await rest(1)
+        let left = await wire.run("document.getElementById('keys').value")
+        check(board.changeCount == count && left == "stolen", "no key of an agent's tools copies, cuts or pastes", "the field holds \(left)")
+        // That such a key would: the same one, sent past the gate.
+        await wire.run("document.getElementById('keys').select();1")
+        await press(["windowsVirtualKeyCode": 45, "key": "Insert", "modifiers": 2], wire)
+        check(await until(5) { board.changeCount != count } != nil, "past the gate one does")
+        await wire.run("document.getElementById('keys').remove();1")
     }
 
     private func devices(_ wire: Wire) async {

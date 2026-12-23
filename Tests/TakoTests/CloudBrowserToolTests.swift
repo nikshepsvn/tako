@@ -38,8 +38,10 @@ final class CloudBrowserToolTests: XCTestCase {
         XCTAssertNotNil(refusal("upload_file", ["uid": "1", "filePath": "/etc/passwd"]))
         XCTAssertNotNil(refusal("take_heapsnapshot", ["filePath": "x"]))
         XCTAssertNotNil(refusal("click", ["uid": "1", "surprise": true]))
-        for key in ["Meta+V", "Control+v", "Shift+Insert", "Control+Shift+V"] { XCTAssertNotNil(refusal("press_key", ["key": key]), key) }
-        XCTAssertNil(refusal("press_key", ["key": "Shift+V"]))
+        for key in ["Meta+V", "Control+v", "Shift+Insert", "Control+Shift+V", "Control+Insert", "Meta+Insert", "ControlLeft+Insert", "Shift+Delete", "Control+Numpad0", "Copy", "Cut", "Alt+Paste"] {
+            XCTAssertNotNil(refusal("press_key", ["key": key]), key)
+        }
+        for key in ["Shift+V", "Insert", "Delete", "Control+Delete", "Control+C", "Meta+X", "Numpad0"] { XCTAssertNil(refusal("press_key", ["key": key]), key) }
     }
 
     // MARK: - Size
@@ -162,6 +164,23 @@ final class CloudBrowserToolTests: XCTestCase {
         for (method, params) in [("Page.navigate", ["url": "http://localhost:3000"]), ("Runtime.evaluate", ["expression": "1"]), ("Input.dispatchKeyEvent", ["key": "v"])] as [(String, [String: Any])] {
             XCTAssertTrue(gate.fromClient(["id": 12, "method": method, "sessionId": "S1", "params": params]).pass, method)
         }
+    }
+
+    /// Control-Insert copied and Shift-Delete cut, past the page's guard: a box could fill the user's
+    /// clipboard. Chromium goes by the number, whatever name comes with it, or by the name alone.
+    func testNoKeyCopiesCutsOrPastes() {
+        var gate = attachedGate()
+        func passes(_ params: [String: Any]) -> Bool {
+            gate.fromClient(["id": 20, "method": "Input.dispatchKeyEvent", "sessionId": "S1", "params": params.merging(["type": "rawKeyDown"]) { $1 }]).pass
+        }
+        for (number, modifiers) in [(45, 2), (45, 8), (45, 4), (46, 8), (46, 9), (86, 4)] {
+            XCTAssertFalse(passes(["key": "a", "code": "KeyA", "windowsVirtualKeyCode": number, "modifiers": modifiers]), "\(number) with \(modifiers)")
+        }
+        for name in ["Copy", "Cut", "Paste"] { XCTAssertFalse(passes(["key": name]), name) }
+        XCTAssertFalse(passes(["key": "Insert", "modifiers": 2]))
+        XCTAssertFalse(passes(["windowsVirtualKeyCode": 45, "modifiers": "2"]), "what can't be read isn't let through")
+        for params in [["windowsVirtualKeyCode": 45], ["windowsVirtualKeyCode": 46, "modifiers": 2], ["windowsVirtualKeyCode": 67, "key": "c", "modifiers": 4],
+                       ["windowsVirtualKeyCode": 86, "key": "V", "modifiers": 8]] as [[String: Any]] { XCTAssertTrue(passes(params), "\(params)") }
     }
 
     func testAPageCantSpeakForTheBrowserInItsPlace() {

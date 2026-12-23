@@ -172,8 +172,11 @@ struct DevToolsGate {
         case "Input.dispatchKeyEvent":
             // Editor commands run with the Mac's own clipboard.
             if let commands = params["commands"] as? [Any], !commands.isEmpty { return "editor commands aren't available to a cloud agent" }
-            return CloudBrowserTools.pastes(key: params["key"] as? String ?? "", modifiers: params["modifiers"] as? Int ?? 0)
-                ? "pasting would take what the user copied on their Mac" : nil
+            // What isn't a number counts as every modifier, and as the key that copies.
+            func number(_ name: String, otherwise: Int) -> Int { params[name].map { $0 as? Int ?? otherwise } ?? 0 }
+            let held = number("modifiers", otherwise: 15), key = number("windowsVirtualKeyCode", otherwise: 45)
+            let names = [params["key"], params["code"]].compactMap { $0 as? String }
+            return (names + [""]).contains { CloudBrowserTools.usesClipboard(key: $0, number: key, modifiers: held) } ? CloudBrowserTools.clipboardIsTheUsers : nil
         case "Input.dispatchDragEvent":
             let files = (params["data"] as? [String: Any])?["files"] as? [Any] ?? []
             return files.isEmpty ? nil : "files of the Mac can't be dropped on a page"
