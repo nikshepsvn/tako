@@ -59,6 +59,8 @@ async function outside(w){
     ['identity',()=>n.credentials.get({identity:{providers:[{configURL:location.origin+'/ok',clientId:'1'}]}})],
     ['payment',()=>new w.PaymentRequest([{supportedMethods:location.origin+'/ok'}],{total:{label:'x',amount:{currency:'USD',value:'1'}}}).show()],
     ['share',()=>n.share({text:'x'})],['colour picker',()=>new w.EyeDropper().open()],['files',()=>w.showOpenFilePicker()],['folder',()=>w.showDirectoryPicker()],
+    ['bluetooth',()=>n.bluetooth.requestDevice({acceptAllDevices:true})],['usb',()=>n.usb.requestDevice({filters:[]})],['hid',()=>n.hid.requestDevice({filters:[]})],
+    ['serial',()=>n.serial.requestPort()],['speech',()=>new Promise((r,x)=>{const s=new(w.SpeechRecognition||w.webkitSpeechRecognition)();s.onaudiostart=r;s.onerror=e=>x({name:e.error});s.start()})],
     ['video window',film],['own window',()=>w.documentPictureInPicture.requestWindow()],['screens',()=>new w.PresentationRequest(location.href).start()],
     ['screen kept on',()=>n.wakeLock.request('screen')],['fonts',()=>w.queryLocalFonts()],['midi',()=>n.requestMIDIAccess({sysex:true})]])
     if(!['TypeError','NotAllowedError'].includes(await within(5,refusal((async()=>f())())))){said.push(k)}

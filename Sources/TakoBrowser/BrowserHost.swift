@@ -40,9 +40,9 @@ final class BrowserHost {
         configuration.logSeverity = .disable
         configuration.extraCommandLineSwitches = [
             "renderer-process-limit": "6",
-            // Prerender2: pages made where Tako's rules for a page (CloudPageGuard) aren't set.
-            "disable-features": "SpareRendererForSitePerProcess,WebPayments,Prerender2,FencedFrames",
-            "disable-blink-features": outside.joined(separator: ","),
+            // MediaRouter looks for screens on the user's network. Prerender2: pages made where Tako's rules for a page (CloudPageGuard) aren't set.
+            "disable-features": "SpareRendererForSitePerProcess,MediaRouter,WebPayments,Prerender2,FencedFrames",
+            "disable-blink-features": (outside + unexplained).joined(separator: ","),
             "disable-component-update": String?.none,
             // HostedPage is asked instead, which refuses.
             "disable-chrome-login-prompt": String?.none,
@@ -57,6 +57,11 @@ final class BrowserHost {
         "EyeDropperAPI", "FileSystemAccessLocal", "PictureInPicture", "DocumentPictureInPictureAPI", "Presentation", "RemotePlayback", "FencedFrames",
         "FontAccess",
     ]
+
+    /// These use what macOS ends a program for that has no text to say why, and with it every box's browser:
+    /// one call for a Bluetooth device did. The other pickers of devices go with it. (Camera, microphone and
+    /// place are asked for first, and refused before macOS hears of it: HostedPage.)
+    private static let unexplained = ["WebBluetooth", "WebUSB", "WebHID", "Serial", "WebNFC", "ScriptedSpeechRecognition", "UnprefixedSpeechRecognition"]
 
     private func fail(_ problem: String) {
         tell(0, .failed(problem))
