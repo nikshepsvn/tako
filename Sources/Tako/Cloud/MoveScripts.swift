@@ -64,7 +64,7 @@ enum MoveScripts {
       [ -z "$path" ] || fail "submodule $path has commits or stashes that aren't pushed, which Tako can't move yet. Push it first"
       # In git such a file is only a pointer; what it leads to would stay behind.
       { sed 's/^...//' "$scratch/changes"; git log --format= --name-only --no-renames -c -z HEAD --not --remotes=origin | records; } | sed '/^$/d' | tr '\n' '\0' \
-        | git check-attr -z --stdin filter | records | awk 'NR % 3 == 1 { path = $0 } NR % 3 == 0 && $0 != "unspecified" && $0 != "unset" { print path; exit }' > "$scratch/filtered"
+        | git check-attr -z --stdin filter | records | awk 'NR % 3 == 1 { path = $0 } NR % 3 == 0 && $0 != "" && $0 != "unspecified" && $0 != "unset" { print path; exit }' > "$scratch/filtered"
       IFS= read -r path < "$scratch/filtered" && fail "the file $path goes through a git filter such as LFS, which Tako can't move yet. Commit and push it first$why"
       # No file to name, and what git couldn't read isn't known to be all there is.
       [ -z "$unread" ] || fail "git couldn't read the agent's folder: $unread"

@@ -23,7 +23,7 @@ struct GitPrograms: Sendable {
             switch key.kind {
             case .filter:
                 set += [(parts[0], ""), (key.start + ".required", "false")]
-                if key.name != "clean" { filters.insert(key.driver) }
+                if key.name != "clean", let driver = key.driver { filters.insert(driver) }
             case .converter, .merge: set.append((parts[0], "false"))
             // Git asks this one what has changed; MoveGit turns it off itself.
             case .monitor: if Self.isYesOrNo(parts[1]) { continue }
@@ -49,14 +49,16 @@ struct GitPrograms: Sendable {
         var name: String
         /// "filter.lfs"
         var start: String
-        var driver: String
+        /// Any text, also an empty one or one with dots at its end. Nil for "core.editor".
+        var driver: String?
         /// Only a value that begins with "!" is a command.
         var isCommandByMark: Bool
 
         init?(_ key: String) {
-            let parts = key.split(separator: ".").map(String.init)
-            guard parts.count > 1, let first = parts.first, let last = parts.last else { return nil }
-            (name, start, driver) = (last, parts.dropLast().joined(separator: "."), parts.dropFirst().dropLast().joined(separator: "."))
+            guard let opens = key.firstIndex(of: "."), let closes = key.lastIndex(of: ".") else { return nil }
+            let first = String(key[..<opens]), last = String(key[key.index(after: closes)...])
+            (name, start) = (last, String(key[..<closes]))
+            driver = opens < closes ? String(key[key.index(after: opens)..<closes]) : nil
             isCommandByMark = ["alias", "submodule", "credential"].contains(first)
             switch (first, last) {
             case ("filter", "clean"), ("filter", "smudge"), ("filter", "process"): kind = .filter
@@ -78,7 +80,9 @@ struct GitPrograms: Sendable {
         guard !filters.isEmpty else { return }
         let why = "git couldn't make the files that go through a filter"
         func list(_ arguments: [String], input: Data? = nil) throws -> [String] {
-            try MoveGit.run(arguments, at: folder, environment: off, input: input, or: why).split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+            // `filter=` in .gitattributes is an answer that is empty.
+            try MoveGit.run(arguments, at: folder, environment: off, input: input, or: why)
+                .split(separator: 0, omittingEmptySubsequences: false).dropLast().map { String(decoding: $0, as: UTF8.self) }
         }
         // "100644 <id> 0<tab><path>". Links and submodules go through none.
         let files = try list(["ls-files", "-s", "-z"]).filter { $0.hasPrefix("100") }.compactMap { $0.split(separator: "\t", maxSplits: 1).last }
@@ -89,9 +93,11 @@ struct GitPrograms: Sendable {
         // One the agent has changed stays as it is.
         let changed = Set(try list(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"]))
         let paths = stride(from: 0, to: said.count, by: 3).filter { filters.contains(said[$0 + 2]) && !changed.contains(said[$0]) }.map { said[$0] }
+            // A sparse checkout leaves files out on purpose.
+            .filter { (try? FileManager.default.attributesOfItem(atPath: folder + "/" + $0)) != nil }
         guard !paths.isEmpty else { return }
         // Git writes only what isn't there. None of these is behind a link: git has them by this path.
         for path in paths { try FileManager.default.removeItem(atPath: folder + "/" + path) }
-        _ = try MoveGit.run(["checkout", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"], at: folder, input: Data(paths.joined(separator: "\0").utf8), timeout: 600, or: why)
+        _ = try MoveGit.run(["checkout", "-q", "--ignore-skip-worktree-bits", "--pathspec-from-file=-", "--pathspec-file-nul"], at: folder, input: Data(paths.joined(separator: "\0").utf8), timeout: 600, or: why)
     }
 }

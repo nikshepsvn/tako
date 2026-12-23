@@ -183,6 +183,29 @@ final class MoveTrustTests: XCTestCase {
         XCTAssertEqual(scene.agent.askedAbout, [["tools/strip.sh"]])
     }
 
+    /// Such a project couldn't come home at all.
+    func testOddFiltersAndASparseCheckoutComeHome() async throws {
+        let tool = NSTemporaryDirectory() + "tako-filter-\(UUID().uuidString)"
+        try "#!/bin/sh\n[ \"$1\" = clean ] && exec sed s/real/pointer/\nexec sed s/pointer/real/\n".write(toFile: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool)
+        defer { try? FileManager.default.removeItem(atPath: tool) }
+        for name in ["strip", "a.b."] {
+            let config = ["filter.\(name).clean": tool + " clean", "filter.\(name).smudge": tool + " smudge", "filter.\(name).required": "true"]
+            let project = [".gitattributes": "*.nb filter=\(name)\nplain filter=\n", "one.nb": "real one\n", "plain": "x\n", "out/two.nb": "real two\n"]
+            let (scene, _) = try await filtered(config, committed: true, project: project) {
+                $0.mac.git($0.root, "sparse-checkout", "set", "tools")
+                $0.mac.write($1, "NOTES.md", "x\n")
+                $0.mac.write($1, "plain", "changed\n")
+            }
+            let home = scene.agent.spec.workPath
+            XCTAssertEqual(scene.agent.askedAbout, [[]], name)
+            XCTAssertEqual(try String(contentsOfFile: home + "/one.nb", encoding: .utf8), "real one\n", name)
+            XCTAssertEqual(try String(contentsOfFile: home + "/plain", encoding: .utf8), "changed\n", name)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: home + "/out/two.nb"), name)
+            XCTAssertEqual(scene.mac.git(home, "status", "--porcelain").split(separator: "\n").map(String.init), ["M plain", "?? NOTES.md"], name)
+        }
+    }
+
     /// "Clean Up Worktrees" asks git what has changed in each agent's folder, and git asks the filters.
     func testNothingOfTakosLooksIntoAFolderThatWaitsForAYes() async throws {
         let scene = try MoveScene(), ran = scene.mac.folder + "/ran"
