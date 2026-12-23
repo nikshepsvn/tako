@@ -679,7 +679,10 @@ only lends it connections, so the tests run it as it is, on the real `BoxManager
   500 MB to spare (`MoveLimits`). What the box says is checked before anything is fetched; the limits are
   then kept here too, whatever it said.
   What the agent's folder will take is measured by this Mac before a file of it is written (`MoveMeasure`): its
-  commit's files, counted only up to the room there is, and what the patches make, read from the patches.
+  commit's files, counted only up to the room there is, and what the patches make, read from the patches. A patch
+  in any form but the one the box's git writes is refused. Then git puts it all together in an index of its own, and each
+  file counts as large as `.gitattributes` may make it (`ident`, `working-tree-encoding`, line ends). What can't be
+  taken away again after a failure is named on the card. Not measured: what LFS fetches after the yes.
 - *Ending copies.* A copy to be ended is written down first. It is off the list only after a run that
   was asked to end it and worked. When the box never answered a start, the copy may still appear: it
   stays on the list, and `endStragglers` ends it when it shows.

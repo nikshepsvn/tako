@@ -295,8 +295,8 @@ struct MoveLanding: Sendable {
             throw MoveFailure("\(abbreviateHome(path)) or its branch is there already")
         }
         do { try fill(folder) } catch {
-            undo()
-            throw error
+            guard let left = undo() else { throw error }
+            throw MoveFailure("\(error). \(left)")
         }
     }
 
@@ -353,15 +353,36 @@ struct MoveLanding: Sendable {
         // The files come second: git can be set up differently for this folder or branch.
         _ = try MoveGit.run(["worktree", "add", "-q", "--no-checkout", "-b", branch, path, commit], at: root, or: "git couldn't make a folder for the agent")
         let off = try GitPrograms(at: path).off
-        _ = try MoveGit.run(["reset", "-q", "--hard"], at: path, environment: off, or: "git couldn't make a folder for the agent")
-        let why = "the uncommitted changes didn't apply"
-        try apply(folder.appendingPathComponent("changes"), ["--index"], off, at: path, or: why)
+        let why = "the uncommitted changes didn't apply", isWrong = MoveFailure("what arrived isn't what the box has")
+        // First beside the folder, where nothing is written out: is it what the box has, and does it fit?
+        let index = try MoveGit.line(["rev-parse", "--path-format=absolute", "--git-path", "tako-index"], at: path, environment: off, or: why)
+        defer { try? FileManager.default.removeItem(atPath: index) }
+        let beside = off.merging(["GIT_INDEX_FILE": index]) { $1 }
+        _ = try MoveGit.run(["read-tree", commit], at: path, environment: beside, or: why)
+        try MoveMeasure.checkWritten(at: path, beside, root: root, limits)
+        try apply(folder.appendingPathComponent("changes"), beside, at: path, or: why)
+        guard try MoveGit.line(["write-tree"], at: path, environment: beside, or: why) == tree else { throw isWrong }
+        try MoveMeasure.checkWritten(at: path, beside, root: root, limits)
+
+        _ = try MoveGit.run(["reset", "-q", "--hard"], at: path, environment: off, timeout: 600, or: "git couldn't make a folder for the agent")
+        _ = try MoveGit.run(["read-tree", "--reset", "-u", tree], at: path, environment: off, timeout: 600, or: why)
+        try writeOutside(path, off)
         guard try MoveGit.line(["rev-parse", "HEAD"], at: path, environment: off, or: why) == commit, try MoveGit.line(["write-tree"], at: path, environment: off, or: why) == tree,
-              Git.run(["diff", "--quiet", "--no-ext-diff", "--no-textconv"], at: path, environment: off) != nil else { throw MoveFailure("what arrived isn't what the box has") }
+              Git.run(["diff", "--quiet", "--no-ext-diff", "--no-textconv"], at: path, environment: off, timeout: 120) != nil else { throw isWrong }
         _ = try MoveGit.run(["reset", "-q"], at: path, environment: off, or: why)
-        try apply(folder.appendingPathComponent("staged"), ["--cached"], off, at: path, or: "what was staged didn't apply")
+        try apply(folder.appendingPathComponent("staged"), off, at: path, or: "what was staged didn't apply")
         guard try MoveGit.line(["write-tree"], at: path, environment: off, or: why) == staged else { throw MoveFailure("what is staged isn't what the box has staged") }
         dropRefs()
+    }
+
+    /// The changed files that git leaves out as this Mac has only a part of the project (sparse checkout).
+    /// They are on no branch, so the agent would lose them.
+    private func writeOutside(_ path: String, _ off: [String: String]) throws {
+        let why = "the uncommitted changes didn't apply"
+        let missing = try MoveGit.run(["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=d", commit, tree], at: path, environment: off, or: why)
+            .split(separator: 0).filter { (try? FileManager.default.attributesOfItem(atPath: path + "/" + String(decoding: $0, as: UTF8.self))) == nil }
+        guard !missing.isEmpty else { return }
+        _ = try MoveGit.run(["checkout-index", "-q", "-z", "--stdin", "--ignore-skip-worktree-bits"], at: path, environment: off, input: Data(missing.joined(separator: [0])), or: why)
     }
 
     private func dropRefs() {
@@ -371,19 +392,30 @@ struct MoveLanding: Sendable {
     /// Whether the folder is the one this made: nothing else is on its branch.
     private func isOwn(_ place: String) -> Bool { Git.run(["symbolic-ref", "-q", "HEAD"], at: place) == "refs/heads/" + branch }
 
-    private func apply(_ patch: URL, _ options: [String], _ off: [String: String], at path: String, or why: String) throws {
+    /// To the index alone.
+    private func apply(_ patch: URL, _ environment: [String: String], at path: String, or why: String) throws {
         guard let size = try FileManager.default.attributesOfItem(atPath: patch.path)[.size] as? Int, size > 0 else { return }
-        _ = try MoveGit.run(["apply", "--binary", "--whitespace=nowarn"] + options + [patch.path], at: path, environment: off, or: why)
+        _ = try MoveGit.run(["apply", "--cached", "--binary", "--whitespace=nowarn", patch.path], at: path, environment: environment, or: why)
     }
 
-    /// Only for a folder this made, in which no agent has worked.
-    func undo() {
-        // Twice, as it may be locked.
-        for place in [aside, path] where isOwn(place) { _ = Git.run(["worktree", "remove", "--force", "--force", place], at: root) }
+    /// Only for a folder this made, in which no agent has worked. Returns what couldn't be taken away.
+    func undo() -> String? {
+        let places = [aside, path].filter(isOwn)
+        for place in places {
+            // Git may still look for it where it was made.
+            _ = Git.run(["worktree", "repair", place], at: root)
+            // Twice, as it may be locked. A large one takes minutes.
+            _ = Git.run(["worktree", "remove", "--force", "--force", place], at: root, timeout: 900)
+        }
         rmdir((aside as NSString).deletingLastPathComponent)
+        defer { dropRefs() }
+        // `git worktree remove` can stop halfway, with the folder no longer git's.
+        if let stays = places.first(where: FileManager.default.fileExists) {
+            return "Tako couldn't take away what had arrived here: \(abbreviateHome(stays)) on branch \(branch). It is a copy, so you can delete it"
+        }
         _ = Git.run(["branch", "-D", branch], at: root)
         // Each only while it is what this put there.
         for extra in extras where !extra.isHere { _ = Git.run(["update-ref", "-d", "refs/heads/" + extra.branch, extra.id], at: root) }
-        dropRefs()
+        return nil
     }
 }

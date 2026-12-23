@@ -106,6 +106,8 @@ final class CloudMove {
     private(set) var branches: String?
     /// What a move that failed couldn't take off the box again, for the user.
     private(set) var left: String?
+    /// What a move home that failed couldn't take away here.
+    private var stays: String?
 
     struct Crash: Error {}
 
@@ -365,7 +367,9 @@ final class CloudMove {
         do { return try await bringHome(plan, env, shell) } catch let error as Crash {
             throw error
         } catch {
-            left = record.words(for: await places.undo(record, env))
+            let onBox = record.words(for: await places.undo(record, env))
+            left = [onBox, stays].compactMap { $0 }.joined(separator: ". ")
+            if left?.isEmpty == true { left = nil }
             throw error
         }
     }
@@ -435,9 +439,10 @@ final class CloudMove {
                 agent.relaunch(as: old)
             }
             // Nobody worked in it: what is there is still on the box. Its conversation is kept aside.
-            await Task.detached {
-                landing.undo()
+            stays = await Task.detached {
+                let stays = landing.undo()
                 for copy in MoveTalk.others(id: id, workFolder: "", root: history.root) { try? MoveTalk.setAside(copy) }
+                return stays
             }.value
             throw error
         }

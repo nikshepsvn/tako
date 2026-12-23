@@ -450,11 +450,103 @@ final class MoveHomeTests: XCTestCase {
         XCTAssertEqual(try size(text), text.utf8.count + 4096)
         let binary = "diff --git a/x b/x\nGIT binary patch\nliteral 900\nzabc\n\nliteral 800\nzabc\n"
         XCTAssertEqual(try size(binary), binary.utf8.count + 4096 + 900)
+        // An empty file, one whose mode changed, a line without its end, one of the text that looks like a header.
+        let more = """
+        diff --git a/e b/e
+        new file mode 100644
+        index 0000000..e69de29
+        diff --git a/m b/m
+        old mode 100644
+        new mode 100755
+        diff --git a/t b/t
+        index 1..2 100644
+        --- a/t
+        +++ b/t
+        @@ -1,3 +1,3 @@ func x() {
+         a
+
+        --- old
+        +++ new
+        \\ No newline at end of file
+        @@ -9 +9,0 @@
+        -diff --git a/z b/z
+        diff --git a/x b/x
+        index 1..2
+
+        """
+        XCTAssertEqual(try size(more), more.utf8.count + 4 * 4096)
+        let plain = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
+        for bad in [plain, "Index: x\n" + plain, text + plain, text + "words\n", text.replacingOccurrences(of: "-1 +1", with: "-1 +1,2"), binary + "\n" + plain,
+                    text.replacingOccurrences(of: "@@ -1 +1 @@", with: "@@ -1 +0,0 @@"), "diff --git a/x b/x\nsimilarity index 100%\ncopy from y\ncopy to x\n",
+                    "diff --git a/x b/x\n--- a/x\n+++ b/x\n", text.replacingOccurrences(of: "-1 +1", with: "-1 +99999999999999999999"), "\n" + text] {
+            XCTAssertThrowsError(try size(bad), bad)
+        }
         for bad in ["literal +5", "literal -5", "literal  5", "literal 5x", "literal 99999999999999999999", "literal 1001", "delta 4\nzzz", "delta 4",
                     "copy from a", "rename from a"] {
             XCTAssertThrowsError(try size("diff --git a/x b/x\nGIT binary patch\n\(bad)\n"), bad)
         }
         XCTAssertThrowsError(try size("GIT binary patch\nliteral 600\nz\nGIT binary patch\nliteral 600\nz\n"), "together")
+    }
+
+    /// `ident` writes 47 bytes for four, and UTF-32 four for one. The box says its folder takes nothing.
+    func testWhatGitMakesOfTheFilesIsMeasured() async throws {
+        for attributes in ["ids.txt ident working-tree-encoding=UTF-32LE\n", "ids.txt ident\n", "ids.txt working-tree-encoding=UTF-32LE\n"] {
+            for isCommitted in [true, false] {
+                let scene = try MoveScene()
+                let (cloud, place) = try await moved(scene)
+                scene.box.stub("awk", "case \"$*\" in *'$4'*) cat > /dev/null; echo 0;; *) exec /usr/bin/awk \"$@\";; esac")
+                scene.mac.write(place, "ids.txt", String(repeating: "$Id$\n", count: 200_000))
+                scene.mac.git(place, "add", "ids.txt")
+                scene.mac.write(place, ".gitattributes", attributes)
+                scene.mac.git(place, "add", ".gitattributes")
+                // As the folder has them.
+                try FileManager.default.removeItem(atPath: place + "/ids.txt")
+                scene.mac.git(place, "checkout", "--", "ids.txt")
+                if isCommitted { scene.mac.git(place, "commit", "-q", "-m", "ids") }
+                scene.limits.room = { _ in 3_500_000 }
+                await refused(scene, from: cloud, "this Mac has 3.5 MB free")
+                scene.limits.room = { _ in 1_000_000_000 }
+                let home = try await scene.move(from: cloud)
+                XCTAssertEqual(FileManager.default.contents(atPath: home.workPath + "/ids.txt"), FileManager.default.contents(atPath: place + "/ids.txt"), attributes)
+            }
+        }
+        let scene = try MoveScene()
+        let (cloud, place) = try await moved(scene)
+        scene.mac.write(place, "sub/.GitAttributes", "* ident\n")
+        await refused(scene, from: cloud, "sub/.GitAttributes can't be told from .gitattributes")
+    }
+
+    /// This Mac may have a part of the project only.
+    func testChangesOutsideASparseCheckoutComeHome() async throws {
+        let scene = try MoveScene()
+        for name in ["in/a", "out/a", "out/b"] { scene.mac.write(scene.folder, name, "one\n") }
+        scene.mac.git(scene.folder, "add", "-A")
+        scene.mac.git(scene.folder, "commit", "-q", "-m", "parts")
+        let (cloud, place) = try await moved(scene)
+        scene.mac.git(scene.root, "sparse-checkout", "set", "in")
+        scene.mac.write(place, "out/a", "two\n")
+        scene.mac.write(place, "out/new", "three\n")
+        scene.mac.write(place, "in/a", "four\n")
+        let home = try await scene.move(from: cloud).workPath
+        for (name, text) in [("out/a", "two\n"), ("out/new", "three\n"), ("in/a", "four\n")] { XCTAssertEqual(try? String(contentsOfFile: home + "/" + name, encoding: .utf8), text, name) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home + "/out/b"), "as in the project's own folder")
+        XCTAssertEqual(scene.mac.git(home, "status", "--porcelain").split(separator: "\n").count, 3)
+    }
+
+    func testWhatCantBeTakenAwayHereIsSaid() async throws {
+        let scene = try MoveScene()
+        scene.mac.write(scene.folder, ".claude/settings.json", "{}\n")
+        let (cloud, place) = try await moved(scene)
+        scene.mac.write(place, ".claude/settings.json", "{\"model\": \"x\"}\n")
+        scene.agent.allows = false
+        var stuck = ""
+        scene.agent.onAsk = { [unowned scene] in
+            stuck = scene.root + "/.git/tako-landing/" + (scene.current?.record.new?.worktreeName ?? "")
+            try? FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: stuck + "/.claude")
+        }
+        do { _ = try await scene.move(from: cloud); XCTFail("it moved") } catch {}
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stuck + "/.claude")
+        XCTAssertEqual(scene.current?.left?.contains("couldn't take away what had arrived here: \(abbreviateHome(stuck))"), true, scene.current?.left ?? "-")
     }
 
     /// Ten folders in each of nine levels, all the same one: a billion files in ten small objects.

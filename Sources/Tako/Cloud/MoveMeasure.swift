@@ -29,45 +29,157 @@ enum MoveMeasure {
         guard let bytes = Int(answer) else { throw MoveFailure("git couldn't read commit \(commit.prefix(8))") }
         return bytes
     }
+
+    /// Whether what an index holds fits on the disk as git will write it: `.gitattributes` can make a file
+    /// many times larger on the way. `environment`: names that index. It has been measured by the above.
+    static func checkWritten(at folder: String, _ environment: [String: String], root: String, _ limits: MoveLimits) throws {
+        let why = "Tako couldn't tell how large the agent's folder is"
+        func list(_ arguments: [String], input: Data? = nil) throws -> [String] {
+            // An answer can be empty in the middle.
+            try MoveGit.run(arguments, at: folder, environment: environment, input: input, or: why)
+                .split(separator: 0, omittingEmptySubsequences: false).dropLast().map { String(decoding: $0, as: UTF8.self) }
+        }
+        let tree = try MoveGit.line(["write-tree"], at: folder, environment: environment, or: why)
+        // "100644 blob <id>    <size><tab><path>"; a submodule has no size.
+        let sizes: [(path: String, size: Int)] = try list(["ls-tree", "-r", "-l", "-z", tree]).map { entry in
+            let parts = entry.split(separator: "\t", maxSplits: 1), size = parts.first?.split(separator: " ").last
+            guard parts.count == 2, let size, let bytes = size == "-" ? 0 : Int(size) else { throw MoveFailure(why) }
+            return (String(parts[1]), bytes)
+        }
+        // This disk may take it for `.gitattributes`, which git then reads from there and not from the index.
+        if let odd = sizes.first(where: { $0.path.split(separator: "/").contains(where: looksLikeAttributes) }) {
+            throw MoveFailure("\(BoxText.printable(odd.path)) can't be told from .gitattributes on this Mac. Rename it first")
+        }
+        let grows = try growth(list(["check-attr", "--cached", "-z", "--stdin", "ident", "working-tree-encoding", "eol"], input: Data(sizes.map(\.path).joined(separator: "\0").utf8)),
+                               marked: { try marked(at: folder, environment) })
+        let endsLines = [("core.autocrlf", "true"), ("core.eol", "crlf")].contains { Git.run(["config", "--get", $0.0], at: folder, environment: environment)?.lowercased() == $0.1 }
+        var sum = 0
+        for (path, size) in sizes {
+            let (bytes, isTooMuch) = size.multipliedReportingOverflow(by: grows[path, default: 1] * (endsLines ? 2 : 1))
+            guard !isTooMuch, bytes < 1 << 50 else { throw limits.tooFull(root, for: "the agent's folder") }
+            sum += bytes + 4096
+        }
+        try limits.check(files: sum, root: root)
+    }
+
+    /// How many times larger each file can get. `said`: path, attribute, value, and so on.
+    private static func growth(_ said: [String], marked: () throws -> Set<String>) throws -> [String: Int] {
+        guard said.count % 3 == 0 else { throw MoveFailure("git couldn't say what it does to the agent's files") }
+        var grows: [String: Int] = [:], withIdent: [String] = []
+        for at in stride(from: 0, to: said.count, by: 3) where !["unspecified", "unset", ""].contains(said[at + 2]) {
+            switch said[at + 1] {
+            case "ident": withIdent.append(said[at])
+            // UTF-32 has four bytes for one; other encodings spell a letter out.
+            case "working-tree-encoding": grows[said[at], default: 1] *= 8
+            default: if said[at + 2] == "crlf" { grows[said[at], default: 1] *= 2 }
+            }
+        }
+        guard !withIdent.isEmpty else { return grows }
+        let marked = try marked()
+        // Four bytes, "$Id$", become up to 71.
+        for path in withIdent where marked.contains(path) { grows[path, default: 1] *= 18 }
+        return grows
+    }
+
+    /// The files that have a place for `ident` to fill in.
+    private static func marked(at folder: String, _ environment: [String: String]) throws -> Set<String> {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: Git.executable)
+        process.arguments = ["-C", folder, "grep", "--cached", "--no-recurse-submodules", "--no-textconv", "-a", "-l", "-z", "-F", "-e", "$Id"]
+        process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
+        let said = try ChildProcess.run(process, timeout: 300)
+        // 1: there are none.
+        guard said.succeeded || (said.exitCode == 1 && !said.timedOut) else { throw MoveFailure("git couldn't search the agent's files") }
+        return Set(said.output.split(separator: 0).map { String(decoding: $0, as: UTF8.self) })
+    }
+
+    private static func looksLikeAttributes(_ name: Substring) -> Bool {
+        guard name != ".gitattributes" else { return false }
+        // Some disks leave out letters that can't be seen.
+        let seen = String(String.UnicodeScalarView(name.unicodeScalars.filter { !$0.properties.isDefaultIgnorableCodePoint }))
+        return seen.uppercased() == ".GITATTRIBUTES"
+    }
 }
 
 /// The size of what a patch makes, read from the patch. Strict: git would take a number in more ways than
-/// one, and what Tako can't read for sure it doesn't let git apply.
+/// one, and more kinds of patches than the box makes. What Tako can't read for sure it doesn't let git apply.
 enum MovePatch {
     /// The bytes it can add to a folder. Throws when its binary files are over `limit`, as they are or as
     /// they were: git keeps both in memory.
     static func size(_ file: URL, limit: Int) throws -> Int {
         let patch = try Data(contentsOf: file, options: .mappedIfSafe)
         return try patch.withUnsafeBytes { bytes in
-            var lines = Lines(bytes), files = 0, isNew = true
-            var (made, before) = (0, 0)
+            var lines = Lines(bytes), files = 0, made = 0, before = 0
             while let line = lines.next() {
-                // The lines of a text file all begin with a space, a plus, a minus or a backslash.
-                guard let first = line.first, "dGlcr".utf8.contains(first) else { continue }
-                let text = String(decoding: line.prefix(64), as: UTF8.self)
-                if text.hasPrefix("diff --git ") { (files, isNew) = (files + 1, true) }
-                if text.hasPrefix("GIT binary patch") { isNew = true }
-                // Tako's own patches have none, and each would be a file for a hundred bytes.
-                if text.hasPrefix("copy ") || text.hasPrefix("rename ") { throw unreadable }
-                guard let bytes = try binary(text, &lines) else { continue }
-                if isNew { made += bytes } else { before += bytes }
-                isNew = false
-                guard bytes <= limit, made <= limit, before <= limit else {
-                    throw MoveFailure("the agent's uncommitted changes are too large: Tako brings \(MoveLimits.size(limit)) home at most. Push the work, or delete large files that git doesn't need")
+                guard starts(line, "diff --git ") else { throw unreadable }
+                files += 1
+                // No copies or renames: Tako's own patches have none, and each would be a file for a hundred bytes.
+                while let next = lines.peek(), headers.contains(where: { starts(next, $0) }) { _ = lines.next() }
+                guard let next = lines.peek(), !starts(next, "diff --git ") else { continue }
+                if next.elementsEqual("GIT binary patch".utf8) {
+                    _ = lines.next()
+                    guard let new = try binary(&lines) else { throw unreadable }
+                    let old = try binary(&lines) ?? 0
+                    (made, before) = (made + new, before + old)
+                    guard made <= limit, before <= limit else {
+                        throw MoveFailure("the agent's uncommitted changes are too large: Tako brings \(MoveLimits.size(limit)) home at most. Push the work, or delete large files that git doesn't need")
+                    }
+                } else {
+                    for start in ["--- ", "+++ "] { guard let name = lines.next(), starts(name, start) else { throw unreadable } }
+                    repeat { try skipHunk(&lines) } while lines.peek().map { starts($0, "@@ ") } ?? false
                 }
             }
             return patch.count + files * 4096 + made
         }
     }
 
+    /// What may stand between a file's first line and its changes.
+    private static let headers = ["old mode ", "new mode ", "deleted file mode ", "new file mode ", "index "]
+
+    private static func starts(_ line: Slice<UnsafeRawBufferPointer>, _ text: String) -> Bool { line.starts(with: text.utf8) }
+
+    /// "@@ -3,4 +3,5 @@", then as many lines as that says.
+    private static func skipHunk(_ lines: inout Lines) throws {
+        let parts = lines.next().map { String(decoding: $0.prefix(100), as: UTF8.self).split(separator: " ", omittingEmptySubsequences: false) } ?? []
+        guard parts.count >= 4, parts[0] == "@@", parts[3] == "@@", var old = count(parts[1], "-"), var new = count(parts[2], "+") else { throw unreadable }
+        while old > 0 || new > 0 {
+            guard let line = lines.next() else { throw unreadable }
+            switch line.first {
+            // Git can be set up to leave the space out of an empty line.
+            case nil, UInt8(ascii: " "): (old, new) = (old - 1, new - 1)
+            case UInt8(ascii: "-"): old -= 1
+            case UInt8(ascii: "+"): new -= 1
+            case UInt8(ascii: "\\"): break
+            default: throw unreadable
+            }
+            guard old >= 0, new >= 0 else { throw unreadable }
+        }
+        while let line = lines.peek(), line.first == UInt8(ascii: "\\") { _ = lines.next() }
+    }
+
+    /// The lines of "-3,4"; "-3" is one.
+    private static func count(_ range: Substring, _ sign: Character) -> Int? {
+        let numbers = range.dropFirst().split(separator: ",", omittingEmptySubsequences: false)
+        guard range.first == sign, (1...2).contains(numbers.count), numbers.allSatisfy({ number($0) != nil }) else { return nil }
+        return numbers.count == 2 ? number(numbers[1]) : 1
+    }
+
+    private static func number(_ digits: Substring) -> Int? {
+        guard !digits.isEmpty, digits.utf8.allSatisfy({ (48...57).contains($0) }), let number = Int(digits), number < 1 << 40 else { return nil }
+        return number
+    }
+
     private static let unreadable = MoveFailure("Tako couldn't tell how large the agent's uncommitted changes are")
 
-    /// The size of the file that a "literal" or "delta" line begins; nil for any other line.
-    private static func binary(_ line: String, _ lines: inout Lines) throws -> Int? {
-        guard let kind = ["literal ", "delta "].first(where: line.hasPrefix) else { return nil }
-        let digits = line.dropFirst(kind.count)
-        guard digits.utf8.allSatisfy({ (48...57).contains($0) }), let size = Int(digits), size < 1 << 40 else { throw unreadable }
-        return kind == "literal " ? size : try size + delta(lines)
+    /// The size of the file that a "literal" or "delta" line begins, whose lines end with an empty one;
+    /// nil when something else is next.
+    private static func binary(_ lines: inout Lines) throws -> Int? {
+        guard let line = lines.peek(), let kind = ["literal ", "delta "].first(where: { starts(line, $0) }) else { return nil }
+        _ = lines.next()
+        guard let size = number(Substring(String(decoding: line.prefix(64), as: UTF8.self)).dropFirst(kind.count)) else { throw unreadable }
+        let whole = kind == "literal " ? size : try size + delta(lines)
+        while let line = lines.next(), !line.isEmpty {}
+        return whole
     }
 
     /// What a delta makes: it says so in its second number, after the size of what it starts from.
@@ -121,6 +233,11 @@ enum MovePatch {
         private let bytes: UnsafeRawBufferPointer
         private var at = 0
         init(_ bytes: UnsafeRawBufferPointer) { self.bytes = bytes }
+
+        func peek() -> Slice<UnsafeRawBufferPointer>? {
+            var lines = self
+            return lines.next()
+        }
 
         mutating func next() -> Slice<UnsafeRawBufferPointer>? {
             guard at < bytes.count, let base = bytes.baseAddress else { return nil }
