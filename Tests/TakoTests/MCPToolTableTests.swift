@@ -181,7 +181,7 @@ private extension Result {
 /// chrome-devtools-mcp's tools as captured in Sources/ht, which tests can't import.
 func capturedBrowserTools(file: StaticString = #filePath) throws -> [[String: Any]] {
     let source = URL(fileURLWithPath: "\(file)").deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        .appendingPathComponent("Sources/ht/BrowserMCPTools.swift")
+        .appendingPathComponent("Sources/Shared/BrowserMCPTools.swift")
     let text = try String(contentsOf: source, encoding: .utf8)
     let start = try XCTUnwrap(text.range(of: "#\"\"\"\n")), end = try XCTUnwrap(text.range(of: "\n\"\"\"#"))
     let capture = try JSONSerialization.jsonObject(with: Data(text[start.upperBound..<end.lowerBound].utf8)) as? [String: Any]

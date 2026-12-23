@@ -26,7 +26,7 @@ let package = Package(
         .target(
             name: "CCefAppKit",
             publicHeadersPath: "include",
-            linkerSettings: [.linkedFramework("AppKit")]
+            linkerSettings: [.linkedFramework("AppKit"), .linkedLibrary("bsm")]
         ),
         // Core Swift wrapper over the CEF C API.
         .target(

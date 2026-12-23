@@ -19,32 +19,32 @@ extension SessionStore {
             note = place.note
         }
         // Nothing may come between these two: the agent is counted by its place, then by itself.
-        if let box = prepared.spec.cloudBox { BoxPlaces.shared.arrived(on: box) }
+        if let box = prepared.spec.cloudBox { BoxPlaces.shared.arrived(on: box, agent: prepared.spec.id) }
         let session = launch(prepared)
         if let note { session.record(.note, note) }
         return session
     }
 
     /// Nil when the folder has no project; the pane then says what is wrong with it.
-    private func place(_ spec: LaunchSpec) async -> (slot: BoxSlot, note: String?)? {
+    func place(_ spec: LaunchSpec) async -> (slot: BoxSlot, note: String?)? {
         let folder = expandTilde(spec.cwd)
         guard let root = await Task.detached(operation: { GitInspector.query(folder)?.mainRoot }).value else { return nil }
         let project = CloudProject(root: root, name: (root as NSString).lastPathComponent), places = BoxPlaces.shared
         // Settled before: nobody agreed to a box for this one, or the user did for several at once.
         let agreed = CloudSessions.isJoining(spec.id) ? 0 : places.takeAgreed(for: spec.id)
         while true {
-            switch await places.place(project, atMost: agreed ?? places.allowance(project)) {
+            switch await places.place(project, atMost: agreed ?? places.allowance(project), for: spec.id) {
             case .box(let slot): return (slot, nil)
             case .unavailable(let why):
-                return (await places.crowd(project), Self.shares(because: why))
+                return (await places.crowd(project, for: spec.id), Self.shares(because: why))
             case .full(let count):
                 let mayAsk = agreed == nil && !isPhoneModeOn && count < CloudProject.mostBoxes
                 // Not when another agent got its yes meanwhile: the box that is in use now is one to go to.
                 if mayAsk, let why = await places.refusal(), !places.isAllowed(more: count, project) {
-                    return (await places.crowd(project), Self.shares(because: why))
+                    return (await places.crowd(project, for: spec.id), Self.shares(because: why))
                 }
                 guard mayAsk, await userWantsBox(project, beside: count, for: spec.id) else {
-                    return (await places.crowd(project), count > 0 ? "It shares a box that is already full, so it may be slow." : nil)
+                    return (await places.crowd(project, for: spec.id), count > 0 ? "It shares a box that is already full, so it may be slow." : nil)
                 }
                 places.allow(count + 1, project)
             }

@@ -11,6 +11,8 @@
 #     LIVE_TEN=1   instead: ten agents at once, on the three boxes Tako picks for them
 #     LIVE_LINK=1  instead: approvals, MCP calls, the Mac's sleep, mosh, a killed link, a taken port, a Tako
 #                  that crashes and starts again; one box
+#     LIVE_MOVE=1  instead: an agent on this Mac moves to the box, works there and comes back, after two moves
+#                  that fail and one refused; one box. A stand-in takes Claude's place here too
 #     LIVE_BIG=1   instead: two agents in a big project with 1.2 GB of files git doesn't know; one box
 #     LIVE_SEARCH=1  also, alone or with LIVE_COLD: times the two looks for unpushed work beside a real node_modules; 4 minutes longer
 set -eu
@@ -20,13 +22,14 @@ W="${HARNESS_DIR:-${TMPDIR:-/tmp}/tako-cloud-harness}"
 mkdir -p "$W/Sources/Tako" "$W/Sources/GhosttyKit" "$W/Sources/XCTest" "$W/Sources/Runner" "$W/Sources/FeaturesLive"
 ln -sfn "$ROOT/Sources/Tako" "$W/Sources/Tako/Tako"
 ln -sfn "$ROOT/Sources/Shared" "$W/Sources/Tako/Shared"
+ln -sfn "$ROOT/Sources/BrowserWire" "$W/Sources/Tako/BrowserWire"
 if [ ! -f "$W/Sources/GhosttyKit/ghostty.h" ]; then
   curl -sSf -o "$W/Sources/GhosttyKit/ghostty.h" https://raw.githubusercontent.com/ghostty-org/ghostty/v1.3.1/include/ghostty.h
 fi
 printf 'module GhosttyKit {\n  header "ghostty.h"\n  export *\n}\n' > "$W/Sources/GhosttyKit/module.modulemap"
 cp "$H/XCTestShim.swift" "$W/Sources/XCTest/XCTest.swift"
 cp "$H/FeaturesLive.swift" "$W/Sources/FeaturesLive/main.swift"
-cp "$H/FeaturesSupport.swift" "$H/FeaturesLink.swift" "$W/Sources/FeaturesLive/"
+cp "$H/FeaturesSupport.swift" "$H/FeaturesLink.swift" "$H/FeaturesMove.swift" "$W/Sources/FeaturesLive/"
 rm -f "$W"/Sources/Runner/*Tests.swift
 for t in BoatProviderTests BoxManagerTests CloudTransportTests BoxBootstrapTests CloudBridgeTests CloudSafetyTests CloudFastTests CloudSetupTests BridgeTests BoxPortsTests SwarmTests BoxListTests BoxWorkTests ProjectBoxesTests BoxSignInTests CloudSignInsTests CarrySupport CarryEnvTests CarryWorkTests CarryLimitsTests CarrySecretsTests CarrySetupTests GitHubAccessTests GitFixture ChromeHelperTests MessagingTestSupport; do
   ln -sfn "$ROOT/Tests/TakoTests/$t.swift" "$W/Sources/Runner/$t.swift"

@@ -7,7 +7,7 @@ import XCTest
 @MainActor
 final class CarryLimitsTests: XCTestCase {
     private func refusal(_ scene: CarryScene, _ limits: LocalWork.Limits = .init()) -> String? {
-        guard case .refused(let why) = LocalWork.pack(scene.root, base: "main", limits: limits) else { return nil }
+        guard case .refused(let why, _) = LocalWork.pack(scene.root, base: "main", limits: limits) else { return nil }
         return why
     }
 
@@ -113,6 +113,7 @@ final class CarryLimitsTests: XCTestCase {
     /// Return in the pane, or a new agent beside it: the same work is as much too much as before.
     func testARefusalIsRememberedUntilTheWorkChanges() async throws {
         let scene = try CarryScene()
+        for name in ["one.conf", "two.conf"] { scene.mac.commit(scene.root, name, "ok\n") }
         scene.mac.git(scene.root, "config", "filter.slow.clean", "/bin/sleep 30")
         scene.mac.write(scene.root, ".gitattributes", "*.slow filter=slow\n")
         scene.mac.write(scene.root, "one.slow", "x\n")
@@ -124,10 +125,22 @@ final class CarryLimitsTests: XCTestCase {
             let begun = ProcessInfo.processInfo.systemUptime
             return (LocalWork.find(root: scene.root, base: "main", limits: limits, refusals: refusals), ProcessInfo.processInfo.systemUptime - begun)
         }
+        func hide(_ name: String) {
+            scene.mac.git(scene.root, "update-index", "--assume-unchanged", name)
+            scene.mac.write(scene.root, name, "local\n")
+        }
+        func named(_ outcome: LocalWork.Outcome) -> [String] { if case .refused(_, let leftOut) = outcome { leftOut.map(\.path) } else { ["not refused"] } }
+        hide("one.conf")
         let first = look(), second = look()
         guard case .refused = first.outcome else { return XCTFail("\(first)") }
         XCTAssertGreaterThan(first.seconds, 2.9)
         XCTAssertEqual(second.outcome, first.outcome)
+        XCTAssertEqual(named(second.outcome), ["one.conf"])
+        // Git says nothing of it, so the refusal is still the remembered one.
+        hide("two.conf")
+        let third = look()
+        XCTAssertEqual(named(third.outcome), ["one.conf", "two.conf"])
+        XCTAssertLessThan(third.seconds, 2.9)
         XCTAssertLessThan(second.seconds, 2.9)
         // Slowness may pass by itself.
         clock.advance(minutes: 11)
@@ -141,6 +154,21 @@ final class CarryLimitsTests: XCTestCase {
         guard case .refused = look().outcome else { return XCTFail("it was sent") }
         scene.mac.write(scene.root, "new.txt", "x\n")
         guard case .work = look().outcome else { return XCTFail("it is little enough now") }
+    }
+
+    func testEditsGitIsToldToIgnoreAreNamedWithEveryRefusal() async throws {
+        let scene = try CarryScene()
+        scene.mac.commit(scene.root, "conf.txt", "ok\n")
+        scene.mac.git(scene.root, "update-index", "--skip-worktree", "conf.txt")
+        scene.mac.write(scene.root, "conf.txt", "local\n")
+        scene.mac.write(scene.root, "new.txt", String(repeating: "x", count: 2000))
+        scene.carry.workLimits.total = 1000
+        for name in ["one", "two"] {
+            try await scene.start(scene.plan(name))
+            XCTAssertEqual(scene.notes.count, 2, "\(scene.notes)")
+            XCTAssertTrue(scene.notes.first?.hasPrefix("This Mac's unpushed work can't go to the box: ") == true, "\(scene.notes)")
+            XCTAssertEqual(scene.notes.last, "Left on this Mac, not on the box: conf.txt (git is told to ignore changes to it).")
+        }
     }
 
     /// The pane says what this Mac is busy with; the box does nothing meanwhile.

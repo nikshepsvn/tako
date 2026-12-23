@@ -134,6 +134,20 @@ final class GitHubAccessTests: XCTestCase {
     }
 
     @MainActor
+    func testAMoveStoppedDuringTheLookIsNotAskedAbout() async {
+        let made = Fixture(.needsSignIn)
+        made.consent.look = { _ in
+            while !Task.isCancelled { await Task.yield() }
+            return .needsSignIn
+        }
+        let start = made.start()
+        start.cancel()
+        let why = await start.value
+        XCTAssertNotNil(why)
+        XCTAssertTrue(made.questions.isEmpty)
+    }
+
+    @MainActor
     func testTheQuestionGoesWhenTheLastPaneThatWaitsIsClosed() async {
         let made = Fixture(.needsSignIn)
         let one = made.start("1"), two = made.start("2")

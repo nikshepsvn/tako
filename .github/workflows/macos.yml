@@ -102,7 +102,7 @@ jobs:
           set -o pipefail
           xcodebuild -project Tako.xcodeproj -scheme Tako -configuration Debug \
             -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO test 2>&1 \
-            | tee test.log | grep -E "error:|Test Case .* failed|Executed|TEST (SUCCEEDED|FAILED)" || true
+            | tee test.log | grep -E "error:|^NOTE |Test Case .* failed|Executed|TEST (SUCCEEDED|FAILED)" || true
           grep -q "TEST SUCCEEDED" test.log
 
       - name: Upload interface captures

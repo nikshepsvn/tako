@@ -134,6 +134,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     @Published var signInNeeded = false
     /// Being taken to another account: its CLI is ending and nothing may be typed or reported.
     private(set) var isMoving = false
+    /// On its way to a cloud box or back (SessionStore+CloudMove). Its messages wait meanwhile.
+    @Published var cloudMove: CloudMoveProgress?
 
     /// It is at work again, or somewhere else: what stopped it, and a scheduled continue, are past.
     func forgetFailure() {
@@ -151,12 +153,20 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Relaunched from sleep and not yet at its prompt; keystrokes wait in `wakeDraft`.
     @Published private(set) var isWaking = false
     /// What the user typed while it slept or woke, put in the agent's prompt once it is ready.
-    private var wakeDraft = ""
+    private var wakeDraft = "" {
+        didSet { if wakeDraft != oldValue { store?.keepTyped(wakeDraft, of: self) } }
+    }
     /// The screen text when it fell asleep, for readers (the terminal itself now holds a shell).
     private(set) var asleepScreen: String?
 
     /// Whether the agent CLI process has been seen running in this terminal.
     var agentProcessSeen = false
+    /// Started again by a move (CloudMove): it was at rest when it left, and has been given nothing
+    /// to do since. What it was asked before is no sign of work.
+    var cameAtRest = false
+    /// What a CLI that is up and shows its prompt is doing, before its first hook says so.
+    var stateOnceUp: AgentState { !cameAtRest && timeline.contains { $0.kind == .prompt } ? .working : .idle }
+
     private(set) var createdAt = Date()
     /// Hook ordering: events stamped earlier than the newest applied one are stale.
     var lastHookSentAt: UInt64 = 0
@@ -255,8 +265,11 @@ final class TerminalSession: ObservableObject, Identifiable {
     private func bindBrowser() {
         guard let browser = surface as? BrowserSurfaceView else { return }
         browser.onStop = { [weak self] stop in self?.record(.note, stop.title + ": " + stop.detail) }
-        browser.onNavigate = { [weak self] url, title in
+        browser.cloudPage?.onNote = { [weak self] in self?.record(.note, $0) }
+        browser.onNavigate = { [weak self, unowned browser] url, title in
             guard let self else { return }
+            // A cloud browser's own empty page says nothing of where it will reopen.
+            if CloudBrowserPage.isOwn(url) || (browser.cloudPage != nil && browser.cloudPage?.tab == nil) { return }
             let address = url?.absoluteString == "about:blank" ? nil : url?.absoluteString
             if self.spec.url != address {
                 self.spec.url = address
@@ -326,7 +339,10 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// Kills the current process and starts the same spec again. Queued messages survive.
     func restart() {
+        // Mid-move only the move itself starts it, at its new place.
+        guard cloudMove?.holdsPane != true else { return }
         isMoving = false
+        cameAtRest = cloudMove != nil
         store?.dropAllApprovals(for: self)
         // Typed once the relaunched agent is ready, instead of lost with the old channel or prompt.
         requeueUnsubmitted()
@@ -334,7 +350,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         endSleep()
         isWaking = false
         resumeAwaitsExit = false
-        wakeDraft = ""
+        pictureDue = nil
         userDraftInProgress = false
         flushScheduled = false
         shellAtPrompt = false
@@ -473,22 +489,78 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Types the draft kept while waking once the agent can take it; held while it asks something
     /// or has failed, and delivered when it next goes idle or works.
     private func deliverWakeDraft() {
-        let draft = wakeDraft
-        guard !draft.isEmpty, state == .idle || state == .working else { return }
-        wakeDraft = ""
+        guard mayTypeWakeDraft, !wakeDraftIsDue else { return }
+        // What Tako tells an agent that moved comes first.
+        guard !(draftFollowsQueue && state == .idle && !queue.isEmpty) else { return }
+        draftFollowsQueue = false
         // A draft holds queued messages back, as one the user typed would.
         userDraftInProgress = true
+        wakeDraftIsDue = true
+        let terminal = surface, edits = userEdits
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
-            self?.surface.sendText(draft)
+            guard let self else { return }
+            self.wakeDraftIsDue = false
+            // The link dropped or it was restarted since: the text is kept for the next time.
+            guard self.surface === terminal, self.mayTypeWakeDraft else {
+                if self.surface === terminal, self.userEdits == edits { self.userDraftInProgress = false }
+                // A new terminal may have been ready already, and was turned away while this was due.
+                self.deliverWakeDraft()
+                return
+            }
+            let draft = self.wakeDraft
+            terminal.sendText(draft)
+            self.wakeDraft = ""
+            self.typedWords.note(.put(draft))
         }
+    }
+
+    private var mayTypeWakeDraft: Bool {
+        !wakeDraft.isEmpty && !isAsleep && !isWaking && cloudMove == nil && reachable && (state == .idle || state == .working)
+            // What was queued for it isn't back yet, and goes first.
+            && store?.restoration.isUnderWay != true
+    }
+
+    /// Kept by the run of Tako before this one.
+    func restoreTyped(_ text: String) {
+        wakeDraft = text + wakeDraft
+        draftFollowsQueue = true
+    }
+    private var wakeDraftIsDue = false
+    private var draftFollowsQueue = false
+
+    /// The move to or from a cloud box is over, wherever that left the agent: what waited goes in.
+    func endCloudMove() {
+        cloudMove = nil
+        draftFollowsQueue = !wakeDraft.isEmpty
+        deliverWakeDraft()
+        retryPendingMessages()
+    }
+
+    /// What the user puts in now has no agent to go to: it sleeps, wakes, or is about to be another
+    /// copy at another place.
+    private var keepsInput: Bool { isAsleep || isWaking || (cloudMove?.holdsKeys == true && !dialogOnScreen) }
+
+    /// Text that is pasted, dropped or dictated meanwhile joins the typed draft. What can't be kept
+    /// (a picture) is refused with a beep.
+    private func keepWhileAway(_ text: String?) -> Bool {
+        guard keepsInput else { return false }
+        if isAsleep, cloudMove == nil { store?.wake(self) }
+        guard let text, !text.isEmpty else { NSSound.beep(); return true }
+        wakeDraft += text
+        cloudMove?.keepsText = true
+        return true
     }
 
     /// Keystrokes while asleep or waking: the first wakes it; printable text is kept as a draft
     /// and Return queues it as a message, so nothing reaches the bare shell.
     private func interceptWhileAsleep(_ event: NSEvent) -> Bool {
-        guard isAsleep || isWaking else { return false }
-        if isAsleep { store?.wake(self) }
-        if !event.modifierFlags.isDisjoint(with: [.command, .control]) { return true }
+        guard keepsInput else { return false }
+        if isAsleep, cloudMove == nil { store?.wake(self) }
+        if !event.modifierFlags.isDisjoint(with: [.command, .control]) {
+            // Control-V pastes a picture into Claude, for one.
+            if cloudMove != nil { NSSound.beep() }
+            return true
+        }
         let chars = event.characters ?? ""
         switch chars {
         case "\r":
@@ -500,6 +572,7 @@ final class TerminalSession: ObservableObject, Identifiable {
             // Function and arrow keys arrive as private-use characters.
             if chars.unicodeScalars.allSatisfy({ $0.value >= 0x20 && !(0xF700...0xF8FF).contains($0.value) }) {
                 wakeDraft += chars
+                cloudMove?.keepsText = true
             }
         }
         return true
@@ -582,8 +655,9 @@ final class TerminalSession: ObservableObject, Identifiable {
     }
 
     /// A selection dialog (permission prompt, question, menu) is on screen.
-    var dialogOnScreen: Bool {
-        let screen = surface.readViewport()
+    var dialogOnScreen: Bool { isDialog(surface.readViewport()) }
+
+    private func isDialog(_ screen: String) -> Bool {
         // Trust and sign-in screens too: a queued message's Return there would answer them.
         return PromptScreen.hasDialog(screen, kind: kind) || PromptScreen.hasTrustDialog(screen) || PromptScreen.hasSignIn(screen, kind: kind)
             || PromptScreen.autoModeOfferKeys(screen) != nil || accountDialogIsUp(screen)
@@ -726,19 +800,36 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// The user typed into this terminal since their last submit. Screen text can't separate a
     /// draft from Claude's dimmed prompt suggestion, so keystrokes decide.
-    private(set) var userDraftInProgress = false
+    private(set) var userDraftInProgress = false {
+        didSet { if !userDraftInProgress { typedWords = TypedWords() } }
+    }
+    /// Their own words in Sumi's prompt. Only these can be a yes to what Sumi asked (SumiConsent).
+    private var typedWords = TypedWords()
+    /// Sumi's screen as it was before the key that is being sent, which can change it.
+    private var screenBeforeKey: String?
+    /// When Return sent something from Sumi's prompt that the user hadn't put there, such as the
+    /// CLI's suggestion or an older prompt; and whether it may wait behind a turn.
+    private var sentNoWords: (at: Date, waits: Bool)?
+    /// Until when a pasted picture may still be on its way into the prompt.
+    private var pictureDue: Date?
+    private static let pictureTakes: TimeInterval = 5
 
     /// The agent's input box holds nothing the user is in the middle of typing. Deleting a draft
     /// with Backspace leaves the keystroke flag set, so a prompt line drawn blank also counts as empty;
     /// a dimmed suggestion isn't blank, so it still holds messages back.
     var inputIsEmpty: Bool {
-        !userDraftInProgress || (kind.isAgent && PromptScreen.promptLineIsBlank(surface.readViewport(), kind: kind))
+        // A picture isn't in the prompt yet when it has just been pasted.
+        if let pictureDue, Date() < pictureDue { return false }
+        return !userDraftInProgress || (kind.isAgent && PromptScreen.promptLineIsBlank(surface.readViewport(), kind: kind))
     }
 
     /// Called on each poll: delivers queued messages once the agent is free.
     func retryPendingMessages() {
+        // Also what the user typed while there was no agent to take it, if its box couldn't be reached since.
+        if !isAsleep, !isWaking, !wakeDraft.isEmpty { deliverWakeDraft() }
         guard !queue.isEmpty, kind.isAgent else { return }
         noticeStaleQueued()
+        if cloudMove != nil { return }
         if isAsleep { store?.wake(self); return }
         guard nextToLand != nil, !isWaking else { return }
         flushPendingMessages()
@@ -748,7 +839,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// agent CLI is running (they'd run as shell commands), not after it exited. Codex stays
     /// "starting" until its first turn, so a running CLI counts as ready once its prompt is drawn.
     var atRest: Bool {
-        if isAsleep || isMoving || !reachable { return false }
+        if isAsleep || isMoving || cloudMove != nil || !reachable { return false }
         switch state {
         case .idle, .failed: return true
         // Claude reports SessionStart once up; before that, a running CLI may still be on a
@@ -928,6 +1019,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         if kind.isAgent, case .exited = state {
             return refused("@\(label) has exited", "not delivered: @\(label) has exited; restart it first")
         }
+        if cloudMove != nil { return queued(message, "is moving to another machine; it gets the message once it is there") }
         if kind.isAgent, isAsleep || isWaking {
             defer { if isAsleep { store?.wake(self) } }
             return queued(message, "was asleep; it wakes with the same conversation and gets the message once ready")
@@ -992,6 +1084,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Types exactly what a person at the keyboard would, straight in: no queueing behind a dialog
     /// or a draft, no "Message from" framing. For Sumi answering a free-text field or a menu.
     func typeAsUser(_ text: String, submit: Bool) {
+        if cloudMove != nil { enqueue(AgentMessage(text: text, from: nil)); return }
         // A dialog that is up is what they are answering; one that opens meanwhile isn't.
         let answering = state.needsAttention || dialogOnScreen
         type(text, submit: submit, countsAsWork: submit && !dialogOnScreen, answersDialog: answering)
@@ -1004,7 +1097,7 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     /// Sends a queued message right away instead of waiting for the turn to end.
     func sendQueuedNow(at index: Int) {
-        guard queue.indices.contains(index), reachable, atRest || state == .working, !submitInFlight, !dialogOnScreen, inputIsEmpty else { return }
+        guard queue.indices.contains(index), reachable, cloudMove == nil, atRest || state == .working, !submitInFlight, !dialogOnScreen, inputIsEmpty else { return }
         land(queue.remove(at: index))
     }
 
@@ -1037,7 +1130,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// held back from that turn.
     private var nextToLand: Int? {
         if atRest { return queue.isEmpty ? nil : 0 }
-        guard state == .working, !isAsleep, reachable else { return nil }
+        guard state == .working, !isAsleep, cloudMove == nil, reachable else { return nil }
         return queue.firstIndex(where: \.steers)
     }
 
@@ -1216,10 +1309,12 @@ extension TerminalSession: TerminalSurfaceEvents {
 
     func surfaceUserSubmitted() {
         // Typed while Sumi works, a prompt may join its turn without a hook reporting it.
-        if isSumi, userDraftInProgress { store?.userTypedToSumi() }
+        if isSumi { noteSentToSumi() }
+        screenBeforeKey = nil
         userEdits += 1
         userSubmittedPending()
         userDraftInProgress = false
+        pictureDue = nil
         // Typed by the user, so the last prompt Tako sent doesn't describe this turn.
         lastPrompt = nil
         apply(.userSubmitted, source: "keyboard")
@@ -1228,6 +1323,19 @@ extension TerminalSession: TerminalSurfaceEvents {
     func surfaceUserEdited(clearsDraft: Bool) {
         userEdits += 1
         userDraftInProgress = !clearsDraft
+        if clearsDraft { pictureDue = nil }
+    }
+
+    func surfaceUserPut(_ edit: PromptEdit) {
+        guard isSumi else { return }
+        // What is typed at a menu or a dialog answers that, and never gets to the prompt.
+        if case .put = edit, hasMenu(screenBeforeKey ?? surface.readViewport()) { return }
+        typedWords.note(edit)
+    }
+
+    func surfaceUserPastedPicture() {
+        surfaceUserEdited(clearsDraft: false)
+        pictureDue = Date().addingTimeInterval(Self.pictureTakes)
     }
 
     func surfaceSearch(total: Int?, selected: Int?, start: Bool) {
@@ -1239,7 +1347,32 @@ extension TerminalSession: TerminalSurfaceEvents {
     }
 
     func surfaceInterceptsKey(_ event: NSEvent) -> Bool {
-        interceptWhileAsleep(event)
+        screenBeforeKey = isSumi ? surface.readViewport() : nil
+        return interceptWhileAsleep(event)
+    }
+
+    /// The user pressed Return in Sumi's prompt. It counts as their words only when they put some
+    /// there; the screen can only speak against it.
+    private func noteSentToSumi() {
+        let screen = screenBeforeKey ?? surface.readViewport()
+        sentNoWords = nil
+        if typedWords.isEmpty {
+            if !PromptScreen.promptLineIsBlank(screen, kind: kind) { sentNoWords = (Date(), state == .working) }
+        } else if !hasMenu(screen), !PromptScreen.inputIsEmpty(screen, kind: kind) { store?.userTypedToSumi() }
+    }
+
+    private func hasMenu(_ screen: String) -> Bool { PromptScreen.menu(screen, kind: kind).count > 1 || isDialog(screen) }
+
+    /// Whether the prompt Sumi's CLI has just reported is that Return's, and so no words of the user's.
+    func tookNoWords(now: Date = Date()) -> Bool {
+        guard let sent = sentNoWords else { return false }
+        sentNoWords = nil
+        return sent.waits || now.timeIntervalSince(sent.at) < 10
+    }
+
+    func surfaceTakesText(_ text: String?) -> Bool {
+        screenBeforeKey = isSumi ? surface.readViewport() : nil
+        return keepWhileAway(text)
     }
 }
 
@@ -1256,7 +1389,8 @@ enum TerminalSessionFactory {
         if spec.kind == .browser, let store {
             // `ht new browser @docs -- <address>` passes the address as the command.
             let url = spec.url.flatMap(URL.init(string:)) ?? spec.command.flatMap(resolveAddress)
-            return BrowserSurfaceView(url: url, label: spec.label, store: store)
+            let cloudPage = spec.fenced == true ? CloudBrowserPage(session: spec.id, owner: spec.owner, url: url) : nil
+            return BrowserSurfaceView(url: url, label: spec.label, store: store, cloudPage: cloudPage)
         }
         return TerminalSurfaceView(launch: AgentIntegration.surfaceLaunch(for: spec))
     }

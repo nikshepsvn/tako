@@ -51,6 +51,9 @@ public final class CefBrowser: Identifiable {
     /// Owned +1 reference to the underlying cef_browser_t; nil after close.
     private var raw: UnsafeMutablePointer<cef_browser_t>?
     let client: BrowserClient?
+    /// Tako patch: an offscreen browser takes nothing before this. Called once.
+    public var onCreated: (() -> Void)?
+    private var lastDevToolsMessage = 0
 
     init(raw: UnsafeMutablePointer<cef_browser_t>?, client: BrowserClient?, delegate: CefBrowserDelegate?) {
         self.raw = raw
@@ -199,6 +202,8 @@ public final class CefBrowser: Identifiable {
         raw = newRaw
         id = newRaw.pointee.get_identifier?(newRaw) ?? -1
         CefRuntime.shared.registerBrowser(self)
+        onCreated?()
+        onCreated = nil
     }
 
     /// Whether a live raw cef_browser_t is attached.
@@ -290,6 +295,7 @@ extension CefBrowser {
         )
 
         let client = BrowserClient()
+        if case .fenced = options.profile?.kind { client.isFenced = true }  // Tako patch
         let clientPointer = client.makeClient()
 
         var windowInfo = cef_window_info_t()
@@ -319,6 +325,13 @@ extension CefBrowser {
 
         let requestContext = options.profile?.makeRequestContext()
 
+        // Tako patch: without a context CEF would take the global profile, which holds the
+        // user's logins.
+        if let profile = options.profile, profile.kind != .global, requestContext == nil {
+            cefRelease(UnsafeMutableRawPointer(clientPointer))
+            return CefBrowser(raw: nil, client: client, delegate: delegate)
+        }
+
         CefRuntime.shared.noteBrowserCreationRequested()
         let rawBrowser = CefStringUtil.withCefString(url.absoluteString) { cefURL in
             cef_browser_host_create_browser_sync(&windowInfo, clientPointer, cefURL, &browserSettings, nil, requestContext)
@@ -347,14 +360,14 @@ extension CefBrowser {
     /// - Parameters:
     ///   - initialSize: Logical (DIP) size of the view.
     ///   - scale: Backing scale factor (e.g. 2.0 on retina).
-    ///   - url: Initial URL.
+    ///   - address: Initial URL, passed on as it is written (Tako patch: upstream takes a `URL`).
     ///   - options: Background color etc. (runtime style is forced to Alloy).
     ///   - host: The view that supplies geometry and receives frames.
     ///   - delegate: Navigation/state observer (typically the same model).
     public static func createOSRBrowser(
         initialSize: CGSize,
         scale: CGFloat,
-        url: URL,
+        address: String,
         options: CefBrowserOptions = .init(),
         host: CefOSRHost,
         delegate: CefBrowserDelegate?
@@ -374,6 +387,7 @@ extension CefBrowser {
 
         let client = BrowserClient()
         client.osrHost = host
+        if case .fenced = options.profile?.kind { client.isFenced = true }  // Tako patch
         let clientPointer = client.makeClient()
 
         var windowInfo = cef_window_info_t()
@@ -382,7 +396,8 @@ extension CefBrowser {
         windowInfo.shared_texture_enabled = 1
         // Display-synced painting: the host drives begin-frames from a
         // CADisplayLink so scrolling/animation pace to the real refresh rate.
-        windowInfo.external_begin_frame_enabled = 1
+        // Tako patch: unless Chromium keeps the time itself, which it does only while something changes.
+        windowInfo.external_begin_frame_enabled = options.hostDrivesFrames ? 1 : 0
         windowInfo.bounds = cef_rect_t(
             x: 0, y: 0,
             width: Int32(max(1, initialSize.width.rounded())),
@@ -394,7 +409,7 @@ extension CefBrowser {
 
         var browserSettings = cef_browser_settings_t()
         browserSettings.size = MemoryLayout<cef_browser_settings_t>.stride
-        browserSettings.windowless_frame_rate = 60
+        browserSettings.windowless_frame_rate = options.frameRate
         if let color = options.backgroundColor?.usingColorSpace(.sRGB) {
             browserSettings.background_color = cefColorFromNSColor(color)
         }
@@ -402,11 +417,16 @@ extension CefBrowser {
         let requestContext = options.profile?.makeRequestContext()
 
         let browser = CefBrowser(raw: nil, client: client, delegate: delegate)
+        // Tako patch: as for a windowed browser, never the global profile instead of the one asked for.
+        if let profile = options.profile, profile.kind != .global, requestContext == nil {
+            cefRelease(UnsafeMutableRawPointer(clientPointer))
+            return browser
+        }
         client.attach(browser)
         client.pendingOSRBrowser = browser
 
         CefRuntime.shared.noteBrowserCreationRequested()
-        _ = CefStringUtil.withCefString(url.absoluteString) { cefURL in
+        _ = CefStringUtil.withCefString(address) { cefURL in
             cef_browser_host_create_browser(&windowInfo, clientPointer, cefURL, &browserSettings, nil, requestContext)
         }
         return browser
@@ -477,6 +497,23 @@ extension CefBrowser {
         }
     }
 
+    /// Tako patch: a key press with the editing commands macOS makes of it ("moveToLeftEndOfLine").
+    /// Blink knows none of the Mac's Command and Control ones by itself, and CEF's own call can't
+    /// carry them; DevTools' can.
+    public func sendKeyDown(_ event: cef_key_event_t, commands: [String]) {
+        guard !commands.isEmpty else { return sendKeyEvent(event) }
+        lastDevToolsMessage += 1
+        let key = CefKeyEvent.DevTools(event)
+        let message: [String: Any] = ["id": lastDevToolsMessage, "method": "Input.dispatchKeyEvent", "params": [
+            "type": "rawKeyDown", "modifiers": key.modifiers, "windowsVirtualKeyCode": Int(event.windows_key_code),
+            "key": key.key, "code": key.code, "commands": commands,
+        ] as [String: Any]]
+        guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
+        withHostInternal { host in
+            data.withUnsafeBytes { _ = host.pointee.send_dev_tools_message?(host, $0.baseAddress, $0.count) }
+        }
+    }
+
     // MARK: Focus
 
     /// Sets the browser's logical focus (call from `becomeFirstResponder` /
@@ -530,28 +567,25 @@ extension CefBrowser {
                     size: MemoryLayout<cef_composition_underline_t>.stride,
                     range: cef_range_t(from: 0, to: UInt32(text.utf16.count)),
                     color: 0xFF000000, background_color: 0, thick: 0, style: CEF_CUS_SOLID)
-                if let replacementRange {
-                    var rep = cef_range_t(from: UInt32(max(0, replacementRange.location)),
-                                          to: UInt32(max(0, replacementRange.location + replacementRange.length)))
-                    host.pointee.ime_set_composition?(host, cefText, 1, &underline, &rep, &sel)
-                } else {
-                    host.pointee.ime_set_composition?(host, cefText, 1, &underline, nil, &sel)
-                }
+                var rep = Self.replacing(replacementRange)
+                host.pointee.ime_set_composition?(host, cefText, 1, &underline, &rep, &sel)
             }
         }
+    }
+
+    /// Tako patch: CEF ignores the whole call when it gets no range, so "nothing to replace" is a
+    /// range of its own (`CefRange::InvalidRange`).
+    private static func replacing(_ range: NSRange?) -> cef_range_t {
+        guard let range else { return cef_range_t(from: .max, to: .max) }
+        return cef_range_t(from: UInt32(max(0, range.location)), to: UInt32(max(0, range.location + range.length)))
     }
 
     /// Commits IME text (bridged from `NSTextInputClient.insertText`).
     public func imeCommitText(_ text: String, replacementRange: NSRange?) {
         withHostInternal { host in
             CefStringUtil.withCefString(text) { cefText in
-                if let replacementRange {
-                    var rep = cef_range_t(from: UInt32(max(0, replacementRange.location)),
-                                          to: UInt32(max(0, replacementRange.location + replacementRange.length)))
-                    host.pointee.ime_commit_text?(host, cefText, &rep, 0)
-                } else {
-                    host.pointee.ime_commit_text?(host, cefText, nil, 0)
-                }
+                var rep = Self.replacing(replacementRange)
+                host.pointee.ime_commit_text?(host, cefText, &rep, 0)
             }
         }
     }

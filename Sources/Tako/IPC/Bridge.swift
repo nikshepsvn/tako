@@ -20,6 +20,7 @@ import Foundation
 ///   one JSON-RPC message and is answered with JSON; GET opens an SSE stream that carries
 ///   Claude channel messages (`notifications/claude/channel`). No Mcp-Session-Id: the token
 ///   says who is calling, so the server keeps no per-connection state.
+/// - `POST /browser`: the browser tools, an MCP server of its own (Cloud/Browser/).
 ///
 /// Only live cloud sessions are served (CloudRegistry), never Sumi, and a session reaches only
 /// the cloud sessions of its own project, through the few tools BridgeScope allows.
@@ -49,6 +50,7 @@ final class BridgeRouter: @unchecked Sendable {
             default: return connection.respond(status: "405 Method Not Allowed", headers: ["Allow": "POST"])
             }
         }
+        if path == Self.browserRoute { return browser(request, session: session, connection: connection) }
         if let kind = HookServer.kind(in: path, under: "/permission/") {
             var permission = ControlRequest(cmd: .permission)
             permission.source = kind
@@ -81,6 +83,18 @@ final class BridgeRouter: @unchecked Sendable {
                     return
                 }
                 body(ControlHandler(store: store, caller: .session(session)))
+            }
+        }
+    }
+
+    /// The id of the live cloud agent `session` names; otherwise answers 403.
+    func onAgent(_ session: String, _ connection: HTTPConnection, _ body: @escaping @MainActor (UUID) -> Void) {
+        let store = self.store
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                guard let agent = store.session(forEnvironmentID: session), Self.serves(agent) else { return connection.respond(status: "403 Forbidden") }
+                CloudBrowsers.shared.store = store
+                body(agent.id)
             }
         }
     }

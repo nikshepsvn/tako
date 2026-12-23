@@ -1,0 +1,87 @@
+name: browser live
+
+# The cloud browsers' own process with real Chromium: builds Tako.app, runs Tako Browser.app from inside
+# it with pages of this repo only, and keeps screenshots, numbers and logs (Tests/BrowserLive). No secrets.
+#   gh run download <run> -n browser-live -D <folder>          (macOS 26; browser-live-macos-15 is the other)
+on:
+  push:
+    branches: ["app/browser*"]
+
+concurrency:
+  group: browser-live-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    name: live (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both that Tako runs on: Foundation, Network and WindowServer differ between them.
+        include:
+          - os: macos-15
+            runner: MACOS_15_RUNNER
+            xcode: Xcode_16
+            artifact: browser-live-macos-15
+          - os: macos-26
+            runner: MACOS_26_RUNNER
+            xcode: Xcode_26
+            artifact: browser-live
+    runs-on: ${{ vars[matrix.runner] || matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tools
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/${{ matrix.xcode }}*.app | sort -V | tail -1)"
+          if [ "${{ matrix.os }}" = macos-26 ]; then xcodebuild -downloadComponent MetalToolchain || true; fi
+          brew install xcodegen
+
+      - name: Restore libghostty
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            GhosttyKit.xcframework
+            Resources/ghostty
+            Resources/terminfo
+          key: ghosttykit-${{ hashFiles('scripts/build-ghosttykit.sh') }}
+          fail-on-cache-miss: true
+
+      - name: Restore Chromium
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/Tako/cef
+          key: cef-${{ hashFiles('scripts/embed-cef.sh') }}
+          # The same Chromium, unless the script names another version, which it then fetches.
+          restore-keys: cef-
+
+      - name: Build the app and the driver
+        run: |
+          mkdir -p out
+          xcodegen generate
+          xcodebuild -project Tako.xcodeproj -scheme Tako -configuration Release \
+            -derivedDataPath build/DerivedData build > build.log 2>&1 || true
+          grep -E "error:|BUILD (SUCCEEDED|FAILED)" build.log | sort -u || true
+          grep -q "BUILD SUCCEEDED" build.log
+          Tests/BrowserLive/run.sh build > driver.log 2>&1 || { grep -E "error|Undefined" driver.log | sort -u | head -40; exit 1; }
+
+      - name: Check
+        timeout-minutes: 22
+        run: Tests/BrowserLive/run.sh check build/DerivedData/Build/Products/Release/Tako.app out
+
+      - name: Size
+        if: always()
+        run: du -sm out && [ "$(du -sm out | cut -f1)" -lt 20 ]
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.artifact }}
+          path: out
+          retention-days: 3

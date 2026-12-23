@@ -101,7 +101,7 @@ extension SessionStore {
         // A dev server whose agent is gone isn't restored, unless that agent may be an entry
         // this build can't read.
         let specs = saved.missing > 0 ? saved.entries : Self.ownedDevServers(saved.entries)
-        return specs.filter { $0.chromeHelperFor == nil }.map { spec in
+        return cloudMovesSettled(specs.filter { $0.chromeHelperFor == nil }).map { spec in
             var spec = spec
             // Drop summaries derived from the old title-only heuristic.
             if spec.summary == spec.label { spec.summary = nil }
@@ -186,6 +186,7 @@ extension SessionStore {
             bringBack(prepared)
             await Self.betweenTerminals()
         }
+        finishMovesCutOff()
         restoreMessages()
         restoration.isUnderWay = false
         if selectedID == nil { select(sessions.first { !$0.isSumi }) }
@@ -208,6 +209,7 @@ extension SessionStore {
         restoration.arrived(id)
         let session = createRestored(prepared)
         marks?.apply(to: session)
+        restoreTyped(session)
         if marks?.midTurn == true, Self.canBeInterrupted(session.spec) { interrupted.insert(id) }
         // The first one is what the user sees while the rest come; their own choice stands.
         if selectedID == nil, !session.isSumi { select(session) }

@@ -68,6 +68,14 @@ enum LocalPorts {
         return ([last, remote].compactMap { $0 } + next).first { !isWellKnown($0) && mayUse($0) }
     }
 
+    /// One nobody could guess or have used before, from those macOS hands out.
+    static func random(mayUse: (UInt16) -> Bool) -> UInt16? {
+        for _ in 0..<50 {
+            if let port = OwnPorts.free().flatMap(UInt16.init(exactly:)), !isWellKnown(port), mayUse(port) { return port }
+        }
+        return nil
+    }
+
     /// Where local tools expect a database, a cache, a queue, Docker, a model or a debugger, and
     /// send it passwords and data without asking who answers.
     static func isWellKnown(_ port: UInt16) -> Bool { port < 1024 || services.contains(port) }
@@ -135,6 +143,16 @@ final class PortForwarder {
     /// How many numbers one opening tries when ssh won't take one.
     private static let tries = 3
 
+    enum Numbers {
+        /// The box's own where they are free: the user reads and types them.
+        case likeTheBox
+        /// For the cloud browser, whose pages see the box's number anyway. On this Mac nobody asked
+        /// for the port, and on a known number the user's own browser would open the box's page
+        /// there, and send it what it keeps for `localhost`.
+        case random
+    }
+
+    private let numbers: Numbers
     private let run: @MainActor (PortForward.Action, PortForward) async -> Bool
     private let isFree: (UInt16) -> Bool
     private let isShared: (UInt16) -> Bool
@@ -158,9 +176,10 @@ final class PortForwarder {
     private var connection = 0
     private var work: Task<Void, Never>?
 
-    init(isFree: @escaping (UInt16) -> Bool = LocalPorts.isFree, isShared: @escaping (UInt16) -> Bool = LocalPorts.isShared,
+    init(numbers: Numbers = .likeTheBox, isFree: @escaping (UInt16) -> Bool = LocalPorts.isFree, isShared: @escaping (UInt16) -> Bool = LocalPorts.isShared,
          isReserved: @escaping @MainActor (UInt16) -> Bool = { _ in false },
          run: @escaping @MainActor (PortForward.Action, PortForward) async -> Bool, changed: @escaping @MainActor () -> Void) {
+        self.numbers = numbers
         self.isFree = isFree
         self.isShared = isShared
         self.isReserved = isReserved
@@ -199,6 +218,13 @@ final class PortForwarder {
         }
         close(remote)
         return nil
+    }
+
+    func closeAll() {
+        asked = []
+        failed = []
+        changed()
+        settle()
     }
 
     func close(_ remote: UInt16) {
@@ -264,10 +290,17 @@ final class PortForwarder {
         let stale = held.values.filter { !fits($0) && !failed.contains($0.remote) }.min { $0.remote < $1.remote }
         if let stale { return (.cancel, stale) }
         for remote in asked.sorted() where isWanted(remote) && held[remote] == nil && !failed.contains(remote) {
-            guard let local = LocalPorts.pick(for: remote, last: last[remote], mayUse: { mayUse($0, for: remote) }) else { continue }
+            guard let local = number(for: remote) else { continue }
             return (.forward, PortForward(remote: remote, local: local, ipv6Only: listening[remote] ?? false))
         }
         return nil
+    }
+
+    private func number(for remote: UInt16) -> UInt16? {
+        switch numbers {
+        case .likeTheBox: LocalPorts.pick(for: remote, last: last[remote]) { mayUse($0, for: remote) }
+        case .random: LocalPorts.random { mayUse($0, for: remote) }
+        }
     }
 
     /// The box's own number is left to the port that has it there, open or not.

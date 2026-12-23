@@ -28,6 +28,21 @@ Upstream drops the main frame's HTTP status and keeps no record of a failed load
 model. The patch adds the delegate call `didFinishLoad url httpStatus` and `CefWebViewModel.lastLoad`
 (address, HTTP status or error), so Tako can tell an agent which page really loaded, or why not.
 
+## Fenced profiles (`CefFence.swift`, `CefProfile.swift`, `CefBrowser.swift`)
+
+For browsers driven by something trusted less than the user (agents on cloud boxes). The patch adds
+`CefProfile.fenced(proxyPort:)`: an in-memory profile whose every connection goes through one SOCKS5
+proxy on this Mac, loopback included, which also looks up its names; with no WebRTC around it, no
+clipboard, no printing, none of the user's certificates, and nothing but the web's own schemes (`file:` and `chrome:` are cancelled where requests
+start). The rules are preferences of the request context, so `prepare()` must return true first. A
+profile that wasn't prepared, or whose rules didn't take, gives no context and no browser is created.
+
+## What a page may ask of the user (`CefWebViewModel.swift`, `BrowserClient.swift`, `CefBrowserDelegate.swift`)
+
+Adds hooks to the view model for navigations and page dialogs (`onNavigationDecision`, `onJSDialog`)
+and `showsFileDialogs`, which answers a page's file chooser with "cancelled" (`browserMayShowFileDialog`).
+Unset, everything is as upstream.
+
 ## The pump finishes its work, and says when it can't (`CefMessagePump.swift`, `CefRuntime.swift`)
 
 `cef_do_message_loop_work()` stops after 10 ms and doesn't ask to go on, so with work left over
@@ -42,6 +57,41 @@ Upstream copies every console message into Swift strings and lets CEF write it t
 `wantsConsoleMessages` false (a view model without `onConsoleMessage`) neither happens. DevTools, and so
 agents' tools, still get every message.
 
+## Loading from an error page (`CefWebViewModel.swift`)
+
+`load(_:)` skips the address in `url`. After a failed load that is often the page before it, since Chromium
+tells no address for its error page: going back there did nothing. With `showsError` it loads.
+
 ## A page whose process is gone (`CefWebViewModel.swift`)
 
 `CefWebViewModel.terminated` holds why the renderer went away until the next load starts.
+
+## A browser in another process (`CefBrowserControl.swift`, `CefMetalHostView*.swift`, `CefWebViewModel.swift`, `SurfacePort.c`)
+
+Tako runs cloud agents' browsers in a process of their own, which paints offscreen and hands the
+pictures over. `CefBrowserControl` is what a view and a view model need of a browser; `CefBrowser`
+is one, and so is Tako's stand-in for a page over there. `CefMetalHostView(remote:)` shows such a page
+with the same input, IME and menus, but without drag and drop, raw touches or an accessibility tree.
+`CefWebViewModel.mirror…` takes over the page's state. `SurfacePort` sends an `IOSurface` from one
+process to the other over a Mach port and says which process each came from.
+
+## Offscreen browsers (`CefBrowser.swift`, `CefBrowserDelegate.swift`, `CefMetalHostView.swift`, `CefContextMenu.swift`)
+
+- `CefBrowserOptions.hostDrivesFrames = false` lets Chromium keep the time (`external_begin_frame_enabled`
+  off), at `frameRate`: upstream asks for 60 frames a second even of a page that stands still.
+- As with windowed ones, no browser is created when the profile asked for gives no context, and a
+  fenced profile's rules hold (`isFenced`).
+- A page changes the cursor only while the mouse is over it, and a closed dropdown leaves no picture.
+  One of a page in another process is cut off at its view (`clipsToBounds`).
+- Text from an input method arrives: CEF drops the whole call when it isn't given a range to replace,
+  which upstream left out, so dead keys, Japanese and emoji did nothing.
+- `sendKeyDown(_:commands:)` passes on what macOS makes of a Command or Control key (Command-Left, Control-K),
+  over DevTools, as CEF's own call has no place for it; upstream did nothing there and beeped.
+- `createOSRBrowser` takes the first address as text. Before macOS 26 a `URL` writes `about:blank#x` as
+  `about:blank%23x`, which is another page.
+- `CefBrowser.onCreated`: what is asked of an offscreen browser before is lost.
+- `CefMenuModel.isEnabled(at:)`; menu entries that can't be chosen are grey.
+
+## An executable outside its app (`CefConfiguration.swift`, `CefRuntime.swift`)
+
+`CefConfiguration.mainBundlePath` passes CEF's `main_bundle_path` on.

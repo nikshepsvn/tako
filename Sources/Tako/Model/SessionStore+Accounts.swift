@@ -35,7 +35,7 @@ extension SessionStore {
     func move(_ session: TerminalSession, to account: AgentAccount) -> Bool {
         let accounts = AccountStore.shared
         let current = accounts.given(session.spec.account, kind: session.kind)
-        guard session.kind.isAgent, account.kind == session.kind, current.id != account.id, !session.isMoving else { return false }
+        guard session.kind.isAgent, account.kind == session.kind, current.id != account.id, !session.isMoving, session.cloudMove == nil else { return false }
         guard !session.spec.isCloud else { return moveOnBox(session, to: account) }
         let carryOn = session.limitStop != nil
         keepChosenModes(session)

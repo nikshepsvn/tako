@@ -1,0 +1,7 @@
+<!doctype html><meta charset=utf-8><title>making the video</title><style>body{margin:0;background:#000}video{width:100vw;display:block}</style><video id=v loop muted></video><script>
+// Four seconds of its own, drawn and recorded first, so that no video file is needed.
+(async()=>{const c=document.createElement('canvas');c.width=1280;c.height=720;const x=c.getContext('2d'),s=c.captureStream(30),r=new MediaRecorder(s,{mimeType:'video/webm;codecs=vp8',videoBitsPerSecond:4e6}),parts=[];
+let on=true;const draw=t=>{x.fillStyle='#123';x.fillRect(0,0,1280,720);for(let i=0;i<40;i++){x.fillStyle=`hsl(${i*9} 80% 60%)`;x.beginPath();x.arc(640+Math.cos(t/400+i)*i*15,360+Math.sin(t/500+i)*i*8,30,0,7);x.fill()}if(on)requestAnimationFrame(draw)};requestAnimationFrame(draw);
+r.ondataavailable=e=>parts.push(e.data);r.start();await new Promise(d=>setTimeout(d,4000));await new Promise(d=>{r.onstop=d;r.stop()});on=false;s.getTracks().forEach(t=>t.stop());
+v.src=URL.createObjectURL(new Blob(parts,{type:'video/webm'}));await v.play();setInterval(()=>window.frames_=v.getVideoPlaybackQuality().totalVideoFrames,200);document.title='ready'})().catch(e=>document.title='no video: '+e)
+</script>

@@ -1,8 +1,8 @@
 import Foundation
 
 /// Dev servers on boxes: from each poll of a box, which ports its agents listen on, put on the
-/// agents' cards; and a forward (`PortForwarder`) for each that the user, or an agent in Tako's
-/// browser, opened. A port that listens says nothing about work, so none of this reaches the idle rules.
+/// agents' cards; and a forward (`PortForwarder`) for each that the user opened, or a page in the
+/// box's cloud browser did. A port that listens says nothing about work, so none of this reaches the idle rules.
 @MainActor
 final class CloudPorts {
     /// An agent that runs on the box.
@@ -19,12 +19,16 @@ final class CloudPorts {
     typealias Run = @MainActor (_ box: String, PortForward.Action, PortForward) async -> Bool
 
     private struct Box {
+        /// What the user opened.
         var forwarder: PortForwarder
+        /// What the box's browser needs: on numbers of its own, and on no card.
+        var browsers: PortForwarder
         var project: String
         var host: String
         var agents: [Agent] = []
         var listeners: [BoxListener] = []
 
+        @MainActor func listens(_ listeners: [BoxListener]) { [forwarder, browsers].forEach { $0.listens(listeners) } }
         func listeners(of agent: Agent) -> [BoxListener] { listeners.filter { agent.names.contains($0.owner) } }
     }
 
@@ -43,16 +47,16 @@ final class CloudPorts {
     /// One poll of `box`, for the project with that key and folder name. A nil list means the box couldn't say, and changes nothing.
     func look(_ listeners: [BoxListener]?, box id: String, project: String, name: String, agents: [Agent]) {
         guard let listeners else { return }
-        var box = boxes[id] ?? Box(forwarder: forwarder(for: id), project: project, host: ForwardedPorts.host(project: name))
+        var box = boxes[id] ?? Box(forwarder: forwarder(for: id), browsers: forwarder(for: id, .random), project: project, host: ForwardedPorts.host(project: name))
         let gone = box.agents.filter { old in !agents.contains { $0.id == old.id } }
         box.agents = agents
         box.listeners = listeners
         boxes[id] = box
         gone.forEach { $0.show([], []) }
-        box.forwarder.listens(agents.flatMap(box.listeners(of:)))
+        box.listens(agents.flatMap(box.listeners(of:)))
     }
 
-    /// The user, or an agent in Tako's browser, opens one of the box's ports: this Mac's number for it.
+    /// The user opens one of the box's ports: this Mac's number for it.
     func open(_ remote: UInt16, box id: String) async -> Int? {
         guard let box = boxes[id], let owner = box.agents.first(where: { box.listeners(of: $0).contains { $0.port == remote } }) else { return nil }
         if let forward = await box.forwarder.open(remote) { return Int(forward.local) }
@@ -60,18 +64,31 @@ final class CloudPorts {
         return nil
     }
 
+    /// A page in the box's browser opens one: a number that only its proxy is told.
+    func browse(_ remote: UInt16, box id: String) async -> Int? {
+        guard let box = boxes[id], let owner = box.agents.first(where: { box.listeners(of: $0).contains { $0.port == remote } }) else { return nil }
+        if let forward = await box.browsers.open(remote) { return Int(forward.local) }
+        owner.note("Tako couldn't open port \(remote) of the box for its browser.")
+        return nil
+    }
+
+    /// Nobody on the box has a browser any more.
+    func stopBrowsing(box id: String) { boxes[id]?.browsers.closeAll() }
+
     func close(_ remote: UInt16, box id: String) { boxes[id]?.forwarder.close(remote) }
 
     /// The box is out of reach: its ports are gone from this Mac, and the numbers may go to others.
     func dropped(box id: String) {
         boxes[id]?.listeners = []
         boxes[id]?.forwarder.dropped()
+        boxes[id]?.browsers.dropped()
     }
 
     /// The box stopped. Its servers don't come back with it, so neither do their ports.
     func ended(box id: String) {
         boxes[id]?.listeners = []
         boxes[id]?.forwarder.ended()
+        boxes[id]?.browsers.ended()
     }
 
     /// An agent's pane was closed.
@@ -80,19 +97,20 @@ final class CloudPorts {
             let left = box.agents.filter { $0.id != agent }
             boxes[id]?.agents = left
             // Out of reach, nothing is known to listen; the next poll says who still does.
-            if !box.listeners.isEmpty { box.forwarder.listens(left.flatMap(box.listeners(of:))) }
+            if !box.listeners.isEmpty { box.listens(left.flatMap(box.listeners(of:))) }
         }
     }
 
-    private func forwarder(for id: String) -> PortForwarder {
-        PortForwarder(isReserved: isReserved, run: { [run] in await run(id, $0, $1) }, changed: { [weak self] in self?.show(id) })
+    private func forwarder(for id: String, _ numbers: PortForwarder.Numbers = .likeTheBox) -> PortForwarder {
+        PortForwarder(numbers: numbers, isReserved: isReserved, run: { [run] in await run(id, $0, $1) }, changed: { [weak self] in self?.show(id) })
     }
 
     private func show(_ id: String) {
         guard let box = boxes[id] else { return }
         let ready = box.forwarder.ready
         ForwardedPorts.set(Dictionary(uniqueKeysWithValues: ready.map { (Int($0.local), .init(remote: Int($0.remote), host: box.host)) }), box: id,
-                           project: box.project, agents: Set(box.agents.map(\.id)))
+                           project: box.project, agents: Set(box.agents.map(\.id)),
+                           browsers: Dictionary(uniqueKeysWithValues: box.browsers.ready.map { (Int($0.local), Int($0.remote)) }))
         for agent in box.agents {
             let ports = Set(box.listeners(of: agent).map(\.port)), open = ready.filter { ports.contains($0.remote) }
             // Dev servers' usual ports come first.
@@ -118,15 +136,16 @@ extension BoxPort {
 
 extension ForwardedPorts {
     /// For Tako's browser when an agent opens `localhost:<port>` of its box: this Mac's port that
-    /// leads there, opened now if it wasn't. `port` is the box's own number, or already this Mac's.
+    /// leads there, opened now, for that browser alone, if the user hadn't. `port` is the box's own
+    /// number, or already this Mac's.
     /// Waits for ssh, so never call it on the main thread.
     static func lead(to port: UInt16, box: String) -> UInt16? {
-        if let local = local(for: Int(port), box: box) { return UInt16(exactly: local) }
+        if let local = local(for: Int(port), box: box) ?? browsers(for: Int(port), box: box) { return UInt16(exactly: local) }
         guard !Thread.isMainThread else { return leads(Int(port), to: box) ? port : nil }
         final class Answer: @unchecked Sendable { var local: UInt16? }
         let answer = Answer(), done = DispatchSemaphore(value: 0)
         Task { @MainActor in
-            answer.local = await BoxPort(box: box, remote: Int(port)).open().flatMap { UInt16(exactly: $0.port) }
+            answer.local = await CloudSessions.active?.ports.browse(port, box: box).flatMap(UInt16.init(exactly:))
             done.signal()
         }
         guard done.wait(timeout: .now() + 15) == .success else { return nil }

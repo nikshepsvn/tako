@@ -380,7 +380,7 @@ Tako types into terminals on your behalf, so who may ask for what matters. The c
 
 Only you can press keys, answer prompts, type raw text, open shells, or close terminals. That stops one agent from approving another's permission prompt or running commands outside its own checks. Session IDs and tasks typed into shells are validated and shell-quoted, peer messages are stripped of control and escape sequences, and git runs with repo hooks and fsmonitor disabled.
 
-**Browsers.** Agents drive Chromium over its DevTools protocol on `127.0.0.1` only. Scoping each agent to its own browser is a default and a guardrail, not isolation: `chrome-devtools-mcp` sees every Tako browser, and while Chromium runs, any process on your Mac can connect to that port. Every Tako browser shares one profile (`~/.tako/browser`), so a login in one is a login in all, including logins imported from Chrome. Only sign in where you're happy for your agents to act.
+**Browsers.** Agents drive Chromium over its DevTools protocol on `127.0.0.1` only. Scoping each agent to its own browser is a default and a guardrail, not isolation: `chrome-devtools-mcp` sees every Tako browser, and while Chromium runs, any process on your Mac can connect to that port. Every Tako browser shares one profile (`~/.tako/browser`), so a login in one is a login in all, including logins imported from Chrome. Only sign in where you're happy for your agents to act. Agents on cloud boxes are the exception: their browsers share none of your logins and can't open your Mac or its network.
 
 **Limit:** this is a boundary between agents and Tako, not an OS sandbox. An agent you allow to drive other apps (for example via `osascript`) could act outside it. Claude's sandbox mode closes that gap.
 
@@ -466,7 +466,7 @@ The interface is built on one design system, `Sources/Tako/UI/Design.swift`: six
 
 Tako was called Hyperterm until October 2026. An existing install migrates automatically on first launch: `~/.hyperterm` moves to `~/.tako` and stays behind as a symlink to it (so PATH lines, worktrees and saved paths keep working), the CEF cache moves to `~/Library/Caches/Tako`, and Claude channels are re-registered as `tako`. The bundle id (`dev.hyperterm.app`) keeps the old spelling so your preferences and permissions carry over, as do the `ht` CLI (also linked as `tako`) and the `HT_*` environment variables.
 
-Chromium comes from [CefSwift](https://github.com/Rajaniraiyn/CefSwift) (MIT), vendored at a pinned commit in `Packages/CefSwift` with a small message-pump patch. `scripts/embed-cef.sh` runs after each build: it caches the CEF distribution in `~/Library/Caches/Tako/cef` and assembles the framework plus the five helper apps Chromium needs. Agents' browser tools need Node.js (`npx chrome-devtools-mcp`).
+Chromium comes from [CefSwift](https://github.com/Rajaniraiyn/CefSwift) (MIT), vendored at a pinned commit in `Packages/CefSwift` with a small message-pump patch. `scripts/embed-cef.sh` runs after each build: it caches the CEF distribution in `~/Library/Caches/Tako/cef` and assembles the framework, the five helper apps Chromium needs, and the app that runs cloud agents' browsers in a process of their own. Agents' browser tools need Node.js (`npx chrome-devtools-mcp`).
 
 ### Project layout
 
@@ -482,6 +482,7 @@ Sources/Tako/Browser  Chromium runtime (lazy start, DevTools port), browser surf
 Sources/Tako/Link     Tako Link: Bonjour discovery, pairing codes, encrypted channel, Sumi-to-Sumi messages
 Sources/Tako/UI       Design (tokens + components), LayoutTree, sidebar, sumi, tiles, inspector, switcher, sheets
 Sources/TakoHelper    Chromium helper process (renderer, GPU, utility)
+Sources/TakoBrowser   the Chromium of cloud agents' browsers, a process of its own; Sources/BrowserWire is how Tako talks to it
 Sources/ht            CLI, hook/permission/statusline entry points, stdio MCP server, browser MCP proxy
 Tests/TakoTests       state machine, layout tree, checkpoints (real Git), agent options, project actions, naming,
                       safety, diff parsing, recap

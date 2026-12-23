@@ -263,6 +263,35 @@ final class BoxPortsTests: XCTestCase {
         XCTAssertEqual(back, [5173: 5175, 5174: 5174], "opened again, it is where it was")
     }
 
+    /// A box's page opened in the cloud browser took this Mac's port 3000, where the user's own
+    /// browser would find it and send it what it keeps for `localhost`.
+    @MainActor
+    func testTheCloudBrowsersPortsAreRandomAndOnNoCard() async throws {
+        var ran: [PortForward] = [], open: [Int] = [], there: [Int] = []
+        let ports = CloudPorts { _, action, forward in
+            if action == .forward { ran.append(forward) } else { ran.removeAll { $0 == forward } }
+            return true
+        }
+        let agent = CloudPorts.Agent(id: UUID(), names: ["a"]) { open = $0; there = $1.map(\.remote) }
+        ports.look([BoxListener(owner: "a", port: 3000)], box: box, project: "/r/web", name: "web", agents: [agent])
+        let browsed = await ports.browse(3000, box: box), nobodys = await ports.browse(4000, box: box)
+        XCTAssertNil(nobodys, "nothing listens there")
+        let local = try XCTUnwrap(browsed)
+        XCTAssertTrue(local > 40_000, "nobody's usual port")
+        XCTAssertEqual(ran.map(\.spec), ["127.0.0.1:\(local):127.0.0.1:3000"])
+        XCTAssertEqual(ForwardedPorts.lead(to: 3000, box: box), UInt16(local), "the page still opens localhost:3000")
+        XCTAssertEqual(open, [])
+        XCTAssertEqual(there, [3000], "for the user it is as closed as before")
+        XCTAssertNil(ForwardedPorts.entry(local))
+        XCTAssertFalse(HookServer.originAllowed(["origin": "http://localhost:\(local)"]), "its page is a box's all the same")
+
+        ports.stopBrowsing(box: box)
+        for _ in 0..<500 where !ran.isEmpty { await Task.yield() }
+        XCTAssertEqual(ran, [], "it closes with the box's last browser")
+        XCTAssertNil(ForwardedPorts.browsers(for: 3000, box: box))
+        ports.ended(box: box)
+    }
+
     @MainActor
     func testABoxGetsAtMostSoManyPorts() async {
         let mac = Mac(), many = Array(UInt16(40_000)..<40_040)

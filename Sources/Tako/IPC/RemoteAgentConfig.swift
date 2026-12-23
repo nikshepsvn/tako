@@ -33,6 +33,10 @@ struct RemoteAgentConfig: Equatable {
     var binDirectory: String { (directory as NSString).appendingPathComponent("bin") }
     var htPath: String { (binDirectory as NSString).appendingPathComponent("ht") }
     var mcpURL: String { "http://127.0.0.1:\(port)/mcp" }
+    /// The browser on the user's Mac (Cloud/Browser/), a server of its own as for local agents.
+    var browserURL: String { "http://127.0.0.1:\(port)\(BridgeRouter.browserRoute)" }
+    /// Off: the box's agents aren't offered it.
+    var offersBrowser = CloudBrowsers.isOn
 
     /// Everything the box needs for Claude Code, Codex and agy.
     func files(credentials: Credentials = .environment) -> [File] {
@@ -191,10 +195,12 @@ struct RemoteAgentConfig: Equatable {
             if [ $# -gt 2 ]; then printf '%s' "$3" | hook "$2"; else hook "$2"; fi ;;
           mcp)
             # stdio MCP for agy, whose servers come from one global file: each line is POSTed to
-            # the bridge's /mcp and its answer printed (notifications get none). One call at a time.
+            # the bridge's /mcp (`ht mcp browser`: /browser) and its answer printed (notifications
+            # get none). One call at a time.
+            route=/mcp; [ "$2" = browser ] && route=/browser
             while IFS= read -r line; do
               [ -n "$line" ] || continue
-              out=$(printf '%s' "$line" | post /mcp 1800)
+              out=$(printf '%s' "$line" | post "$route" 1800)
               [ -n "$out" ] && printf '%s\n' "$out"
             done ;;
           permission)
@@ -212,8 +218,10 @@ struct RemoteAgentConfig: Equatable {
     /// `--mcp-config` for Tako's tools over HTTP. The timeout is Codex's (below): Claude gives up on a
     /// silent HTTP call after five minutes, and wait_for and ask_chrome can take longer.
     func claudeMCPConfig(credentials: Credentials = .environment) -> String {
-        AgentIntegration.json(["mcpServers": ["tako": ["type": "http", "url": mcpURL, "headers": headers(credentials),
-                                                     "timeout": 1_600_000]]])
+        var servers = ["tako": ["type": "http", "url": mcpURL, "headers": headers(credentials),
+                                 "timeout": 1_600_000] as [String: Any]]
+        if offersBrowser { servers["browser"] = ["type": "http", "url": browserURL, "headers": headers(credentials), "timeout": 240_000] }
+        return AgentIntegration.json(["mcpServers": servers])
     }
 
     /// `--settings`: the same hooks as on the Mac (ClaudeAdapter.settings), sent to the bridge.
@@ -225,6 +233,7 @@ struct RemoteAgentConfig: Equatable {
         let permission: [String: Any] = ["type": "command", "command": "\(shellQuote(htPath)) permission claude", "timeout": 600]
         hooks["PermissionRequest"] = [["matcher": "*", "hooks": [permission]]]
         let allow = ["list_terminals", "read_terminal", "rename_terminal", "set_status"].map { "mcp__tako__" + $0 }
+            + (offersBrowser ? ClaudeAdapter.browserReadOnlyTools.map { "mcp__browser__" + $0 } : [])
         let statusLine: [String: Any] = ["type": "command", "command": "\(shellQuote(htPath)) statusline", "padding": 0]
         return AgentIntegration.json(["hooks": hooks, "permissions": ["allow": allow], "statusLine": statusLine])
     }
@@ -235,6 +244,8 @@ struct RemoteAgentConfig: Equatable {
                                    "Notification", "Stop", "StopFailure", "SessionEnd", "TaskCreated", "TaskCompleted",
                                    "SubagentStart", "SubagentStop"]
 
+    /// --no-chrome, as on the Mac: signed in with the user's account, Claude in Chrome could reach their
+    /// own Chrome from a box through Anthropic's relay.
     func claudeWrapper() -> String {
         let headers = headers(.environment).sorted { $0.key < $1.key }.map { "--header " + shellQuote("\($0.key): \($0.value)") }.joined(separator: " ")
         return """
@@ -255,7 +266,7 @@ struct RemoteAgentConfig: Equatable {
           } </dev/null >/dev/null 2>&1
         fi
         exec claude --settings \(shellQuote((directory as NSString).appendingPathComponent("claude-settings.json"))) \
-          --mcp-config=\(shellQuote((directory as NSString).appendingPathComponent("mcp.json"))) $CHANNEL "$@"
+          --mcp-config=\(shellQuote((directory as NSString).appendingPathComponent("mcp.json"))) --no-chrome $CHANNEL "$@"
         """
     }
 
@@ -263,16 +274,22 @@ struct RemoteAgentConfig: Equatable {
 
     /// `-c` overrides for Tako's tools over HTTP (Codex's streamable HTTP MCP client).
     func codexMCPOverrides(credentials: Credentials = .environment) -> [String] {
-        var keys = ["mcp_servers.tako.url=\(LazyMCP.tomlString(mcpURL))"]
-        switch credentials {
-        case .environment:
-            keys += ["mcp_servers.tako.bearer_token_env_var=\"HT_HOOK_TOKEN\"",
-                     "mcp_servers.tako.env_http_headers={\"X-HT-Session\"=\"HT_SESSION_ID\"}"]
-        case .literal(let session, let token):
-            keys += ["mcp_servers.tako.http_headers={\"X-HT-Session\"=\(LazyMCP.tomlString(session)),"
-                + "\"Authorization\"=\(LazyMCP.tomlString("Bearer " + token))}"]
+        // A browser call ends well within its limit (CloudBrowserTools.callSeconds, and the first
+        // one's start); Tako's own tools may wait for another agent.
+        let servers = [("tako", mcpURL, 1600)] + (offersBrowser ? [("browser", browserURL, 240)] : [])
+        let keys = servers.flatMap { name, url, seconds -> [String] in
+            let server = "mcp_servers.\(name)"
+            var keys = ["\(server).url=\(LazyMCP.tomlString(url))"]
+            switch credentials {
+            case .environment:
+                keys += ["\(server).bearer_token_env_var=\"HT_HOOK_TOKEN\"",
+                         "\(server).env_http_headers={\"X-HT-Session\"=\"HT_SESSION_ID\"}"]
+            case .literal(let session, let token):
+                keys += ["\(server).http_headers={\"X-HT-Session\"=\(LazyMCP.tomlString(session)),"
+                    + "\"Authorization\"=\(LazyMCP.tomlString("Bearer " + token))}"]
+            }
+            return keys + ["\(server).tool_timeout_sec=\(seconds)"]
         }
-        keys.append("mcp_servers.tako.tool_timeout_sec=1600")
         return keys.flatMap { ["-c", $0] }
     }
 
@@ -309,7 +326,9 @@ struct RemoteAgentConfig: Equatable {
     var agyMCPPath: String { (directory as NSString).appendingPathComponent("agy-mcp.json") }
 
     func agyMCPConfig() -> String {
-        AgentIntegration.json(["mcpServers": ["tako": ["command": htPath, "args": ["mcp"]]]])
+        var servers = ["tako": ["command": htPath, "args": ["mcp"]] as [String: Any]]
+        if offersBrowser { servers["browser"] = ["command": htPath, "args": ["mcp", "browser"]] }
+        return AgentIntegration.json(["mcpServers": servers])
     }
 
     /// The Mac's agy wrapper (AgyAdapter.wrapperScript) with the box's paths: inside a Tako

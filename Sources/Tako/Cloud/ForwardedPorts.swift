@@ -15,13 +15,21 @@ enum ForwardedPorts {
         var entries: [Int: Entry]
         var project: String
         var agents: Set<UUID>
+        /// The cloud browser's own, by this Mac's port: the box's. On nobody's card.
+        var browsers: [Int: Int]
     }
     nonisolated(unsafe) private static var boxes: [String: Box] = [:]
 
     /// `box`'s forwards by this Mac's port, its project's key and the agents on it.
-    static func set(_ entries: [Int: Entry], box: String, project: String = "", agents: Set<UUID> = []) {
-        lock.withLock { boxes[box] = entries.isEmpty ? nil : Box(entries: entries, project: project, agents: agents) }
+    static func set(_ entries: [Int: Entry], box: String, project: String = "", agents: Set<UUID> = [], browsers: [Int: Int] = [:]) {
+        lock.withLock { boxes[box] = entries.isEmpty && browsers.isEmpty ? nil : Box(entries: entries, project: project, agents: agents, browsers: browsers) }
     }
+
+    /// Whether what answers on this Mac's port is a box's, opened by the user or for a cloud browser.
+    static func leadsAway(_ port: Int) -> Bool { lock.withLock { boxes.values.contains { $0.entries[port] != nil || $0.browsers[port] != nil } } }
+
+    /// This Mac's port that leads to `remote` on that box for its browser alone.
+    static func browsers(for remote: Int, box: String) -> Int? { lock.withLock { boxes[box]?.browsers.first { $0.value == remote }?.key } }
 
     static func entry(_ port: Int) -> Entry? { lock.withLock { boxes.values.lazy.compactMap { $0.entries[port] }.first } }
 
@@ -39,12 +47,12 @@ enum ForwardedPorts {
     }
 
     /// The box an agent runs on, while any of that box's ports is open here.
-    static func box(agent id: UUID) -> String? { lock.withLock { boxes.first { $0.value.agents.contains(id) }?.key } }
+    static func box(agent id: UUID) -> String? { lock.withLock { boxes.first { !$0.value.entries.isEmpty && $0.value.agents.contains(id) }?.key } }
 
     /// The project's box, the same way; nil when it has several, where only the agent tells which.
     static func box(project key: String) -> String? {
         lock.withLock {
-            let found = boxes.filter { $0.value.project == key }
+            let found = boxes.filter { !$0.value.entries.isEmpty && $0.value.project == key }
             return found.count == 1 ? found.first?.key : nil
         }
     }

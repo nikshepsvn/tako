@@ -30,6 +30,7 @@ targets:
     sources:
       - path: Sources/Tako
       - path: Sources/Shared
+      - path: Sources/BrowserWire
       - path: Resources/ghostty
         type: folder
         buildPhase: resources
@@ -56,6 +57,9 @@ targets:
         embed: false
         link: false
       - target: TakoHelper
+        embed: false
+        link: false
+      - target: TakoBrowser
         embed: false
         link: false
       - package: CefSwift
@@ -130,6 +134,22 @@ targets:
     settings:
       base:
         PRODUCT_NAME: TakoHelper
+  # The Chromium of cloud agents' browsers, a process of its own; embed-cef.sh makes it an app inside Tako.
+  TakoBrowser:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Sources/TakoBrowser
+      - path: Sources/BrowserWire
+      - path: Sources/Tako/Browser/FloodGuard.swift
+      - path: Sources/Tako/Steward/ProcessUsage.swift
+    dependencies:
+      - package: CefSwift
+        product: CefSwiftUI
+    settings:
+      base:
+        PRODUCT_NAME: TakoBrowser
+        OTHER_LDFLAGS: "-lc++"
   ht:
     type: tool
     platform: macOS

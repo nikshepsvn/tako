@@ -10,25 +10,38 @@ struct BrowserPane: View {
     @ObservedObject var store: SessionStore
     /// False until the tile is first shown (or an agent asks): no Chromium page exists yet.
     var isLive = true
+    /// Set for a cloud agent's browser.
+    var cloudPage: CloudBrowserPage?
 
-    private var isBlank: Bool { model.url == nil || model.url?.absoluteString == "about:blank" }
+    static let barHeight: CGFloat = 42
+
+    private var isBlank: Bool { model.url == nil || model.url?.absoluteString == "about:blank" || CloudBrowserPage.isOwn(model.url) }
 
     var body: some View {
         VStack(spacing: 0) {
-            BrowserBar(browser: browser, model: model, label: label)
+            BrowserBar(browser: browser, model: model, label: label, cloudPage: cloudPage,
+                       cloudMark: cloudPage.map { CloudMark.text(owner: $0.owner, in: store) })
             ZStack {
-                if isLive && browser.isRunning {
+                if let tile = cloudPage?.tile {
+                    CloudTileView(tile: tile).id(ObjectIdentifier(tile))
+                } else if cloudPage == nil && isLive && browser.isRunning {
                     CefWebView(model: model)
                 }
-                if isLive && (isBlank || !browser.isRunning) {
+                if let cloudPage, let problem = cloudPage.problem {
+                    AppKitLayer {
+                        BrowserStoppedPage(text: BrowserStop(title: "Browser unavailable", detail: problem)) { cloudPage.reload() }
+                    }
+                    .id(problem)
+                } else if isLive && (isBlank || (cloudPage == nil && !browser.isRunning)) {
                     // Hosted as its own AppKit view: Chromium's view would otherwise draw over it.
                     AppKitLayer {
-                        BrowserStartPage(label: label, error: browser.isRunning ? nil : browser.startError,
-                                         servers: servers, open: { model.load($0) })
+                        BrowserStartPage(label: label, error: cloudPage != nil || browser.isRunning ? nil : browser.startError,
+                                         servers: servers, isCloud: cloudPage != nil,
+                                         open: { url in cloudPage.map { $0.load(url) } ?? model.load(url) })
                     }
                 } else if isLive, model.terminated != nil {
                     AppKitLayer {
-                        BrowserStoppedPage(text: BrowserStop.text(byGuard: FloodGuard.shared.stoppedJustNow)) { model.reload() }
+                        BrowserStoppedPage(text: cloudPage?.stop ?? .text(byGuard: FloodGuard.shared.stoppedJustNow)) { model.reload() }
                     }
                 }
             }
@@ -38,7 +51,12 @@ struct BrowserPane: View {
 
     /// Dev servers running in Tako, offered as one-click destinations.
     private var servers: [(label: String, port: Int)] {
-        store.sessions.flatMap { session in session.ports.map { (label: session.label, port: $0) } }
+        guard let cloudPage else { return store.sessions.flatMap { session in session.ports.map { (label: session.label, port: $0) } } }
+        // Only its own box's, by the box's numbers: that is all it can open. Opening one opens the port.
+        guard let box = CloudBrowsers.shared.box(of: cloudPage.owner) else { return [] }
+        return store.sessions.filter { CloudBrowsers.shared.box(of: $0.id) == box }.flatMap { session in
+            Set(session.ports.compactMap { ForwardedPorts.entry($0)?.remote } + session.boxPorts.map(\.remote)).sorted().map { (label: session.label, port: $0) }
+        }
     }
 }
 
@@ -48,13 +66,15 @@ private struct BrowserBar: View {
     let browser: AgentBrowser
     let model: CefWebViewModel
     let label: String
+    var cloudPage: CloudBrowserPage?
+    var cloudMark: String?
     @State private var address = ""
     @State private var editing = false
     @FocusState private var fieldFocused: Bool
 
     /// Only actions on this browser: several agents may be driving browsers at once.
     private var activity: AgentBrowser.Activity? { browser.activity.flatMap { $0.browser == label ? $0 : nil } }
-    private var currentURL: URL? { model.url?.absoluteString == "about:blank" ? nil : model.url }
+    private var currentURL: URL? { model.url?.absoluteString == "about:blank" || CloudBrowserPage.isOwn(model.url) ? nil : model.url }
 
     var body: some View {
         HStack(spacing: 2) {
@@ -63,9 +83,10 @@ private struct BrowserBar: View {
             BarButton(symbol: "chevron.right", help: "Forward") { model.goForward() }
                 .disabled(!model.canGoForward)
             BarButton(symbol: model.isLoading ? "xmark" : "arrow.clockwise", help: model.isLoading ? "Stop" : "Reload") {
-                model.isLoading ? model.stopLoading() : model.reload()
+                model.isLoading ? model.stopLoading() : cloudPage.map { $0.reload() } ?? model.reload()
             }
             .disabled(currentURL == nil)
+            if let cloudMark { CloudMark(text: cloudMark).padding(.leading, Space.xs) }
             addressField
                 .padding(.horizontal, 6)
             if let activity {
@@ -75,7 +96,7 @@ private struct BrowserBar: View {
             menu
         }
         .padding(.horizontal, 8)
-        .frame(height: 42)
+        .frame(height: BrowserPane.barHeight)
         .animation(.easeOut(duration: 0.2), value: activity)
         .overlay(alignment: .bottom) { LoadProgress(progress: model.isLoading ? model.estimatedProgress : nil) }
         .onChange(of: model.url) { _, _ in if !editing { address = currentURL?.absoluteString ?? "" } }
@@ -116,22 +137,34 @@ private struct BrowserBar: View {
 
     private func navigate() {
         defer { fieldFocused = false }
-        if let target = resolveAddress(address) { model.load(target) }
+        guard let target = resolveAddress(address) else { return }
+        cloudPage.map { $0.load(target) } ?? model.load(target)
     }
 
     // MARK: Menu
 
     private var menu: some View {
         Menu {
-            Button("Open in Google Chrome") { openInChrome() }.disabled(currentURL == nil)
+            Button("Open in Google Chrome") { openInChrome() }.disabled(currentURL == nil || opensOnlyHere)
             Button("Copy Link") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(currentURL?.absoluteString ?? "", forType: .string)
             }
             .disabled(currentURL == nil)
             Divider()
-            Button("Import Chrome Logins…") { BrowserLogins.importFromChrome(reload: model) }
-            Button("Developer Tools") { model.browser?.toggleDevTools() }
+            if let box = cloudPage?.box {
+                // What its pages asked for and Tako refused; the user may open it to them.
+                ForEach(CloudBrowsers.shared.refused(in: box), id: \.address) { refusal in
+                    Button("Allow \(refusal.address)…") { CloudBrowsers.shared.allow(refusal, box: box) }
+                }
+            }
+            if cloudPage == nil {
+                Button("Import Chrome Logins…") { BrowserLogins.importFromChrome(reload: model) }
+            }
+            // Not yet for a page in another process.
+            if cloudPage == nil {
+                Button("Developer Tools") { model.browser?.toggleDevTools() }
+            }
         } label: {
             Image(systemName: "ellipsis")
                 .font(Typeface.headline)
@@ -146,6 +179,12 @@ private struct BrowserBar: View {
         .accessibilityLabel("More browser actions")
     }
 
+    /// In a cloud agent's browser localhost is its box; in Chrome it is this Mac.
+    private var opensOnlyHere: Bool {
+        guard cloudPage != nil, let host = currentURL?.host() else { return false }
+        return host == "localhost" || host.hasSuffix(".localhost") || IPAddress(host)?.isLoopback == true
+    }
+
     private func openInChrome() {
         guard let url = currentURL,
               let chrome = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") else {
@@ -153,6 +192,25 @@ private struct BrowserBar: View {
             return
         }
         NSWorkspace.shared.open([url], withApplicationAt: chrome, configuration: NSWorkspace.OpenConfiguration())
+    }
+}
+
+/// "Cloud · @api": whose browser this is, drawn by Tako where no page reaches. On every tile,
+/// address bar and sidebar row of a cloud agent's browser, whatever its page shows.
+struct CloudMark: View {
+    let text: String
+
+    @MainActor static func text(owner: UUID?, in store: SessionStore?) -> String {
+        guard let name = store?.sessions.first(where: { $0.id == owner })?.label else { return "Cloud" }
+        // The mark is never cut, so a long name is.
+        return "Cloud · @" + (name.count > 20 ? name.prefix(19) + "…" : name)
+    }
+
+    var body: some View {
+        Tag(text: text, tint: Tone.text)
+            .layoutPriority(2)
+            .help("A cloud agent's browser, not one of yours. What you type or sign in to here, every agent on its box can use.")
+            .accessibilityLabel(text + ", a cloud agent's browser")
     }
 }
 
@@ -268,7 +326,12 @@ private struct BrowserStartPage: View {
     let label: String
     let error: String?
     let servers: [(label: String, port: Int)]
+    var isCloud = false
     let open: (URL) -> Void
+
+    private static let cloudText = "A cloud agent drives this browser on your Mac. It has none of your logins, and can't open this Mac or its network, "
+        + "only the internet and its own box. What you sign in to here, every agent on that box can use. Tako forgets it when it quits, when the box stops, "
+        + "and once no agent there has a browser: they ended, sleep or moved, or you closed their browsers."
 
     var body: some View {
         VStack(spacing: 18) {
@@ -281,7 +344,7 @@ private struct BrowserStartPage: View {
             VStack(spacing: 6) {
                 Text(error == nil ? "@\(label)" : "Browser unavailable")
                     .font(error == nil ? Typeface.code.weight(.semibold) : Typeface.title)
-                Text(error ?? "Agents drive this browser as @\(label) and you can step in anytime. Every Tako browser shares one set of logins.")
+                Text(error ?? (isCloud ? Self.cloudText : "Agents drive this browser as @\(label) and you can step in anytime. Every Tako browser shares one set of logins."))
                     .font(Typeface.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -289,15 +352,17 @@ private struct BrowserStartPage: View {
             }
             if error == nil && !servers.isEmpty {
                 VStack(spacing: 8) {
-                    Text(servers.contains { DevServer(port: $0.port).box != nil } ? "Dev servers" : "Running locally")
+                    Text(isCloud ? "Running on the box" : servers.contains { DevServer(port: $0.port).box != nil } ? "Dev servers" : "Running locally")
                         .font(Typeface.caption.weight(.semibold))
                         .foregroundStyle(Tone.muted)
                     FlowLayout(spacing: 6) {
                         ForEach(servers, id: \.port) { server in
                             let address = DevServer(port: server.port)
-                            Button { if let url = address.url { open(url) } } label: {
+                            // In a cloud agent's browser localhost is the box.
+                            let url = isCloud ? URL(string: "http://localhost:\(server.port)") : address.url
+                            Button { if let url { open(url) } } label: {
                                 HStack(spacing: 5) {
-                                    Text(address.label).font(Typeface.codeSmall.weight(.semibold))
+                                    Text(isCloud ? ":\(server.port)" : address.label).font(Typeface.codeSmall.weight(.semibold))
                                         .foregroundStyle(Palette.running)
                                     Text(server.label).font(Typeface.caption).foregroundStyle(.secondary)
                                 }
@@ -306,7 +371,7 @@ private struct BrowserStartPage: View {
                                 .background(Capsule().fill(Color.primary.opacity(0.06)))
                             }
                             .buttonStyle(.plain)
-                            .help(address.help)
+                            .help(isCloud ? "Open http://localhost:\(server.port) on the box" : address.help)
                         }
                     }
                     .frame(maxWidth: 340)
