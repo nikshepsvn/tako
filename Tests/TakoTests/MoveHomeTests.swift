@@ -232,6 +232,20 @@ final class MoveHomeTests: XCTestCase {
         }
     }
 
+    /// GitHub got that branch while the agent was away, and this Mac hears of it on the way.
+    func testABranchThatIsNewOnGitHubKeepsItsNameToo() async throws {
+        let scene = try MoveScene()
+        let (cloud, place) = try await moved(scene)
+        scene.mac.commit(place, "pushed")
+        scene.mac.git(place, "push", "-q", "origin", "HEAD:refs/heads/fresh")
+        scene.mac.git(place, "update-ref", "refs/heads/fresh", scene.mac.git(place, "commit-tree", "-p", "HEAD", "-m", "mine", "HEAD^{tree}"))
+        XCTAssertFalse(branches(scene, at: scene.root).contains("fresh"))
+        _ = try await scene.move(from: cloud)
+        XCTAssertNotEqual(scene.mac.git(scene.root, "rev-parse", "-q", "--verify", "origin/fresh"), "")
+        XCTAssertEqual(scene.current?.branches, "fresh-box (fresh on the box)")
+        XCTAssertFalse(branches(scene, at: scene.root).contains("fresh"))
+    }
+
     /// `git checkout develop` makes that branch from GitHub's, unless there is one: the box's.
     func testABranchGitHubHasToKeepsItsNameForGitHubs() async throws {
         let scene = try MoveScene()

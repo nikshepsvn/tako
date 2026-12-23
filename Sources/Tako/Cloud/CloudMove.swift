@@ -392,20 +392,24 @@ final class CloudMove {
         _ = try? await places.run(project, MoveScripts.clear, env)
         guard CarryParcel.hex(data) == sum else { throw MoveFailure("what the box sent arrived incomplete") }
         let left = journal.left(of: record.session), known = await Task.detached { MoveTrust.known(root: project.root, left: left?.commit) }.value
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("tako-move-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        try await Task.detached {
+            try MoveArchive.unpack(data, into: scratch, limit: sizes[1], entries: sizes[2])
+            try MoveLanding.fetchBase(of: at[0], scratch, root: project.root)
+        }.value
         let mode = PermissionMode.home(from: agent.mode ?? old.options?.mode, left: left?.mode, usual: usualMode)
         let new = await Task.detached { Self.onMac(old, root: project.root, mode: mode) }.value
         let history = await places.history(new), found = try MoveExtra.read(packed)
         let extras = await Task.detached { MoveExtra.placed(found, root: project.root, agent: new) }.value
         let landing = MoveLanding(root: project.root, path: new.workPath, branch: new.worktreeBranch ?? "", commit: at[0], tree: at[1], staged: staged, extras: extras, limits: limits)
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("tako-move-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: scratch) }
         record.new = new
         branches = Self.newBranches(extras)
         record.notice = Self.notice(toMac: packed, extras: extras, from: "~/work/\(project.name)/" + (plan.worktreePath ?? ""), to: new, continues: wasInterrupted)
         record.copied = .init(path: new.workPath, branch: new.worktreeBranch ?? "", commit: at[0], tree: at[1], talk: talk,
                               others: Dictionary(extras.filter { !$0.isHere }.map { ($0.branch, $0.id) }, uniquingKeysWith: { $1 }))
         try enter(.sending, "Bringing its work and conversation here")
-        try await Task.detached { try MoveArchive.unpack(data, into: scratch, limit: sizes[1], entries: sizes[2]); try landing.land(scratch) }.value
+        try await Task.detached { try landing.land(scratch) }.value
         var isOut = false
         do {
             let foreign = try await Task.detached { try MoveTrust.found(in: landing.aside, known: known, project: project.root, account: history.root) }.value

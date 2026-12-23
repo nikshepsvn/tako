@@ -285,10 +285,29 @@ struct MoveLanding: Sendable {
     var extras: [MoveExtra] = []
     var limits = MoveLimits()
 
-    /// Blocking. Undone again when anything differs. Git runs none of its programs meanwhile: they can
+    /// Gets from GitHub what the box's commits build on, which can bring new branches along: before any
+    /// name is chosen here. `folder`: the unpacked parcel. Blocking.
+    static func fetchBase(of commit: String, _ folder: URL, root: String) throws {
+        let bundle = folder.appendingPathComponent("commits").path
+        func has(_ id: String) -> Bool { isId(id) && Git.run(["cat-file", "-e", id + "^{commit}"], at: root) != nil }
+        let needs = ((try? String(contentsOf: folder.appendingPathComponent("needs"), encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        guard try needs.contains(where: { !has($0) }) || (!has(commit) && !holdsHead(heads(bundle, root))) else { return }
+        _ = try MoveGit.run(["fetch", "-q", "--no-tags", "origin"], at: root, or: "git couldn't fetch from GitHub")
+    }
+
+    private static func isId(_ text: String) -> Bool { text.range(of: "^[0-9a-f]{40,64}$", options: .regularExpression) != nil }
+
+    private static func heads(_ bundle: String, _ root: String) throws -> [Substring] {
+        guard FileManager.default.fileExists(atPath: bundle) else { return [] }
+        return try MoveGit.line(["bundle", "list-heads", bundle], at: root, or: "git couldn't read the commits from the box").split(separator: "\n")
+    }
+
+    private static func holdsHead(_ heads: [Substring]) -> Bool { heads.contains { $0.hasSuffix(" HEAD") } }
+
+    /// Blocking, after `fetchBase`. Undone again when anything differs. Git runs none of its programs meanwhile: they can
     /// be files that come from the box. So LFS files are pointers until `GitPrograms.filter`.
     func land(_ folder: URL) throws {
-        guard [commit, tree, staged].allSatisfy({ $0.range(of: "^[0-9a-f]{40,64}$", options: .regularExpression) != nil }) else {
+        guard [commit, tree, staged].allSatisfy(Self.isId) else {
             throw MoveFailure("the box gave no commit to compare with")
         }
         guard ![path, aside].contains(where: FileManager.default.fileExists), Git.run(["show-ref", "--verify", "refs/heads/" + branch], at: root) == nil else {
@@ -331,14 +350,8 @@ struct MoveLanding: Sendable {
         func has(_ id: String) -> Bool { Git.run(["cat-file", "-e", id + "^{commit}"], at: root) != nil }
         let new = extras.filter { !$0.isHere }
         if !has(commit) || !new.isEmpty {
-            let sent = FileManager.default.fileExists(atPath: bundle)
-                ? try MoveGit.line(["bundle", "list-heads", bundle], at: root, or: "git couldn't read the commits from the box").split(separator: "\n") : []
-            let needs = ((try? String(contentsOf: folder.appendingPathComponent("needs"), encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
-            let holdsHead = sent.contains { $0.hasSuffix(" HEAD") }
-            if needs.contains(where: { !has($0) }) || (!holdsHead && !has(commit)) {
-                _ = try MoveGit.run(["fetch", "-q", "--no-tags", "origin"], at: root, or: "git couldn't fetch from GitHub")
-            }
-            let wanted = (holdsHead ? ["HEAD:" + ref] : []) + new.map { extra in
+            let sent = try Self.heads(bundle, root)
+            let wanted = (Self.holdsHead(sent) ? ["HEAD:" + ref] : []) + new.map { extra in
                 (sent.first { $0.hasPrefix(extra.id + " refs/tako/move/") && $0.hasSuffix("/\(extra.number)") }.map { String($0.dropFirst(extra.id.count + 1)) } ?? extra.id) + ":\(refs)/\(extra.number)"
             }
             if !wanted.isEmpty { _ = try MoveGit.run(["fetch", "-q", "--no-tags", bundle] + wanted, at: root, or: "git couldn't read the commits from the box") }
