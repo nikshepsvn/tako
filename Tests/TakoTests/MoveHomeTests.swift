@@ -551,9 +551,26 @@ final class MoveHomeTests: XCTestCase {
             ("a commit", { scene, folder, _ in scene.mac.commit(folder, "three") }),
             ("a turn", { scene, _, new in try "more\n".write(toFile: scene.boxTalk(new), atomically: true, encoding: .utf8) }),
             ("another branch", { scene, folder, _ in scene.mac.git(folder, "switch", "-q", "-c", "elsewhere") }),
+            ("a helper's folder", { scene, folder, _ in
+                scene.mac.git(folder, "worktree", "add", "-q", "-b", "helper", folder + "/helper")
+                scene.mac.write(folder, "helper/mine", "x\n")
+            }),
+            ("only staged", { scene, folder, _ in
+                let now = try String(contentsOfFile: folder + "/a.txt", encoding: .utf8)
+                scene.mac.write(folder, "a.txt", "staged here\n")
+                scene.mac.git(folder, "add", "a.txt")
+                scene.mac.write(folder, "a.txt", now)
+            }),
+            ("an edit git is told to ignore", { scene, folder, _ in
+                scene.mac.git(folder, "reset", "-q", "--hard")
+                scene.mac.git(folder, "clean", "-qfd")
+                scene.mac.git(folder, "update-index", "--assume-unchanged", "a.txt")
+                scene.mac.write(folder, "a.txt", "mine\n")
+            }),
         ]
         for (what, work) in ways {
             let scene = try MoveScene()
+            scene.mac.write(scene.folder, "sent", "not committed\n")
             let (record, folder) = try await cutOff(scene) { try await scene.move(crashAt: .starting) }
             try work(scene, folder, try XCTUnwrap(record.new))
             let gone = await scene.moves?.takeBack(record)

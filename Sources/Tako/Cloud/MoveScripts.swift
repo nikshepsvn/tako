@@ -135,6 +135,8 @@ enum MoveScripts {
     if [ -s "$scratch/x/staged" ]; then
       git apply --cached --binary --whitespace=nowarn "$scratch/x/staged" 2>/dev/null || fail "what was staged didn't apply on the box"
     fi
+    # For `takeBack`: what is staged may be nowhere else.
+    git write-tree > "$(git rev-parse --git-path tako-staged)" || fail "the box has no room for the agent"
     echo "staged $(git write-tree)"
     look
     id="$TAKO_TALK"
@@ -262,9 +264,17 @@ enum MoveScripts {
     [ "$(git symbolic-ref -q --short HEAD)" = "$TAKO_WT_BRANCH" ] || differs
     talk="$claude/projects/$(pwd -P | sed 's/[^a-zA-Z0-9]/-/g' | cut -c1-200)/$TAKO_TALK.jsonl"
     [ ! -e "$talk" ] || [ "$(sum "$talk")" = "$TAKO_TALK_SUM" ] || differs
+    # `look` takes no notice of a worktree in here, such as a helper's. The move brought none.
+    here=$(pwd -P)
+    git worktree list --porcelain | sed -n 's/^worktree //p' > "$scratch/worktrees"
+    while IFS= read -r path; do case "$path" in "$here"/*) [ ! -e "$path" ] || differs ;; esac; done < "$scratch/worktrees"
+    # Contents can be staged and nowhere on the disk.
+    staged=$(cat "$(git rev-parse --git-path tako-staged)" 2>/dev/null) || staged=$(git rev-parse 'HEAD^{tree}')
+    [ -n "$staged" ] && [ "$(git write-tree 2>/dev/null)" = "$staged" ] || differs
     look > "$scratch/now"
     if [ "$(cat "$scratch/now")" != "at $TAKO_AT" ]; then
-      # Cut off before all of it had arrived.
+      # Cut off before all of it had arrived. `status` says nothing of files git is told not to look at.
+      git ls-files -v -z | records | LC_ALL=C grep -q '^[a-zS] ' && differs
       changes "$scratch/said" && [ ! -s "$scratch/status" ] || differs
       [ "$commit" = "${TAKO_AT% *}" ] || [ -z "$(git rev-list -n 1 HEAD --not --remotes=origin 2>&1)" ] || differs
     fi
