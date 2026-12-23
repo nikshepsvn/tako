@@ -12,6 +12,9 @@ final class CloudBrowserProxy: @unchecked Sendable {
     static let maxConnections = 256
     private static let handshakeSeconds = 10.0
     static let connectSeconds = 15
+    /// A refusal after a lookup waits for the end of this, or of the next one: a name this network knows is
+    /// found in milliseconds and another not, and no list has every router's and company's names.
+    static let refusalSeconds = 1.0
 
     struct Refused: Sendable { var refusal: CloudBrowserReach.Refusal; var at: Date }
 
@@ -85,12 +88,18 @@ final class CloudBrowserProxy: @unchecked Sendable {
         connection.decide = { [weak self] host, port, answer in
             guard let self else { return answer(.refused(.notFound(host: host))) }
             self.lookups.addOperation {
-                let verdict = self.reach.verdict(host: host, port: port)
-                if case .refused(let refusal) = verdict { self.note(refusal) }
-                answer(verdict)
+                let start = Date(), verdict = self.reach.verdict(host: host, port: port)
+                guard case .refused(let refusal) = verdict else { return answer(verdict) }
+                self.note(refusal)
+                guard CloudBrowserReach.isLookedUp(host) else { return answer(verdict) }
+                self.queue.asyncAfter(deadline: .now() + Self.untilTold(after: Date().timeIntervalSince(start))) { answer(verdict) }
             }
         }
         connection.start(handshakeSeconds: Self.handshakeSeconds)
+    }
+
+    static func untilTold(after seconds: TimeInterval) -> TimeInterval {
+        (max(0, seconds) / refusalSeconds).rounded(.down) * refusalSeconds + refusalSeconds - max(0, seconds)
     }
 
     private func note(_ refusal: CloudBrowserReach.Refusal) {

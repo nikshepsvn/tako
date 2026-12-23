@@ -12,7 +12,7 @@ final class DevToolsSocket: @unchecked Sendable {
 
     private let connection: NWConnection
     private let queue: DispatchQueue
-    private var closed = false
+    private var closed = false, isWatched = false
     private var waitingBytes = 0, takenBytes = 0
     private var onTaken: (() -> Void)?
     /// Where what this one reads goes. It reads on only once that one has taken what it was given: a
@@ -96,18 +96,24 @@ final class DevToolsSocket: @unchecked Sendable {
             if frame.opcode == .text, let data { self.onText?(data) }
             if let feeds = self.feeds, feeds.waitingBytes > Self.mostHeld {
                 feeds.onTaken = { [weak self] in self?.receive() }
-                feeds.endIfNothingIsTaken(within: self.patience)
+                feeds.watch(every: self.patience)
             } else {
                 self.receive()
             }
         }
     }
 
-    private func endIfNothingIsTaken(within seconds: TimeInterval) {
+    /// Ends when nothing at all was taken in one such time, for as long as somebody waits for it: it may
+    /// take a little first and stop then.
+    private func watch(every seconds: TimeInterval) {
+        guard !isWatched else { return }
+        isWatched = true
         let before = takenBytes
         queue.asyncAfter(deadline: .now() + seconds) { [weak self] in
-            guard let self, self.onTaken != nil, self.takenBytes == before else { return }
-            self.finish()
+            guard let self else { return }
+            self.isWatched = false
+            guard self.onTaken != nil else { return }
+            if self.takenBytes == before { self.finish() } else { self.watch(every: seconds) }
         }
     }
 

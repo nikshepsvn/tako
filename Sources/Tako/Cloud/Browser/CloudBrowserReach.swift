@@ -183,8 +183,7 @@ struct CloudBrowserReach: Sendable {
 
     /// May block on a name lookup.
     func verdict(host: String, port: UInt16) -> Verdict {
-        var name = host.lowercased()
-        while name.hasSuffix(".") { name.removeLast() }
+        let name = Self.plain(host)
         // On the box, `localhost` is the box.
         if name == "localhost" || name.hasSuffix(".localhost") { return loopback(port) }
         let address = IPAddress(name)
@@ -206,10 +205,28 @@ struct CloudBrowserReach: Sendable {
 
     /// Endings no name of the internet has: kept for local use, or what routers and companies call
     /// their own machines. A single word is completed by the network's own domain.
-    private static let localEndings = ["local", "localdomain", "home.arpa", "internal", "intranet", "private", "corp", "home", "lan", "fritz.box"]
+    private static let localEndings = [
+        "local", "localdomain", "localnet", "home.arpa", "internal", "intranet", "private", "corp", "home", "lan",
+        // Names routers answer themselves, or give the machines behind them.
+        "fritz.box", "fritz.nas", "speedport.ip", "easy.box", "o2.box", "congstar.box", "attlocal.net", "2wire.net", "mshome.net", "mynetworksettings.com",
+        "routerlogin.net", "routerlogin.com", "orbilogin.net", "orbilogin.com", "mywifiext.net", "router.asus.com", "asusrouter.com", "linksyssmartwifi.com",
+        "tplinkwifi.net", "tplinklogin.net", "tplinkmodem.net", "tplinkrepeater.net", "tplinkextender.net", "miwifi.com", "mafreebox.freebox.fr", "mabbox.bytel.fr",
+    ]
 
     static func isOnlyLocal(_ name: String) -> Bool {
         !name.contains(".") || localEndings.contains { name == $0 || name.hasSuffix("." + $0) }
+    }
+
+    /// Whether `verdict` asks this Mac's network about the host, so that the time it takes says something.
+    static func isLookedUp(_ host: String) -> Bool {
+        let name = plain(host)
+        return name != "localhost" && !name.hasSuffix(".localhost") && IPAddress(name) == nil && !isOnlyLocal(name)
+    }
+
+    private static func plain(_ host: String) -> String {
+        var name = host.lowercased()
+        while name.hasSuffix(".") { name.removeLast() }
+        return name
     }
 
     private func loopback(_ port: UInt16) -> Verdict {

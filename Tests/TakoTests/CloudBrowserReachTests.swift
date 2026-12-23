@@ -108,12 +108,13 @@ final class CloudBrowserReachTests: XCTestCase {
         nonisolated(unsafe) var asked: [String] = []
         var reach = reach()
         reach.lookUp = { asked.append($0); return [] }
-        for host in ["nas.local", "NAS.Local.", "local", "router", "router.", "printer.lan", "x.home.arpa", "db.corp", "a.b.internal", "fritz.box", "2130706433"] {
+        for host in ["nas.local", "NAS.Local.", "local", "router", "router.", "printer.lan", "x.home.arpa", "db.corp", "a.b.internal", "fritz.box", "2130706433",
+                     "speedport.ip", "Speedport.IP.", "dsldevice.attlocal.net", "attlocal.net", "www.routerlogin.net", "tplinkwifi.net"] {
             XCTAssertEqual(reach.verdict(host: host, port: 80), .refused(.notFound(host: host)))
         }
         XCTAssertEqual(asked, [])
-        for host in ["example.com", "local.example.com", "notlocal", "thelocal.se", "x.notlan.test"] { _ = reach.verdict(host: host, port: 80) }
-        XCTAssertEqual(asked, ["example.com", "local.example.com", "thelocal.se", "x.notlan.test"])
+        for host in ["example.com", "local.example.com", "notlocal", "thelocal.se", "x.notlan.test", "notattlocal.net"] { _ = reach.verdict(host: host, port: 80) }
+        XCTAssertEqual(asked, ["example.com", "local.example.com", "thelocal.se", "x.notlan.test", "notattlocal.net"])
         XCTAssertEqual(reach.verdict(host: "app.localhost", port: 3000), .box(41_000), "the box's own")
     }
 
@@ -152,6 +153,31 @@ final class CloudBrowserReachTests: XCTestCase {
         XCTAssertEqual(server.count, 2)
         XCTAssertEqual(proxy.refused(since: .distantPast).count, 4)
         XCTAssertTrue(proxy.refused(since: Date()).isEmpty)
+    }
+
+    /// No list has every name a network may know, so neither may the time tell.
+    func testHowLongARefusalTakesTellsNothing() async throws {
+        let reach = CloudBrowserReach(forward: { _ in nil }, lookUp: { host in
+            // As a router answers for a machine of its own, and for a name it has to ask others about.
+            guard host != "nas.company.test" else { return [IPAddress("192.168.1.23")!] }
+            usleep(400_000)
+            return []
+        }, ownNetworks: { OwnNetworks(networks: []) }, isTakos: { _ in false })
+        let proxy = CloudBrowserProxy(reach: reach)
+        let started = await proxy.start()
+        let port = try XCTUnwrap(started)
+        defer { proxy.stop() }
+        func seconds(_ host: String) throws -> TimeInterval {
+            let start = Date()
+            XCTAssertEqual(try Socks.connect(port, host, 80), 2)
+            return Date().timeIntervalSince(start)
+        }
+        let known = try seconds("nas.company.test"), unknown = try seconds("nowhere.company.test")
+        XCTAssertGreaterThan(known, 0.95)
+        XCTAssertEqual(known, unknown, accuracy: 0.2)
+        XCTAssertLessThan(try seconds("192.168.1.23"), 0.5, "an address isn't looked up")
+        XCTAssertEqual(CloudBrowserProxy.untilTold(after: 0.25), 0.75, accuracy: 0.001)
+        XCTAssertEqual(CloudBrowserProxy.untilTold(after: 5.25), 0.75, accuracy: 0.001)
     }
 
     /// The end of a page often comes in one piece with the end of its connection.

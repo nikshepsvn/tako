@@ -383,12 +383,19 @@ final class CloudBrowserToolTests: XCTestCase {
         XCTAssertLessThan(chromium.flooded, 24 << 20, "taken from Chromium for a helper that reads nothing")
     }
 
-    /// Someone who takes the connection and never reads.
-    private func deafEnd(_ queue: DispatchQueue) async throws -> (listener: NWListener, url: URL) {
+    /// Someone who takes the connection and never reads, or not after some pieces, one every tenth of a second.
+    private func deafEnd(_ queue: DispatchQueue, takes: Int = 0) async throws -> (listener: NWListener, url: URL) {
+        @Sendable func take(_ left: Int, from connection: NWConnection) {
+            guard left > 0 else { return }
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 64 << 10) { _, _, _, _ in
+                queue.asyncAfter(deadline: .now() + 0.1) { take(left - 1, from: connection) }
+            }
+        }
         let listener = try NWListener(using: DevToolsSocket.parameters()), taken = Held<NWConnection>()
         listener.newConnectionHandler = { connection in
             taken.value = connection
             connection.start(queue: queue)
+            take(takes, from: connection)
         }
         listener.start(queue: queue)
         for _ in 0..<100 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(nanoseconds: 20_000_000) }
@@ -411,6 +418,27 @@ final class CloudBrowserToolTests: XCTestCase {
             upstream.send(Data(#"{"id":1,"method":"Target.attachToTarget","params":{"targetId":"tab-a"}}"#.utf8))
         }
         for _ in 0..<100 where ended.value == nil { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(ended.value, true, chromium.summary)
+        upstream.close()
+    }
+
+    func testAHelperThatStopsTakingAfterALittleIsGivenUpToo() async throws {
+        let chromium = try StubChromium(), queue = DispatchQueue(label: "both"), address = try await chromium.start(), slow = try await deafEnd(queue, takes: 12)
+        defer { chromium.stop(); slow.listener.cancel() }
+        chromium.floods = true
+        let upstream = DevToolsSocket(url: address, queue: queue), client = DevToolsSocket(url: slow.url, queue: queue), ended = Held<Bool>()
+        upstream.feeds = client
+        upstream.patience = 1.5
+        // Large ones, so that a few taken don't end the pause.
+        let large = Data(count: 2 << 20)
+        upstream.onText = { _ in client.send(large); client.send(large); client.send(large) }
+        client.onClose = { ended.value = true }
+        queue.async {
+            client.start()
+            upstream.start()
+            upstream.send(Data(#"{"id":1,"method":"Target.attachToTarget","params":{"targetId":"tab-a"}}"#.utf8))
+        }
+        for _ in 0..<160 where ended.value == nil { try await Task.sleep(nanoseconds: 50_000_000) }
         XCTAssertEqual(ended.value, true, chromium.summary)
         upstream.close()
     }
