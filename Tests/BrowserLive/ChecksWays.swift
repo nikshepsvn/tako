@@ -86,8 +86,18 @@ extension Checks {
         check(!hits().contains { $0.hasPrefix("/popup") }, "nor is what it wanted in one asked for")
         let shows = await wire.run("location.protocol+' '+document.body.innerText.slice(0,60).replace(/\\s+/g,' ')")
         check(!shows.hasPrefix("file:") && !shows.hasPrefix("chrome:") && !shows.contains("localhost\n"), "nor does the tile show it", shows)
-        tile.cloudPage?.load(URL(string: "http://localhost:\(Self.onBox)/ways.html")!)
-        await rest(1.5)
+        await comesBack(tile, wire, to: "ways")
+    }
+
+    /// As typed into the address bar, which has shown it before. The last try left an error page.
+    func comesBack(_ tile: BrowserSurfaceView, _ wire: Wire, to page: String) async {
+        tile.cloudPage?.load(URL(string: "http://localhost:\(Self.onBox)/\(page).html")!)
+        var shows = ""
+        for _ in 0..<20 where shows != "http: " + page {
+            await rest(0.5)
+            shows = await wire.run("location.protocol+' '+document.title")
+        }
+        check(shows == "http: " + page, "the page before an error page can be opened again", shows)
     }
 
     /// `mailto:` and its like open another program, with what the page wrote in it.
@@ -105,12 +115,19 @@ extension Checks {
                 await wire.run(how + ";1", seconds: 5)
                 await rest(0.5)
             }
+            let scheme = address.prefix { $0 != ":" }, left = await wire.run("location.protocol+' '+document.title")
+            check(left == "http: ways", "a \(scheme): link doesn't take the user's page away", left)
+        }
+        // Asked for by the agent itself. An error page is an answer to that; the address isn't.
+        for address in ["mailto:a@example.com?subject=hello", settings] {
             await wire.send("Page.navigate", ["url": address], seconds: 5)
+            await rest(0.5)
+            let shows = await wire.run("location.href")
+            check(shows.hasPrefix("http:") || shows.hasPrefix("chrome-error:"), "an agent can't open \(address.prefix { $0 != ":" }): either", shows)
         }
         await rest(5)
         let started = running().subtracting(before)
         check(!started.contains(mail) && !started.contains(program), "a page's links open no other program", started.sorted().joined(separator: ", "))
-        check(await wire.run("location.protocol") == "http:", "and its tile still shows a page of the web", await wire.run("location.href"))
         // That a start is seen: the same link, opened by this program.
         guard !before.contains(program) else { return note("the program for \(settings) ran already") }
         NSWorkspace.shared.open(URL(string: settings)!)

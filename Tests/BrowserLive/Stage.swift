@@ -108,7 +108,7 @@ final class Stage {
     }
 
     static let codes: [Character: Int] = ["a": 0, "s": 1, "d": 2, "h": 4, "x": 7, "c": 8, "e": 14, "r": 15, "y": 16, "t": 17, "o": 31, "i": 34, "p": 35, "l": 37, "n": 45, "w": 13, "g": 5, " ": 49]
-    enum Key { static let `return` = 36, delete = 51, k = 40, left = 123, right = 124, down = 125, quote = 39 }
+    enum Key { static let `return` = 36, delete = 51, escape = 53, k = 40, left = 123, right = 124, down = 125, quote = 39 }
 
     func type(_ text: String) async {
         for character in text {
@@ -136,16 +136,35 @@ final class Stage {
 
     // MARK: Pictures
 
+    private static func picture(of window: UInt32) -> CGImage? {
+        typealias Function = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { print("NOTE no screenshots here"); return nil }
+        return unsafeBitCast(symbol, to: Function.self)(.null, 8, window, 1)?.takeRetainedValue()
+    }
+
+    /// The colours of a part of the window, in its own points from the bottom left, as the window server shows them.
+    func pixels(_ rect: CGRect) -> [UInt32] {
+        guard let image = Self.picture(of: UInt32(window.windowNumber)) else { return [] }
+        let scale = CGFloat(image.width) / window.frame.width
+        let part = CGRect(x: rect.minX * scale, y: CGFloat(image.height) - rect.maxY * scale, width: rect.width * scale, height: rect.height * scale).integral
+        guard let cut = image.cropping(to: part) else { return [] }
+        var pixels = [UInt32](repeating: 0, count: cut.width * cut.height)
+        let space = CGColorSpaceCreateDeviceRGB(), info = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let isDrawn = pixels.withUnsafeMutableBytes { bytes -> Bool in
+            guard let context = CGContext(data: bytes.baseAddress, width: cut.width, height: cut.height, bitsPerComponent: 8, bytesPerRow: cut.width * 4, space: space, bitmapInfo: info) else { return false }
+            context.draw(cut, in: CGRect(x: 0, y: 0, width: cut.width, height: cut.height))
+            return true
+        }
+        return isDrawn ? pixels : []
+    }
+
     /// This program's own windows (a menu is one of its own), as the window server has them.
     func shoot(_ name: String) {
-        typealias Function = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
-        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return print("NOTE no screenshots here") }
-        let create = unsafeBitCast(symbol, to: Function.self)
         let windows = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [])
             .filter { ($0[kCGWindowOwnerPID as String] as? Int32) == getpid() }.compactMap { $0[kCGWindowNumber as String] as? UInt32 }
         for (index, number) in windows.enumerated() {
             // The menu bar's own windows are taller or wider than anything of ours, or a few points high.
-            guard let image = create(.null, 8, number, 1)?.takeRetainedValue(), image.width > 40, image.height > 40, image.width < 3000 else { continue }
+            guard let image = Self.picture(of: number), image.width > 40, image.height > 40, image.width < 3000 else { continue }
             let file = out.appendingPathComponent(index == 0 ? "\(name).png" : "\(name)-\(index).png")
             try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: file)
         }

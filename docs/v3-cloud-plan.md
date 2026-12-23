@@ -748,8 +748,10 @@ numbers). The first page shows after about 0.6 seconds, a second one after 0.07.
   501 MB at most and Tako's main thread held up for 87 ms at most. The other cloud page goes on.
 - Dropdowns, right click, dead keys, Japanese, the Mac's Command and Control keys, copy and paste, scroll, zoom and a refused download work, and a click
   shows after 20 ms (the middle one). The fence holds: no other port of the Mac, no file and no DevTools.
-- Written, not run yet: the same from workers of each kind and over QUIC; the clipboard, camera, new windows and `mailto:`;
-  the marks; and a flood through the tools' own way.
+- On macOS 15 and 26: the same from workers of each kind and over QUIC; no clipboard, camera, new window or other program;
+  the marks. A flood through the tools' own way: Tako grew by 8 MB, and another agent's tools answered within 8 ms.
+- Written, not run yet: a `mailto:` link leaves the page where it is, the page before an error page opens again, and a
+  dropdown past the page's top edge doesn't cover the address bar.
 - Its processes and its folder are gone within seconds of Tako's end, also when Tako is killed. A small shell that starts
   before Chromium does removes the folder: one started as the process ended left it behind in about half the runs, and
   why isn't known.

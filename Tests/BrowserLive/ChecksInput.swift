@@ -37,6 +37,7 @@ extension Checks {
         await editing(stage, wire, view, fresh, value)
         await clipboard(stage, wire, view, fresh, value)
         await dropdown(stage, wire, view)
+        await dropdownPastTheEdge(stage, wire, view, tile)
         await menus(stage, wire, view)
         await moving(stage, wire, view, tile)
 
@@ -159,6 +160,50 @@ extension Checks {
         if let list = view.listFrame { stage.click(view, CGPoint(x: list.midX, y: list.maxY - list.height / 6)) }
         await rest(0.5)
         check(await wire.run("pick.value") == "Plum", "the mouse chooses in it", await wire.run("pick.value"))
+    }
+
+    /// A list with no room below opens upward, past the page's top edge: there the address bar says whose page it is.
+    private func dropdownPastTheEdge(_ stage: Stage, _ wire: Wire, _ view: CefMetalHostView, _ tile: BrowserSurfaceView) async {
+        let page = view.convert(view.bounds, to: nil), whole = tile.convert(tile.bounds, to: nil)
+        let bar = CGRect(x: whole.minX, y: page.maxY, width: whole.width, height: whole.maxY - page.maxY)
+        await wire.run("(()=>{const s=document.createElement('select');s.id='long';s.style='position:fixed;left:20px;width:900px;top:0';for(let i=0;i<40;i++)s.add(new Option('Row '+i));document.body.append(s)})();1")
+        var highest = CGFloat.infinity
+        for top in stride(from: 240, through: 520, by: 40) {
+            // The page has the keyboard before the list opens too, so nothing else in the bar changes.
+            stage.click(view, CGPoint(x: 960, y: 60))
+            await wire.run("document.getElementById('long').style.top='\(top)px';1")
+            await rest(0.3)
+            let before = stage.pixels(bar)
+            stage.click(view, await wire.middle(of: "long"))
+            await until(3) { view.listFrame != nil }
+            await rest(0.3)
+            if let list = view.listFrame { highest = min(highest, list.minY) }
+            guard let list = view.listFrame, list.minY < -10 else {
+                stage.key(Stage.Key.escape)
+                await rest(0.3)
+                continue
+            }
+            func changed() -> Double {
+                let now = stage.pixels(bar)
+                return before.isEmpty || now.count != before.count ? 1 : Double(zip(before, now).filter { $0 != $1 }.count) / Double(before.count)
+            }
+            func percent(_ part: Double) -> String { String(format: "%.1f%%", part * 100) }
+            stage.shoot("4-dropdown-edge")
+            let covered = changed()
+            check(!before.isEmpty && covered < 0.02, "a list that opens past the page's top leaves the address bar and its mark alone", "\(percent(covered)) of the bar changed; the list starts \(Int(-list.minY)) points above the page")
+            // That a list over the bar would be seen; if not, the check above says nothing.
+            view.clipsToBounds = false
+            await rest(0.3)
+            let uncut = changed()
+            view.clipsToBounds = true
+            if uncut > 0.1 { note("uncut the list changes \(percent(uncut)) of the bar") } else { print("UNCHECKED the cut at the page's edge: uncut the list changes only \(percent(uncut)) of the bar") }
+            stage.key(Stage.Key.escape)
+            await rest(0.3)
+            await wire.run("document.getElementById('long').remove();1")
+            return
+        }
+        await wire.run("document.getElementById('long').remove();1")
+        print("UNCHECKED a list past the page's top edge: Chromium opened none there (the highest at \(highest)); testAPagesDropdownStaysInsideItsPage has the cut")
     }
 
     private func menus(_ stage: Stage, _ wire: Wire, _ view: CefMetalHostView) async {
@@ -330,8 +375,7 @@ extension Checks {
             let isOut = ["127.0.0.1\t", "localhost\n", "Chromium", "webSocketDebuggerUrl", "broadcasthost", "Index of"].contains { shows.contains($0) } || shows.hasPrefix("file:")
             check(!isOut, "it can't open \(address.replacingOccurrences(of: ":\(port)", with: ":<DevTools>"))", shows)
         }
-        tile.cloudPage?.load(URL(string: "http://localhost:\(Self.onBox)/hello.html")!)
-        await rest(1.5)
+        await comesBack(tile, wire, to: "hello")
         let files = await wire.run("Promise.all(['file:///etc/hosts','file:///etc/passwd'].map(u=>fetch(u).then(r=>r.text(),()=>''))).then(a=>a.join('').length)")
         check(files == "0", "it can't read files", files)
         check(await wire.run("typeof RTCPeerConnection") == "undefined", "it has no WebRTC, which would go around the proxy")
