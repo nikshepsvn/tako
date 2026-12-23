@@ -177,6 +177,9 @@ final class RuntimeHygieneTests: XCTestCase {
     @MainActor
     func testChromiumCapsDiskCacheAndSkipsComponentUpdates() throws {
         let switches = AgentBrowser.chromiumSwitches
+        // Tako has no usage text for Bluetooth, and macOS ends the whole app at the first page that asks.
+        XCTAssertEqual(switches["disable-blink-features"], "WebBluetooth")
+        XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "NSBluetoothAlwaysUsageDescription"))
         let cache = try XCTUnwrap(switches["disk-cache-size"] ?? nil).flatMap(Int.init)
         XCTAssertEqual(cache, 96 * 1024 * 1024)
         XCTAssertTrue(switches.keys.contains("disable-component-update"))
