@@ -59,7 +59,10 @@ final class CloudPageGuard: @unchecked Sendable {
     }
 
     private func setRules(tag: String, _ session: String) async -> Bool {
-        guard await call("Page.enable", [:], session) != nil else { return false }
+        guard await call("Page.enable", [:], session) != nil,
+              // A page that asks for a passkey, which takes no click, made macOS show its own window for
+              // it. Now Chromium asks a key of its own instead, and there is none.
+              await call("WebAuthn.enable", ["enableUI": false], session) != nil else { return false }
         return await call("Page.addScriptToEvaluateOnNewDocument", ["source": Self.script(tag: tag), "runImmediately": true], session) != nil
     }
 
@@ -68,7 +71,8 @@ final class CloudPageGuard: @unchecked Sendable {
     private func attached(_ session: String, type: String?, tag: String) {
         tags[session] = tag
         Task {
-            if type == "iframe" {
+            // Whatever isn't a worker has a document, also what Chromium may call by a new name.
+            if type?.hasSuffix("worker") != true, type?.hasSuffix("worklet") != true {
                 guard await setRules(tag: tag, session) else { return }
                 _ = await call("Target.setAutoAttach", ["autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true], session)
             }
@@ -78,7 +82,9 @@ final class CloudPageGuard: @unchecked Sendable {
 
     /// Before any script of the page: its name in Tako, which the page can't change to pass for
     /// a local agent's; no WebRTC, whose connections don't go through a proxy (the profile stops
-    /// those too, CefFence); and no copying, since the clipboard is the user's. What runs later uses
+    /// those too, CefFence); no passkeys or other sign-ins of the user's Mac, no window for a video, and
+    /// no keeping the screen on (most of what else would show a window isn't there, BrowserHost); and no
+    /// copying, since the clipboard is the user's. What runs later uses
     /// only what it took here, and turns the command's name into text once: a page can replace
     /// every built-in function, and its own object may say "bold" first and "copy" after.
     static func script(tag: String) -> String {
@@ -87,7 +93,10 @@ final class CloudPageGuard: @unchecked Sendable {
           Object.defineProperty(window, '__tako', { value: \(quoted(tag)), writable: false, configurable: false });
           for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection']) { try { delete window[name]; } catch {} }
           const refuse = () => Promise.reject(new DOMException('Not available in this browser', 'NotAllowedError'));
-          if (window.Clipboard) { Object.assign(Clipboard.prototype, { write: refuse, writeText: refuse, read: refuse, readText: refuse }); }
+          for (const [owner, names] of [['Clipboard', ['write', 'writeText', 'read', 'readText']], ['CredentialsContainer', ['get', 'create', 'store']],
+                                        ['WakeLock', ['request']], ['HTMLVideoElement', ['requestPictureInPicture']]]) {
+            if (window[owner]) { for (const name of names) { window[owner].prototype[name] = refuse; } }
+          }
           const { apply } = Reflect, { toLowerCase, startsWith } = String.prototype, run = Document.prototype.execCommand;
           Document.prototype.execCommand = function (name, ui, value) {
             const text = `${name}`, plain = apply(toLowerCase, text, []);

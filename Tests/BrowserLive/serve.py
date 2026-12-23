@@ -17,6 +17,11 @@ class Pages(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/ok"):
             return self.answer(b"ok", {"Content-Type": "text/plain"})
+        if self.path.startswith("/sign-in"):
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="live"')
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
         if self.path.startswith("/file.zip"):
             return self.answer(b"PK", {"Content-Type": "application/zip", "Content-Disposition": "attachment; filename=file.zip"})
         super().do_GET()

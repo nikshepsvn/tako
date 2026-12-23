@@ -220,6 +220,32 @@ final class CloudBrowserToolTests: XCTestCase {
         XCTAssertEqual(page.evaluateScript("window.__tako = 'alpha'; window.__tako")?.toString(), "cloud:x")
     }
 
+    /// A page showed macOS's window for passkeys with one call, without a click.
+    func testAPageCantAskForTheMacsPasskeysOrKeepItAwake() throws {
+        let page = try XCTUnwrap(JSContext())
+        page.evaluateScript("""
+        var window = globalThis, asked = [], said = [];
+        class DOMException { constructor(text, name) { this.name = name; } } class Document {}
+        const real = (name) => function () { asked.push(name); };
+        class CredentialsContainer {} class WakeLock {} class HTMLVideoElement {}
+        Object.assign(CredentialsContainer.prototype, { get: real('get'), create: real('create'), store: real('store') });
+        WakeLock.prototype.request = real('request'); HTMLVideoElement.prototype.requestPictureInPicture = real('window');
+        Object.assign(window, { CredentialsContainer, WakeLock, HTMLVideoElement });
+        """)
+        page.evaluateScript(CloudPageGuard.script(tag: "cloud:x"))
+        XCTAssertNil(page.exception)
+        page.evaluateScript("""
+        for (const [owner, name] of [[CredentialsContainer, 'get'], [CredentialsContainer, 'create'], [CredentialsContainer, 'store'],
+                                     [WakeLock, 'request'], [HTMLVideoElement, 'requestPictureInPicture']]) {
+          new owner()[name]({ publicKey: {} })?.catch((e) => said.push(e.name));
+          delete owner.prototype[name];
+          try { new owner()[name](); } catch {}
+        }
+        """)
+        XCTAssertEqual(page.evaluateScript("asked.join()")?.toString(), "", "also once the page took the refusals away")
+        XCTAssertEqual(page.evaluateScript("said.length")?.toInt32(), 5)
+    }
+
     fileprivate static let a = String(repeating: "a", count: 32), b = String(repeating: "b", count: 32)
 
     /// A worker with a name of 70 MB, on one box: Chromium tells of it in one message, past what a
@@ -297,7 +323,7 @@ final class CloudBrowserToolTests: XCTestCase {
         XCTAssertNil(missing)
         XCTAssertFalse(never.methods.contains("Target.attachToTarget"))
         lost.close()
-        for rule in ["Target.attachToTarget", "Page.enable", "Page.addScriptToEvaluateOnNewDocument", "Target.setAutoAttach", "Page.setInterceptFileChooserDialog"] {
+        for rule in ["Target.attachToTarget", "Page.enable", "WebAuthn.enable", "Page.addScriptToEvaluateOnNewDocument", "Target.setAutoAttach", "Page.setInterceptFileChooserDialog"] {
             let chromium = try StubChromium(refusing: rule)
             defer { chromium.stop() }
             let one = CloudPageGuard {}, browser = try await chromium.start()

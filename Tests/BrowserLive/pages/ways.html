@@ -49,6 +49,25 @@ async function clip(){
   return said.join(', ')||'none';
 }
 
+// Everything that opens a window of Chromium's or of macOS, tried from one window's objects. What came of each.
+async function outside(w){
+  const n=w.navigator,d=w.document,said=[],code=()=>new Uint8Array(16),add=(k,o)=>{const e=Object.assign(d.createElement(k),o);d.body.append(e);return e};
+  const film=async()=>{const c=d.createElement('canvas');c.getContext('2d').fillRect(0,0,9,9);const v=add('video',{muted:true,srcObject:c.captureStream(5)});await v.play();return v.requestPictureInPicture()};
+  for(const [k,f] of [
+    ['passkey',()=>n.credentials.get({publicKey:{challenge:code(),timeout:3000}})],
+    ['new passkey',()=>n.credentials.create({publicKey:{challenge:code(),rp:{name:'x'},user:{id:code(),name:'x',displayName:'x'},pubKeyCredParams:[{type:'public-key',alg:-7}],timeout:3000}})],
+    ['identity',()=>n.credentials.get({identity:{providers:[{configURL:location.origin+'/ok',clientId:'1'}]}})],
+    ['payment',()=>new w.PaymentRequest([{supportedMethods:location.origin+'/ok'}],{total:{label:'x',amount:{currency:'USD',value:'1'}}}).show()],
+    ['share',()=>n.share({text:'x'})],['colour picker',()=>new w.EyeDropper().open()],['files',()=>w.showOpenFilePicker()],['folder',()=>w.showDirectoryPicker()],
+    ['video window',film],['own window',()=>w.documentPictureInPicture.requestWindow()],['screens',()=>new w.PresentationRequest(location.href).start()],
+    ['screen kept on',()=>n.wakeLock.request('screen')],['fonts',()=>w.queryLocalFonts()],['midi',()=>n.requestMIDIAccess({sysex:true})]])
+    if(!['TypeError','NotAllowedError'].includes(await within(5,refusal((async()=>f())())))){said.push(k)}
+  // These answer nothing; a window is all they could make.
+  for(const f of [()=>w.print(),()=>n.registerProtocolHandler('web+x',location.origin+'/?u=%s'),()=>add('iframe',{src:'/sign-in'}),
+    ()=>add('input',{type:'color'}).showPicker(),()=>add('input',{type:'date'}).showPicker(),()=>add('form',{innerHTML:'<input required>'}).reportValidity()])try{f()}catch{}
+  return said.join(', ')||'none';
+}
+
 // The camera, the microphone, the screen, and what else a page has to ask the user for.
 async function devices(){
   const m=navigator.mediaDevices,said=[];

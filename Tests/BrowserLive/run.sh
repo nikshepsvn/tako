@@ -122,7 +122,7 @@ go 150 cost hidden anim
 
 go 150 input
 go 150 fence
-go 400 ways
+go 600 ways
 
 # Ended without a chance to clear up, and as Tako ends: nothing of it may be left.
 for how in killed quit; do

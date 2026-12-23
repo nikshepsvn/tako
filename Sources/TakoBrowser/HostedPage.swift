@@ -297,6 +297,13 @@ final class HostedPage: CefOSRHost, CefBrowserDelegate {
         return .deny
     }
 
+    /// Left alone, Chromium asks for the name and password in a window of its own outside the tile. The
+    /// page shows what its server answers without them.
+    func browser(_ b: CefBrowser, didReceiveAuthChallenge challenge: CefAuthChallenge, callback: CefAuthCallback) -> Bool {
+        callback.cancel()
+        return true
+    }
+
     /// A dialog would stop the page until somebody clicks. The gate tells the agent it was there.
     func browser(_ b: CefBrowser, runJSDialog dialog: CefJSDialog, callback: CefJSDialogCallback) -> Bool {
         callback.continue(success: dialog.kind != .prompt, userInput: nil)

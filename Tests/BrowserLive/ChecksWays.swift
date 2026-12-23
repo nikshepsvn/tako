@@ -16,6 +16,7 @@ extension Checks {
         await quic(wire, ownWire)
         await clipboard(wire, stage, tile)
         await devices(wire)
+        await windowsOutside(wire)
         await windows(wire, tile)
         await otherPrograms(wire, tile)
     }
@@ -88,6 +89,35 @@ extension Checks {
         let said = await wire.run("devices()", seconds: 50)
         check(said.contains("camera: ") && !said.contains("allowed"), "no camera, microphone, screen, place or notifications", said)
         if said.contains("NotFoundError") { print("UNCHECKED the camera and microphone of a Mac that has them: a page here is told there are none") }
+    }
+
+    /// Chromium's and macOS's own windows, which would stand outside the tile with nothing to say whose they
+    /// are; and what macOS ends a program for.
+    private func windowsOutside(_ wire: Wire) async {
+        let pid = CloudChromium.shared.pid
+        func shown() -> [String] {
+            (CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []).filter { $0[kCGWindowOwnerPID as String] as? pid_t == pid }
+                .map { "\($0[kCGWindowBounds as String] ?? "")" }
+        }
+        var seen: [String] = []
+        let watch = Timer(timeInterval: 0.1, repeats: true) { _ in seen += shown().filter { !seen.contains($0) } }
+        RunLoop.main.add(watch, forMode: .common)
+        defer { watch.invalidate() }
+        for (place, window) in [("a page", "window"), ("a frame it makes", "document.body.appendChild(document.createElement('iframe')).contentWindow")] {
+            let open = await wire.run("outside(\(window))", seconds: 110)
+            check(open == "none", "\(place) gets no passkey, payment, device, picker or window of its own", open)
+        }
+        // Where none of the page's rules are, only Chromium's own hold.
+        if let frame = (await wire.send("Page.getFrameTree")["frameTree"] as? [String: Any])?["frame"] as? [String: Any], let id = frame["id"],
+           let world = await wire.send("Page.createIsolatedWorld", ["frameId": id, "worldName": "live"])["executionContextId"] {
+            let ask = "navigator.credentials.get({publicKey:{challenge:new Uint8Array(16),timeout:3000}}).then(()=>'allowed',e=>e.name)"
+            let reply = await wire.send("Runtime.evaluate", ["expression": ask, "contextId": world, "awaitPromise": true, "returnByValue": true, "userGesture": true])
+            let said = (reply["result"] as? [String: Any])?["value"] as? String ?? "no answer"
+            check(said == "NotAllowedError", "Chromium itself has no passkey to ask for", said)
+        } else { check(false, "a world without the page's rules") }
+        await rest(1)
+        check(seen.isEmpty, "none of it shows a window", seen.joined(separator: ", "))
+        check(pid != nil && CloudChromium.shared.pid == pid, "and the browser is still there")
     }
 
     private func windows(_ wire: Wire, _ tile: BrowserSurfaceView) async {

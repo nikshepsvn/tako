@@ -40,11 +40,23 @@ final class BrowserHost {
         configuration.logSeverity = .disable
         configuration.extraCommandLineSwitches = [
             "renderer-process-limit": "6",
-            "disable-features": "SpareRendererForSitePerProcess",
+            // Prerender2: pages made where Tako's rules for a page (CloudPageGuard) aren't set.
+            "disable-features": "SpareRendererForSitePerProcess,WebPayments,Prerender2,FencedFrames",
+            "disable-blink-features": outside.joined(separator: ","),
             "disable-component-update": String?.none,
+            // HostedPage is asked instead, which refuses.
+            "disable-chrome-login-prompt": String?.none,
         ]
         return configuration
     }
+
+    /// What no page here has. These open a window of Chromium's or of macOS outside the tile, where nothing
+    /// says that it is a cloud agent's; the last tells which fonts the user's Mac has, without asking.
+    private static let outside = [
+        "WebAuth", "FedCm", "DigitalCredentials", "WebIdentityDigitalCredentials", "PaymentRequest", "SecurePaymentConfirmation", "WebShare",
+        "EyeDropperAPI", "FileSystemAccessLocal", "PictureInPicture", "DocumentPictureInPictureAPI", "Presentation", "RemotePlayback", "FencedFrames",
+        "FontAccess",
+    ]
 
     private func fail(_ problem: String) {
         tell(0, .failed(problem))
