@@ -9,7 +9,7 @@
 
 <p align="center">
   <b>Know which agent needs you.</b><br>
-  Run Claude Code and Codex side by side on your Mac.<br>
+  Run Claude Code, Codex and Antigravity side by side on your Mac.<br>
   Tako watches them all, and shows you the one that’s waiting.
 </p>
 
@@ -27,7 +27,7 @@
 
 Running five agents isn't hard. Keeping track of them is: which one is stuck on a question, which one finished, which two are about to edit the same file.
 
-Tako runs the real `claude` and `codex` in real terminals, with the settings, skills, MCP servers and logins you already have. Around them it adds what a terminal can't: every agent's state at a glance, answers in one click, and the changes ready to review.
+Tako runs the real `claude`, `codex` and `agy` in real terminals, with the settings, skills, MCP servers and logins you already have. Around them it adds what a terminal can't: every agent's state at a glance, answers in one click, and the changes ready to review.
 
 Free, open source, and made by [nokeep](https://nokeep.ai). **蛸 (tako)** is Japanese for octopus.
 
@@ -52,7 +52,7 @@ Free, open source, and made by [nokeep](https://nokeep.ai). **蛸 (tako)** is Ja
 | | |
 |---|---|
 | **All your accounts** | Add each Claude and Codex account and see what's left on it. When one runs out, carry on with another. |
-| **A browser for every agent** | Real Chromium beside the terminal. Watch an agent click through your app, or take over. |
+| **A browser for every agent** | Real Chromium beside the terminal, one per agent. It clicks, types, takes screenshots and reads the console while you watch, and you can take over. Your everyday Chrome stays out of it unless you say so. |
 | **A copy of the code each** | Every agent can work on its own branch in its own folder. |
 | **Agents that talk** | They message each other by name, share a board, and hand over what they finished. |
 | **Your phone** | Step away and routine requests carry on. Questions and risky ones reach you in the Claude app. |
@@ -64,7 +64,7 @@ The [full tour](docs/features.md) covers all of it.
 ## Private by design
 
 - **No account, no tracking, no server of ours.** Your agents talk to their own makers, as they do in any terminal.
-- **Your global settings stay as they are.** Tako adds its hooks and tools each time it starts an agent. [How that works](docs/internals.md#nothing-global-is-modified).
+- **Your Claude Code and Codex settings stay as they are.** Tako adds its hooks and tools each time it starts an agent. Antigravity only reads tools from its own config file, so Tako adds two entries there, which do nothing outside Tako. [How that works](docs/internals.md#nothing-global-is-modified).
 - **Agents can't approve each other.** Tako tells you and your agents apart by what macOS says about the process, not by what it claims. [The security model](docs/internals.md#security-model), and its limits.
 - **The cloud is your choice.** Code on a box can read what you send there. Tako asks before it copies env files, and never copies Claude's sign-in from your Mac.
 
@@ -79,7 +79,7 @@ scripts/build-ghosttykit.sh   # once: builds the terminal engine
 scripts/install.sh            # builds Tako, puts it in Applications and opens it
 ```
 
-You also need [Claude Code](https://docs.anthropic.com/en/docs/claude-code) or [Codex](https://github.com/openai/codex), installed and signed in. Agents' browsers need Node.js.
+You also need at least one of [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex) and [Antigravity](https://antigravity.google) (`agy`), installed and signed in. Agents' browsers need Node.js.
 
 ### Your first minute
 
@@ -115,7 +115,7 @@ Claude Code agents in Tako can run on the [nokeep API](https://nokeep.ai/api) in
 }
 ```
 
-Keep that file out of Git, since it holds your key. Don't pass it with `claude --settings`: that replaces the settings Tako adds, and the agent's state stops updating. Codex agents can't use the nokeep API yet. More in the [Claude Code guide](https://nokeep.ai/claude-code-api).
+Keep that file out of Git, since it holds your key. Don't pass it with `claude --settings`: that replaces the settings Tako adds, and the agent's state stops updating. This works for Claude Code agents only for now. More in the [Claude Code guide](https://nokeep.ai/claude-code-api).
 
 ## How it compares
 
@@ -137,7 +137,7 @@ There are three kinds of tools for running agents in parallel. Tako takes the be
 
 <sub>✅ yes · ◐ partly, or only some tools in the group · ✗ not offered or not documented. Each tool's own README and site, as of December 2026. Something out of date? Open an issue and we'll fix it.</sub>
 
-**When something else fits better.** On Linux or Windows, or living entirely in tmux over SSH: Claude Squad or Emdash. If you mostly use agents other than Claude Code, Codex and Antigravity (Gemini, Amp, OpenCode), the workspace apps cover more of them today. If you want agents in containers, look at Sculptor. Tako is for the person on a Mac running Claude Code and Codex hard, who wants one fast, native place to steer all of it.
+**When something else fits better.** On Linux or Windows, or living entirely in tmux over SSH: Claude Squad or Emdash. If you mostly use agents other than Claude Code, Codex and Antigravity (Gemini, Amp, OpenCode), the workspace apps cover more of them today. If you want agents in containers, look at Sculptor. Tako is for the person on a Mac running Claude Code, Codex and Antigravity hard, who wants one fast, native place to steer all of it.
 
 ## Contributing
 
@@ -145,6 +145,6 @@ Issues, ideas and pull requests are welcome. Build with `scripts/run.sh`. Before
 
 ## Credits
 
-Built on [libghostty](https://github.com/ghostty-org/ghostty) (MIT), [CefSwift](https://github.com/Rajaniraiyn/CefSwift) (MIT) and [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) (Apache-2.0). Made for Claude Code and Codex; not affiliated with Anthropic or OpenAI.
+Built on [libghostty](https://github.com/ghostty-org/ghostty) (MIT), [CefSwift](https://github.com/Rajaniraiyn/CefSwift) (MIT) and [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) (Apache-2.0). Made for Claude Code, Codex and Antigravity; not affiliated with Anthropic, OpenAI or Google.
 
 [MIT license](LICENSE)
