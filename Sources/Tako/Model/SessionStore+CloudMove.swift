@@ -388,22 +388,28 @@ struct CloudMoveQuestion: Sendable {
 
     private static let notFollowed = "It can't see what those files, or your skills and plugins, call in turn."
 
-    /// The names come from the box, so they are shown as plain text and not without end.
+    /// The names come from the box, so they are shown as plain text. The question scrolls: what matters most
+    /// comes first and short, and all of it at the end.
     static func trustText(_ found: MoveTrust.Found) -> String {
-        func list(_ lines: [String]) -> String {
-            lines.prefix(12).map { String(BoxText.printable($0).prefix(100)) }.joined(separator: "\n") + (lines.count > 12 ? "\nand \(lines.count - 12) more" : "")
+        var whole: [String] = []
+        func list(_ all: [String], _ what: String) -> String {
+            let lines = all.map(BoxText.printable), most = 12, longest = 100
+            if lines.count > most || lines.contains(where: { $0.count > longest }) { whole.append("Every \(what), in full:\n\n" + lines.joined(separator: "\n")) }
+            // The end of a path says more than its middle.
+            let short = lines.prefix(most).map { $0.count > longest ? $0.prefix(longest / 2 - 1) + "…" + $0.suffix(longest / 2) : $0 }
+            return short.joined(separator: "\n") + (lines.count > most ? "\nand \(lines.count - most) more, which are listed at the end" : "")
         }
         var parts: [String] = []
         if !found.files.isEmpty {
-            parts.append("Claude or git follows, loads or runs these by itself, as you and without asking, and they aren't what this Mac has:\n\n" + list(found.files))
+            parts.append("Claude or git follows, loads or runs these by itself, as you and without asking, and they aren't what this Mac has:\n\n" + list(MoveTrust.byRisk(found.files), "file"))
         }
         if !found.commands.isEmpty {
             // One of the user's own can have a key in it, which needn't be on the screen.
             let shown = found.commands.map { CarrySecrets.added(Data($0.utf8)) == nil ? $0 : ($0.split(separator: " ").first ?? "") + " … (holds a secret)" }
-            parts.append("Your settings run these by themselves. Files in the project aren't what this Mac has, and Tako can't tell whether these commands would run one:\n\n" + list(shown))
+            parts.append("Your settings run these by themselves. Files in the project aren't what this Mac has, and Tako can't tell whether these commands would run one:\n\n" + list(shown, "command"))
         }
         parts.append("\(notFollowed.replacingOccurrences(of: "It can't", with: "Tako can't")) Allow only what you know. Otherwise the agent stays on its box, where you can look at them.")
-        return parts.joined(separator: "\n\n")
+        return (parts + whole).joined(separator: "\n\n")
     }
 
     @MainActor

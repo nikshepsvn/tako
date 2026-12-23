@@ -301,6 +301,23 @@ final class MoveTrustTests: XCTestCase {
         XCTAssertFalse(isKnown("git lfs clean", differing: ["bin/git-lfs"]), "it may be the box's")
     }
 
+    /// Twelve files of no importance took all the room there was.
+    func testTheQuestionBeginsWithWhatCanRunSomething() throws {
+        let dull = (0..<40).map { ".claude/a\($0).txt" } + [".claude/" + String(repeating: "x", count: 200) + "/end.md"]
+        let files = dull + [".claude/skills/a/SKILL.md", "CLAUDE.md", ".claude/hooks/run.sh", "tools/run.sh", "deep/.claude/settings.json", ".claude/settings.json", ".mcp.json", ".claude/settings.local.json (removed)"]
+        let text = CloudMoveQuestion.trustText(.init(files: files.sorted(), commands: []))
+        let lines = text.components(separatedBy: "\n")
+        XCTAssertEqual(Array(lines[2..<8]), [".mcp.json", ".claude/settings.json", ".claude/settings.local.json (removed)", "deep/.claude/settings.json", "tools/run.sh", ".claude/hooks/run.sh"])
+        XCTAssertTrue(lines.contains("and \(files.count - 12) more, which are listed at the end"), text)
+        let all = try XCTUnwrap(text.range(of: "Every file, in full:"))
+        XCTAssertEqual(Set(text[all.upperBound...].split(separator: "\n").map(String.init)), Set(files))
+        // Before the buttons can be out of reach it scrolls.
+        XCTAssertFalse(RequestDetail(summary: text).preview(rows: 12, columns: 44).isWhole)
+        let short = CloudMoveQuestion.trustText(.init(files: [".claude/settings.json"], commands: ["npm run x"]))
+        XCTAssertFalse(short.contains("in full"), short)
+        XCTAssertTrue(CloudMoveQuestion.trustText(.init(files: [], commands: ["a " + String(repeating: "b", count: 200) + " end"])).contains("…"))
+    }
+
     func testAFileThatACommandNamesIsNamedItself() async throws {
         let scene = try await comeHome([".claude/settings.json": hook("tools/run.sh --config=tools/config.js"), "tools/run.sh": "ok\n", "tools/config.js": "ok\n"],
                                        account: [".claude/settings.json": hook("bash Tools/more.sh")]) {

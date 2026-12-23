@@ -95,6 +95,24 @@ enum MoveTrust {
 
     // MARK: - Which files
 
+    /// What can make a program run comes first, and of that what lies highest: a question may not be read
+    /// to its end, and a box could name a hundred dull files before the one that counts.
+    static func byRisk(_ files: [String]) -> [String] {
+        files.map { (path: $0, rank: rank($0), depth: $0.split(separator: "/").count) }
+            .sorted { ($0.rank, $0.depth, $0.path) < ($1.rank, $1.depth, $1.path) }.map(\.path)
+    }
+
+    private static let hidden = " (in git, not in the folder)"
+
+    private static func rank(_ named: String) -> Int {
+        let path = [" (removed)", hidden].reduce(named) { $0.hasSuffix($1) ? String($0.dropLast($1.count)) : $0 }.lowercased(), parts = path.split(separator: "/"), isClaudes = parts.contains(".claude")
+        guard let name = parts.last else { return 4 }
+        if name == ".mcp.json" || name == ".lfsconfig" || (isClaudes && name.hasPrefix("settings") && name.hasSuffix(".json")) { return 0 }
+        // Named by a command, or one of git's hooks.
+        if isCode(path) { return isClaudes && !parts.contains("hooks") ? 2 : 1 }
+        return !parts.filter { ["skills", "commands", "agents"].contains($0) }.isEmpty ? 3 : 4
+    }
+
     /// Whether a program could take a file for more than something to read. By what it surely isn't:
     /// requirements.txt and package.json are run in their way as much as a script.
     private static func isCode(_ path: String) -> Bool {

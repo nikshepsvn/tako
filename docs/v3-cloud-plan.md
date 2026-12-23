@@ -699,7 +699,7 @@ then; after it git makes them again with the filter on.
 `.mcp.json`, every `CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md` with what they take in by `@path`, and the
 files that settings name, and the folder of git's hooks if `core.hooksPath` puts it in the project, are compared by content with GitHub's default
 branch as this Mac had it before the move, and with the commit the agent left with. Anything else is named
-and asked about; a no leaves the agent on its box. Commands of hooks, helpers and MCP servers, in the project's
+and asked about, what can run something first and all of it at the end; a no leaves the agent on its box. Commands of hooks, helpers and MCP servers, in the project's
 settings and in the user's own, are followed to the files they run (`MoveCommands`) only when each is one
 plain call of a script by its full name. With any file of the project changed, every other command is named
 and asked about: `npm run lint`, `node ./server`, `npx`, anything with `&&`. There is no list of dangerous
