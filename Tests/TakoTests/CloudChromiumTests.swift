@@ -1,3 +1,4 @@
+import AppKit
 import CefSwiftUI
 import XCTest
 @testable import Tako
@@ -30,6 +31,16 @@ final class CloudChromiumTests: XCTestCase {
         tile.attach(view)
         tile.received(.dropdown(BrowserWire.Box(x: 0, y: -60, width: 100, height: 80)))
         XCTAssertEqual(view.layer?.masksToBounds, true)
+        // AppKit sets a view's layer up again there.
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        view.frame = NSRect(x: 0, y: 0, width: 100, height: 100)
+        window.contentView?.addSubview(view)
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        XCTAssertEqual(view.layer?.masksToBounds, true, "in a window")
+        view.removeFromSuperview()
     }
 
     private func wait(_ seconds: Double = 5, until done: () -> Bool) async {
