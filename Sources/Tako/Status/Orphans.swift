@@ -178,7 +178,7 @@ enum Orphans {
     private static func responsible(_ pid: pid_t) -> pid_t? { responsibleFor?(pid) }
 
     /// argv and environment from KERN_PROCARGS2; nil for processes we may not read.
-    private static func arguments(_ pid: pid_t) -> (argv: [String], env: [String: String])? {
+    static func arguments(_ pid: pid_t) -> (argv: [String], env: [String: String])? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0 else { return nil }

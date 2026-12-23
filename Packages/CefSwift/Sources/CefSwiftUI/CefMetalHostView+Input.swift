@@ -28,7 +28,7 @@ extension CefMetalHostView {
         CefMetalHostView.cefModifiers(NSEvent.modifierFlags, pressedButtons: NSEvent.pressedMouseButtons)
     }
 
-    var osrBrowser: CefBrowser? { browser }
+    var osrBrowser: (any CefBrowserControl)? { browser }
 
     // MARK: Mouse
 
@@ -213,11 +213,20 @@ extension CefMetalHostView {
         keyInput.textToBeInserted = ""
         keyInput.setMarkedReplacement = nil
         keyInput.unmarkTextCalled = false
+        keyInput.commands = []
     }
 
     private func handleKeyEventAfterTextInputClient(_ base: cef_key_event_t) {
         keyInput.handlingKeyDown = false
         guard let browser = osrBrowser else { return }
+
+        // Tako patch: Blink does the plain and the Option ones by itself.
+        let isShortcut = base.modifiers & UInt32(EVENTFLAG_COMMAND_DOWN.rawValue | EVENTFLAG_CONTROL_DOWN.rawValue) != 0
+        if isShortcut, !keyInput.commands.isEmpty, !keyInput.hasMarkedTextFlag, !keyInput.oldHasMarkedText, keyInput.textToBeInserted.isEmpty {
+            var e = base
+            e.type = KEYEVENT_KEYDOWN
+            return browser.sendKeyDown(e, commands: keyInput.commands)
+        }
 
         // Plain keypress (no composition, at most one character produced):
         // send KEYDOWN then CHAR so the renderer sees a real key event.

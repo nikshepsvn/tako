@@ -471,10 +471,12 @@ either: a forward listens on this Mac's 127.0.0.1.
   in an agent's tree, or carries the agent's `HT_SESSION_ID` after leaving it (`nohup`). `ss` names only
   the box user's processes, so sshd, DNS, Docker's published ports and the bridge are left out. Only
   plain numbers from 1024 up, on an address the box's `localhost` reaches, are taken from the box.
-- **Opened** by a click on the chip, *Open Preview* or *New Browser* on that agent (`BoxPort.open`), or from a
-  cloud agent's browser (`ForwardedPorts.lead(to:box:)`). Tako asks the bridge link's ssh (`ssh -O forward -L
+- **Opened** by a click on the chip, *Open Preview* or *New Browser* on that agent (`BoxPort.open`). Tako asks the bridge link's ssh (`ssh -O forward -L
   127.0.0.1:<here>:127.0.0.1:<there>`, or `[::1]` for a server on IPv6 only). A grey chip is not open, a
   coloured one is.
+- **For a cloud agent's browser** a port is opened apart from those (`CloudPorts.browse`), on a random number that
+  only the browser's proxy is told: the page still sees `localhost:3000`, but nothing of this Mac's 3000 is taken,
+  and the user's own browser doesn't find the box's page there. It is on no chip, and closes with the box's last browser.
 - **Closed** (`-O cancel`) when the port closes, its agent or the box ends, or the user picks *Close on This
   Mac*. A server that starts again later needs a new click. Forwards end with the link; the poll after a
   reconnect puts back those that were open, on the same numbers. At most 32 open per box.
@@ -756,6 +758,114 @@ ignored file that was staged. Commit, files, what is staged and the conversation
 has to be in the conversation once. Until a move counts, both copies exist for some seconds, the new one with
 nothing to do; the check doesn't claim otherwise. Not covered: Claude itself, the menu and its question,
 moving in the middle of a turn, and a crash of Tako on a real box.
+
+## An agent's browser on the Mac (built; the fence tried in real Chromium, not yet with a real box)
+A cloud agent has the browser tools a local agent has. Its browser is a tile under it on the Mac, which
+the user can watch and use (`Cloud/Browser/`, `IPC/Bridge+Browser.swift`).
+- **Tools**: `POST /browser` on the bridge, an MCP server named `browser`, for Claude, Codex and agy
+  (`ht mcp browser`). The list is the local one less uploads, traces, dialogs and every argument that names a
+  file: about 10 KB. Listing starts nothing; the first call opens the browser. Off for everyone:
+  `defaults write <bundle id> cloudBrowser -bool NO`.
+- **Behind a fence.** One empty profile per box, in memory only: none of the user's logins, gone with the
+  last agent there that has a browser (below). Everything it connects to goes through a proxy in Tako (`CloudBrowserProxy`) that looks
+  the name up, judges the address and dials that address (`CloudBrowserReach`). So a redirect, a subresource or a
+  name that changes its answer is judged as a typed address is. Refused: this Mac, private, link-local,
+  carrier, multicast and metadata addresses, those inside IPv6 ones (also in a network's own NAT64 prefix), this
+  Mac's own networks, the rest of the home's IPv6 /48, and the router's public IPv4 address when the router tells it.
+  Names only a local network has (`.local`, `.lan`, `.internal` and the like, and single words) are refused before any
+  lookup: how long the answer took told whether there is such a machine.
+  The box hears one reason for all of them and never an address; the user's menu shows it. If the fence can't be
+  set up, no browser opens.
+- **`localhost` is the agent's box**, through the ports Tako forwards from that box and no other. Opening a
+  page there opens the port (`ForwardedPorts.lead(to:box:)`) on a random number of this Mac; a no holds for two seconds.
+- **Its own pages only.** chrome-devtools-mcp runs on the Mac, in a sandbox that reaches one port: a filter on the
+  DevTools protocol (`DevToolsGate`) that knows the agent's tabs by Chromium's ids. Other pages don't exist behind
+  it, and commands for cookies, files, downloads or the whole browser are refused. The rules on a page are held by a
+  connection of its own (`CloudPageGuard`), so a page that breaks it closes itself and no other.
+  The sandbox lets it write no file at all. Its files are checked against a fixed hash before every start
+  (`CloudBrowserProgram`), and npx, which downloads them, runs nothing of them and gets none of Tako's environment.
+- **It says whose it is.** "Cloud · @api" stands in the address bar, the tile's header and the sidebar (`CloudMark`), outside
+  the page, which can't draw over them.
+- **Pages can't** open files, download, print, read or write the clipboard, use WebRTC, ask for the user's
+  certificates or hold the app up with a dialog.
+- **Sizes**: an answer of the browser tools is dropped past 32 MB; text 100 KB, pictures 500 KB (scaled down off the main thread; one too large
+  for the helper is taken again as a JPEG), zipped on the way. The way of the tools holds at most 1 MB for a reader that lags and
+  then stops reading from Chromium; a connection whose reader takes nothing for 20 seconds ends. Four tabs an
+  agent, twelve helpers at once; one unused for five minutes stops.
+- **The user can open one refused address** to the agents on a box: "Allow …" in the browser's menu, after a
+  question. Never Tako's own ports or a cloud's metadata address.
+- **The box's Claude runs with `--no-chrome`**, so it doesn't look for the user's own Chrome.
+
+What code on a box can still do with it: open any public site from this Mac's address (so anything that
+trusts that address, or a VPN's public names); act in whatever the user signs in to in one of these browsers;
+use the Mac's processor and network within the limits above; show the user a misleading page in the tile; and try a
+hole in Chromium itself. Copying is stopped by a script in the page, not by Chromium.
+
+### In a process of its own (built, run with real Chromium on CI)
+
+A page that floods the console, its title or another frame with messages makes Chromium's memory grow by up to
+2 GB a second until it ends itself. While that Chromium was Tako's own, Tako ended with it. So the cloud browsers
+have another one: `Tako Browser.app` inside Tako.app (`Sources/TakoBrowser`), which paints pages into pictures
+that Tako shows in the tiles (`CloudChromium`, `CloudTile`). A page that ends it takes the other cloud browsers
+along, with what was signed in to there. Tako, the user's own browsers and all agents go on.
+
+- **Sign-ins last as long as their agents.** What is signed in to in a cloud browser is in this process's memory only.
+  A page nobody uses closes ten minutes after it was hidden or last used; the process stays for the sign-ins, with no page, while an agent on that
+  box with a browser still runs. They end when the last such agent exits, sleeps, is closed or is on another box, when
+  the box stops, or when the user closes those agents' browsers (`CloudBrowsers.endSignIns`, with every process poll).
+  With no page it costs 114 to 136 MB and 0.1 to 0.3% of a core (measured on a Mac with the real process, after a still
+  page, a canvas, a video and four canvases at once).
+  An open page then closes and says so. The empty tile says the same before anybody signs in. A site that keeps its
+  sign-in with the page itself (`sessionStorage`) still forgets it when the page closes.
+- **Its life.** It starts with the first cloud browser and ends 10 seconds after the last page closed and the last box's
+  sign-ins ended; who has none pays nothing. It ends when Tako quits or is killed: its input closes, and it watches Tako's process too. While a page
+  is looked at or used it is asked every 5 seconds whether it is there, and ended after three asks without an answer.
+- **When it dies** each of its tiles says so and why (it crashed, didn't answer, had grown to so many GB, or was ended
+  by something on this Mac) and has Reload. A tile doesn't come back just by being shown, since
+  its page may be the one that did it; Reload or the agent's next call opens it.
+- **What it gets**: no environment of Tako's, no Keychain, an empty folder that goes with it (it starts in,
+  and removes, only a folder with Tako's own name directly in the user's temporary folder). It is not sandboxed:
+  it runs as the user, as Tako's own Chromium does, and Chromium's own sandbox holds its pages.
+- **The channel** is its input and output, which only Tako holds, in JSON lines (`Sources/BrowserWire`). Pictures come
+  over a Mach port under a random name, and only those the kernel says are from this process are taken. What a page
+  may not do is decided in that process, beside Chromium.
+- **Its DevTools port** is on loopback, as that of the user's browsers is, so any program of the user's can
+  reach it. A box can't: the fence refuses Tako's ports, and this process's count as Tako's.
+- **Painting.** Chromium paints when a page changes, at most 60 times a second, and pictures come over only
+  while the tile can be seen. A page runs while it is seen, and for a minute after an agent's last call.
+- **A page's menu** (right click) shows only within two seconds of the user's own click, so an agent's click never
+  puts a menu on the screen. It has the commands that stay on the page: back, reload, copy, paste and the like.
+- **A refused download** is said in the browser's notes and to the agent.
+
+**Later**: VoiceOver can't read these pages; nothing can be dragged in or out; there is no Developer Tools window.
+The user's own browsers have all three.
+
+**Measured with real Chromium** (`Tests/BrowserLive`, run by `browser-live.yml` on a CI Mac, so these are that Mac's
+numbers). The first page shows after about 0.6 seconds, a second one after 0.07.
+
+| 12 seconds each, two rounds | Own process | As the user's browsers |
+| --- | --- | --- |
+| A still page | 1.2-1.3% of a core, 200 MB | 1.6%, 163 MB |
+| A small animation | 1.5-1.9%, 193 MB | 1.3%, 152 MB |
+| A canvas at 60 frames a second | 37-38%, 248 MB | 25-27%, 214 MB |
+| A video | 33-36%, 305 MB | 27-29%, 280 MB |
+
+- Killed or stuck, both tiles say why and Reload brings them back; the user's own page goes on. A stuck process is
+  ended after 18 seconds.
+- A page that floods the console, its title or a frame is stopped after 0.5 to 2.4 seconds, with that process at
+  501 MB at most and Tako's main thread held up for 87 ms at most. The other cloud page goes on.
+- Dropdowns, right click, dead keys, Japanese, the Mac's Command and Control keys, copy and paste, scroll, zoom and a refused download work, and a click
+  shows after 20 ms (the middle one). The fence holds: no other port of the Mac, no file and no DevTools.
+- On macOS 15 and 26: the same from workers of each kind and over QUIC; no clipboard, camera, new window or other program;
+  the marks. A flood through the tools' own way: Tako grew by 8 MB, and another agent's tools answered within 8 ms.
+- Written, not run yet: a `mailto:` link leaves the page where it is, the page before an error page opens again, and a
+  dropdown past the page's top edge doesn't cover the address bar.
+- Its processes and its folder are gone within seconds of Tako's end, also when Tako is killed. A small shell that starts
+  before Chromium does removes the folder: one started as the process ended left it behind in about half the runs, and
+  why isn't known.
+
+**Not checked on CI**: a trackpad's phases, momentum and pinching, the user's own keyboard layouts and input methods, two
+screens, and the camera of a Mac that has one.
 
 ## Several boxes per project
 

@@ -17,6 +17,9 @@ final class BrowserSurfaceView: NSView, SessionSurface {
         }
     }
     private let store: SessionStore
+    /// Set for a cloud agent's browser, which opens only behind its fence.
+    let cloudPage: CloudBrowserPage?
+    private var isOccluded = false
     /// Chromium and this page start only once the tile is on screen or an agent asks for it,
     /// so restored browsers nobody is looking at cost nothing.
     private(set) var isLive = false
@@ -29,8 +32,9 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     private var destroyed = false
     private var lastSearch = ""
 
-    init(url: URL?, label: String, store: SessionStore) {
-        self.model = CefWebViewModel(url: url ?? URL(string: "about:blank"))
+    init(url: URL?, label: String, store: SessionStore, cloudPage: CloudBrowserPage? = nil) {
+        self.model = CefWebViewModel(url: cloudPage == nil ? url ?? URL(string: "about:blank") : URL(string: "about:blank"))
+        self.cloudPage = cloudPage
         self.label = label
         self.store = store
         super.init(frame: NSRect(origin: .zero, size: Self.defaultSize))
@@ -40,14 +44,19 @@ final class BrowserSurfaceView: NSView, SessionSurface {
         pane.frame = bounds
         addSubview(pane)
         host = pane
+        cloudPage?.attach(self)
         observeModel()
     }
 
     private func pane() -> BrowserPane {
-        BrowserPane(browser: AgentBrowser.shared, model: model, label: label, store: store, isLive: isLive)
+        BrowserPane(browser: AgentBrowser.shared, model: model, label: label, store: store, isLive: isLive, cloudPage: cloudPage)
     }
 
-    /// Last time the user looked at it or an agent used it; hidden browsers idle past a limit sleep.
+    func refreshPane() { host?.rootView = pane() }
+
+    /// Last time the user could see it or an agent used it; hidden browsers idle past a limit sleep.
+    /// Counted from when it was hidden: one looked at for an hour, half a form filled in, isn't idle
+    /// the moment another tile covers it.
     private(set) var lastUsedAt = Date()
 
     func noteUse() { lastUsedAt = Date() }
@@ -57,6 +66,7 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     func goDormant() {
         guard isLive, !destroyed else { return }
         isLive = false
+        cloudPage?.closed()
         host?.rootView = pane()
     }
 
@@ -66,6 +76,9 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(Self.pageSize(newSize, current: frame.size, offScreen: isOffScreen))
     }
+
+    /// What is left for the page under the bar.
+    var pageArea: CGSize { CGSize(width: bounds.width, height: max(1, bounds.height - BrowserPane.barHeight)) }
 
     static let defaultSize = NSSize(width: 800, height: 600)
 
@@ -78,7 +91,8 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     func open(_ page: URL, limit: TimeInterval = 5, done: @escaping (BrowserLoad) -> Void) {
         let request = BrowserLoad.Request(page: page.absoluteString, shown: model.url?.absoluteString, after: model.lastLoad?.number ?? 0)
         // The model skips a load of the address it already shows, which after an edit is stale.
-        if model.url == page { model.reload() } else { model.load(page) }
+        // On an error page a reload would try the failed one again.
+        if model.url == page, !model.showsError { model.reload() } else { model.load(page) }
         waitForLoad(request, deadline: Date().addingTimeInterval(limit), done: done)
     }
 
@@ -110,9 +124,20 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     func goLive() {
         noteUse()
         guard !isLive, !destroyed else { return }
-        isLive = true
+        if let cloudPage {
+            Task { await cloudPage.open() }
+            return
+        }
         AgentBrowser.shared.start()
+        showPage()
+    }
+
+    /// Creates the page. A cloud agent's browser comes here once its fence is up.
+    func showPage() {
+        guard !isLive, !destroyed else { return }
+        isLive = true
         host?.rootView = pane()
+        showOrHide()
         // Chromium creates the page once its view is laid out in a window; hidden tiles don't
         // lay out on their own.
         if window != nil { host?.layoutSubtreeIfNeeded() }
@@ -122,24 +147,40 @@ final class BrowserSurfaceView: NSView, SessionSurface {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window != nil else { return }
+        showOrHide()
+        // Taken off its window, which hides it too.
+        guard window != nil else { return noteUse() }
         if isLive {
             host?.layoutSubtreeIfNeeded()
         } else if !isHiddenOrHasHiddenAncestor {
-            goLive()
+            wasShown()
         }
     }
 
     /// Sent when this view or an ancestor (its tile) is unhidden: the user is now looking at it.
     override func viewDidUnhide() {
         super.viewDidUnhide()
-        if window != nil, !isHiddenOrHasHiddenAncestor { goLive() }
+        showOrHide()
+        if window != nil, !isHiddenOrHasHiddenAncestor { wasShown() }
     }
+
+    private func wasShown() { if cloudPage?.waitsForReload != true { goLive() } }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        noteUse()
+        showOrHide()
+    }
+
+    /// A cloud agent's page paints only while somebody can see it.
+    private func showOrHide() { cloudPage?.tile?.setShown(!isOffScreen && !isOccluded) }
 
     // MARK: Page tag
 
     /// Agents' tools find "their" page by this tag, so it's set again after every load.
     func mark() {
+        // Set for good when it opened (CloudPageGuard).
+        guard cloudPage == nil else { return }
         model.executeJavaScript("window.__tako = '\(label)'")
     }
 
@@ -153,7 +194,7 @@ final class BrowserSurfaceView: NSView, SessionSurface {
                     self.onNavigate?(self.model.url, self.model.title)
                     if !self.model.isLoading { self.mark() }
                     let isStopped = self.model.terminated != nil
-                    if isStopped, !self.wasStopped { self.onStop?(.text(byGuard: FloodGuard.shared.stoppedJustNow)) }
+                    if isStopped, !self.wasStopped { self.onStop?(self.cloudPage?.stop ?? .text(byGuard: FloodGuard.shared.stoppedJustNow)) }
                     self.wasStopped = isStopped
                     self.observeModel()
                 }
@@ -169,7 +210,9 @@ final class BrowserSurfaceView: NSView, SessionSurface {
         // Drop the Chromium view now rather than whenever SwiftUI gets to it, so its page closes
         // with the tile (BrowserJanitor sweeps up any that linger anyway).
         isLive = false
+        cloudPage?.closed()
         host?.rootView = pane()
+        if cloudPage != nil { CloudBrowsers.shared.browserClosed() }
     }
 
     /// Typing into a page goes through the agent's browser tools, not the terminal channel.
@@ -186,11 +229,14 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     func performBinding(_ action: String) {
         if action.hasPrefix("search:") {
             lastSearch = String(action.dropFirst("search:".count))
-            if !lastSearch.isEmpty { model.browser?.find(lastSearch, forward: true, matchCase: false) }
+            if !lastSearch.isEmpty { model.control?.find(lastSearch, forward: true, matchCase: false) }
         } else if action.hasPrefix("navigate_search:"), !lastSearch.isEmpty {
-            model.browser?.find(lastSearch, forward: action.hasSuffix("next"), matchCase: false)
+            model.control?.find(lastSearch, forward: action.hasSuffix("next"), matchCase: false)
         }
     }
 
-    func setOccluded(_ occluded: Bool) {}
+    func setOccluded(_ occluded: Bool) {
+        isOccluded = occluded
+        showOrHide()
+    }
 }

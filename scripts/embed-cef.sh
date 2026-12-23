@@ -40,7 +40,7 @@ prepare_distribution() {
   rm -f "$ARCHIVE"
 }
 
-write_helper_plist() { # path name bundle-id
+write_helper_plist() { # path name bundle-id [more keys]
   cat > "$1" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -57,6 +57,7 @@ write_helper_plist() { # path name bundle-id
   <key>LSUIElement</key><true/>
   <key>LSFileQuarantineEnabled</key><true/>
   <key>LSEnvironment</key><dict><key>MallocNanoZone</key><string>0</string></dict>
+  ${4:-}
 </dict>
 </plist>
 PLIST
@@ -93,3 +94,13 @@ for SUFFIX in "" " (Alerts)" " (GPU)" " (Plugin)" " (Renderer)"; do
   write_helper_plist "$HELPER_APP/Contents/Info.plist" "$NAME" "$BUNDLE_ID"
   codesign --force --timestamp=none --sign "$IDENTITY" "$HELPER_APP"
 done
+
+# The cloud browsers' Chromium: an app without a window or a Dock icon that uses the framework and the
+# helpers above.
+NAME="Tako Browser"
+BROWSER_APP="$FRAMEWORKS/$NAME.app"
+mkdir -p "$BROWSER_APP/Contents/MacOS"
+cp -f "$BUILT_PRODUCTS_DIR/TakoBrowser" "$BROWSER_APP/Contents/MacOS/$NAME"
+write_helper_plist "$BROWSER_APP/Contents/Info.plist" "$NAME" "$PRODUCT_BUNDLE_IDENTIFIER.browser" \
+  "<key>LSBackgroundOnly</key><true/><key>NSPrincipalClass</key><string>NSApplication</string><key>NSHighResolutionCapable</key><true/>"
+codesign --force --timestamp=none --sign "$IDENTITY" "$BROWSER_APP"

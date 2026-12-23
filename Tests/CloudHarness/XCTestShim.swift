@@ -59,6 +59,9 @@ public func XCTAssertEqual<T: FloatingPoint>(_ a: T, _ b: T, accuracy: T, _ mess
 public func XCTAssertLessThan<T: Comparable>(_ a: T, _ b: T, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
     if !(a < b) { XCTestShim.fail("XCTAssertLessThan: \(a) and \(b) \(message())", file, line) }
 }
+public func XCTAssertGreaterThan<T: Comparable>(_ a: T, _ b: T, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
+    if !(a > b) { XCTestShim.fail("XCTAssertGreaterThan: \(a) and \(b) \(message())", file, line) }
+}
 public func XCTAssertLessThanOrEqual<T: Comparable>(_ a: T, _ b: T, _ message: @autoclosure () -> String = "", file: StaticString = #filePath, line: UInt = #line) {
     if !(a <= b) { XCTestShim.fail("XCTAssertLessThanOrEqual: \(a) and \(b) \(message())", file, line) }
 }

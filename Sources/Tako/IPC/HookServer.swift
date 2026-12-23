@@ -63,7 +63,7 @@ final class HookServer: @unchecked Sendable {
     static func isBridgeRoute(method: String, path: String) -> Bool {
         switch method {
         case "POST":
-            return path == "/mcp" || path == "/statusline"
+            return path == "/mcp" || path == BridgeRouter.browserRoute || path == "/statusline"
                 || kind(in: path, under: "/hook/").map(RemoteHooks.hookKinds.contains) == true
                 || kind(in: path, under: "/permission/").map(RemoteHooks.permissionKinds.contains) == true
         case "GET", "DELETE": return path == "/mcp"
@@ -88,7 +88,7 @@ final class HookServer: @unchecked Sendable {
     /// a loopback one whose page comes from a box (a forwarded port).
     static func originAllowed(_ headers: [String: String]) -> Bool {
         guard let origin = headers["origin"], let url = URL(string: origin), let host = url.host else { return headers["origin"] == nil }
-        if let port = url.port, ForwardedPorts.entry(port) != nil { return false }
+        if let port = url.port, ForwardedPorts.leadsAway(port) { return false }
         return host == "127.0.0.1" || host == "localhost" || host == "::1"
     }
 

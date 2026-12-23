@@ -19,12 +19,12 @@ struct BrowserLoad: Equatable {
         /// The number of the last load that had ended by then.
         var after: Int
 
-        /// Whether the load that just ended is the page's. A new tab's about:blank, and the page
-        /// shown before, can end first; a redirect ends at an address that wasn't asked for.
+        /// Whether the load that just ended is the page's. A new tab's about:blank, whatever
+        /// is after it, and the page shown before can end first; a redirect ends at an address that wasn't asked for.
         func isAnswered(number: Int, url: String, aborted: Bool) -> Bool {
             guard number > after else { return false }
             if Self.same(url, page) { return true }
-            return !aborted && url != "about:blank" && !Self.same(url, shown ?? "")
+            return !aborted && !url.hasPrefix("about:blank") && !Self.same(url, shown ?? "")
         }
 
         private static func same(_ one: String, _ other: String) -> Bool {

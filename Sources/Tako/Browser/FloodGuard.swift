@@ -1,4 +1,4 @@
-import CefSwiftUI
+import CefKit
 import Foundation
 
 /// What the user reads about a page whose process is gone.
@@ -89,12 +89,8 @@ final class FloodGuard {
 
     /// Messages sent so far by each of Chromium's renderer processes, which are this app's children.
     private static func renderersMessages() -> [pid_t: Int32] {
-        var pids = [pid_t](repeating: 0, count: 1024)
-        let returned = Int(proc_listchildpids(getpid(), &pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
-        // libproc answers in pids on some releases and bytes on others.
-        let count = min(returned > pids.count ? returned / MemoryLayout<pid_t>.size : returned, pids.count)
         var sent: [pid_t: Int32] = [:]
-        for pid in pids.prefix(max(count, 0)) where pid > 0 {
+        for pid in ProcessUsage.children(of: getpid()) {
             var name = [CChar](repeating: 0, count: 64), info = proc_taskinfo()
             let size = Int32(MemoryLayout<proc_taskinfo>.size)
             guard proc_name(pid, &name, UInt32(name.count)) > 0, String(cString: name).hasSuffix("(Renderer)"),

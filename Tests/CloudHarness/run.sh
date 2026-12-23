@@ -22,6 +22,7 @@ W="${HARNESS_DIR:-${TMPDIR:-/tmp}/tako-cloud-harness}"
 mkdir -p "$W/Sources/Tako" "$W/Sources/GhosttyKit" "$W/Sources/XCTest" "$W/Sources/Runner" "$W/Sources/FeaturesLive"
 ln -sfn "$ROOT/Sources/Tako" "$W/Sources/Tako/Tako"
 ln -sfn "$ROOT/Sources/Shared" "$W/Sources/Tako/Shared"
+ln -sfn "$ROOT/Sources/BrowserWire" "$W/Sources/Tako/BrowserWire"
 if [ ! -f "$W/Sources/GhosttyKit/ghostty.h" ]; then
   curl -sSf -o "$W/Sources/GhosttyKit/ghostty.h" https://raw.githubusercontent.com/ghostty-org/ghostty/v1.3.1/include/ghostty.h
 fi

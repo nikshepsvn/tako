@@ -103,11 +103,11 @@ enum BoxBootstrap {
         ready="$shm/tako-ready-\(stamp(files))-$TAKO_REPO_NAME"
         \(light ? "[ -f \"$written\" ] || exit \(notReady)" : install(files) + "\ntouch \"$written\"")
         gem="$HOME/.gemini/config/mcp_config.json"
-        if [ -d "$HOME/.gemini" ] && [ -f "$HOME/.tako/agy-mcp.json" ] && ! grep -q '"tako"' "$gem" 2>/dev/null; then
+        if [ -d "$HOME/.gemini" ] && [ -f "$HOME/.tako/agy-mcp.json" ] && ! { grep -q '"tako"' "$gem" && grep -q '"browser"' "$gem"; } 2>/dev/null; then
           if [ ! -s "$gem" ]; then
             mkdir -p "$HOME/.gemini/config" && cp "$HOME/.tako/agy-mcp.json" "$gem"
           elif command -v python3 >/dev/null 2>&1; then
-            python3 -c 'import json,sys; p,o=sys.argv[1:]; c=json.load(open(p)); c.setdefault("mcpServers",{}).setdefault("tako",json.load(open(o))["mcpServers"]["tako"]); json.dump(c,open(p,"w"),indent=2)' "$gem" "$HOME/.tako/agy-mcp.json"
+            python3 -c 'import json,sys; p,o=sys.argv[1:]; c=json.load(open(p)); s=c.setdefault("mcpServers",{}); [s.setdefault(k,v) for k,v in json.load(open(o))["mcpServers"].items()]; json.dump(c,open(p,"w"),indent=2)' "$gem" "$HOME/.tako/agy-mcp.json"
           fi
         fi
 

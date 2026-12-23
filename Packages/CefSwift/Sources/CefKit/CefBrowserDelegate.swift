@@ -107,6 +107,9 @@ public protocol CefBrowserDelegate: AnyObject {
     /// The context menu was dismissed (canceled or a command was chosen).
     func browserContextMenuDidClose(_ b: CefBrowser)
 
+    /// Tako patch: whether a page's file input may open the system's file chooser. Default: yes.
+    func browserMayShowFileDialog(_ b: CefBrowser) -> Bool
+
     // MARK: Permissions
 
     /// The page requested one or more permissions. Return how to resolve it.
@@ -203,6 +206,8 @@ extension CefBrowserDelegate {
     public func browser(_ b: CefBrowser, contextMenuCommand commandID: Int, params: CefContextMenuParams) -> Bool { false }
     public func browserContextMenuDidClose(_ b: CefBrowser) {}
 
+    public func browserMayShowFileDialog(_ b: CefBrowser) -> Bool { true }
+
     public func browser(_ b: CefBrowser, requestsPermission request: CefPermissionRequest) -> CefPermissionDecision { .deny }
 
     public func browser(_ b: CefBrowser, decidePolicyForNavigation url: URL?, isRedirect: Bool, userGesture: Bool) -> CefNavigationDecision { .allow }
@@ -243,6 +248,12 @@ public struct CefBrowserOptions {
     /// cover the common cases robustly. Enable to experiment with letting
     /// Chromium drive gestures itself.
     public var forwardsRawTouchEvents: Bool = false
+
+    /// Tako patch: whether an offscreen browser paints only when its host sends a begin-frame. When
+    /// false, Chromium keeps the time, at `frameRate`, and does nothing while the page stands still.
+    public var hostDrivesFrames = true
+    /// Tako patch: the most frames a second an offscreen browser paints.
+    public var frameRate: Int32 = 60
 
     public init() {}
 }

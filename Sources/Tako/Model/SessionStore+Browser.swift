@@ -22,7 +22,7 @@ extension SessionStore {
         let port = there != nil ? nil : current?.ports.first ?? sessions.first { $0.kind == .server && !$0.ports.isEmpty }?.ports.first
         var spec = LaunchSpec(label: "", kind: .browser, cwd: current?.spec.cwd ?? NSHomeDirectory())
         spec.url = (url ?? port.flatMap { DevServer(port: $0).url })?.absoluteString
-        if let agent = current, agent.kind.isAgent, browsers(ownedBy: agent).isEmpty {
+        if let agent = current, agent.kind.isAgent, !agent.spec.isCloud, browsers(ownedBy: agent).isEmpty {
             spec.owner = agent.id
         }
         let browser = create(spec)
@@ -54,7 +54,7 @@ extension SessionStore {
     /// exited) or that went unused past the limit close their page; Chromium pages no browser
     /// owns are closed.
     func tidyBrowsers(now: Date = Date()) {
-        guard AgentBrowser.shared.isRunning else { return }
+        guard AgentBrowser.shared.isRunning || CloudChromium.shared.isRunning else { return }
         var live: Set<String> = []
         var addresses: Set<String> = []
         for session in sessions where session.kind == .browser {
@@ -65,15 +65,17 @@ extension SessionStore {
             if surface.isOffScreen, ownerIdle || now.timeIntervalSince(surface.lastUsedAt) > Self.browserIdleLimit {
                 surface.goDormant()
                 session.record(.note, "Page closed to save memory; it reopens when shown or used")
-            } else {
+            } else if surface.cloudPage == nil {
                 live.insert(session.label)
                 if let url = surface.model.url?.absoluteString { addresses.insert(url) }
             }
         }
-        BrowserJanitor.shared.sweep(keeping: live, addresses: addresses)
+        CloudBrowsers.shared.tidy()
+        if AgentBrowser.shared.isRunning { BrowserJanitor.shared.sweep(keeping: live, addresses: addresses) }
     }
 
     func isBrowserReady(_ session: TerminalSession) -> Bool {
-        (session.surface as? BrowserSurfaceView)?.model.browser != nil
+        guard let surface = session.surface as? BrowserSurfaceView else { return false }
+        return surface.cloudPage.map { $0.tab != nil } ?? (surface.model.browser != nil)
     }
 }

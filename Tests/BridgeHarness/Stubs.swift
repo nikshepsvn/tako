@@ -113,3 +113,44 @@ enum AgentIntegration {
 func shellQuote(_ value: String) -> String {
     "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }
+
+// MARK: - The browser: the real server and tools, over a browser that only repeats what it is asked.
+
+@MainActor final class CloudBrowsers {
+    static let shared = CloudBrowsers()
+    nonisolated static let isOn = true
+    var store: SessionStore?
+}
+
+extension CloudBrowserServer {
+    static let shared = CloudBrowserServer { StubBrowser(agent: $0) }
+}
+
+struct StubBrowser: CloudBrowserHost {
+    let agent: UUID
+    private var tab: CloudBrowserTab { CloudBrowserTab(id: agent, target: .init(tab: "T", page: "P"), url: "about:blank") }
+    func tabs() async -> Result<[CloudBrowserTab], MCPToolError> { .success([tab]) }
+    func open(_ url: String) async -> Result<CloudBrowserTab, MCPToolError> { .failure(MCPToolError(message: "one page only")) }
+    func close(_ tab: CloudBrowserTab) async {}
+    func note(tool: String, on tab: CloudBrowserTab) async {}
+    func refused(since: Date) async -> [String] { [] }
+    func startHelper(_ tabs: [CloudBrowserTab]) async -> Result<any CloudBrowserTooling, MCPToolError> { .success(StubTooling(agent: agent)) }
+}
+
+final class StubTooling: CloudBrowserTooling, @unchecked Sendable {
+    let agent: UUID
+    let isRunning = true
+    private(set) var marked: DevToolsGate.Tab?
+    init(agent: UUID) { self.agent = agent }
+    func call(_ tool: String, _ arguments: [String: Any], seconds: Double) async throws -> [String: Any] {
+        if tool == "list_pages" { return CloudBrowserAgent.text("1: about:blank") }
+        if tool == "evaluate_script" { marked = .init(tab: "T", page: "P") }
+        // Longer than a call may answer.
+        return CloudBrowserAgent.text("\(tool) for \(agent) " + String(repeating: "line of a page\n", count: 20_000))
+    }
+    func add(_ tab: DevToolsGate.Tab) {}
+    func remove(_ tab: DevToolsGate.Tab) {}
+    func watch(for text: String) { marked = nil }
+    func takeDialogs() -> [String] { [] }
+    func stop() {}
+}

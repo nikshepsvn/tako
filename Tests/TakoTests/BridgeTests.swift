@@ -187,6 +187,15 @@ final class BridgeTests: XCTestCase {
         XCTAssertEqual(tako["url"] as? String, "http://127.0.0.1:7777/mcp")
         XCTAssertEqual((tako["headers"] as? [String: String])?["Authorization"], "Bearer ${HT_HOOK_TOKEN}")
 
+        let browser = (mcp["mcpServers"] as? [String: Any])?["browser"] as? [String: Any]
+        XCTAssertEqual(browser?["url"] as? String, "http://127.0.0.1:7777/browser")
+        XCTAssertEqual(browser?["headers"] as? [String: String], tako["headers"] as? [String: String])
+        var without = config
+        without.offersBrowser = false
+        XCTAssertFalse(without.claudeMCPConfig().contains("browser") || without.codexWrapper().contains("mcp_servers.browser"))
+
+        XCTAssertTrue(config.claudeWrapper().contains(" --no-chrome "))
+
         let literal = config.claudeMCPConfig(credentials: .literal(sessionID: "S", token: "T"))
         XCTAssertTrue(literal.contains("Bearer T") && literal.contains("\"S\""))
 
@@ -210,6 +219,8 @@ final class BridgeTests: XCTestCase {
         XCTAssertTrue(wrapper.contains("mcp_servers.tako.url=\"http://127.0.0.1:7777/mcp\""))
         XCTAssertTrue(wrapper.contains("mcp_servers.tako.bearer_token_env_var=\"HT_HOOK_TOKEN\""))
         XCTAssertTrue(wrapper.contains("mcp_servers.tako.env_http_headers={\"X-HT-Session\"=\"HT_SESSION_ID\"}"))
+        XCTAssertTrue(wrapper.contains("mcp_servers.browser.url=\"http://127.0.0.1:7777/browser\""))
+        XCTAssertTrue(wrapper.contains("mcp_servers.browser.bearer_token_env_var=\"HT_HOOK_TOKEN\""))
         XCTAssertTrue(wrapper.contains(CodexAdapter.hookHash(event: "stop", command: "/home/user/.tako/bin/ht hook codex", timeout: 10)))
         XCTAssertFalse(wrapper.contains("command=\"$HT_DIR"), "no Mac paths")
         XCTAssertEqual(Set(config.files().map(\.path)), ["/home/user/.tako/bin/ht", "/home/user/.tako/bin/claude", "/home/user/.tako/bin/codex",

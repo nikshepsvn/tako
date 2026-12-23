@@ -231,6 +231,30 @@ func runChecks(scratch: String) async throws {
     }
     let decided = await Task.detached { shell(config.htPath, ["permission", "codex"], stdin: #"{"tool_name":"shell"}"#, env: env) }.value
     check(decided.1 == #"{"decision":"approve"}"#, "ht shim: permission codex prints the decision", decided.1)
+
+    // 9. The browser's route, and `ht mcp browser` for a CLI that only starts programs.
+    (status, _, _) = try await post(port, "/browser", session: id, token: "forged", body: initialize)
+    check(status == 401, "browser: forged token: 401", "\(status)")
+    (status, _, _) = try await post(port, "/browser", session: shellSession.id.uuidString, token: HookServer.remoteToken(for: shellSession.id.uuidString), body: initialize)
+    check(status == 401, "browser: a session that isn't a live cloud agent: 401", "\(status)")
+    (_, data, _) = try await post(port, "/browser", session: id, token: token, body: rpc(2, "tools/list"))
+    let browserTools = (object(data)["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
+    check(canonical(browserTools) == canonical(CloudBrowserTools.list) && !browserTools.isEmpty, "browser: tools/list (\(browserTools.count) tools)")
+    (_, data, _) = try await post(port, "/browser", session: id, token: token, body: rpc(3, "tools/call", ["name": "take_snapshot", "arguments": [:]]))
+    let snapshot = CloudBrowserAgent.words(object(data)["result"] as? [String: Any] ?? [:])
+    check(snapshot.contains("take_snapshot for \(id)"), "browser: a call reaches the agent's own browser", String(snapshot.prefix(200)))
+    check(snapshot.utf8.count < CloudBrowserTools.maxText + 400 && snapshot.contains("[Cut here"), "browser: a long answer is cut", "\(snapshot.utf8.count)")
+    (_, data, _) = try await post(port, "/browser", session: id, token: token, body: rpc(4, "tools/call", ["name": "navigate_page", "arguments": ["type": "url", "url": "file:///etc/passwd"]]))
+    check((object(data)["result"] as? [String: Any])?["isError"] as? Bool == true, "browser: file:// is refused")
+    // Off the main thread, which the route asks for the agent.
+    let zipped = await Task.detached { shell("/usr/bin/curl", ["-s", "-o", "/dev/null", "-w", "%{size_download}", "-H", "Accept-Encoding: gzip", "-H", "X-HT-Session: \(id)", "-H", "Authorization: Bearer \(token)",
+                                         "-d", #"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"take_snapshot"}}"#, "http://127.0.0.1:\(port)/browser"]) }.value
+    check((Int(zipped.1) ?? .max) < 10_000, "browser: zipped for a client that takes it", zipped.1)
+    let asked = [#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#, #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                 #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"click","arguments":{"uid":"1"}}}"#].joined(separator: "\n") + "\n"
+    let answers = await Task.detached { shell(config.htPath, ["mcp", "browser"], stdin: asked, env: env).1 }.value
+    let lines = answers.split(separator: "\n").map { object(Data($0.utf8)) }
+    check(lines.count == 2 && CloudBrowserAgent.words(lines.last?["result"] as? [String: Any] ?? [:]).contains("click for \(id)"), "ht shim: mcp browser", "\(lines.count) lines")
     print(failures == 0 ? "ALL PASS" : "\(failures) FAILED")
 }
 

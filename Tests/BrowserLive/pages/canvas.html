@@ -1,0 +1,3 @@
+<!doctype html><meta charset=utf-8><title>ready</title><style>body{margin:0;overflow:hidden}canvas{width:100vw;height:100vh;display:block}</style><canvas id=c></canvas><script>
+const x=c.getContext('2d');c.width=innerWidth*devicePixelRatio;c.height=innerHeight*devicePixelRatio;window.frames_=0;
+(function d(t){frames_++;x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);for(let i=0;i<150;i++){x.fillStyle=`hsl(${i*3} 80% 50%)`;x.fillRect(c.width/2+Math.cos(t/500+i)*i*5,c.height/2+Math.sin(t/700+i)*i*4,60,60)}requestAnimationFrame(d)})(0)</script>

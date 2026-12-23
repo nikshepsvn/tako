@@ -60,6 +60,7 @@ final class BrowserToolTests: XCTestCase {
         XCTAssertTrue(answered("http://localhost:3000/login"), "a redirect")
         XCTAssertFalse(answered("http://localhost:3000/", number: 4), "it ended before the page was asked for")
         XCTAssertFalse(answered("about:blank"), "a new tab's first page")
+        XCTAssertFalse(answered("about:blank#tako-0"), "a cloud browser's, whichever way the address shown is written")
         XCTAssertFalse(answered("http://localhost:3000/old"), "the page shown before")
         XCTAssertFalse(answered("http://localhost:3000/other", aborted: true))
         XCTAssertTrue(answered("http://localhost:3000/", aborted: true), "a download")

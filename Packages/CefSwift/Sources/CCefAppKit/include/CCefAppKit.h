@@ -12,6 +12,8 @@
 
 #import <AppKit/AppKit.h>
 
+#include "SurfacePort.h"
+
 NS_ASSUME_NONNULL_BEGIN
 
 // Copy of CrAppProtocol from include/cef_application_mac.h.
