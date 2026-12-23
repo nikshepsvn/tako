@@ -97,6 +97,9 @@ final class AgentBrowser {
             // Chrome's component updater downloads DRM, on-device models, TTS and safety lists
             // (~120 MB) that a browser for local dev and agents doesn't use.
             "disable-component-update": String?.none,
+            // macOS ends an app that asks for Bluetooth without a usage text in its Info.plist. This
+            // Chromium runs in Tako, so one page asking for a device would end every session.
+            "disable-blink-features": "WebBluetooth",
         ]
     }
 
