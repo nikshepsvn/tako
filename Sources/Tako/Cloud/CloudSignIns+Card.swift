@@ -178,10 +178,46 @@ extension CloudSignIns {
     }
 }
 
+/// A question on screen that can be taken back.
+@MainActor
+private final class OpenQuestion {
+    var answer: CheckedContinuation<Bool, Never>?
+    var dismiss: (() -> Void)?
+
+    func end(_ yes: Bool) {
+        answer?.resume(returning: yes)
+        answer = nil
+    }
+
+    func takeBack() {
+        guard answer != nil else { return }
+        end(false)
+        dismiss?()
+    }
+}
+
 extension SessionStore {
     /// The user's answer to a question of Tako's own.
     func confirmed(_ title: String, _ message: String) async -> Bool {
         await withCheckedContinuation { answer in confirm(title, message) { answer.resume(returning: $0) } }
+    }
+
+    /// The same, but the question goes away when the task that asks is cancelled. That is no yes.
+    func confirmedUnlessCancelled(_ title: String, _ message: String, buttons: (allow: String, deny: String)? = nil) async -> Bool {
+        let question = OpenQuestion()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { answer in
+                question.answer = answer
+                agentTools.dismissQuestion = nil
+                agentTools.buttonsBeingAsked = buttons
+                confirm(title, message) { question.end($0) }
+                agentTools.buttonsBeingAsked = nil
+                question.dismiss = agentTools.dismissQuestion
+                agentTools.dismissQuestion = nil
+            }
+        } onCancel: {
+            Task { @MainActor in question.takeBack() }
+        }
     }
 
     /// A cloud agent's conversation is on the box, where every account finds it: the move ends the

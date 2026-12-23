@@ -35,6 +35,15 @@ actor SetupGate {
         return try await lead(box, stamp, full)
     }
 
+    /// The box's own part, while the agents' are still being got ready: the first to come does it, the
+    /// others wait for it. Nil for those, and for a box that has it.
+    func ahead(box: String, stamp: String, _ work: @escaping Work) async throws -> BoxCommandResult? {
+        while let leader = leading[box] {
+            if case .failed(let failure) = await leader.value { throw failure }
+        }
+        return ready[box] == stamp ? nil : try await lead(box, stamp, work)
+    }
+
     /// Its own task: the pane that leads may be closed while the others still wait. It takes itself
     /// off the list before it ends, so nobody who waited finds it there again.
     private func lead(_ box: String, _ stamp: String, _ work: @escaping Work) async throws -> BoxCommandResult {

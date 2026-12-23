@@ -11,6 +11,8 @@
 #     LIVE_TEN=1   instead: ten agents at once, on the three boxes Tako picks for them
 #     LIVE_LINK=1  instead: approvals, MCP calls, the Mac's sleep, mosh, a killed link, a taken port, a Tako
 #                  that crashes and starts again; one box
+#     LIVE_BIG=1   instead: two agents in a big project with 1.2 GB of files git doesn't know; one box
+#     LIVE_SEARCH=1  also, alone or with LIVE_COLD: times the two looks for unpushed work beside a real node_modules; 4 minutes longer
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 H="$ROOT/Tests/CloudHarness"
@@ -26,7 +28,7 @@ cp "$H/XCTestShim.swift" "$W/Sources/XCTest/XCTest.swift"
 cp "$H/FeaturesLive.swift" "$W/Sources/FeaturesLive/main.swift"
 cp "$H/FeaturesSupport.swift" "$H/FeaturesLink.swift" "$W/Sources/FeaturesLive/"
 rm -f "$W"/Sources/Runner/*Tests.swift
-for t in BoatProviderTests BoxManagerTests CloudTransportTests BoxBootstrapTests CloudBridgeTests CloudSafetyTests CloudFastTests CloudSetupTests BridgeTests BoxPortsTests SwarmTests BoxListTests BoxWorkTests ProjectBoxesTests BoxSignInTests CloudSignInsTests CarrySupport CarryEnvTests CarryWorkTests CarrySetupTests GitFixture ChromeHelperTests MessagingTestSupport; do
+for t in BoatProviderTests BoxManagerTests CloudTransportTests BoxBootstrapTests CloudBridgeTests CloudSafetyTests CloudFastTests CloudSetupTests BridgeTests BoxPortsTests SwarmTests BoxListTests BoxWorkTests ProjectBoxesTests BoxSignInTests CloudSignInsTests CarrySupport CarryEnvTests CarryWorkTests CarryLimitsTests CarrySecretsTests CarrySetupTests GitHubAccessTests GitFixture ChromeHelperTests MessagingTestSupport; do
   ln -sfn "$ROOT/Tests/TakoTests/$t.swift" "$W/Sources/Runner/$t.swift"
 done
 cat > "$W/Package.swift" <<PKG

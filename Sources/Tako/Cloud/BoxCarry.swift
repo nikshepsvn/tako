@@ -8,7 +8,8 @@ import Foundation
 /// The rule for every file: Tako replaces only what Tako put there. `~/.tako/carry/<name>` holds
 /// the last parcel (new worktrees get their env files from it) and `sent`, the hash of every
 /// version ever sent; a file on the box whose hash isn't among them is somebody's work and stays.
-/// Nothing here ends the setup: what goes wrong is a note for the pane.
+/// What goes wrong here is a note for the pane. Only a commit that the Mac's work needs and the box
+/// can't get ends the setup.
 ///
 /// Says "carried-<kind>" for each parcel that is in place, and "missing-<kind>" for env files or
 /// setup that weren't there whole: the Mac then sends them once more, to this agent alone.
@@ -252,20 +253,28 @@ enum BoxCarry {
       start=$(git rev-parse HEAD)
       # The folder was clean and on commits GitHub has, so going back loses nothing.
       drop_refs() { git for-each-ref --format='%(refname)' refs/tako/need "refs/tako/carry/$s" | while IFS= read -r ref; do git update-ref -d "$ref"; done; }
-      undo() {
+      back() {
         git reset -q --hard "$start"
         [ -z "$was" ] || [ "$was" = "$(git symbolic-ref -q --short HEAD)" ] || git checkout -q "$was" --
         drop_refs
-        stays "$1"
+      }
+      undo() { back; stays "$1"; }
+      # The commits this work is on, from GitHub (`ask_server` is the setup's). Without them the agent
+      # would work on other code than this Mac's, so it isn't started: the setup reads why.
+      get() {
+        have "$1" || ask_server fetch -q --no-tags origin "$1:$2" || { ! refused && ask_server fetch -q --no-tags origin "$1:$2"; } && return
+        back
+        echo "its work $3 commit $(printf '%.8s' "$1"), which the box doesn't have and couldn't get from GitHub: $said" > "$carry.lacks"
+        exit
       }
       have() { git cat-file -e "$1^{commit}" 2>/dev/null; }
       while IFS= read -r need; do
-        have "$need" || git fetch -q --no-tags origin "$need:refs/tako/need/$need" 2>/dev/null || undo "it builds on commit $(printf '%.8s' "$need"), which GitHub no longer has"
+        get "$need" "refs/tako/need/$need" "builds on"
       done < "$from/needs"
       if [ -f "$from/commits" ]; then
         git fetch -q --no-tags "$from/commits" "HEAD:refs/tako/carry/$s" 2>/dev/null || undo "git there couldn't read the commits"
-      elif ! have "$commit"; then
-        git fetch -q --no-tags origin "$commit:refs/tako/carry/$s" 2>/dev/null || undo "GitHub doesn't have commit $(printf '%.8s' "$commit")"
+      else
+        get "$commit" "refs/tako/carry/$s" "is on"
       fi
       have "$commit" && git reset -q --keep "$commit" 2>/dev/null || undo "git there couldn't switch to commit $(printf '%.8s' "$commit")"
       if [ -s "$from/changes" ]; then

@@ -374,6 +374,43 @@ final class CloudTransportTests: XCTestCase {
     }
 
     /// A box that is gone: notes are shown, and only Return after the question asks for a new one.
+    func testReturnAfterAFailureSaysThatItTriesAgain() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("again-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for name in ["requests", "sessions"] {
+            try FileManager.default.createDirectory(at: dir.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        let script = dir.appendingPathComponent("tako-cloud-attach"), id = UUID().uuidString
+        try CloudTransport.attachScript.write(to: script, atomically: true, encoding: .utf8)
+        let process = Process(), input = Pipe(), out = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [script.path, id, "start"]
+        (process.standardInput, process.standardOutput, process.standardError) = (input, out, out)
+        try process.run()
+        let request = dir.appendingPathComponent("requests/\(id)")
+        func answer(_ kind: String, _ text: String) throws {
+            for _ in 0..<150 where !FileManager.default.fileExists(atPath: request.path) { Thread.sleep(forTimeInterval: 0.1) }
+            let nonce = try String(contentsOf: request, encoding: .utf8).split(separator: " ").first.map(String.init) ?? ""
+            try FileManager.default.removeItem(at: request)
+            if kind == "error" {
+                try "Checking this Mac's unpushed work".write(to: dir.appendingPathComponent("sessions/\(id).step.\(nonce)"), atomically: true, encoding: .utf8)
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+            try text.write(to: dir.appendingPathComponent("sessions/\(id).\(kind).\(nonce)"), atomically: true, encoding: .utf8)
+        }
+        try answer("error", "Cloud: no luck")
+        Thread.sleep(forTimeInterval: 3)
+        input.fileHandleForWriting.write(Data("\n".utf8))
+        try answer("error", "Cloud: no luck again")
+        try input.fileHandleForWriting.close()
+        process.waitUntilExit()
+        let output = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let again = output.components(separatedBy: "Trying again...")
+        XCTAssertEqual(again.count, 2, output)
+        XCTAssertTrue(again.last?.contains("[tako] Checking this Mac's unpushed work... ") == true, output)
+        XCTAssertFalse(output.contains("Reattaching"), output)
+    }
+
     func testAGoneBoxIsReplacedOnlyAfterReturn() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lost-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
