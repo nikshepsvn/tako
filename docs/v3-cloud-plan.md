@@ -687,7 +687,7 @@ only lends it connections, so the tests run it as it is, on the real `BoxManager
 
 **Git's own programs** (`GitPrograms`). Filters, text converters, diff and merge drivers can be scripts of the
 project, so git runs none of them in the new folder until the user has been asked. The project's files
-they name are compared like a hook's. Files that go through a filter, such as LFS, lie there as pointers until
+they name are compared like a hook's, and a filter Tako doesn't know is asked about. Files that go through a filter, such as LFS, lie there as pointers until
 then; after it git makes them again with the filter on.
 
 **What may run on this Mac** (`MoveTrust`). On the way back, before anything starts, all of `.claude`,
@@ -702,7 +702,9 @@ ones to keep up. A program in a `bin` folder is known by its name only where no 
 (`.venv/bin/python`), or where a link leads through it, it is one more file to compare, and in the folders of agents
 that came home before it is asked about. What a script loads in turn isn't followed: an unchanged one of the project,
 one that is given a file of it, and git's hooks in it are named as soon as any file there differs that isn't plainly a
-text, a picture or the like (`isCode`). What skills and plugins do isn't seen: both questions say that, and the first also that code from the box will run here. The permission mode never comes home wider than the agent had
+text, a picture or the like (`isCode`). So are the hooks in `.git/hooks`, or wherever else git takes them from: they are
+this Mac's, but may call a file of the project (Git LFS's own four don't). Filters are held to more than a hook's command, as they
+run on the box's files: Git LFS and git-crypt are known by name, any other is asked about. What skills and plugins do isn't seen: both questions say that, and the first also that code from the box will run here. The permission mode never comes home wider than the agent had
 here or the user's own new agents get, and it is always passed: a resumed conversation would otherwise take up
 the mode it had on the box.
 

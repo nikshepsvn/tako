@@ -268,4 +268,33 @@ final class MoveTrustTests: XCTestCase {
         XCTAssertEqual(scene.agent.askedAbout, [[]])
         XCTAssertEqual(scene.agent.askedCommands, [["git's hooks in .husky"]])
     }
+
+    /// The ones in `.git/hooks`, or in a folder of the user's own, are this Mac's. What they call needn't be.
+    func testInstalledGitHooksAreAskedAboutOnceCodeHasChanged() async throws {
+        let lfs = """
+        #!/bin/sh
+        command -v git-lfs >/dev/null 2>&1 || { printf >&2 "\\n%s\\n\\n" "This repository is configured for Git LFS but 'git-lfs' was not found (usually '.git/hooks')."; exit 2; }
+        git lfs pre-push "$@"
+
+        """
+        for (hooks, isOwn, change, asked) in [(["pre-commit": "#!/bin/sh\nexec ci/check.sh\n"], false, "ci/check.sh", ["git's hooks in .git/hooks: pre-commit"]),
+                                              (["pre-commit": "#!/bin/sh\nexec ci/check.sh\n", "post-merge": "make\n"], true, "Makefile", ["git's hooks in HOOKS: post-merge, pre-commit"]),
+                                              (["pre-commit": "#!/bin/sh\nexec ci/check.sh\n"], false, "NOTES.md", nil),
+                                              (["pre-push": lfs], false, "ci/check.sh", nil), (["pre-push": lfs + "ci/check.sh\n"], false, "ci/check.sh", ["git's hooks in .git/hooks: pre-push"]),
+                                              (["pre-commit.sample": "ci/check.sh\n", "pre-commit.old": "x\n"], false, "ci/check.sh", nil)] as [([String: String], Bool, String, [String]?)] {
+            let scene = try MoveScene(), place = isOwn ? scene.mac.folder + "/own hooks" : scene.root + "/.git/hooks"
+            scene.mac.write(scene.folder, "ci/check.sh", "ok\n")
+            scene.mac.git(scene.folder, "add", "-A")
+            scene.mac.git(scene.folder, "commit", "-q", "-m", "check")
+            for (name, text) in hooks {
+                scene.mac.write(place, name, text)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: place + "/" + name)
+            }
+            if isOwn { scene.mac.git(scene.root, "config", "core.hooksPath", place) }
+            let cloud = try await scene.move()
+            scene.mac.write(scene.onBox(cloud), change, "bad\n")
+            _ = try await scene.move(from: cloud)
+            XCTAssertEqual(scene.agent.askedCommands, asked.map { [$0.map { $0.replacingOccurrences(of: "HOOKS", with: place) }] } ?? [], "\(hooks) \(change)")
+        }
+    }
 }

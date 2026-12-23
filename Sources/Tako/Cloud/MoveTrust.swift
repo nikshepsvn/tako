@@ -46,7 +46,7 @@ enum MoveTrust {
         let older = known.main.flatMap { Git.run(["merge-base", "HEAD", $0], at: folder, environment: off) }
         let commits = Array(Set([known.main, known.left, older].compactMap { $0 }))
         let differing = try differing(in: folder, from: commits, off: off, or: why)
-        let hooks = gitHooks(in: folder, off)
+        let place = hooksPlace(in: folder, off), hooks = place.flatMap { inside($0, folder) }
         var here = try loaded(in: folder, off, or: why)
         // Where agents that came home before work, and what a conversation brings along.
         let brought = [".claude/worktrees", ".tako/worktrees"].map { project + "/" + $0 } + ["projects", "file-history", "tasks"].map { account.appendingPathComponent($0).path }
@@ -59,6 +59,10 @@ enum MoveTrust {
             walk(hooks, in: folder, real: CloudTransport.realPath(folder), seen: &seen, into: &run)
             here.formUnion(run)
             if !run.isEmpty, run.isDisjoint(with: differing), differing.contains(where: isCode) { settings.commands.append("git's hooks in " + hooks) }
+        } else if let place, differing.contains(where: isCode) {
+            // This Mac's own. What they call in the project isn't followed.
+            let names = installedHooks(at: place), root = project + "/"
+            if !names.isEmpty { settings.commands.append("git's hooks in \(place.hasPrefix(root) ? String(place.dropFirst(root.count)) : abbreviateHome(place)): \(names.joined(separator: ", "))") }
         }
         let before = try (known.left ?? older ?? known.main).map {
             try list(["ls-tree", "-r", "-z", "--name-only", $0], at: folder, off, or: why).filter { path in isLoaded(path) || hooks.map { path.hasPrefix($0 + "/") } == true }
@@ -123,17 +127,44 @@ enum MoveTrust {
         return paths
     }
 
-    /// Where git looks for its hooks, when that is in the project: they run at the user's next commit.
-    /// Where the folder isn't there yet, the one above it, which is what an installer makes it from.
-    private static func gitHooks(in folder: String, _ off: [String: String]) -> String? {
+    /// Where git looks for its hooks, which run at the user's next commit there: `core.hooksPath`, else
+    /// `.git/hooks`, one for all of the project's folders.
+    private static func hooksPlace(in folder: String, _ off: [String: String]) -> String? {
         // One line each, "local<tab>.githooks", the last one counts. "command" is Tako's own: its git runs no hooks.
         let said = Git.run(["config", "--type=path", "--show-scope", "--get-all", "core.hooksPath"], at: folder, environment: off)?.split(separator: "\n") ?? []
-        guard let set = said.last(where: { !$0.hasPrefix("command\t") })?.split(separator: "\t", maxSplits: 1).last.map(String.init) else { return nil }
+        guard let set = said.last(where: { !$0.hasPrefix("command\t") })?.split(separator: "\t", maxSplits: 1).last.map(String.init) else {
+            return Git.run(["rev-parse", "--path-format=absolute", "--git-common-dir"], at: folder, environment: off).map { $0 + "/hooks" }
+        }
+        return set.hasPrefix("/") ? set : folder + "/" + set
+    }
+
+    /// Its path in the project, when it is there. Where the folder isn't there yet, the one above it, which
+    /// is what an installer makes it from.
+    private static func inside(_ place: String, _ folder: String) -> String? {
         let real = CloudTransport.realPath(folder)
-        var place = set.hasPrefix("/") ? set : folder + "/" + set
+        var place = place
         while !exists(place), place.count > 1 { place = (place as NSString).deletingLastPathComponent }
         place = CloudTransport.realPath(place)
         return place.hasPrefix(real + "/") ? String(place.dropFirst(real.count + 1)) : nil
+    }
+
+    /// The hooks in a folder that git would run, without those of Git LFS, which call nothing else.
+    private static func installedHooks(at place: String) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: place)) ?? []).sorted().filter { name in
+            // Git's examples end in ".sample", and no hook has a dot in its name.
+            guard !name.contains("."), FileManager.default.isExecutableFile(atPath: place + "/" + name) else { return false }
+            var isFolder: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: place + "/" + name, isDirectory: &isFolder), !isFolder.boolValue else { return false }
+            return FileManager.default.contents(atPath: place + "/" + name).map { !isOfLFS(String(decoding: $0, as: UTF8.self)) } ?? true
+        }
+    }
+
+    /// As `git lfs install` writes them: is git-lfs there, then the call.
+    private static func isOfLFS(_ hook: String) -> Bool {
+        let lines = hook.split(separator: "\n").filter { !$0.hasPrefix("#") }
+        return lines.last?.range(of: #"^git lfs [a-z-]+ "\$@"$"#, options: .regularExpression) != nil && lines.dropLast().allSatisfy {
+            $0.range(of: #"^command -v git-lfs >/dev/null 2>&1 \|\| \{ (echo|printf) >&2( "[^"$`]*")+; exit [0-9]+; \}$"#, options: .regularExpression) != nil
+        }
     }
 
     private static func instructions(from paths: Set<String>, in folder: String) -> Set<String> {
