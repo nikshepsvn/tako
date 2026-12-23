@@ -43,6 +43,27 @@ final class CloudChromiumTests: XCTestCase {
         view.removeFromSuperview()
     }
 
+    /// A click led to an error page, and the address bar's page before it couldn't be opened again.
+    func testAPageCanBeOpenedAgainFromAnErrorPage() throws {
+        let tile = tile(), page = try XCTUnwrap(URL(string: "http://localhost:3000/")), refused = "http://127.0.0.1:1/"
+        var loaded: [String] = []
+        tile.connect { if case .load(let address) = $0 { loaded.append(address) } }
+        tile.opened()
+        func finish(_ url: String, error: Int?) {
+            tile.received(.loaded(url: url, status: nil, code: error, error: error.map { "error \($0)" }))
+        }
+        tile.model.load(page)
+        finish(page.absoluteString, error: nil)
+        tile.model.load(page)
+        XCTAssertEqual(loaded, [page.absoluteString], "it is there")
+        finish(refused, error: -102)
+        finish(refused, error: CefFinishedLoad.aborted)
+        tile.model.load(page)
+        XCTAssertEqual(loaded, [page.absoluteString, page.absoluteString])
+        finish(page.absoluteString, error: nil)
+        XCTAssertFalse(tile.model.showsError)
+    }
+
     private func wait(_ seconds: Double = 5, until done: () -> Bool) async {
         for _ in 0..<Int(seconds * 50) where !done() { try? await Task.sleep(for: .milliseconds(20)) }
     }

@@ -91,7 +91,8 @@ final class BrowserSurfaceView: NSView, SessionSurface {
     func open(_ page: URL, limit: TimeInterval = 5, done: @escaping (BrowserLoad) -> Void) {
         let request = BrowserLoad.Request(page: page.absoluteString, shown: model.url?.absoluteString, after: model.lastLoad?.number ?? 0)
         // The model skips a load of the address it already shows, which after an edit is stale.
-        if model.url == page { model.reload() } else { model.load(page) }
+        // On an error page a reload would try the failed one again.
+        if model.url == page, !model.showsError { model.reload() } else { model.load(page) }
         waitForLoad(request, deadline: Date().addingTimeInterval(limit), done: done)
     }
 

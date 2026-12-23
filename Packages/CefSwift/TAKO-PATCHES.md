@@ -57,6 +57,11 @@ Upstream copies every console message into Swift strings and lets CEF write it t
 `wantsConsoleMessages` false (a view model without `onConsoleMessage`) neither happens. DevTools, and so
 agents' tools, still get every message.
 
+## Loading from an error page (`CefWebViewModel.swift`)
+
+`load(_:)` skips the address in `url`. After a failed load that is often the page before it, since Chromium
+tells no address for its error page: going back there did nothing. With `showsError` it loads.
+
 ## A page whose process is gone (`CefWebViewModel.swift`)
 
 `CefWebViewModel.terminated` holds why the renderer went away until the next load starts.

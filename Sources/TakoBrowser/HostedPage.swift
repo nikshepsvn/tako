@@ -242,7 +242,13 @@ final class HostedPage: CefOSRHost, CefBrowserDelegate {
 
     func browser(_ b: CefBrowser, didFailLoad code: Int, errorText: String, failedURL: String) {
         // An aborted load gives way to another one and has no error page of its own.
-        if code != CefFinishedLoad.aborted { showsErrorPage = true }
+        if code != CefFinishedLoad.aborted {
+            showsErrorPage = true
+            // Chromium tells no address for it, and the address bar would name the page before.
+            if let scheme = URL(string: failedURL)?.scheme?.lowercased(), ["http", "https"].contains(scheme) {
+                state.url = String(failedURL.prefix(BrowserWire.longestAddress))
+            }
+        }
         tellLoad(failedURL, status: nil, code: code, error: errorText.isEmpty ? "error \(code)" : errorText)
     }
 

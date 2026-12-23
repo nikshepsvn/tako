@@ -49,6 +49,9 @@ public final class CefWebViewModel {
     /// Tako patch: how the latest load ended, for callers that report it. Not observed, so views
     /// aren't redrawn for it.
     @ObservationIgnored public private(set) var lastLoad: CefFinishedLoad?
+    /// Tako patch: Chromium's error page is shown. Chromium tells no address for it, so ``url`` may still be
+    /// the page's before it, and loading that one, or trying the same again, is no load of what is shown.
+    @ObservationIgnored public private(set) var showsError = false
     /// The load under way failed; what finishes next is only Chromium's error page for it.
     @ObservationIgnored private var showsErrorPage = false
 
@@ -174,9 +177,10 @@ public final class CefWebViewModel {
 
     // MARK: Commands
 
-    /// Navigates to `url` (equivalent to assigning ``url``).
+    /// Navigates to `url` (equivalent to assigning ``url``, but for an error page: see ``showsError``).
     public func load(_ url: URL) {
-        self.url = url
+        guard showsError, url == self.url else { self.url = url; return }
+        control?.load(url)
     }
 
     /// Navigates back in history.
@@ -241,6 +245,8 @@ extension CefWebViewModel: CefBrowserDelegate {
     }
 
     private func record(url: String, httpStatus: Int?, errorCode: Int?, error: String?) {
+        // An aborted one leaves what was there.
+        if errorCode != CefFinishedLoad.aborted { showsError = errorCode != nil }
         lastLoad = CefFinishedLoad(number: (lastLoad?.number ?? 0) + 1, url: url, httpStatus: httpStatus, errorCode: errorCode, error: error)
     }
 
