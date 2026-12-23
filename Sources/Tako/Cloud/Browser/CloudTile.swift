@@ -20,10 +20,13 @@ final class CloudTile: CefBrowserControl {
     var onLost: ((String) -> Void)?
     var onCrash: ((_ byGuard: Bool) -> Void)?
     var onRefusedDownload: ((String) -> Void)?
+    /// What its sites store, by site, once there is a guard to ask.
+    var stored: (() async -> [String: UInt64])?
 
     private weak var view: CefMetalHostView?
     private var send: ((BrowserWire.Command) -> Void)?
-    private var isShown = false, usedUntil = Date.distantPast
+    private var isShown = false
+    private(set) var usedUntil = Date.distantPast
     private var toldAttention: (Bool, Bool) = (false, true)
     private var zoom = 0.0
     private var menuClickAt = Date.distantPast

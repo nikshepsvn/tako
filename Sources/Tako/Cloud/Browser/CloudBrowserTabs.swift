@@ -59,7 +59,9 @@ struct CloudBrowserTabs: CloudBrowserHost {
         var told: Set<String> = []
         let pages = CloudBrowsers.shared.store?.sessions.filter { $0.spec.owner == agent }.compactMap(\.cloudPage) ?? []
         let downloads = pages.flatMap { $0.refusedDownloads(since: since) }.map { "the page offered a download (\($0)), which this browser refuses. Fetch it on your box instead" }
-        return (proxy.refused(since: since).map(\.explanation) + downloads).filter { told.insert($0).inserted }.prefix(5).map { "Tako: " + $0 + "." }
+        // Or it would open a page that filled the browser again and again.
+        let endings = pages.compactMap { $0.takeUntold() }.map { "your page was closed meanwhile. " + ($0.hasSuffix(".") ? String($0.dropLast()) : $0) }
+        return (endings + proxy.refused(since: since).map(\.explanation) + downloads).filter { told.insert($0).inserted }.prefix(5).map { "Tako: " + $0 + "." }
     }
 
     func startHelper(_ tabs: [CloudBrowserTab]) async -> Result<any CloudBrowserTooling, MCPToolError> {

@@ -23,6 +23,14 @@ final class CloudChromium {
     /// didn't answer three times: its main thread is stuck, and with it every cloud browser.
     let askInterval: TimeInterval
     static let mostUnanswered = 3
+    /// What the process may hold. Profiles are kept in its memory, and Chromium lets each site there store
+    /// a tenth of the Mac's: without a limit one page took a gigabyte in three seconds. In ordinary use it
+    /// holds 50 to 350 MB. Above the first a box is ended, the one that stores the most; above the second,
+    /// or when that didn't help, the process.
+    static let mostMemory: UInt64 = 1 << 30, farTooMuch: UInt64 = 3 << 30
+    private static let watchInterval: TimeInterval = 0.5
+    /// How long a box that was ended gets to give its memory back; Chromium takes half a second.
+    private static let returnsWithin: TimeInterval = 3
 
     private let program: URL?
     private let app: URL
@@ -31,19 +39,28 @@ final class CloudChromium {
     /// Told once how the start went: nil, or the problem.
     private var onStarted: ((String?) -> Void)?
     private var tiles: [Int: CloudTile] = [:]
+    /// The box of each page, by its proxy's port.
+    private var boxes: [Int: UInt16] = [:]
     /// The boxes' profiles it holds, by their proxy's port. They are in its memory only, so it stays for them.
     private var profiles: Set<UInt16> = []
     /// It ended by itself, and with it what was signed in to: for the browsers without a page.
-    var onLostSignIns: ((String) -> Void)?
+    var onLostSignIns: ((String, _ proxyPort: UInt16?) -> Void)?
     private var lastNumber = 0
     private var ending: DispatchWorkItem?
     private var asking: Timer?
     private var unanswered = 0, isStuck = false
     /// Its memory when it was last asked.
     private var footprint: UInt64 = 0
+    private var watching: Timer?
+    private var easing: Task<Void, Never>?
+    /// What each box's pages stored when last asked. It stays with the profile when they close.
+    private var held: [UInt16: UInt64] = [:]
+    /// What the process holds. Checks set another, so as not to fill a Mac.
+    var measure: (pid_t) -> UInt64
 
-    init(program: URL?, app: URL, lingers: TimeInterval = 10, askInterval: TimeInterval = 5) {
-        (self.program, self.app, self.lingers, self.askInterval) = (program, app, lingers, askInterval)
+    init(program: URL?, app: URL, lingers: TimeInterval = 10, askInterval: TimeInterval = 5,
+         measure: @escaping (pid_t) -> UInt64 = { ProcessUsage.read($0)?.footprint ?? 0 }) {
+        (self.program, self.app, self.lingers, self.askInterval, self.measure) = (program, app, lingers, askInterval, measure)
     }
 
     /// Where the running one's DevTools listen. Nil when something else has the port: Chromium gets a
@@ -77,6 +94,7 @@ final class CloudChromium {
         lastNumber += 1
         let number = lastNumber
         tiles[number] = tile
+        boxes[number] = proxyPort
         profiles.insert(proxyPort)
         tile.connect { [weak self, weak running] command in
             guard let self, let running, self.running === running else { return }
@@ -91,11 +109,14 @@ final class CloudChromium {
 
     /// The other profiles go, with what was signed in to there.
     func keep(only wanted: Set<UInt16>) {
-        for port in profiles.subtracting(wanted) {
-            profiles.remove(port)
-            running?.send(.init(command: .forget(proxyPort: port)))
-        }
+        for port in profiles.subtracting(wanted) { forget(port) }
         endSoon()
+    }
+
+    private func forget(_ port: UInt16) {
+        profiles.remove(port)
+        held[port] = nil
+        running?.send(.init(command: .forget(proxyPort: port)))
     }
 
     /// Closes a page Tako lost its hold on, which is also the first sign of Chromium's end. Its tile stays
@@ -107,6 +128,7 @@ final class CloudChromium {
 
     private func gone(_ number: Int) {
         tiles[number] = nil
+        boxes[number] = nil
         endSoon()
     }
 
@@ -164,7 +186,10 @@ final class CloudChromium {
                 self.started("it took too long")
             }
         }
-        guard let problem else { return nil }
+        guard let problem else {
+            watchMemory()
+            return nil
+        }
         if running === process { running = nil }
         process.end()
         return "\(failed): \(problem). Reload to try again."
@@ -198,9 +223,9 @@ final class CloudChromium {
         started("it stopped at once")
         let left = tiles.values
         let hadSignIns = !profiles.isEmpty
-        (tiles, profiles) = ([:], [])
+        (tiles, boxes, profiles, held) = ([:], [:], [], [:])
         let why = isStuck ? "it didn't answer for \(Int(askInterval) * Self.mostUnanswered) seconds, so Tako ended it" : end.why(lastFootprint: footprint)
-        if hadSignIns { onLostSignIns?(Self.stopped(why)) }
+        if hadSignIns { onLostSignIns?(Self.stopped(why), nil) }
         for tile in left { tile.lost(Self.stopped(why)) }
     }
 
@@ -224,8 +249,91 @@ final class CloudChromium {
             return running.kill()
         }
         unanswered += 1
-        footprint = ProcessUsage.read(running.pid)?.footprint ?? 0
         running.send(.init(command: .areYouThere))
+    }
+
+    // MARK: - Its memory
+
+    /// Also while nobody looks at a page: it can store things all the same.
+    private func watchMemory() {
+        watching?.invalidate()
+        let timer = Timer(timeInterval: Self.watchInterval, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self, let running = self.running else { return timer.invalidate() }
+                self.look(at: running)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        watching = timer
+    }
+
+    private func look(at process: CloudChromiumProcess) {
+        footprint = measure(process.pid)
+        // Half of it is early enough to know whose it is, also when that page closes before the rest is full.
+        guard footprint >= Self.mostMemory / 2 else { return }
+        // What is left without a box is no page's to give back.
+        guard footprint < Self.farTooMuch, footprint < Self.mostMemory || easing != nil || !profiles.isEmpty else { return process.kill() }
+        guard easing == nil else { return }
+        easing = Task {
+            await askWhatIsHeld()
+            if running === process, footprint >= Self.mostMemory { await endLargestBox(of: process) }
+            easing = nil
+        }
+    }
+
+    private func endLargestBox(of process: CloudChromiumProcess) async {
+        guard let box = Self.largest(held, lastUsed: lastUsed()) else { return }
+        let why = Self.tooLarge(footprint, stored: held[box] ?? 0), pages = tiles.filter { boxes[$0.key] == box }
+        for (number, tile) in pages {
+            process.send(.init(page: number, command: .close))
+            (tiles[number], boxes[number]) = (nil, nil)
+            tile.lost(why)
+        }
+        forget(box)
+        onLostSignIns?(why, box)
+        endSoon()
+        let end = Date().addingTimeInterval(Self.returnsWithin)
+        while running === process, Date() < end, measure(process.pid) >= Self.mostMemory { try? await Task.sleep(for: .milliseconds(100)) }
+    }
+
+    /// What each box's pages store, as Chromium counts it. It gets a second to say: more comes meanwhile.
+    private func askWhatIsHeld() async {
+        var answers: [UInt16: [[String: UInt64]]] = [:], left = 0
+        for (number, tile) in tiles {
+            guard let box = boxes[number] else { continue }
+            left += 1
+            Task {
+                answers[box, default: []].append(await tile.stored?() ?? [:])
+                left -= 1
+            }
+        }
+        for _ in 0..<20 where left > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+        for (box, sites) in answers where profiles.contains(box) {
+            // Two tabs of a box may know the same site.
+            held[box] = sites.reduce(into: [:]) { $0.merge($1, uniquingKeysWith: max) }.values.reduce(0, +)
+        }
+    }
+
+    private func lastUsed() -> [UInt16: Date] {
+        var used = Dictionary(uniqueKeysWithValues: profiles.map { ($0, Date.distantPast) })
+        for (number, tile) in tiles { if let box = boxes[number] { used[box] = max(used[box] ?? .distantPast, tile.usedUntil) } }
+        return used
+    }
+
+    /// Whether a box that stores this much may be the reason.
+    nonisolated private static func matters(_ stored: UInt64) -> Bool { stored >= mostMemory / 8 }
+
+    /// The box that stores the most. Chromium doesn't count everything (a page's blobs), so when none
+    /// stores enough to matter it is the one used last; if that wasn't it, the next one follows.
+    nonisolated static func largest(_ stored: [UInt16: UInt64], lastUsed: [UInt16: Date]) -> UInt16? {
+        if let most = stored.max(by: { $0.value < $1.value }), matters(most.value) { return most.key }
+        return lastUsed.max { ($0.value, $0.key) < ($1.value, $1.key) }?.key
+    }
+
+    static func tooLarge(_ size: UInt64, stored: UInt64) -> String {
+        "The browser of your cloud agents had grown to \(size >> 20) MB of this Mac's memory, so Tako closed the pages of this agent's box"
+            + (matters(stored) ? ", which stored the most (\(stored >> 20) MB in caches and databases). " : ". ")
+            + "What was signed in to there is gone. A page that stores less can be opened again."
     }
 }
 

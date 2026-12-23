@@ -112,6 +112,7 @@ final class CloudBrowserPage {
         }
         self.pageGuard = pageGuard
         self.tab = tab
+        tile.stored = { [weak pageGuard] in await pageGuard?.stored() ?? [:] }
         surface.refreshPane()
         if let wanted { surface.model.load(wanted) }
         return true
@@ -130,9 +131,14 @@ final class CloudBrowserPage {
         return fail(text)
     }
 
+    /// Why it went by itself, until its agent was told: that one's next call opens it again.
+    @ObservationIgnored private var untold: String?
+    func takeUntold() -> String? { defer { untold = nil }; return untold }
+
     private func lost(_ text: String) {
         surface?.goDormant()
         waitsForReload = true
+        untold = text
         _ = fail(text)
         onNote?(text)
     }

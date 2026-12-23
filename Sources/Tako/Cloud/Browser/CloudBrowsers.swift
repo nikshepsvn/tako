@@ -34,7 +34,7 @@ final class CloudBrowsers {
     private var fences: [String: Fence] = [:]
     @ObservationIgnored private var preparing: [String: Task<Fence?, Never>] = [:]
     @ObservationIgnored weak var store: SessionStore? {
-        didSet { CloudChromium.shared.onLostSignIns = { [weak self] in self?.lostSignIns($0) } }
+        didSet { CloudChromium.shared.onLostSignIns = { [weak self] in self?.lostSignIns($0, behind: $1) } }
     }
 
     /// The box an agent runs on. Agents on one box share its browsers' profile: whatever one has
@@ -128,9 +128,11 @@ final class CloudBrowsers {
         CloudChromium.shared.keep(only: Set(fences.values.map(\.port)))
     }
 
-    /// Chromium ended while these browsers had no page that could say so.
-    private func lostSignIns(_ text: String) {
-        for page in store?.sessions.compactMap(\.cloudPage) ?? [] where page.box != nil && page.tile == nil && page.problem == nil { page.onNote?(text) }
+    /// Chromium ended, or one box's part of it, while these browsers had no page that could say so.
+    private func lostSignIns(_ text: String, behind port: UInt16?) {
+        for page in store?.sessions.compactMap(\.cloudPage) ?? [] where page.tile == nil && page.problem == nil {
+            if let box = page.box, port == nil || fences[box]?.port == port { page.onNote?(text) }
+        }
     }
 
     // MARK: - What the user may open

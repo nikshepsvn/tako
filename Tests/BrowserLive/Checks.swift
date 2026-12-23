@@ -171,6 +171,32 @@ final class Checks {
         page.reload()
         let left = await cookie(of: tile)
         check(left == "", "sign-ins ended: Reload opens the page without them", left ?? "it didn't open")
+        await full(tile)
+    }
+
+    /// A page that fills its caches, which are in the browser's memory. What that holds is counted four
+    /// times, so that a quarter of the limit is enough and a runner has room for it.
+    private func full(_ tile: BrowserSurfaceView) async {
+        guard let page = tile.cloudPage, let wire = await wire(tile), let pid = CloudChromium.shared.pid else { return check(false, "full: a page is open") }
+        func size() -> UInt64 { (ProcessUsage.read(pid)?.footprint ?? 0) >> 20 }
+        let real = CloudChromium.shared.measure, before = size()
+        CloudChromium.shared.measure = { real($0) * 4 }
+        defer { CloudChromium.shared.measure = real }
+        guard before < 150 else { return check(false, "full: it is small before", "\(before) MB") }
+        await wire.run("document.cookie='full=yes';1")
+        async let filling = wire.run("""
+        (async()=>{const c=await caches.open('full'),b=new Uint8Array(20<<20);let n=0;
+        try{for(;n<40;n++){for(let i=0;i<b.length;i+=65536)crypto.getRandomValues(b.subarray(i,i+65536));await c.put('/full'+n,new Response(b.slice()))}}catch(e){return n+' '+e.name}return n+''})()
+        """, seconds: 20)
+        let ended = await until(20) { page.problem != nil }
+        check(ended != nil && page.problem?.contains("which stored the most") == true, "full: its box's pages are closed and the tile says why", "\(ms(ended)), \(page.problem ?? "nothing")")
+        _ = await filling
+        check(page.takeUntold() == page.problem, "full: its agent will hear it with the next answer")
+        let back = await until(5) { size() < before + 60 }
+        check(back != nil && CloudChromium.shared.pid == pid, "full: the memory comes back and the browser stays, for the other boxes", "\(before) MB before, \(size()) MB now, \(ms(back))")
+        page.reload()
+        let left = await cookie(of: tile)
+        check(left == "" && CloudChromium.shared.pid == pid, "full: Reload opens the page again, signed out", left ?? "it didn't open")
     }
 
     /// Once its page is there; nil when it doesn't come.

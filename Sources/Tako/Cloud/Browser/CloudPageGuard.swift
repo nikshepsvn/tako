@@ -19,6 +19,9 @@ final class CloudPageGuard: @unchecked Sendable {
     private var waiting: [Int: CheckedContinuation<[String: Any]?, Never>] = [:]
     /// The word looked for, and the ids of what has it in its address, by type.
     private var search: (nonce: String, found: [String: String])?
+    /// The sites this page and its frames have been at, latest last, and the page's own session to ask about them.
+    private var sites: [String] = [], page: String?
+    private static let mostSites = 100
     private var closed = false
     /// Called when the connection is lost, and with it what was set on the page.
     private let onLost: @Sendable () -> Void
@@ -51,11 +54,32 @@ final class CloudPageGuard: @unchecked Sendable {
         guard let tab = await find(nonce, within: seconds) else { return nil }
         guard let session = (await call("Target.attachToTarget", ["targetId": tab.page, "flatten": true]))?["sessionId"] as? String,
               await setRules(tag: tag, session) else { return nil }
-        queue.sync { tags[session] = tag }
+        queue.sync {
+            tags[session] = tag
+            page = session
+        }
         guard await call("Target.setAutoAttach", ["autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true], session) != nil,
               // The chooser would show the Mac's files. Nobody answers it, so nothing is chosen.
               await call("Page.setInterceptFileChooserDialog", ["enabled": true], session) != nil else { return nil }
         return tab
+    }
+
+    /// What each of those sites stores in this box's profile, in bytes: caches, databases, files.
+    func stored() async -> [String: UInt64] {
+        let (sites, page) = queue.sync { (self.sites, self.page) }
+        guard let page else { return [:] }
+        return await withTaskGroup(of: (String, UInt64).self) { group in
+            for site in sites {
+                group.addTask { [self] in (site, (await call("Storage.getUsageAndQuota", ["origin": site], page))?["usage"].flatMap { $0 as? Double }.map { UInt64(max(0, $0)) } ?? 0) }
+            }
+            return await group.reduce(into: [:]) { $0[$1.0] = $1.1 }
+        }
+    }
+
+    private func visited(_ frame: [String: Any]?) {
+        guard let site = frame?["securityOrigin"] as? String, site.hasPrefix("http"), site.utf8.count < 500 else { return }
+        sites.removeAll { $0 == site }
+        sites = sites.suffix(Self.mostSites - 1) + [site]
     }
 
     private func setRules(tag: String, _ session: String) async -> Bool {
@@ -181,6 +205,7 @@ final class CloudPageGuard: @unchecked Sendable {
            let params = message["params"] as? [String: Any], let session = params["sessionId"] as? String {
             return attached(session, type: (params["targetInfo"] as? [String: Any])?["type"] as? String, tag: tag)
         }
+        if message["method"] as? String == "Page.frameNavigated" { return visited((message["params"] as? [String: Any])?["frame"] as? [String: Any]) }
         if message["sessionId"] == nil, ["Target.targetCreated", "Target.targetInfoChanged"].contains(message["method"] as? String),
            let info = (message["params"] as? [String: Any])?["targetInfo"] as? [String: Any] {
             return noticed(info)

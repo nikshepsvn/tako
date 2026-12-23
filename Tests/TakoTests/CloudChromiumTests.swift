@@ -15,8 +15,8 @@ final class CloudChromiumTests: XCTestCase {
         return file
     }
 
-    private func chromium(_ program: URL, askInterval: TimeInterval = 5) -> CloudChromium {
-        let chromium = CloudChromium(program: program, app: URL(fileURLWithPath: "/"), lingers: 0.3, askInterval: askInterval)
+    private func chromium(_ program: URL, askInterval: TimeInterval = 5, measure: @escaping (pid_t) -> UInt64 = { _ in 0 }) -> CloudChromium {
+        let chromium = CloudChromium(program: program, app: URL(fileURLWithPath: "/"), lingers: 0.3, askInterval: askInterval, measure: measure)
         // It stays for its profiles, which few tests end.
         addTeardownBlock { @MainActor in if let pid = chromium.pid { kill(pid, SIGKILL) } }
         return chromium
@@ -133,7 +133,7 @@ final class CloudChromiumTests: XCTestCase {
     func testSignInsThatGoWithNoPageOpenAreSaid() async throws {
         let chromium = chromium(try program()), page = tile()
         var said: [String] = []
-        chromium.onLostSignIns = { said.append($0) }
+        chromium.onLostSignIns = { text, _ in said.append(text) }
         _ = await chromium.open(page, at: address, proxyPort: 1)
         page.close()
         kill(try XCTUnwrap(chromium.pid), SIGKILL)
@@ -255,6 +255,75 @@ final class CloudChromiumTests: XCTestCase {
             XCTAssertEqual(lost, isLost, loop)
             page.close()
         }
+    }
+
+    /// Caches are kept in its memory, and nothing stopped a page from filling them.
+    func testTheBoxThatStoresTheMostGoesAndTheOthersStay() async throws {
+        let told = FileManager.default.temporaryDirectory.appendingPathComponent("cloud-chromium-told-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: told) }
+        var size: UInt64 = 700 << 20, said: [Int: String] = [:], ended: [UInt16?] = []
+        let chromium = chromium(try program(#"echo "$line" >> "\#(told.path)""#), measure: { _ in size })
+        chromium.onLostSignIns = { ended.append($1) }
+        let tiles = [tile(), tile(), tile()], mb: UInt64 = 1 << 20
+        for (number, tile) in tiles.enumerated() { tile.onLost = { said[number] = $0 } }
+        // Both tabs of the first box know its site; what it stores counts once.
+        tiles[0].stored = { ["https://a.test": 300 * mb] }
+        tiles[1].stored = { ["https://a.test": 300 * mb] }
+        tiles[2].stored = { ["https://a.test": 200 * mb, "https://b.test": 250 * mb] }
+        for (tile, box) in zip(tiles, [1, 1, 2] as [UInt16]) { _ = await chromium.open(tile, at: address, proxyPort: box) }
+        let pid = try XCTUnwrap(chromium.pid)
+        try await Task.sleep(for: .seconds(1.5))
+        XCTAssertEqual(said, [:], "below the limit")
+        size = 1100 << 20
+        await wait { !said.isEmpty }
+        size = 600 << 20
+        try await Task.sleep(for: .seconds(1.5))
+        XCTAssertEqual(said, [2: CloudChromium.tooLarge(1100 << 20, stored: 450 * mb)])
+        XCTAssertTrue(said[2]?.contains("1100 MB") == true && said[2]?.contains("450 MB") == true, said[2] ?? "")
+        XCTAssertEqual(ended, [2])
+        XCTAssertTrue(tiles[2].isClosed && !tiles[0].isClosed && !tiles[1].isClosed)
+        XCTAssertEqual(chromium.pid, pid)
+        let forgotten = try String(contentsOf: told, encoding: .utf8).split(separator: "\n").filter { $0.contains("forget") }
+        XCTAssertEqual(forgotten.count, 1)
+        XCTAssertTrue(forgotten.first?.contains(#""proxyPort":2"#) == true, "\(forgotten)")
+    }
+
+    func testWhatAClosedPageStoredIsItsBoxs() async throws {
+        var size: UInt64 = 900 << 20, ended: [UInt16?] = [], isLost = false
+        let chromium = chromium(try program(), measure: { _ in size }), first = tile(), second = tile()
+        chromium.onLostSignIns = { ended.append($1) }
+        first.stored = { ["https://a.test": 800 << 20] }
+        second.stored = { ["https://a.test": 200 << 20] }
+        second.onLost = { _ in isLost = true }
+        _ = await chromium.open(first, at: address, proxyPort: 1)
+        _ = await chromium.open(second, at: address, proxyPort: 2)
+        try await Task.sleep(for: .seconds(1.2))
+        first.close()
+        size = 1100 << 20
+        await wait { !ended.isEmpty }
+        size = 0
+        XCTAssertEqual(ended, [1])
+        XCTAssertFalse(isLost)
+    }
+
+    func testOneThatStaysTooLargeIsEnded() async throws {
+        for (size, seconds) in [(CloudChromium.farTooMuch, 2.0), (CloudChromium.mostMemory, 8)] {
+            let chromium = chromium(try program(), measure: { _ in size }), page = tile()
+            var said: [String] = []
+            page.onLost = { said.append($0) }
+            _ = await chromium.open(page, at: address, proxyPort: 1)
+            await wait(seconds) { !chromium.isRunning }
+            XCTAssertFalse(chromium.isRunning, "\(size)")
+            XCTAssertEqual(said.count, 1)
+        }
+    }
+
+    func testWhoseMemoryItIs() {
+        let mb: UInt64 = 1 << 20, now = Date(), used: [UInt16: Date] = [1: now, 2: now.addingTimeInterval(-9), 3: .distantPast]
+        XCTAssertEqual(CloudChromium.largest([1: 200 * mb, 2: 500 * mb, 3: 300 * mb], lastUsed: used), 2)
+        XCTAssertEqual(CloudChromium.largest([2: 20 * mb], lastUsed: used), 1, "too little to be the reason")
+        XCTAssertEqual(CloudChromium.largest([:], lastUsed: [2: now, 3: .distantPast]), 2)
+        XCTAssertNil(CloudChromium.largest([:], lastUsed: [:]))
     }
 
     func testATileSaysWhyItStopped() {
