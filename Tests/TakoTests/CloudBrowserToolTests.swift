@@ -472,6 +472,42 @@ final class CloudBrowserToolTests: XCTestCase {
         XCTAssertEqual(written, "0", "bytes on the disk")
     }
 
+    /// Its server lived on without the gate, and every call failed until nobody had called for five minutes.
+    func testAHelperGoesWithItsGate() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("tako-test-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        // Says where its gate is.
+        let script = folder.appendingPathComponent("server.pl")
+        try Data(#"""
+        $| = 1;
+        my ($gate) = "@ARGV" =~ m{(ws://127\.0\.0\.1:\d+/)};
+        while (<STDIN>) { print qq({"jsonrpc":"2.0","id":$1,"result":{"content":[{"type":"text","text":"$gate"}]}}\n) if /"id":(\d+)/; }
+        """#.utf8).write(to: script)
+        let program = CloudBrowserHelper.Program(node: "/usr/bin/perl", script: try XCTUnwrap(realpath(script.path, nil).map { String(cString: $0) }))
+        for isTooLong in [true, false] {
+            let chromium = try StubChromium(), browser = try await chromium.start()
+            defer { chromium.stop() }
+            let helper = CloudBrowserHelper(gate: DevToolsGateServer(tabs: [.init(tab: "tab-a", page: "page-a")], browser: browser))
+            defer { helper.stop() }
+            let started = await helper.start(program)
+            XCTAssertTrue(started)
+            let address = CloudBrowserAgent.words(try await helper.call("where", [:], seconds: 20))
+            let parameters = DevToolsSocket.parameters { $0.setAdditionalHeaders([(DevToolsGateServer.secretHeader, helper.gate.secret)]) }
+            let queue = DispatchQueue(label: "server"), server = DevToolsSocket(NWConnection(to: .url(try XCTUnwrap(URL(string: address))), using: parameters), queue: queue)
+            queue.async {
+                server.start()
+                server.send(Data(#"{"id":1,"method":"Target.attachToTarget","params":{"targetId":"page-a","flatten":true}}"#.utf8))
+            }
+            for _ in 0..<100 where !chromium.methods.contains("Target.attachToTarget") { try await Task.sleep(nanoseconds: 50_000_000) }
+            XCTAssertTrue(helper.isRunning, chromium.summary)
+            if isTooLong { chromium.announceWorker(named: String(repeating: "x", count: 70_000_000), on: "page-a") } else { chromium.stop() }
+            for _ in 0..<100 where helper.isRunning { try await Task.sleep(nanoseconds: 50_000_000) }
+            XCTAssertFalse(helper.isRunning, isTooLong ? "a message too long to take" : "Chromium ended")
+            server.close()
+        }
+    }
+
     /// The package npx fetches runs with what a box sends it, on this Mac.
     func testTheBrowserToolsRunOnlyAsTheFilesTakoKnows() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("tako-npx-" + UUID().uuidString), bin = root.appendingPathComponent("bin")

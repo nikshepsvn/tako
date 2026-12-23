@@ -185,7 +185,7 @@ actor CloudBrowserAgent {
             return Self.error("the page didn't answer in \(Int(CloudBrowserTools.callSeconds)) seconds. Navigate again or try something smaller")
         } catch {
             stopHelper()
-            return Self.error("the browser tools stopped before answering. Call the tool again")
+            return Self.error("the browser tools stopped before answering. Call the tool again; if it asked for something very large, ask for less")
         }
     }
 

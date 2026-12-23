@@ -28,6 +28,9 @@ final class CloudBrowserHelper: @unchecked Sendable {
 
     init(gate: DevToolsGateServer) {
         self.gate = gate
+        // The gate takes one connection. When that ends, because Chromium did or a message was too long,
+        // the server would live on and answer every call with an error; the next call starts another.
+        gate.onClose = { [weak self] in self?.stop() }
     }
 
     var isRunning: Bool { lock.withLock { !gone } }

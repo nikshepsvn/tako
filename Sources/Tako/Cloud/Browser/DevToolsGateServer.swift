@@ -16,6 +16,9 @@ final class DevToolsGateServer: @unchecked Sendable {
     private var client: DevToolsSocket?
     private var upstream: DevToolsSocket?
     private var dialogs: [String] = []
+    private var closed = false
+    /// Called once, on `queue`, when it closes for whatever reason. Set before it starts.
+    var onClose: (@Sendable () -> Void)?
 
     init(tabs: [DevToolsGate.Tab], browser: URL) {
         gate = DevToolsGate(tabs: tabs)
@@ -34,10 +37,13 @@ final class DevToolsGateServer: @unchecked Sendable {
 
     func close() {
         queue.async { [self] in
+            guard !closed else { return }
+            closed = true
             listener?.cancel()
             listener = nil
             client?.close()
             upstream?.close()
+            onClose?()
         }
     }
 
@@ -50,7 +56,7 @@ final class DevToolsGateServer: @unchecked Sendable {
     func takeDialogs() -> [String] { queue.sync { defer { dialogs = [] }; return dialogs } }
 
     private func accept(_ connection: NWConnection) {
-        guard client == nil else { return connection.cancel() }
+        guard client == nil, !closed else { return connection.cancel() }
         let client = DevToolsSocket(connection, queue: queue), upstream = DevToolsSocket(url: browser, queue: queue)
         self.client = client
         self.upstream = upstream
