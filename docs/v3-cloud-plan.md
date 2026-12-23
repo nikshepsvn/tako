@@ -9,7 +9,7 @@ Status, 2026-12-22: **phases 1 and 2 are built, with limits on cost and loss (se
 | 3 | Signing agents in, golden box, syncing skills and `.env` | Built: the setup screen, sign-ins, env files, agent setup, unpushed work and the golden box ("Fast starts as built") |
 | 4 | Dev ports in the browser, machine popover, `ht doctor` | Dev ports and `ht doctor` built, the machine popover not (agy's hooks and wrapper came with phase 2) |
 | 5 | Local composer, cost in the sidebar | Not built |
-| 6 | Move an agent to the cloud and back | Not built; design under "Moving an agent" |
+| 6 | Move an agent to the cloud and back | Built for Claude; never run against a real box yet. See "Moving an agent" |
 
 ## Goal
 
@@ -599,7 +599,8 @@ with the Mac's, and goes back to where it was if either differs.
   set up yet, and the agent's part, which puts the work in place, runs once both are done.
 - What was too much is remembered until the commits, `git status` or a changed file's size or time differ, so
   another try or another agent in the folder hears it at once. One refused for taking too long is looked at
-  again after ten minutes.
+  again after ten minutes. Edits git is told to ignore aren't in `git status`, so they are looked up each time
+  and named beside a remembered refusal too.
 - Too much is refused by its size alone, before a file is read: over 25 MB or 10,000 changed files by
   `git status` and their sizes, or unpushed commits that take over 100 MB in `.git` (a bundle of them is
   often far smaller, so between 25 and 100 MB they are packed to find out).
@@ -618,36 +619,143 @@ that exists only on the box, until they are pushed. `~/.claude/rules`, plugins a
 the Mac. Checked against real git and `/bin/sh` on a Mac with stand-ins for `tmux`, `flock` and boat, and on two
 real boxes by the features live check below.
 
-## Moving an agent (design, not built)
+## Moving an agent
 
-Left out because losing work is the one failure it must not have, and that needs a run against a real
-box first.
+"Move to Cloud…" and "Move to This Mac…" on a Claude agent's card menu. Only a click starts a move. The
+code is `CloudMove` (the order), `MoveRecord` (what a crash finds), `MoveParcel` and `MoveLanding` (this
+Mac's side), `MoveScripts` (the box's) and `SessionStore+CloudMove` (card, question, restart).
 
-1. **Ask.** A sheet lists what goes: branch, unpushed commits, changed and untracked files, the
-   conversation (which can hold secrets the agent has read). Ignored files stay. Untracked files that
-   look like secrets by name (`.env*`, `*.pem`, `*.key`, `id_*`, `credentials*`) or by content (a
-   private key header, a known token prefix), and files over 5 MB, are listed and left out unless ticked.
-2. **Stop at a rest.** Wait for the turn to end, or interrupt it if the user says so. The local agent
-   stays open but gets no input.
-3. **Pack.** `git bundle` of the commits origin lacks; a temporary index (`GIT_INDEX_FILE`) holding the
-   working tree, written with `git write-tree`. The user's index, files and refs are not touched.
-   That tree's id is the content hash; the real index's tree is sent as well, to restore what was staged.
-4. **Send** over the control link's ssh into a new folder on the box, never an existing worktree.
-5. **Unpack and prove.** The box fetches the bundle, checks the tree out, runs `write-tree` on what is
-   really on its disk and answers with commit and tree id. Any difference: the new folder is removed,
-   and the agent goes on locally.
-6. **Resume.** Claude's `<id>.jsonl` is copied under the box's project folder and resumed by id, with a
-   first message naming the new folder. Codex's session file is unverified across machines, and agy is
-   unknown: both would start with a summary, and say so.
-7. **Only then** end the local process. Its worktree and conversation stay until the user removes them.
+1. **Ask.** The sheet names the branch, unpushed commits, changed and new files, what stays because it
+   looks like a secret, is too big, or is an edit git is told to ignore (`--assume-unchanged`,
+   `--skip-worktree`; on the way back those come along), that the conversation can hold secrets the agent has read, what
+   the move ends, who shares the folder, and the price. The place on a box is settled first, so the
+   price is that box's.
+2. **Rest.** Waits for the turn to end, or presses Esc if the user picks that. Messages queue from the
+   yes on; keys are kept from the packing on. The yes (`MoveYes`) holds for 10 minutes and for its price:
+   if the turn ends later, the box costs more or has stopped since, the same question comes again. In
+   Phone Mode, where nobody can answer it, the move ends instead. The questions that come later, with the box up
+   and paid for (its files, the CLI's own in the new pane), are a no after 10 minutes, and the card says so.
+3. **Pack.** `LocalWork` for commits and changes, plus what was staged, plus the transcript with its
+   subagent files, file history and tasks.
+4. **Send and prove.** The work goes the way a new agent's does (`BoxCarry`), with the setup script held
+   before it starts anything (`TAKO_HOLD`); the conversation goes over ssh, never through boat's API.
+   The box answers with its commit, the id of the tree on its disk, the id of its index and the hash of
+   the transcript. All four must be this Mac's.
+5. **Start there, with nothing to do.** The copy must send its `SessionStart` for the same conversation.
+   Then both sides are compared again with what was packed.
+6. **Switch.** Writing `switched` to `cloud/moves/<session>.json` is the moment the agent lives there.
+   Only after it does the old process end. Every earlier failure ends the copy instead.
+7. **Tell it.** One message with the new folder and branch and what was left out, ahead of the queue.
 
-Back is the same in reverse, always into a new worktree on a new branch, never into a folder with
-changes. The box is not stopped before the Mac's hash matches.
+The way back is the same in reverse, always into a new worktree on a new branch. A box's clone is shared
+by its agents, so stashes and other local branches with commits GitHub lacks come too, each as a branch
+here under a name that is free (`MoveNames`: nothing git finds something else by, such as `origin/main`, a tag or
+`HEAD`, nor one GitHub has a branch of, also one that this move is the first to hear of; the card names every new one); never as stashes, where the user's own next `git stash pop` would take
+one. Those of a branch that another folder on the box has checked out stay there and are named. The folder an agent
+left here is locked in git with the reason, so nothing cleans it up. An earlier copy of the conversation
+is renamed, not deleted: with two under one id, Claude resumes neither.
 
-Tests before it ships: round trips between two temporary repositories with staged, unstaged, deleted,
-renamed, binary, executable, symlinked and untracked files; a transfer cut off at each step; a file
-changed during packing. Then one signed-in resume each way on a real box. Open: submodules and Git LFS
-(refuse, in words, at first).
+**The box's end** (`MoveBoxes`) decides what is started, filled, checked and ended there; `CloudSessions`
+only lends it connections, so the tests run it as it is, on the real `BoxManager`.
+
+- *Which box.* The one a new agent would get, with the same question when all are full. It is in the
+  session (`cloudBox`) and in the record of the move, so a crash ends the copy on the right one.
+- *Money.* Only the click on a question that names the price may start a box. If it stops during the
+  move, that is a failure; nothing starts it again, and neither does the pane that opens after the move.
+- *GitHub.* A move to a box without the clone asks what a new agent's start asks (`GitHubConsent`), before
+  anything is packed or a box starts, and again when another box is chosen. A no, or nobody there to ask, ends
+  the move; "Stop Moving" takes the question down. The price is looked at after it.
+- *A clone under way.* The box's part of a new agent's setup may still clone in a script of its own. The
+  move's setup waits for the same lock, so nothing is put into a clone that isn't whole.
+- *Sign-in.* An agent keeps its account; its file history goes to that account's folder on the box
+  (`BoxSignIn.claudeHome`). The box is asked whether the account is signed in there before the
+  conversation is sent. If not, the move ends and says where to sign in: nobody would see a sign-in
+  page during a move.
+- *Whose start.* A move asks for its box under an id of its own, and only that keeps the start going:
+  an idle pane on the same box doesn't, nor does the moving agent's own on the way home.
+- *Nothing left over.* What a move packs lies in `~/.tako/moves/<tmux session>` on the box. It goes once it
+  is here, after a failure, with the copy that is ended, and at the agent's next start there after a crash.
+- *How much comes home.* At most 200 MB zipped, 1 GB unpacked and 200,000 files, and it must fit on this Mac's disk with
+  500 MB to spare (`MoveLimits`). What the box says is checked before anything is fetched; the limits are
+  then kept here too, whatever it said.
+  What the agent's folder will take is measured by this Mac before a file of it is written (`MoveMeasure`): its
+  commit's files, counted only up to the room there is, and what the patches make, read from the patches. A patch
+  in any form but the one the box's git writes is refused. Then git puts it all together in an index of its own, and each
+  file counts as large as `.gitattributes` may make it (`ident`, `working-tree-encoding`, line ends). What can't be
+  taken away again after a failure is named on the card. Not measured: what LFS fetches after the yes.
+- *Ending copies.* A copy to be ended is written down first. It is off the list only after a run that
+  was asked to end it and worked. When the box never answered a start, the copy may still appear: it
+  stays on the list, and `endStragglers` ends it when it shows.
+- *Chrome.* A helper in the user's Chrome never moves, and one an agent has closes when it comes home.
+
+**Git's own programs** (`GitPrograms`). Filters, text converters, diff and merge drivers can be scripts of the
+project, so git runs none of them in the new folder until the user has been asked. The folder is made in
+`.git/tako-landing`, where Tako's clean-up, the janitor and new agents don't look, and gets its place among the agents'
+only after that (`MoveLanding.settle`); a crash meanwhile leaves it there, named on the card. The project's files
+they name are compared like a hook's, and a filter Tako doesn't know is asked about. Files that go through a filter, such as LFS, lie there as pointers until
+then; after it git makes them again with the filter on.
+
+**What may run on this Mac** (`MoveTrust`). On the way back, before anything starts, all of `.claude`,
+`.mcp.json`, every `CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md` with what they take in by `@path`, and the
+files that settings name, and the folder of git's hooks if `core.hooksPath` puts it in the project, are compared by content with GitHub's default
+branch as this Mac had it before the move, and with the commit the agent left with. Anything else is named
+and asked about, what can run something first and all of it at the end; a no leaves the agent on its box. Commands of hooks, helpers and MCP servers, in the project's
+settings and in the user's own, are followed to the files they run (`MoveCommands`) only when each is one
+plain call of a script by its full name. With any file of the project changed, every other command is named
+and asked about: `npm run lint`, `node ./server`, `npx`, anything with `&&`. There is no list of dangerous
+ones to keep up. A program in a `bin` folder is known by its name only where no box can have put it: in the project
+(`.venv/bin/python`), or where a link leads through it, it is one more file to compare, and in the folders of agents
+that came home before it is asked about. What a script loads in turn isn't followed: an unchanged one of the project,
+one that is given a file of it, and git's hooks in it are named as soon as any file there differs that isn't plainly a
+text, a picture or the like (`isCode`). So are the hooks in `.git/hooks`, or wherever else git takes them from: they are
+this Mac's, but may call a file of the project (Git LFS's own four don't). Filters are held to more than a hook's command, as they
+run on the box's files: Git LFS and git-crypt are known by name, any other is asked about. What skills and plugins do isn't seen: both questions say that, and the first also that code from the box will run here. The permission mode never comes home wider than the agent had
+here or the user's own new agents get, and it is always passed: a resumed conversation would otherwise take up
+the mode it had on the box.
+
+**Meanwhile, on the card.** Once its work is being packed, what the user types, pastes, drops or dictates is kept
+and goes into the prompt after the move; the card says so. A picture is refused with a beep. Text pasted
+before that counts as a draft, and the move waits for it; so does a picture pasted with Control-V, for the
+seconds until Claude shows it. Kept text is let go of only once it is typed, also over a lost link or a restart; until then it is in
+`typed/<session>.txt` too, for the user only to read, so that a crash of Tako doesn't lose it (`KeptText`). When boat
+makes the box's start wait, the card says which limit and for how long, and "Stop Moving" then starts no box.
+A start that costs extra at boat is asked about, as for a new agent, and a no leaves the agent where it is.
+
+After a crash the record decides before any session starts: earlier than `switched` the agent is where it
+was, from it on where it was going. The other copy is ended on the box, at its next setup if it is off.
+Where the copy goes is in the record before any of it is there. A copy on a box is taken away again
+(`MoveScripts.takeBack`) while the box runs and nothing is in it but what this Mac sent or GitHub has;
+otherwise the agent's card names its folder and branch. What had arrived on this Mac is never deleted,
+since the box may be gone by then: the card names the folder, the branches and any hidden refs.
+
+Each move keeps the box it reached for itself, so another one that connects, or fails to, changes nothing for
+it; the ssh link is one per box. What a failed move couldn't take off the box is written down
+(`MoveJournal.leave`), named on the card, and tried again whenever Tako connects to that box, its link comes
+back, or a move reaches it (`MoveBoxes.tidy`): with the comparison above, and never ending the agent itself if
+it lives on that box by then. A move that fails while Tako runs takes its copy away by the same comparison: the
+copy may have run for a moment, or somebody was in its folder. Files git ignores count when they are newer than the
+mark that is made once everything has arrived.
+
+Not offered: Codex (it finds a copied rollout, but asks which folder to use) and agy (unknown). Refused in
+words, by the same script on both sides (`MoveScripts.refusals`): a repository inside the project, a submodule
+with changes or commits that aren't pushed, files under a git filter such as LFS, also in unpushed commits. A filter git can't run
+(git-lfs isn't installed, or isn't on the PATH of an app opened from the Finder) is named with its file too.
+Besides these a merge or rebase in progress, a secret in an unpushed commit, and work over the limits of
+`LocalWork`. A move to the box leaves stashes and other branches on this Mac, and says so.
+
+Tested offline with real repositories, scripts and files, ssh and tmux played by stand-ins. Open: a round
+trip with Claude itself, signed in, on a real box.
+
+`LIVE_MOVE=1 Tests/CloudHarness/run.sh features <repo>` is that round trip with a stand-in for Claude on both
+sides, for at most one box and $0.25. An agent on this Mac with an unpushed commit and
+staged, unstaged and new files first fails to move twice (signed out on the box; a copy that never reports in)
+and has to be the same process with the same files and conversation, with nothing left on the box. Then it
+moves, works there, is refused on the way back over a repository inside its folder and once more over a file
+Claude would load by itself, and comes back into a new folder with its stash, its second branch and an
+ignored file that was staged. Commit, files, what is staged and the conversation are compared each time, and every turn
+has to be in the conversation once. Until a move counts, both copies exist for some seconds, the new one with
+nothing to do; the check doesn't claim otherwise. Not covered: Claude itself, the menu and its question,
+moving in the middle of a turn, and a crash of Tako on a real box.
 
 ## Several boxes per project
 
@@ -683,7 +791,8 @@ the box's number in `CloudProject`. Tests: `ProjectBoxesTests`.
   both cases. `LIVE_COLD=1` runs only that part, with one agent and another box size after the stop, so that
   the agent has to resume. `LIVE_TEN=1` starts ten agents at once instead, and checks the boxes they went to,
   one env upload for each box, a folder for each agent and the questions asked, and prints the time until all
-  were ready and each box's free memory (with small programs in Claude's place). `LIVE_LINK=1` checks one agent's link instead.
+  were ready and each box's free memory (with small programs in Claude's place). `LIVE_LINK=1` checks one agent's link instead,
+  and `LIVE_MOVE=1` one agent's way from this Mac to the box and back (see "Moving an agent").
   `LIVE_SEARCH=1`, alone or with `LIVE_COLD=1`, also prints how long the poll's look for unpushed work and the full search take
   on the box, cold and warm, without and with a real `node_modules`. Every run prints the setup's own parts, ssh's reload among them. It refuses any box it isn't about, deletes
   the ones it made, also after a failure or Ctrl-C, and asks boat about each. Not covered: Claude,

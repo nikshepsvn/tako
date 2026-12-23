@@ -65,8 +65,9 @@ struct LocalWork: Equatable, Sendable {
         /// A box gets everything that may go from GitHub.
         case nothing(leftOut: [LeftOut])
         case work(LocalWork)
-        /// None of it can go, and why.
-        case refused(String)
+        /// None of it can go, and why. `leftOut`: changes that `git status` doesn't show, so the user may
+        /// not think of them.
+        case refused(String, leftOut: [LeftOut] = [])
     }
 
     // MARK: - Reading
@@ -81,7 +82,8 @@ struct LocalWork: Equatable, Sendable {
               let list = try clock.git(["worktree", "list", "--porcelain"], at: root) else { return root }
         for block in list.components(separatedBy: "\n\n") {
             let lines = block.components(separatedBy: "\n")
-            if lines.contains("branch refs/heads/" + base), let path = lines.first(where: { $0.hasPrefix("worktree ") }) {
+            // Not in one that comes from a box and that the user hasn't said yes to.
+            if lines.contains("branch refs/heads/" + base), let path = lines.first(where: { $0.hasPrefix("worktree ") }), !path.contains(MoveLanding.waiting) {
                 return String(path.dropFirst("worktree ".count))
             }
         }
@@ -238,17 +240,19 @@ private struct Packer {
     func pack(base: String?, refusals: LocalWork.Refusals?) throws -> LocalWork.Outcome {
         let name = try text(["rev-parse", "--abbrev-ref", "HEAD"])
         let unpushed = Int(try text(["rev-list", "--count", commit, "--not", "--remotes=origin"])) ?? 0
-        let said = try status(), changes = try changes(in: said)
+        let said = try status(), changes = try changes(in: said), seen = Set(changes.map(\.path))
+        // Looked for each time, also when the answer is a remembered one: `status`, and so `state`, knows nothing of them.
+        let hidden = try hidden().filter { !seen.contains($0) }.map { LeftOut(path: $0, why: "git is told to ignore changes to it") }
         let state = state(said, changes, unpushed: unpushed)
-        if let why = refusals?.why(root, in: state) { return .refused(why) }
-        do { return try pack(changes, unpushed: unpushed, branch: name == "HEAD" ? nil : name, base: base) } catch let refusal as LocalWork.Refusal {
+        if let why = refusals?.why(root, in: state) { return .refused(why, leftOut: hidden) }
+        var work = LocalWork(branch: name == "HEAD" ? nil : name, commit: commit, tree: "", leftOut: hidden)
+        do { return try pack(changes, unpushed: unpushed, base: base, into: &work) } catch let refusal as LocalWork.Refusal {
             refusals?.keep(refusal, root, in: state)
-            throw refusal
+            return .refused(refusal.why, leftOut: hidden)
         }
     }
 
-    private func pack(_ changes: [Change], unpushed: Int, branch: String?, base: String?) throws -> LocalWork.Outcome {
-        var work = LocalWork(branch: branch, commit: commit, tree: "")
+    private func pack(_ changes: [Change], unpushed: Int, base: String?, into work: inout LocalWork) throws -> LocalWork.Outcome {
         if unpushed > 0 { try checkStored(unpushed) }
         let paths = try changedPaths(changes, &work.leftOut)
         try stage(paths, into: &work)
@@ -285,6 +289,34 @@ private struct Packer {
         var old: String?
     }
 
+    /// With the repository's own objects, and its own index or the one at `index`.
+    private func withIndex(_ index: String?) -> Packer {
+        var own = self
+        own.environment["GIT_INDEX_FILE"] = index
+        own.environment["GIT_OBJECT_DIRECTORY"] = nil
+        own.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = nil
+        return own
+    }
+
+    /// Changed files that git was told not to look at, with `--assume-unchanged` or `--skip-worktree`, so
+    /// that `status` says nothing of them. Asked in a copy of the index without those marks.
+    private func hidden() throws -> [String] {
+        // "H" is an ordinary file, "S" one to skip; a small letter is one assumed unchanged.
+        let marked = records(try withIndex(nil).git(["ls-files", "-v", "-z"])).filter { $0.hasPrefix("S ") || $0.first?.isLowercase == true }
+        guard !marked.isEmpty else { return [] }
+        let paths = marked.map { String($0.dropFirst(2)) }
+        let index = try withIndex(nil).text(["rev-parse", "--path-format=absolute", "--git-path", "index"]), copy = scratch.appendingPathComponent("unmarked")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: index), to: copy)
+        let bare = withIndex(copy.path), list = Data(paths.flatMap { Array($0.utf8) + [0] })
+        for mark in ["--no-assume-unchanged", "--no-skip-worktree"] { _ = try bare.git(["update-index", mark, "-z", "--stdin"], input: list) }
+        let changed = Set(records(try bare.git(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"])))
+        // A sparse checkout leaves files out on purpose.
+        let sparse = Set(marked.filter { $0.lowercased().hasPrefix("s ") }.map { String($0.dropFirst(2)) })
+        return paths.filter { path in
+            changed.contains(path) && (!sparse.contains(path) || (try? FileManager.default.attributesOfItem(atPath: (root as NSString).appendingPathComponent(path))) != nil)
+        }
+    }
+
     /// What a refusal was about: the commits, and what `git status` says, with the size and time of
     /// the files, as a file that is already in its list can change without another word from git.
     /// No more of them than are ever looked at.
@@ -302,11 +334,7 @@ private struct Packer {
 
     /// The user's own index and ignore rules say what changed; only the paths are taken from it.
     private func status() throws -> Data {
-        var own = self
-        own.environment["GIT_INDEX_FILE"] = nil
-        own.environment["GIT_OBJECT_DIRECTORY"] = nil
-        own.environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = nil
-        return try own.git(["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none"])
+        return try withIndex(nil).git(["status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=none"])
     }
 
     private func changes(in said: Data) throws -> [Change] {

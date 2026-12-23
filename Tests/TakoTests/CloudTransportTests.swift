@@ -10,12 +10,12 @@ final class CloudTransportTests: XCTestCase {
     func testMoshAttachesToTheSessionThroughThePinnedConfig() {
         let line = CloudTransport.moshCommand(endpoint: endpoint, session: "tako-1a2b3c4d", configPath: "/Users/me/.tako/cloud/ssh/bx_abcd2345.config")
         XCTAssertEqual(line, "TERM=xterm-256color mosh --predict=always -p 60000:60100 "
-            + "--ssh='ssh -F '\\''/Users/me/.tako/cloud/ssh/bx_abcd2345.config'\\''' tako-bx_abcd2345 -- tmux attach -t =tako-1a2b3c4d")
+            + "--ssh='ssh -F '\\''/Users/me/.tako/cloud/ssh/bx_abcd2345.config'\\''' tako-bx_abcd2345 -- tmux -u attach -t =tako-1a2b3c4d")
     }
 
     func testSSHFallbackGoesThroughTheIPv4Port() {
         let line = CloudTransport.sshCommand(endpoint: endpoint, session: "tako-1a2b3c4d", configPath: "/Users/me/My Data/it's.config")
-        XCTAssertEqual(line, "TERM=xterm-256color ssh -F '/Users/me/My Data/it'\\''s.config' -tt tako-bx_abcd2345-4 'tmux attach -t =tako-1a2b3c4d'")
+        XCTAssertEqual(line, "TERM=xterm-256color ssh -F '/Users/me/My Data/it'\\''s.config' -tt tako-bx_abcd2345-4 'tmux -u attach -t =tako-1a2b3c4d'")
     }
 
     func testOnlyRoutesThatExistGetACommand() {

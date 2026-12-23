@@ -61,6 +61,56 @@ final class ProjectBoxesTests: XCTestCase {
         XCTAssertEqual([1, 4, 5, 12, 500, .max, 0, .min].map(ProjectBoxPlacing.boxes), [1, 1, 2, 3, CloudProject.mostBoxes, CloudProject.mostBoxes, 1, 1])
     }
 
+    func testAPlaceThatIsGivenUpIsFreeAgain() async {
+        let manager = manager(), places = places(manager)
+        let agent = UUID()
+        for id in [nil, agent, nil, nil] { _ = await places.place(project, atMost: 1, for: id) }
+        let full = await places.place(project, atMost: 1)
+        XCTAssertEqual(full, .full(1))
+        places.givenUp(by: agent)
+        guard case .box(let slot) = await places.place(project, atMost: 1) else { return XCTFail("still full") }
+        XCTAssertEqual(slot.key, box(1).key)
+        // One that has arrived is an agent of that box, not a place.
+        for _ in 0..<4 { places.arrived(on: box(1).key) }
+        agents[box(1).key] = 4
+        places.givenUp(by: agent)
+        let after = await places.place(project, atMost: 1)
+        XCTAssertEqual(after, .full(1))
+    }
+
+    /// A move whose yes had run out gave up its place, was told no, and gave it up once more: the
+    /// second time it was somebody else's, and a fifth agent came onto a full box.
+    func testAPlaceGivenUpTwiceIsNobodyElses() async {
+        let manager = manager(), places = places(manager), moving = UUID(), others = [UUID(), UUID(), UUID()]
+        for id in others + [moving] { _ = await places.place(project, atMost: 1, for: id) }
+        places.givenUp(by: moving)
+        places.givenUp(by: moving)
+        guard case .box = await places.place(project, atMost: 1) else { return XCTFail("its own place is free") }
+        let full = await places.place(project, atMost: 1)
+        XCTAssertEqual(full, .full(1), "and only that one")
+        // Its place ran out long ago, and others came since.
+        clock.advance(minutes: BoxPlaces.claimLasts / 60)
+        for id in [UUID(), UUID(), UUID(), UUID()] { _ = await places.place(project, atMost: 1, for: id) }
+        places.givenUp(by: others[0])
+        let still = await places.place(project, atMost: 1)
+        XCTAssertEqual(still, .full(1))
+    }
+
+    func testAnAgentHasOnePlaceAndArrivesOnItsOwn() async {
+        let manager = manager(), places = places(manager), first = UUID(), second = UUID()
+        for _ in 0..<3 { _ = await places.place(project, atMost: 1, for: first) }
+        _ = await places.place(project, atMost: 1, for: second)
+        places.arrived(on: box(1).key, agent: second)
+        agents[box(1).key] = 1
+        places.givenUp(by: second)
+        places.givenUp(by: first)
+        for _ in 0..<3 {
+            guard case .box = await places.place(project, atMost: 1) else { return XCTFail("only the second is there") }
+        }
+        let full = await places.place(project, atMost: 1)
+        XCTAssertEqual(full, .full(1))
+    }
+
     func testTwelveAgentsSpreadOverThreeBoxesFromOneYesAndTheNextBoxAsks() async throws {
         let manager = manager(), places = places(manager)
         // All at once, as a swarm does it: none has arrived when the next is placed.

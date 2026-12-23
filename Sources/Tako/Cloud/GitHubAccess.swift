@@ -108,6 +108,8 @@ final class GitHubConsent {
         guard !isShared() else { return }
         guard let ask else { throw Self.notAllowed(project) }
         guard await hasSignIn() else { throw Self.noSignIn(project) }
+        // Given up during the look: nobody waits for the answer.
+        try Task.checkCancellation()
         waiting.insert(agent)
         defer { waiting.remove(agent) }
         while let asked = asking {

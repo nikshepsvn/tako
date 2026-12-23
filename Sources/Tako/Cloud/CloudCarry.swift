@@ -101,6 +101,10 @@ final class CloudCarry {
         if setup != nil { doing("Reading your agent setup") }
         load.setup = await setup?.value
         if work != nil { doing("Checking this Mac's unpushed work") }
+        func sayLeft(_ leftOut: [LeftOut]) {
+            let rest = leftOut.filter { out in !load.env.contains { $0.path == out.path } }
+            if !rest.isEmpty { note("Left on this Mac, not on the box: \(LeftOut.list(rest)).") }
+        }
         switch await work?.value {
         case .work(var packed)?:
             // Env files have their own question.
@@ -108,10 +112,10 @@ final class CloudCarry {
             load.work = packed
             if let text = packed.leftOutNote { note(text) }
         case .nothing(let leftOut)?:
-            let rest = leftOut.filter { out in !load.env.contains { $0.path == out.path } }
-            if !rest.isEmpty { note("Left on this Mac, not on the box: \(LeftOut.list(rest)).") }
-        case .refused(let why)?:
+            sayLeft(leftOut)
+        case .refused(let why, let leftOut)?:
             note("This Mac's unpushed work can't go to the box: \(why). The agent starts from what is on GitHub.")
+            sayLeft(leftOut)
         case nil:
             break
         }

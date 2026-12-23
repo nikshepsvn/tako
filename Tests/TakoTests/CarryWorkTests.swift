@@ -154,7 +154,7 @@ final class CarryWorkTests: XCTestCase {
         big.mac.commit(big.root, "a", (0..<20_000).map { "\($0 &* 7919)" }.joined(separator: "\n"))
         var limits = LocalWork.Limits()
         limits.total = 20_000
-        guard case .refused(let why) = LocalWork.pack(big.root, base: "main", limits: limits) else { return XCTFail("sent anyway") }
+        guard case .refused(let why, _) = LocalWork.pack(big.root, base: "main", limits: limits) else { return XCTFail("sent anyway") }
         XCTAssertTrue(why.contains("over the 20 KB Tako sends"), why)
     }
 

@@ -120,7 +120,7 @@ final class CloudSessions {
         // Dollars allowed before a restart still hold, from the first box on.
         _ = SwarmBook.shared
         self.boxes = BoxManager(provider: provider, directory: Self.directory, isWanted: { id in
-            await MainActor.run { CloudSessions.active?.cloudIDs.contains(id) ?? true }
+            await MainActor.run { CloudSessions.active.map { $0.cloudIDs.contains(id) || $0.moves.isAsking(id) } ?? true }
         }, mayPay: { project, offer in
             await CloudSessions.active?.mayPay(project, offer)
         }, tell: { key, progress in
@@ -411,7 +411,7 @@ final class CloudSessions {
     }
 
     /// From the click on, also while a question is open.
-    private func isStartUnderWay(on key: String) -> Bool { starting.keys.contains { plan($0)?.project.key == key } }
+    private func isStartUnderWay(on key: String) -> Bool { starting.keys.contains { plan($0)?.project.key == key } || moves.isAtWork(on: key) }
 
     private func request(_ plan: CloudSessionPlan, _ ask: BoxManager.Ask, fresh: Bool, feed: PaneFeed, clock: StartClock,
                          signingIn: Task<BoxSignIn?, Never>) -> BoxStart.Request {
@@ -441,6 +441,7 @@ final class CloudSessions {
         Task { [routes] in _ = await routes.find(endpoint) }
         await leftoversEnded.value
         startLink(endpoint, configPath: config.path, project: project)
+        Task { await moves.tidy(project) }
     }
 
     // MARK: - Telling the pane
@@ -470,6 +471,8 @@ final class CloudSessions {
     private func tellAll(_ project: String, _ progress: BoxProgress) {
         let open = feeds.values.filter { $0.project == project }
         open.forEach { tell($0, progress) }
+        // An agent on its way there has no pane on the box yet, only its card.
+        if case .step(let text) = progress { TerminalSessionFactory.store?.movesHear(text, on: project) }
         // A note that comes once the starts are over goes to the agents' timelines.
         guard open.isEmpty, case .note(let text) = progress else { return }
         for id in cloudIDs where plan(id)?.project.key == project {
@@ -486,18 +489,31 @@ final class CloudSessions {
     private func settleGitHub(_ plan: CloudSessionPlan, again: Bool, _ ask: BoxManager.Ask, _ feed: PaneFeed) async throws {
         guard ask.mayStart, !CloudSettings.sharesGitHub, await boxes.record(for: plan.project)?.bootstrapVersion == nil else { return }
         tell(feed, .step("Checking whether a box can read this project"))
+        do {
+            try await settleGitHub(plan.projectName, url: plan.repoURL, agent: plan.sessionID, attended: isAttended(plan, again: again, ask)) { note($0, feed) }
+        } catch {
+            guard UUID(uuidString: plan.sessionID).map(cloudIDs.contains) == true else { throw StartAbandoned() }
+            throw error
+        }
+    }
+
+    /// For a new agent and for one that moves to a box.
+    private func settleGitHub(_ name: String, url: String, agent: String, attended: Bool, note: (String) -> Void) async throws {
         let store = TerminalSessionFactory.store
         let question: GitHubConsent.Ask = { [weak self] title, text in
             let isYes = await store?.confirmedUnlessCancelled(title, text, buttons: (GitHubConsent.allow, GitHubConsent.deny)) ?? false
             return isYes && self?.isPhoneModeOn == false
         }
-        let isThere = isAttended(plan, again: again, ask) && store?.confirmHandler != nil
-        do {
-            try await github.settle(plan.projectName, url: plan.repoURL, agent: plan.sessionID, ask: isThere ? question : nil) { note($0, feed) }
-        } catch {
-            guard UUID(uuidString: plan.sessionID).map(cloudIDs.contains) == true else { throw StartAbandoned() }
-            throw error
-        }
+        try await github.settle(name, url: url, agent: agent, ask: attended && store?.confirmHandler != nil ? question : nil, note: note)
+    }
+
+    private func settleGitHub(_ project: CloudProject, mover: UUID) async throws {
+        // Without an address there is no plan either, and so no move.
+        guard !CloudSettings.sharesGitHub,
+              let url = await Task.detached(operation: { CloudTransport.origin(of: project.root).flatMap(CloudTransport.httpsCloneURL) }).value else { return }
+        try await withTaskCancellationHandler {
+            try await settleGitHub(project.name, url: url, agent: mover.uuidString, attended: !isPhoneModeOn) { Self.session(mover.uuidString)?.record(.note, $0) }
+        } onCancel: { Task { @MainActor [github] in github.closed(mover.uuidString) } }
     }
 
     /// The agent's sign-in, read beside the box's start; a question comes before it.
@@ -527,7 +543,7 @@ final class CloudSessions {
     /// only wanted by agents nobody started by hand, or in Phone Mode.
     private func mayPay(_ project: CloudProject, _ offer: ExtraStartOffer) async -> Bool? {
         guard !isPhoneModeOn, let store = TerminalSessionFactory.store, store.confirmHandler != nil,
-              attended.contains(where: { plan($0)?.project.key == project.key }) else { return nil }
+              attended.contains(where: { plan($0)?.project.key == project.key }) || moves.mayAsk(on: project.key) else { return nil }
         guard await store.confirmedUnlessCancelled(offer.title(project.name), offer.question) else { return false }
         return isPhoneModeOn ? nil : true
     }
@@ -588,6 +604,7 @@ final class CloudSessions {
             // Back in touch (a restart, a wake, a new network): the box's clock restarts.
             guard let self else { return }
             Task { await self.boxes.extend([project.key], ttlSeconds: nil) }
+            Task { await self.moves.tidy(project) }
             self.pollPanes()
         }
         link.onDrop = { [weak self] in
@@ -1004,5 +1021,81 @@ final class CloudSessions {
         let plan = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(CloudSessionPlan.self, from: $0) }
         plans[id] = plan
         return plan
+    }
+
+    // MARK: - Moving an agent (MoveBoxes decides; this is what it is lent)
+
+    private lazy var moves = MoveBoxes(provider: provider, boxes: boxes, carry: carry, host: MoveBoxes.Host(
+        hold: { [self] in preparing[$0.key, default: 0] += 1 },
+        release: { [self] project in
+            preparing[project.key] = preparing[project.key].flatMap { $0 > 1 ? $0 - 1 : nil }
+            if preparing[project.key] == nil, !cloudIDs.contains(where: { plan($0)?.project.key == project.key }) { stopLink(project: project.key) }
+        },
+        link: { [self] in try await linkForMove($0, project: $1) },
+        admit: { CloudRegistry.add($0, project: $1.projectKey) },
+        forget: { [self] in letGo($0) },
+        note: { plan, text in Self.session(plan.sessionID)?.record(.note, text) },
+        mayRead: { [self] in try await settleGitHub($1, mover: $0) },
+        signIn: { [signIns] spec in
+            let store = TerminalSessionFactory.store, session = store?.sessions.first { $0.id == spec.id }
+            let question: CloudSignIns.Ask = { await store?.confirmed($0, $1) ?? false }
+            // On the way back it only says where the agent's files are.
+            let asks = !spec.isCloud && store?.isPhoneModeOn == false && store?.confirmHandler != nil
+            return await signIns.signIn(AccountStore.shared.given(spec.account, kind: spec.kind), session: spec.id, ask: asks ? question : nil,
+                                        note: { if !spec.isCloud { session?.record(.note, $0) } })
+        },
+        lastCheck: { [self] plan, signIn, box in
+            signIns.lastCheck(signIn, account: account(plan), box: box, note: { Self.session(plan.sessionID)?.record(.note, $0) })
+        },
+        signedIn: { [self] plan, signIn, box in
+            if let id = UUID(uuidString: plan.sessionID), let account = account(plan) { signIns.started(id, signIn, account: account, box: box) }
+        },
+        isAttended: { TerminalSessionFactory.store?.isPhoneModeOn == false },
+        token: { HookServer.remoteToken(for: $0) },
+        secrets: { CloudSessions.secrets() },
+        plan: { spec in try await Task.detached { try CloudTransport.plan(for: spec, resume: true, task: nil).get() }.value },
+        history: { spec in
+            let root = AccountStore.shared.given(spec.account, kind: spec.kind).homeDirectory
+            return await Task.detached {
+                let cwd = expandTilde(spec.cwd), cwds = [spec.workPath, cwd] + (GitInspector.query(cwd).map { [$0.mainRoot] } ?? [])
+                return MoveHistory(root: root, items: spec.agentSessionId.flatMap { spec.kind.adapter?.conversationItems(id: $0, cwds: cwds, root: root) } ?? [])
+            }.value
+        },
+        agent: { id in
+            guard let store = TerminalSessionFactory.store else { return .unknown }
+            if let move = store.cloudMoves[id] { return .moving(from: move.record.old) }
+            if let spec = store.knownSpecs.first(where: { $0.id == id }) { return .at(spec) }
+            return store.restoration.isLoaded && !store.restoration.hidesSessions ? .closed : .unknown
+        },
+        tell: { Self.session($0.uuidString)?.record(.note, $1) }, journal: MoveJournal()))
+
+    func movePlaces(mayStart: Bool, for session: UUID) -> MovePlaces { moves.places(mayStart: mayStart, for: session) }
+
+    /// Ends what a move that was cut off left on a box.
+    func endCopy(of id: UUID, project: CloudProject) async { await moves.end(id, on: project) }
+    /// And takes away its folder there.
+    func takeBack(_ record: MoveRecord) async -> MoveBoxes.Left { await moves.takeBack(record) }
+    /// The same for what it had packed on a box where the agent goes on.
+    func clearMove(of id: UUID, project: CloudProject) async { await moves.clear(id, on: project) }
+
+    private static func session(_ id: String) -> TerminalSession? { TerminalSessionFactory.store?.session(forEnvironmentID: id) }
+
+    private func linkForMove(_ endpoint: BoxEndpoint, project: CloudProject) async throws -> BoxShell {
+        try install()
+        startWatching()
+        try await connect(endpoint, project: project)
+        return BoxShell(endpoint: endpoint, configPath: configURL(endpoint).path)
+    }
+
+    /// Forgets a cloud session without ending its agent on the box.
+    private func letGo(_ id: UUID) {
+        cloudIDs.remove(id)
+        CloudRegistry.remove(id)
+        ports.closed(id)
+        signIns.ended(id)
+        (plans[id], pulses[id], known[id], unrecorded[id], finishing[id]) = (nil, nil, nil, nil, nil)
+        early[id] = nil
+        seenOnBox.remove(id)
+        for suffix in [".json", ".stopped"] { try? FileManager.default.removeItem(at: sessionsDir.appendingPathComponent(id.uuidString + suffix)) }
     }
 }
