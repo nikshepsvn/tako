@@ -69,6 +69,8 @@ enum MoveTrust {
         } ?? []
         let removed = before.filter { !exists(folder + "/" + $0) }.map { $0 + " (removed)" }
 
+        let unseen = programs.onFiles.isEmpty || exists(folder + "/.lfsconfig") ? [] : hiddenLFSConfig(in: folder, commits, off)
+
         // Git takes these one to a line.
         let odd = here.filter { $0.contains("\n") }
         let paths = here.subtracting(odd).sorted()
@@ -79,8 +81,15 @@ enum MoveTrust {
                 if let id { trusted[index].insert(id) }
             }
         }
-        return Found(files: (paths.indices.filter { !trusted[$0].contains(now[$0]) }.map { paths[$0] } + odd + removed).sorted(),
+        return Found(files: (paths.indices.filter { !trusted[$0].contains(now[$0]) }.map { paths[$0] } + odd + removed + unseen).sorted(),
                      commands: settings.commands)
+    }
+
+    /// Git LFS asks the index and then the commit for its settings when the folder has none.
+    private static func hiddenLFSConfig(in folder: String, _ commits: [String], _ off: [String: String]) -> [String] {
+        func id(_ place: String) -> String? { Git.run(["rev-parse", "-q", "--verify", place + ":.lfsconfig"], at: folder, environment: off) }
+        let known = Set(commits.compactMap(id))
+        return ["", "HEAD"].compactMap(id).allSatisfy(known.contains) ? [] : [".lfsconfig" + hidden]
     }
 
     /// Every file that no trusted commit has like this.

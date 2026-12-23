@@ -206,6 +206,23 @@ final class MoveTrustTests: XCTestCase {
         }
     }
 
+    /// Git LFS goes by the one in git then, which says where it gets the files.
+    func testLFSSettingsThatAreOnlyInGitAreNamed() async throws {
+        let config = ["filter.strip.clean": "git-lfs clean -- %f"], hidden = ".lfsconfig (in git, not in the folder)"
+        for isCommitted in [true, false] {
+            let (scene, _) = try await filtered(config, allows: false) { scene, box in
+                scene.mac.write(box, ".lfsconfig", "[lfs]\n\turl = https://example.invalid/x\n")
+                scene.mac.git(box, "add", ".lfsconfig")
+                if isCommitted { scene.mac.git(box, "commit", "-q", "-m", "lfs") }
+                try? FileManager.default.removeItem(atPath: box + "/.lfsconfig")
+            }
+            XCTAssertEqual(scene.agent.askedAbout, [[hidden]], "\(isCommitted)")
+        }
+        // The one it left with.
+        let (scene, _) = try await filtered(config, project: [".lfsconfig": "[lfs]\n"]) { try? FileManager.default.removeItem(atPath: $1 + "/.lfsconfig") }
+        XCTAssertEqual(scene.agent.askedAbout, [])
+    }
+
     /// "Clean Up Worktrees" asks git what has changed in each agent's folder, and git asks the filters.
     func testNothingOfTakosLooksIntoAFolderThatWaitsForAYes() async throws {
         let scene = try MoveScene(), ran = scene.mac.folder + "/ran"
