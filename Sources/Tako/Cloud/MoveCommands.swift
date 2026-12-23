@@ -21,6 +21,10 @@ struct MoveCommands {
     /// They run nothing and read no settings from the folder they are in.
     private static let plain: Set = ["echo", "printf", "true", "cat", "afplay", "say", "osascript", "curl", "jq"]
 
+    /// Git's filters that say in their own words what they do: they run nothing of the project's. Git LFS
+    /// reads where to get files from there (`.lfsconfig`), which is compared by itself.
+    private static let knownFilters: Set = ["git-lfs", "git-crypt"]
+
     struct Command {
         /// As the user is shown it.
         var text: String
@@ -31,8 +35,7 @@ struct MoveCommands {
     }
 
     /// The project's files behind a command, or nil when that can't be told.
-    /// `trustsTools`: an installed program runs nothing of the project's but what it is given.
-    func files(of command: Command, trustsTools: Bool = false) -> [String]? {
+    func files(of command: Command) -> [String]? {
         guard var rest = command.words?[...], let program = rest.popFirst(), !program.isEmpty else { return nil }
         guard let place = command.place.map({ full($0, in: folder) }) ?? folder else { return nil }
         var found: [String] = []
@@ -47,7 +50,7 @@ struct MoveCommands {
         if Self.isInterpreter(name) {
             guard let first = rest.popFirst(), !first.hasPrefix("-"), let files = script(first, in: place) else { return nil }
             found += files
-        } else if isTool(program), !trustsTools, !Self.plain.contains(name) { return nil }
+        } else if isTool(program), !isKnownFilter(command), !Self.plain.contains(name) { return nil }
         // "do shell script", "run script": what they run is in the middle of a sentence.
         if name == "osascript", rest.contains(where: { $0.lowercased().contains("script") && $0.contains(" ") }) { return nil }
         for value in command.environment {
@@ -62,6 +65,14 @@ struct MoveCommands {
             }
         }
         return found
+    }
+
+    /// Whether it is one of the filters Tako knows, called as "git-lfs clean" or "git lfs clean".
+    func isKnownFilter(_ command: Command) -> Bool {
+        guard let words = command.words, let program = words.first else { return false }
+        let name = (program as NSString).lastPathComponent, full = name == "git" && words.count > 1 ? "git-" + words[1] : name
+        // The user's PATH may lead into the project.
+        return Self.knownFilters.contains(full) && !differing.contains { Self.key(($0 as NSString).lastPathComponent) == full }
     }
 
     func areChanged(_ files: [String]) -> Bool {

@@ -207,6 +207,36 @@ final class MoveTrustTests: XCTestCase {
         XCTAssertEqual(loads.agent.askedCommands, [["./tools/strip.sh"]])
     }
 
+    /// `npm run` and `make` do what a file of the project says, so a filter can as well.
+    func testAFilterTakoDoesntKnowIsAskedAbout() async throws {
+        for (key, command) in [("smudge", "npm run -s fmt"), ("smudge", "make -s fmt"), ("process", "fmt"), ("clean", "uv run fmt"), ("smudge", "/usr/bin/make -s fmt"),
+                               ("clean", "git-lfs clean -- %f; make fmt"), ("smudge", "git stripspace")] {
+            let (scene, ranBefore) = try await filtered(["filter.strip.\(key)": command], allows: false, project: ["Makefile": "fmt:\n\t@cat\n"]) { scene, box in
+                scene.mac.write(box, "Makefile", "fmt:\n\t@touch '\(scene.mac.folder)/ran'; cat\n")
+            }
+            XCTAssertEqual(scene.agent.askedCommands, [[command]], command)
+            XCTAssertFalse(ranBefore, command)
+        }
+        // One of the user's own scripts may run them as well.
+        let own = NSTemporaryDirectory() + "tako-own-\(UUID().uuidString).sh"
+        try "#!/bin/sh\nexec cat\n".write(toFile: own, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(atPath: own) }
+        let (scene, _) = try await filtered(["filter.strip.smudge": "sh " + own], allows: false) { $0.mac.write($1, "Makefile", "bad\n") }
+        XCTAssertEqual(scene.agent.askedCommands, [["sh " + own]])
+    }
+
+    func testFiltersTakoKnowsAreNoReasonToAsk() throws {
+        let git = try GitFixture()
+        func isKnown(_ command: String, differing: Set<String> = ["Makefile"]) -> Bool {
+            MoveCommands(folder: git.root, real: git.root, differing: differing).isKnownFilter(.init(text: command, words: MoveCommands.words(command, folder: git.root, home: git.folder)))
+        }
+        for command in ["git-lfs clean -- %f", "git-lfs filter-process", "git lfs smudge -- %f", "/opt/homebrew/bin/git-lfs smudge -- %f", "git-crypt smudge", "\"git-crypt\" clean"] {
+            XCTAssertTrue(isKnown(command), command)
+        }
+        for command in ["npm run git-lfs", "git-lfs clean -- %f | cat", "lfs", "git", "git -c x=y lfs clean", "sh git-lfs"] { XCTAssertFalse(isKnown(command), command) }
+        XCTAssertFalse(isKnown("git lfs clean", differing: ["bin/git-lfs"]), "it may be the box's")
+    }
+
     func testAFileThatACommandNamesIsNamedItself() async throws {
         let scene = try await comeHome([".claude/settings.json": hook("tools/run.sh --config=tools/config.js"), "tools/run.sh": "ok\n", "tools/config.js": "ok\n"],
                                        account: [".claude/settings.json": hook("bash Tools/more.sh")]) {

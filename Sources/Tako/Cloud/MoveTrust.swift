@@ -223,16 +223,17 @@ enum MoveTrust {
         let inPath = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-/@+"))
         var files: Set<String> = [], unknown: [String] = []
         let hasCode = differing.contains(where: isCode)
-        func note(_ command: MoveCommands.Command, trustsTools: Bool = false) {
-            let found = follow.files(of: command, trustsTools: trustsTools)
+        /// `isOnFiles`: it runs on the project's files, wherever it is itself.
+        func note(_ command: MoveCommands.Command, isOnFiles: Bool = false) {
+            let found = follow.files(of: command)
             files.formUnion(found ?? [])
             // A file that differs is named itself.
-            let mayLoad = found.map { hasCode && !$0.isEmpty && !follow.areChanged($0) && !follow.onlyReads(command) } ?? true
+            let mayLoad = found.map { hasCode && (!$0.isEmpty || isOnFiles) && !follow.areChanged($0) && !follow.onlyReads(command) } ?? true
             if mayLoad, !unknown.contains(command.text) { unknown.append(command.text) }
         }
-        // An installed program is what git was given it for, so only the project's files count.
         for text in programs.onFiles {
-            note(.init(text: text, words: MoveCommands.words(text, folder: folder, home: follow.home)), trustsTools: true)
+            let command = MoveCommands.Command(text: text, words: MoveCommands.words(text, folder: folder, home: follow.home))
+            note(command, isOnFiles: !follow.isKnownFilter(command))
         }
         // Says from where Git LFS gets the files.
         if !programs.onFiles.isEmpty, exists(folder + "/.lfsconfig") { files.insert(".lfsconfig") }
