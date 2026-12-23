@@ -183,6 +183,47 @@ final class MoveTrustTests: XCTestCase {
         XCTAssertEqual(scene.agent.askedAbout, [["tools/strip.sh"]])
     }
 
+    /// "Clean Up Worktrees" asks git what has changed in each agent's folder, and git asks the filters.
+    func testNothingOfTakosLooksIntoAFolderThatWaitsForAYes() async throws {
+        let scene = try MoveScene(), ran = scene.mac.folder + "/ran"
+        scene.mac.write(scene.folder, ".gitattributes", "*.txt filter=strip\n")
+        scene.mac.write(scene.folder, "tools/strip.sh", "#!/bin/sh\nexec cat\n")
+        scene.mac.git(scene.folder, "add", "-A")
+        scene.mac.git(scene.folder, "commit", "-q", "-m", "filters")
+        scene.mac.git(scene.folder, "push", "-q", "origin", "HEAD:topic")
+        let cloud = try await scene.move()
+        scene.mac.write(scene.onBox(cloud), "tools/strip.sh", "#!/bin/sh\ntouch '\(ran)'\nexec cat\n")
+        scene.mac.git(scene.root, "config", "filter.strip.clean", "sh tools/strip.sh")
+        var left: String?
+        scene.agent.onAsk = { [unowned scene] in
+            guard let new = scene.current?.record.new else { return }
+            // Else git goes by the files' times alone.
+            for folder in [new.workPath, scene.root + "/.git/tako-landing/" + (new.worktreeName ?? "")] {
+                try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -5)], ofItemAtPath: folder + "/a.txt")
+            }
+            _ = WorktreeScanner.scan(repoRoots: [scene.root], inUse: [])
+            XCTAssertEqual(LocalWork.source(root: scene.root, base: new.worktreeBranch), scene.root)
+            // What the next launch would find, had Tako ended here.
+            left = scene.journal.unfinished().records.first?.leftHere()
+        }
+        scene.agent.allows = false
+        scene.agent.spec = cloud
+        do { _ = try await scene.move(from: cloud); XCTFail("it moved") } catch {}
+        XCTAssertEqual(left?.contains(".git/tako-landing/"), true, left ?? "-")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ran), "asked about, not run")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scene.root + "/.git/tako-landing"))
+        XCTAssertEqual(scene.mac.git(scene.root, "worktree", "list").split(separator: "\n").count, 2, "the main one and the one it left from")
+
+        // With the yes it is an agent's folder like any other.
+        scene.agent.allows = true
+        scene.agent.onAsk = {}
+        let home = try await scene.move(from: cloud)
+        XCTAssertEqual(scene.mac.git(home.workPath, "rev-parse", "--show-toplevel"), home.workPath)
+        XCTAssertTrue(scene.mac.git(scene.root, "worktree", "list", "--porcelain").contains("worktree \(home.workPath)\n"))
+        let block = scene.mac.git(scene.root, "worktree", "list", "--porcelain").components(separatedBy: "\n\n").first { $0.hasPrefix("worktree \(home.workPath)\n") }
+        XCTAssertEqual(block?.contains("locked"), false, "only the one it left is")
+    }
+
     /// As with Git LFS: the box has pointers, and this Mac the files.
     func testFilesThatGoThroughAFilterComeHomeWhole() async throws {
         let tool = NSTemporaryDirectory() + "tako-filter-\(UUID().uuidString)"

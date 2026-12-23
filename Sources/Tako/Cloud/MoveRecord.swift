@@ -65,7 +65,7 @@ struct MoveRecord: Codable, Equatable {
     func leftHere() -> String? {
         guard direction == .toMac, !hasSwitched, let new else { return nil }
         func has(_ arguments: [String]) -> Bool { Git.run(["for-each-ref", "--count=1"] + arguments, at: projectRoot)?.isEmpty == false }
-        var names = FileManager.default.fileExists(atPath: new.workPath) ? ["the folder \(abbreviateHome(new.workPath))"] : []
+        var names = [new.workPath, MoveLanding.aside(new.workPath, root: projectRoot)].filter(FileManager.default.fileExists).map { "the folder \(abbreviateHome($0))" }
         if let copied {
             let branches = [(copied.branch, copied.commit)] + copied.others.sorted { $0.key < $1.key }
             names += branches.filter { has(["--contains", $0.1, "refs/heads/" + $0.0]) }.map { "branch \($0.0)" }

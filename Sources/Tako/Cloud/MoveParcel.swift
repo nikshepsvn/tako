@@ -269,8 +269,13 @@ struct MoveNames {
 
 /// Puts what a box packed into a new worktree on a new branch here, and proves it is the same. The
 /// agent's old folder and every other one stay as they are.
+///
+/// It is made in `aside`, and gets its place among the agents' folders only with `settle`, once the
+/// user has said that its files may run here: `git status` in it is enough to run them, and Tako asks
+/// that of every agent's folder, also after a crash.
 struct MoveLanding: Sendable {
     var root: String
+    /// Where it ends up.
     var path: String
     var branch: String
     /// By the box: the commit, the folder's id, the index's id.
@@ -286,7 +291,7 @@ struct MoveLanding: Sendable {
         guard [commit, tree, staged].allSatisfy({ $0.range(of: "^[0-9a-f]{40,64}$", options: .regularExpression) != nil }) else {
             throw MoveFailure("the box gave no commit to compare with")
         }
-        guard !FileManager.default.fileExists(atPath: path), Git.run(["show-ref", "--verify", "refs/heads/" + branch], at: root) == nil else {
+        guard ![path, aside].contains(where: FileManager.default.fileExists), Git.run(["show-ref", "--verify", "refs/heads/" + branch], at: root) == nil else {
             throw MoveFailure("\(abbreviateHome(path)) or its branch is there already")
         }
         do { try fill(folder) } catch {
@@ -298,10 +303,31 @@ struct MoveLanding: Sendable {
     /// Where the commits are until the branches are made.
     static func refs(_ path: String) -> String { "refs/tako/move/" + (path as NSString).lastPathComponent }
     private var refs: String { Self.refs(path) }
+
+    /// In git's own folder, where nothing looks for an agent.
+    static let waiting = "/tako-landing/"
+    static func aside(_ path: String, root: String) -> String {
+        (Git.run(["rev-parse", "--path-format=absolute", "--git-common-dir"], at: root) ?? root + "/.git") + waiting + (path as NSString).lastPathComponent
+    }
+    var aside: String { Self.aside(path, root: root) }
+
+    /// Moves the folder to its place. Not with `git worktree move`, which won't when there are submodules.
+    func settle() throws {
+        let why = "git couldn't put the agent's folder in its place", aside = aside
+        guard !FileManager.default.fileExists(atPath: path) else { throw MoveFailure("\(abbreviateHome(path)) is there already") }
+        // Until git knows the new place, a clean-up by anybody would take the folder for gone.
+        _ = try MoveGit.run(["worktree", "lock", aside], at: root, or: why)
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try FileManager.default.moveItem(atPath: aside, toPath: path)
+        _ = try MoveGit.run(["worktree", "repair", path], at: root, or: why)
+        _ = try MoveGit.run(["worktree", "unlock", path], at: root, or: why)
+        // Only when it is empty.
+        rmdir((aside as NSString).deletingLastPathComponent)
+    }
     private var ref: String { refs + "/head" }
 
     private func fill(_ folder: URL) throws {
-        let bundle = folder.appendingPathComponent("commits").path
+        let path = aside, bundle = folder.appendingPathComponent("commits").path
         func has(_ id: String) -> Bool { Git.run(["cat-file", "-e", id + "^{commit}"], at: root) != nil }
         let new = extras.filter { !$0.isHere }
         if !has(commit) || !new.isEmpty {
@@ -329,11 +355,11 @@ struct MoveLanding: Sendable {
         let off = try GitPrograms(at: path).off
         _ = try MoveGit.run(["reset", "-q", "--hard"], at: path, environment: off, or: "git couldn't make a folder for the agent")
         let why = "the uncommitted changes didn't apply"
-        try apply(folder.appendingPathComponent("changes"), ["--index"], off, or: why)
+        try apply(folder.appendingPathComponent("changes"), ["--index"], off, at: path, or: why)
         guard try MoveGit.line(["rev-parse", "HEAD"], at: path, environment: off, or: why) == commit, try MoveGit.line(["write-tree"], at: path, environment: off, or: why) == tree,
               Git.run(["diff", "--quiet", "--no-ext-diff", "--no-textconv"], at: path, environment: off) != nil else { throw MoveFailure("what arrived isn't what the box has") }
         _ = try MoveGit.run(["reset", "-q"], at: path, environment: off, or: why)
-        try apply(folder.appendingPathComponent("staged"), ["--cached"], off, or: "what was staged didn't apply")
+        try apply(folder.appendingPathComponent("staged"), ["--cached"], off, at: path, or: "what was staged didn't apply")
         guard try MoveGit.line(["write-tree"], at: path, environment: off, or: why) == staged else { throw MoveFailure("what is staged isn't what the box has staged") }
         dropRefs()
     }
@@ -342,14 +368,19 @@ struct MoveLanding: Sendable {
         for ref in [ref] + extras.map({ "\(refs)/\($0.number)" }) { _ = Git.run(["update-ref", "-d", ref], at: root) }
     }
 
-    private func apply(_ patch: URL, _ options: [String], _ off: [String: String], or why: String) throws {
+    /// Whether the folder is the one this made: nothing else is on its branch.
+    private func isOwn(_ place: String) -> Bool { Git.run(["symbolic-ref", "-q", "HEAD"], at: place) == "refs/heads/" + branch }
+
+    private func apply(_ patch: URL, _ options: [String], _ off: [String: String], at path: String, or why: String) throws {
         guard let size = try FileManager.default.attributesOfItem(atPath: patch.path)[.size] as? Int, size > 0 else { return }
         _ = try MoveGit.run(["apply", "--binary", "--whitespace=nowarn"] + options + [patch.path], at: path, environment: off, or: why)
     }
 
     /// Only for a folder this made, in which no agent has worked.
     func undo() {
-        _ = Git.run(["worktree", "remove", "--force", path], at: root)
+        // Twice, as it may be locked.
+        for place in [aside, path] where isOwn(place) { _ = Git.run(["worktree", "remove", "--force", "--force", place], at: root) }
+        rmdir((aside as NSString).deletingLastPathComponent)
         _ = Git.run(["branch", "-D", branch], at: root)
         // Each only while it is what this put there.
         for extra in extras where !extra.isHere { _ = Git.run(["update-ref", "-d", "refs/heads/" + extra.branch, extra.id], at: root) }

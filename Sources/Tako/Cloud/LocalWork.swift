@@ -82,7 +82,8 @@ struct LocalWork: Equatable, Sendable {
               let list = try clock.git(["worktree", "list", "--porcelain"], at: root) else { return root }
         for block in list.components(separatedBy: "\n\n") {
             let lines = block.components(separatedBy: "\n")
-            if lines.contains("branch refs/heads/" + base), let path = lines.first(where: { $0.hasPrefix("worktree ") }) {
+            // Not in one that comes from a box and that the user hasn't said yes to.
+            if lines.contains("branch refs/heads/" + base), let path = lines.first(where: { $0.hasPrefix("worktree ") }), !path.contains(MoveLanding.waiting) {
                 return String(path.dropFirst("worktree ".count))
             }
         }

@@ -404,12 +404,13 @@ final class CloudMove {
         try await Task.detached { try MoveArchive.unpack(data, into: scratch, limit: sizes[1], entries: sizes[2]); try landing.land(scratch) }.value
         var isOut = false
         do {
-            let foreign = try await Task.detached { try MoveTrust.found(in: new.workPath, known: known, project: project.root, account: history.root) }.value
+            let foreign = try await Task.detached { try MoveTrust.found(in: landing.aside, known: known, project: project.root, account: history.root) }.value
             if !foreign.isEmpty {
                 try await ask(foreign)
                 agent.show("Bringing its conversation here", holdsKeys: true)
             }
             try await Task.detached {
+                try landing.settle()
                 try GitPrograms(at: new.workPath).filter(new.workPath)
                 for copy in MoveTalk.others(id: id, workFolder: new.workPath, root: history.root) { try MoveTalk.setAside(copy) }
                 guard try MoveTalk.place(scratch, id: id, workFolder: new.workPath, root: history.root) == talk else {

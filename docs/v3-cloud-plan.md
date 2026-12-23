@@ -686,7 +686,9 @@ only lends it connections, so the tests run it as it is, on the real `BoxManager
 - *Chrome.* A helper in the user's Chrome never moves, and one an agent has closes when it comes home.
 
 **Git's own programs** (`GitPrograms`). Filters, text converters, diff and merge drivers can be scripts of the
-project, so git runs none of them in the new folder until the user has been asked. The project's files
+project, so git runs none of them in the new folder until the user has been asked. The folder is made in
+`.git/tako-landing`, where Tako's clean-up, the janitor and new agents don't look, and gets its place among the agents'
+only after that (`MoveLanding.settle`); a crash meanwhile leaves it there, named on the card. The project's files
 they name are compared like a hook's, and a filter Tako doesn't know is asked about. Files that go through a filter, such as LFS, lie there as pointers until
 then; after it git makes them again with the filter on.
 
