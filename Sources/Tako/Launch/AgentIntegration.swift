@@ -96,7 +96,7 @@ enum AgentIntegration {
         switch spec.kind {
         case .server, .shell:
             return spec.command.map { $0 + "\n" }
-        case .browser, .claude, .codex, .agy:
+        case .browser, .kumo, .claude, .codex, .agy:
             return nil
         }
     }

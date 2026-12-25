@@ -204,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard windowController != nil else { return }
         // Written now, not after persist's debounce: the process ends when this returns.
         store.flushPersist()
+        KumoDaemonClient.shared.stop()
         controlServer?.stop()
         hookServer?.stop()
         // Agents, shells and servers stop with Tako; agents resume at the next launch. A
@@ -517,6 +518,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func cleanUpWorktrees(_ sender: Any?) { windowController?.presentWorktreeCleanup() }
     @objc func showCloudBoxes(_ sender: Any?) { windowController?.presentCloudBoxes() }
     @objc func toggleInspectorPane(_ sender: Any?) { windowController?.toggleInspector() }
+    @objc func toggleKumoCockpit(_ sender: Any?) { windowController?.toggleKumoCockpit() }
     @objc func toggleSidebarPane(_ sender: Any?) { windowController?.toggleSidebar() }
     @objc func toggleSumi(_ sender: Any?) { windowController?.toggleSumi() }
     @objc func newBrowser(_ sender: Any?) { store.openBrowser() }
@@ -573,6 +575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func newSession(_ sender: Any?) { windowController?.presentNewSession() }
     @objc func newCloudSession(_ sender: Any?) { windowController?.presentNewCloudSession() }
     @objc func newShellHere(_ sender: Any?) { windowController?.quickCreate(.shell) }
+    @objc func newKumoHere(_ sender: Any?) { windowController?.quickCreate(.kumo) }
     @objc func newClaudeHere(_ sender: Any?) { windowController?.quickCreate(.claude) }
     @objc func newCodexHere(_ sender: Any?) { windowController?.quickCreate(.codex) }
     @objc func newAgyHere(_ sender: Any?) { windowController?.quickCreate(.agy) }

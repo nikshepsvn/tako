@@ -5,9 +5,10 @@ struct ComposerAgents: Equatable {
     var claude = 1
     var codex = 0
     var agy = 0
+    var kumo = 0
 
     private var counts: [(kind: SessionKind, name: String, count: Int)] {
-        [(.claude, "Claude", claude), (.codex, "Codex", codex), (.agy, "Antigravity", agy)].filter { $0.2 > 0 }
+        [(.claude, "Claude", claude), (.codex, "Codex", codex), (.agy, "Antigravity", agy), (.kumo, "Kumo", kumo)].filter { $0.2 > 0 }
     }
 
     var kinds: [SessionKind] { counts.flatMap { Array(repeating: $0.kind, count: $0.count) } }

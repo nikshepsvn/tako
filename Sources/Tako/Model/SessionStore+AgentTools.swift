@@ -291,6 +291,10 @@ extension SessionStore {
                 }
             }
         }
+        // Stage 2: mirror Tako team board notes into Kumo's shared SQLite Brain
+        if persists {
+            KumoBrainBridge.mirrorBoardNote(folder: key, author: session.label, text: text)
+        }
         return "posted note \(board.lastID) to the \(Self.projectName(key)) board"
     }
 
@@ -376,8 +380,19 @@ extension SessionStore {
             key = await Task.detached(priority: .userInitiated) { Review.mainRoot(of: path) ?? path }.value
             agentTools.projectKeys[path] = key
         }
-        guard let section = board(key).briefSection(project: Self.projectName(key)) else { return task }
-        return task + "\n\n" + section
+        var sections: [String] = []
+        if let section = board(key).briefSection(project: Self.projectName(key)) {
+            sections.append(section)
+        }
+        // Stage 2: attach Kumo shared Brain active claims & ruled-out dead ends
+        let kumoBrief = await Task.detached(priority: .userInitiated) {
+            KumoBrainBridge.briefSection(for: key)
+        }.value
+        if let kumoBrief {
+            sections.append(kumoBrief)
+        }
+        guard !sections.isEmpty else { return task }
+        return task + "\n\n" + sections.joined(separator: "\n\n")
     }
 
     static func projectName(_ key: String) -> String {

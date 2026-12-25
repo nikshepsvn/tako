@@ -147,6 +147,10 @@ enum Palette {
     static var codex: Color { Tone.text }
     /// Antigravity's mark in Google's blue.
     static let agy = Color(nsColor: NSColor(srgbRed: 0.259, green: 0.522, blue: 0.957, alpha: 1))
+    /// Kumo's warm Liquid-Sumi peach-gold pigment.
+    static let kumo = Color(nsColor: NSColor(srgbRed: 0.957, green: 0.635, blue: 0.549, alpha: 1))
+    /// Soft lilac for cross-vendor handoff capsules and swarm metadata.
+    static let lilac = Color(nsColor: NSColor(srgbRed: 0.769, green: 0.655, blue: 0.906, alpha: 1))
 
     static func status(_ state: AgentState) -> Color {
         switch state {
@@ -809,6 +813,7 @@ struct CompactLabelStyle: LabelStyle {
 extension SessionKind {
     var symbol: String {
         switch self {
+        case .kumo: return "sparkles"
         case .claude: return "c.square"
         case .codex: return "x.square"
         case .agy: return "a.square"
@@ -822,6 +827,7 @@ extension SessionKind {
     /// Agents are drawn as a letter rather than a symbol.
     var monogram: String? {
         switch self {
+        case .kumo: return "K"
         case .claude: return "C"
         case .codex: return "X"
         case .agy: return "A"
@@ -831,6 +837,7 @@ extension SessionKind {
 
     var tint: Color {
         switch self {
+        case .kumo: return Palette.kumo
         case .claude: return Palette.claude
         case .codex: return Palette.codex
         case .agy: return Palette.agy

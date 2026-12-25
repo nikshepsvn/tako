@@ -26,7 +26,9 @@ final class InstalledAgents: ObservableObject {
                                       isExecutable: (String) -> Bool = FileManager.default.isExecutableFile(atPath:)) -> Set<SessionKind> {
         // Both bin folders: users' PATH lines may still name ~/.hyperterm/bin, a link to ours.
         let skipped = Set(skipped.map { ($0 as NSString).standardizingPath })
-        let folders = path.split(separator: ":").map { (String($0) as NSString).standardizingPath }.filter { !skipped.contains($0) }
+        let localBin = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin").path
+        var folders = path.split(separator: ":").map { (String($0) as NSString).standardizingPath }.filter { !skipped.contains($0) }
+        if !folders.contains(localBin), !skipped.contains(localBin) { folders.append(localBin) }
         return Set(kinds.filter { kind in folders.contains { isExecutable(($0 as NSString).appendingPathComponent(kind.rawValue)) } })
     }
 

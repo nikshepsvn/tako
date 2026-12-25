@@ -1,12 +1,12 @@
 import SwiftUI
 
 enum InspectorTab: String, CaseIterable, Identifiable {
-    case changes = "Changes", activity = "Activity", info = "Info", plan = "Plan"
+    case kumo = "Kumo", brain = "Brain", changes = "Changes", activity = "Activity", info = "Info", plan = "Plan"
     var id: String { rawValue }
 }
 
 /// Right-hand inspector for the selected session: review its changes, follow and steer its
-/// turns, and see what it's running on.
+/// turns, drive Kumo natively, and inspect the shared SQLite Brain & 4-pool quotas.
 struct InspectorView: View {
     @ObservedObject var store: SessionStore
     let actions: SessionActions
@@ -16,9 +16,32 @@ struct InspectorView: View {
             if let session = store.selected {
                 InspectorContent(session: session, store: store, actions: actions)
                     .id(session.id)
+            } else if store.inspectorTab == .kumo || store.inspectorTab == .brain {
+                let fallbackFolder = store.sessions.first?.spec.workPath ?? NSHomeDirectory()
+                VStack(spacing: 0) {
+                    HStack {
+                        SegmentedTabs(options: [(.kumo, "Kumo"), (.brain, "Brain")],
+                                      selection: Binding(get: { store.inspectorTab == .brain ? .brain : .kumo },
+                                                         set: { store.inspectorTab = $0 }),
+                                      style: .underline)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, Space.m)
+                    Hairline()
+                    if store.inspectorTab == .brain {
+                        ScrollView {
+                            KumoBrainSection(folder: fallbackFolder, daemon: KumoDaemonClient.shared)
+                                .padding(Space.m)
+                        }
+                    } else {
+                        KumoCockpitView(folder: fallbackFolder, daemon: KumoDaemonClient.shared) {
+                            NSApp.sendAction(#selector(AppDelegate.newKumoHere(_:)), to: nil, from: nil)
+                        }
+                    }
+                }
             } else {
                 EmptyMessage(symbol: "sidebar.right", title: "Nothing selected",
-                             detail: "Select an agent to review its changes, follow its turns, and see what it's running on.")
+                             detail: "Select an agent to review its changes, or press ⌥⌘K to open Kumo's native cockpit.")
             }
         }
         .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -35,7 +58,8 @@ private struct InspectorContent: View {
 
     private var tabs: [InspectorTab] {
         guard session.kind != .browser else { return [.info] }
-        return session.pendingPlan != nil ? [.plan, .changes, .activity, .info] : [.changes, .activity, .info]
+        let base: [InspectorTab] = [.changes, .activity, .kumo, .brain, .info]
+        return session.pendingPlan != nil ? [.plan] + base : base
     }
 
     private var tab: InspectorTab { tabs.contains(store.inspectorTab) ? store.inspectorTab : tabs[0] }
@@ -63,6 +87,15 @@ private struct InspectorContent: View {
             case .plan: PlanView(session: session, store: store)
             case .changes: ChangesView(session: session, store: store)
             case .activity: ActivityView(session: session, store: store, sent: store.sentMessages)
+            case .kumo:
+                KumoCockpitView(folder: session.spec.workPath, daemon: KumoDaemonClient.shared) {
+                    NSApp.sendAction(#selector(AppDelegate.newKumoHere(_:)), to: nil, from: nil)
+                }
+            case .brain:
+                ScrollView {
+                    KumoBrainSection(folder: session.spec.workPath, daemon: KumoDaemonClient.shared)
+                        .padding(Space.m)
+                }
             case .info: InfoView(session: session, store: store, actions: actions)
             }
         }

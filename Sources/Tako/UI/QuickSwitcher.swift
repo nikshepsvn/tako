@@ -75,6 +75,9 @@ enum SwitcherModel {
                              tint: Tone.muted, kind: .action { store.run(action, for: session) }, group: "Project")
             }
         }
+        all.append(SwitcherItem(id: "kumo-cockpit", title: "Kumo Cockpit", subtitle: "Native Astra + Neon + Claude swarm & shared Brain (⌥⌘K)",
+                                symbol: "sparkles", tint: Palette.kumo,
+                                kind: .action(send(#selector(AppDelegate.toggleKumoCockpit(_:))))))
         if store.sessions.contains(where: { $0.kind.isAgent && !$0.isSumi }) {
             all.append(SwitcherItem(id: "standup", title: "Standup", subtitle: "Every agent: state, progress, blockers, cost (⌥⌘J)",
                                     symbol: "list.bullet.rectangle", tint: Tone.muted,

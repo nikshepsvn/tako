@@ -64,7 +64,7 @@ extension SessionStore {
         case .claude: if forgotten.matches(rateLimits) { rateLimits = nil }
         case .codex: if forgotten.matches(codexRateLimits) { codexRateLimits = nil }
         case .agy: if forgotten.matches(agyRateLimits) { agyRateLimits = nil }
-        case .shell, .server, .browser: break
+        case .kumo, .shell, .server, .browser: break
         }
     }
 
@@ -104,7 +104,7 @@ extension SessionStore {
         case .claude: return rateLimits
         case .codex: return codexRateLimits
         case .agy: return agyRateLimits
-        case .shell, .server, .browser: return nil
+        case .kumo, .shell, .server, .browser: return nil
         }
     }
 

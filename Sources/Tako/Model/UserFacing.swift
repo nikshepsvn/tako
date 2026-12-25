@@ -95,7 +95,7 @@ extension SessionKind {
         case .claude: return URL(string: "https://docs.anthropic.com/en/docs/claude-code")
         case .codex: return URL(string: "https://github.com/openai/codex")
         case .agy: return URL(string: "https://antigravity.google")
-        case .shell, .server, .browser: return nil
+        case .kumo, .shell, .server, .browser: return nil
         }
     }
 }

@@ -44,6 +44,8 @@ struct CLIDefault: Equatable, Sendable {
                 !tomlStrings(text(at: $0), keys: codexKeys).isEmpty
             }
             return overridden ? CLIDefault() : codex(config: text(at: home.appendingPathComponent("config.toml")))
+        case .kumo:
+            return CLIDefault(model: "auto", effort: .high, isKnown: true)
         case .agy:
             let model = json(at: home.appendingPathComponent("antigravity-cli/settings.json"))["model"] as? String
             return CLIDefault(model: model, isKnown: model != nil)

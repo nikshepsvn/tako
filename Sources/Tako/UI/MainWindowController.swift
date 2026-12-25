@@ -247,6 +247,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         else { inspectorItem.animator().isCollapsed.toggle() }
     }
 
+    func toggleKumoCockpit() {
+        guard let inspectorItem else { return }
+        if !inspectorItem.isCollapsed && store.inspectorTab == .kumo {
+            toggleInspector()
+            return
+        }
+        store.inspectorTab = .kumo
+        if inspectorItem.isCollapsed {
+            if Motion.reduced { inspectorItem.isCollapsed = false }
+            else { inspectorItem.animator().isCollapsed = false }
+        }
+    }
+
     func showInspector(for session: TerminalSession, tab: InspectorTab = .changes) {
         store.select(session)
         store.inspectorTab = tab

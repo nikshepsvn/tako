@@ -58,6 +58,7 @@ enum MainMenu {
         quick.toolTip = "⌃⌥Space in any app"
         menu.addItem(quick)
         menu.addItem(item("New Shell Here", #selector(AppDelegate.newShellHere(_:)), "t", target: target))
+        menu.addItem(item("New Kumo Here", #selector(AppDelegate.newKumoHere(_:)), "k", [.command, .shift], target: target))
         menu.addItem(item("New Claude Code Here", #selector(AppDelegate.newClaudeHere(_:)), "c", [.command, .shift], target: target))
         menu.addItem(item("New Codex Here", #selector(AppDelegate.newCodexHere(_:)), "x", [.command, .shift], target: target))
         // ⇧⌘A is free here: ⌘A alone is Select All.
@@ -103,6 +104,7 @@ enum MainMenu {
         let menu = NSMenu(title: "View")
         menu.addItem(item("Toggle Sidebar", #selector(AppDelegate.toggleSidebarPane(_:)), "s", [.command, .control], target: target))
         menu.addItem(item("Toggle Inspector", #selector(AppDelegate.toggleInspectorPane(_:)), "i", [.command, .option], target: target))
+        menu.addItem(item("Toggle Kumo Cockpit", #selector(AppDelegate.toggleKumoCockpit(_:)), "k", [.command, .option], target: target))
         menu.addItem(item("Toggle Sumi", #selector(AppDelegate.toggleSumi(_:)), "o", [.command, .control], target: target))
         let theme = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
         theme.submenu = NSMenu(title: "Theme")

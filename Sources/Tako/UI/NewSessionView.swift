@@ -292,7 +292,7 @@ struct NewSessionView: View {
 
     private var commandTitle: String {
         switch draft.kind {
-        case .claude, .codex, .agy: return "Arguments"
+        case .kumo, .claude, .codex, .agy: return "Arguments"
         case .server: return "Command"
         case .shell: return "Run"
         case .browser: return "Address"
@@ -301,7 +301,7 @@ struct NewSessionView: View {
 
     private var commandPlaceholder: String {
         switch draft.kind {
-        case .claude, .codex, .agy, .shell: return "Optional"
+        case .kumo, .claude, .codex, .agy, .shell: return "Optional"
         case .server: return "pnpm dev"
         case .browser: return "localhost:3000"
         }
@@ -310,6 +310,7 @@ struct NewSessionView: View {
     private var hint: String {
         let label = draft.label.isEmpty ? labelPlaceholder : normalizeLabel(draft.label)
         switch draft.kind {
+        case .kumo: return "Runs Kumo as \(label), unifying Astra, Neon & Claude under one shared SQLite Brain and warm session pool."
         case .claude: return "Runs Claude Code as \(label). Other agents can message it by that name."
         case .codex: return "Runs Codex as \(label). Agents reach it through Tako's tools."
         case .agy: return "Runs Antigravity (agy) as \(label). Agents reach it through Tako's tools."

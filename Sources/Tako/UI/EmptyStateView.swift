@@ -137,6 +137,7 @@ private struct StartRow: View {
 
     private var shortcut: String? {
         switch kind {
+        case .kumo: return "⇧⌘K"
         case .claude: return "⇧⌘C"
         case .codex: return "⇧⌘X"
         case .agy: return "⇧⌘A"

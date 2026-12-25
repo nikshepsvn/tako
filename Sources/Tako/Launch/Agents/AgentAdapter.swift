@@ -85,6 +85,7 @@ extension SessionKind {
     /// The CLI behind an agent kind; nil for shells, servers and browsers.
     var adapter: AgentAdapter? {
         switch self {
+        case .kumo: return KumoAdapter()
         case .claude: return ClaudeAdapter()
         case .codex: return CodexAdapter()
         case .agy: return AgyAdapter()

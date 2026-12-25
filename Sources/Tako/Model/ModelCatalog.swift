@@ -49,12 +49,23 @@ extension ModelCatalog {
     /// Reads files or runs the CLI: call off the main thread.
     static func read(_ account: AgentAccount) -> ModelCatalog {
         switch account.kind {
+        case .kumo: return kumo
         case .claude: return claude
         case .codex: return codex(cache: try? Data(contentsOf: account.homeDirectory.appendingPathComponent("models_cache.json")))
         case .agy: return agy(output: AgyCLI.modelList())
         case .shell, .server, .browser: return ModelCatalog(kind: account.kind)
         }
     }
+
+    static let kumo = ModelCatalog(kind: .kumo, models: [
+        Model(name: "auto", title: "Auto (4-Pool Perishable)", efforts: [.low, .medium, .high, .xhigh], defaultEffort: .high),
+        Model(name: "astra", title: "GPT-6.3 Astra (Codex)", efforts: [.low, .medium, .high, .xhigh], defaultEffort: .xhigh),
+        Model(name: "neon", title: "Gemini 4 Neon (AGY)", efforts: [.low, .medium, .high, .xhigh], defaultEffort: .xhigh),
+        Model(name: "helium", title: "Gemini Helium (Fast)", efforts: [.low, .medium, .high], defaultEffort: .high),
+        Model(name: "fable", title: "Claude Opus/Fable", efforts: [.low, .medium, .high, .xhigh], defaultEffort: .high),
+        Model(name: "sonnet", title: "Claude Sonnet", efforts: [.low, .medium, .high], defaultEffort: .high),
+        Model(name: "3p-opus", title: "AGY 3p Claude Opus 5.5", efforts: [.high], defaultEffort: .high),
+    ])
 
     /// A cloud agent's CLI runs on its box, whose list Tako can't see from here. Claude's aliases
     /// mean the same everywhere.

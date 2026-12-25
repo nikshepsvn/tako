@@ -399,7 +399,7 @@ extension SessionStore {
         case .claude: rateLimits = limits
         case .codex: codexRateLimits = limits
         case .agy: agyRateLimits = limits
-        case .shell, .server, .browser: break
+        case .kumo, .shell, .server, .browser: break
         }
         saveUsage()
         if usageOwners.isDue(account) { checkOwners(of: [account]) }

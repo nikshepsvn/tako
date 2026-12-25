@@ -912,11 +912,13 @@ private struct Composer: View, Equatable {
                 .accessibilityLabel("Task for a new agent")
             HStack(spacing: Space.xs) {
                 Menu {
+                    Button("Kumo (Astra + Neon + Claude)") { agents = ComposerAgents(claude: 0, kumo: 1) }
                     Button("Claude Code") { agents = ComposerAgents() }
                     Button("Codex") { agents = ComposerAgents(claude: 0, codex: 1) }
                     Button("Antigravity") { agents = ComposerAgents(claude: 0, agy: 1) }
                     Button("Claude and Codex, Side by Side") { agents = ComposerAgents(codex: 1) }
                     Divider()
+                    countPicker("Kumo Swarms", $agents.kumo)
                     countPicker("Claude Agents", $agents.claude)
                     countPicker("Codex Agents", $agents.codex)
                     countPicker("Antigravity Agents", $agents.agy)

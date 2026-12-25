@@ -73,6 +73,12 @@ extension SessionStore {
     /// Codex's names come from its model catalog (`codex debug models`), agy's from `agy models`.
     private static func offeredSumiModels(for kind: SessionKind) -> [SumiModel] {
         switch kind {
+        case .kumo: return [
+            SumiModel(name: nil, title: "Kumo Auto (4-Pool)", detail: "Routes across Astra, Neon, Claude & AGY 3p automatically."),
+            SumiModel(name: "astra", title: "Astra (Codex)", detail: "GPT-6.3 Astra leading Kumo's cross-vendor swarm."),
+            SumiModel(name: "neon", title: "Neon (AGY)", detail: "Gemini 4 Neon leading Kumo's cross-vendor swarm."),
+            SumiModel(name: "fable", title: "Fable (Claude)", detail: "Claude Opus/Fable leading Kumo's cross-vendor swarm."),
+        ]
         case .claude: return [
             SumiModel(name: nil, title: "Claude Code's default", detail: "Usually Opus: the strongest at running many agents."),
             SumiModel(name: "sonnet", title: "Sonnet", detail: "Mid-size and quicker."),
