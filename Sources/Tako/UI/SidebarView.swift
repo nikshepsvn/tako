@@ -212,6 +212,7 @@ struct AgentRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .layoutPriority(1)
+                if let badge = session.cloudBadge { CloudSessionBadge(status: badge) }
                 if let risk = session.atRisk {
                     // A branch, not a dot: the unread dot beside it differed only by color.
                     Image(systemName: "arrow.triangle.branch")
@@ -221,11 +222,13 @@ struct AgentRow: View {
                         .accessibilityLabel("Has work that isn't merged")
                 }
                 Spacer(minLength: Space.xs)
-                if let model = session.modelInUse { ModelTag(model: model) }
+                if session.cloudMoveTarget == nil, let model = session.modelInUse { ModelTag(model: model) }
                 if session.unread {
                     Circle().fill(Palette.accent).frame(width: 6, height: 6).accessibilityLabel("Unread")
                 }
-                StateLabel(session: session)
+                if (session.cloudMoveTarget == nil && session.cloudMoveIssue == nil) || session.state.needsAttention {
+                    StateLabel(session: session)
+                }
             }
             Group {
                 if let exit = startupExit {
@@ -238,12 +241,15 @@ struct AgentRow: View {
                         ExpiredRequestNote(expired: expired, compact: true) { store.select(session) }
                     }
                     ApprovalStrip(session: session, store: store, actions: actions, error: answerError, answer: answer)
-                } else if let line = detailLine {
+                } else if session.cloudMoveIssue == nil, let line = detailLine {
                     Text(line.text)
                         .font(line.mono ? Typeface.codeSmall : Typeface.callout)
                         .foregroundStyle(line.color)
                         .lineLimit(2)
                         .truncationMode(.tail)
+                }
+                if let issue = session.cloudMoveIssue, session.cloudMoveTarget == nil {
+                    CloudMoveNotice(session: session, store: store, issue: issue)
                 }
                 if session.limitStop != nil || session.signInNeeded { LimitActions(session: session, store: store) }
                 badges
@@ -259,8 +265,19 @@ struct AgentRow: View {
         .opacity(session.isMinimized ? 0.6 : 1)
         .help(tooltip)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(session.spokenReadout)
+        .accessibilityLabel(session.cloudAwareReadout)
         .accessibilityActions {
+            if let issue = session.cloudMoveIssue, session.cloudMoveTarget == nil {
+                if !issue.connecting {
+                    if let title = issue.signInAction(for: session, in: store) {
+                        Button(title) { store.openMoveLogin(session) }
+                    }
+                    if SessionStore.canOfferMove(session, toCloud: !session.spec.isCloud, connected: CloudAvailability.shared.canMove) {
+                        Button("Retry Move") { store.requestCloudMove(session, toCloud: !session.spec.isCloud) }
+                    }
+                }
+                Button("Dismiss move notice") { session.cloudMoveIssue = nil }
+            }
             if asksPermission {
                 Button(session.pendingPlan != nil ? "Approve Plan" : session.asksTrust ? "Trust Folder" : "Allow") { answer(.approve) }
                 Button(session.pendingPlan != nil ? "Keep Planning" : "Deny") { answer(.deny) }
@@ -313,7 +330,7 @@ struct AgentRow: View {
 
     /// The one line under the name: what it's doing now, else what it last said.
     private var detailLine: (text: String, mono: Bool, color: Color)? {
-        if let move = session.cloudMove { return (move.line, false, Tone.muted) }
+        if let step = session.cloudMoveStep { return (step, false, Palette.working) }
         switch session.state {
         case .failed(let reason):
             if let resume = session.resumeAt { return (LimitActions.waiting(until: resume), false, Tone.muted) }
@@ -385,6 +402,8 @@ struct AgentRow: View {
 
     private var tooltip: String {
         var lines = [session.kind.displayName + (session.spec.options?.summary.map { " · " + $0 } ?? "")]
+        if let badge = session.cloudBadge { lines.append(session.cloudMoveStep ?? badge.label) }
+        if let issue = session.cloudMoveIssue { lines.append(issue.message) }
         if let model = session.modelInUse { lines.append("Now on: " + model) }
         if let branch = session.git?.branch { lines.append("Branch: " + branch) }
         let tasks = session.tasks
@@ -1491,5 +1510,166 @@ struct FlowLayout: Layout {
             x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
         }
+    }
+}
+
+enum CloudSessionStatus: Equatable {
+    case toCloud, toMac, cloud
+
+    var moving: Bool { self != .cloud }
+    var label: String {
+        switch self {
+        case .toCloud: return "To Cloud"
+        case .toMac: return "To Mac"
+        case .cloud: return "Cloud"
+        }
+    }
+}
+
+extension TerminalSession {
+    var cloudAwareReadout: String {
+        let move = cloudMoveStep ?? cloudMoveIssue?.message
+        let base = move == nil || state.needsAttention ? spokenReadout : label
+        let location = cloudBadge?.label ?? (move == nil ? nil : "On this Mac")
+        return [base, location, move].compactMap { $0 }.joined(separator: ", ")
+    }
+
+    var cloudBadge: CloudSessionStatus? {
+        switch cloudMoveTarget {
+        case .toBox: return .toCloud
+        case .toMac: return .toMac
+        case nil: return spec.isCloud ? .cloud : nil
+        }
+    }
+
+    var cloudMoveStep: String? {
+        if let move = cloudMove { return move.line }
+        guard cloudMoveTarget != nil else { return nil }
+        return "Checking cloud access and project…"
+    }
+}
+
+private extension CloudMoveIssue {
+    @MainActor func hasLoginPane(in store: SessionStore) -> Bool {
+        guard let loginPane, let pane = store.sessions.first(where: { $0.id == loginPane }) else { return false }
+        if case .exited = pane.state { return false }
+        return true
+    }
+
+    @MainActor func signInAction(for session: TerminalSession, in store: SessionStore) -> String? {
+        guard !signedIn, !connecting, !store.isPhoneModeOn, !session.spec.isCloud, let login,
+              login.kind == session.kind, login.account == (session.spec.account ?? AgentAccount.defaultID) else { return nil }
+        if hasLoginPane(in: store) { return "Show Sign-In" }
+        return "Sign In to " + login.kind.displayName
+    }
+}
+
+private struct CloudMoveNotice: View {
+    @ObservedObject var session: TerminalSession
+    @ObservedObject var store: SessionStore
+    let issue: CloudMoveIssue
+    @ObservedObject private var cloud = CloudAvailability.shared
+
+    private var tint: Color {
+        if issue.connecting { return Palette.working }
+        if issue.signedIn { return Palette.running }
+        return issue.login == nil ? Palette.failed : Palette.attention
+    }
+
+    private var title: String {
+        if issue.connecting { return "Connecting…" }
+        if issue.signedIn { return "Signed in" }
+        if issue.login != nil { return "Sign-in needed" }
+        return "Move stopped"
+    }
+
+    private var detail: String {
+        if issue.connecting { return "Opening sign-in on the cloud box…" }
+        if issue.signedIn { return "Retry the move to continue this session in the cloud." }
+        guard let login = issue.login, issue.signInAction(for: session, in: store) != nil else { return issue.message }
+        let account = login.account == AgentAccount.defaultID ? "" : " as “\(login.account)”"
+        let place = issue.project.map { "\($0.name) · Box \($0.box)" } ?? "this cloud box"
+        if issue.hasLoginPane(in: store) {
+            return "Finish signing in to \(login.kind.displayName)\(account) in the open pane, then retry here."
+        }
+        return "Sign in\(account) on \(place), then retry. The box keeps this login."
+    }
+
+    private var canRetry: Bool {
+        SessionStore.canOfferMove(session, toCloud: !session.spec.isCloud, connected: cloud.canMove)
+    }
+
+    @ViewBuilder private var buttons: some View {
+        let signIn = issue.signInAction(for: session, in: store)
+        if let signIn {
+            Button(signIn) { store.openMoveLogin(session) }
+                .buttonStyle(.primaryAction)
+                .help("Open the sign-in pane for this cloud box")
+        }
+        Button("Retry Move") { store.requestCloudMove(session, toCloud: !session.spec.isCloud) }
+            .buttonStyle(PanelButtonStyle(role: signIn == nil ? .primary : .secondary))
+            .disabled(!canRetry)
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
+        VStack(alignment: .leading, spacing: Space.xs) {
+            HStack(spacing: Space.xs) {
+                if issue.connecting {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: issue.signedIn ? "checkmark.circle.fill" : (issue.login == nil ? "exclamationmark.triangle.fill" : "key.fill"))
+                }
+                Text(title).font(Typeface.callout.weight(.semibold))
+                Spacer(minLength: 0)
+                IconButton(symbol: "xmark", help: "Dismiss move notice") { session.cloudMoveIssue = nil }
+            }
+            .foregroundStyle(tint)
+            Label(session.spec.isCloud ? "Still in the cloud" : "Still on this Mac",
+                  systemImage: session.spec.isCloud ? "cloud.fill" : "laptopcomputer")
+                .font(Typeface.caption.weight(.medium))
+                .foregroundStyle(Tone.text)
+            Text(detail).font(Typeface.callout).foregroundStyle(Tone.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            if !issue.connecting {
+                if !cloud.canMove {
+                    Text("Reconnect in Settings › Cloud to retry.").font(Typeface.caption).foregroundStyle(Palette.attention)
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Space.xs) { buttons }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: Space.xs) { buttons }
+                }
+                .padding(.top, Space.xs)
+            }
+        }
+        .padding(Space.s)
+        .background(Tone.surface, in: shape)
+        .overlay(shape.strokeBorder(tint.opacity(0.4), lineWidth: Size.hairline).allowsHitTesting(false))
+    }
+}
+
+struct CloudSessionBadge: View {
+    let status: CloudSessionStatus
+    var compact = false
+
+    var body: some View {
+        HStack(spacing: Space.xs) {
+            if status.moving {
+                ProgressView().controlSize(.mini).progressViewStyle(.circular)
+            } else {
+                Image(systemName: "cloud.fill")
+            }
+            if !compact { Text(status.label) }
+        }
+        .font(Typeface.caption.weight(.semibold))
+        .foregroundStyle(Palette.working)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 2)
+        .background(Palette.working.opacity(0.12), in: Capsule())
+        .fixedSize()
+        .layoutPriority(2)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(status.label)
+        .help(status.moving ? "Moving " + status.label.lowercased() : "This session is on a cloud box")
     }
 }

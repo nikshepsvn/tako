@@ -515,8 +515,11 @@ final class Scenario {
 
     private func lastChecks() {
         let more = mode.boxes - 1, boxes = questions.filter { $0.hasPrefix("Start another cloud box") }.count
-        check("only questions a user expects: the env files once, another box \(more == 0 ? "never" : more == 1 ? "once" : "at most \(more) times")",
-              envQuestions.count == 1 && (mode == .ten ? boxes <= more : boxes == more) && (mode == .move || boxes == questions.count),
+        // The first pane grants project access. A moved tab approves its own files
+        // once, independently of the project, even with two failed move attempts.
+        let grants = mode == .move ? 2 : 1
+        check("env files once per scope (\(grants) total), another box \(more == 0 ? "never" : more == 1 ? "once" : "at most \(more) times")",
+              envQuestions.count == grants && (mode == .ten ? boxes <= more : boxes == more) && (mode == .move || boxes == questions.count),
               "env files \(envQuestions.count) times; \(questions)")
         check("no secret went to boat but in standard input or a command's variables", Wire.shared.leaks.isEmpty, Wire.shared.leaks.joined(separator: ", "))
         if !Wire.shared.refused.isEmpty { say("     kept from boat: \(Wire.shared.refused.joined(separator: "; "))") }

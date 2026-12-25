@@ -1,6 +1,80 @@
 import AppKit
 import SwiftUI
 
+struct CloudMoveIssue: Equatable {
+    var message: String
+    var login: MoveLogin? = nil
+    var project: CloudProject? = nil
+    var connecting = false
+    var loginPane: UUID?
+    var signedIn = false
+}
+
+/// Only the identity of the failed destination. Never retain a credential in session state.
+struct MoveLogin: Equatable {
+    let box: String
+    let kind: SessionKind
+    let account: String
+
+    func pane(_ shell: BoxShell) throws -> LaunchSpec {
+        var spec = LaunchSpec(label: "cloud-sign-in", kind: .shell, cwd: NSHomeDirectory())
+        spec.labelSource = .auto
+        spec.cloudLoginScript = try command(shell, id: spec.id)
+        return spec
+    }
+
+    /// Only navigate to a provider login page in the dedicated pane. No URL or code is persisted.
+    func page(in screen: String) -> URL? {
+        guard let login = BoxLogin(screen), let host = login.page.host?.lowercased(),
+              login.page.password == nil, login.page.port == nil else { return nil }
+        let path = login.page.path
+        switch kind {
+        case .claude:
+            guard ["claude.ai", "claude.com", "console.anthropic.com", "platform.claude.com"].contains(host),
+                  path == "/oauth/authorize" else { return nil }
+        case .codex:
+            guard host == "auth.openai.com", path == "/codex/device", login.code != nil else { return nil }
+        case .agy:
+            guard host == "accounts.google.com", path.hasPrefix("/o/oauth2/") else { return nil }
+        default: return nil
+        }
+        return login.page
+    }
+
+    private func command(_ shell: BoxShell, id: UUID) throws -> String {
+        guard CloudTransport.isSafePathPart(account), !shell.aliases.isEmpty else { throw MoveFailure("invalid cloud account or address") }
+        let sign = BoxSignIn(kind: kind, account: account, way: .box)
+        let status: String, login: String
+        switch kind {
+        case .claude: status = "claude auth status"; login = "claude auth login --claudeai"
+        case .codex: status = "codex login status"; login = "codex login --device-auth"
+        case .agy: status = "agy login --status"; login = "agy login --no-browser"
+        default: throw MoveFailure("this session has no cloud login")
+        }
+        var setup = "unset HT_SESSION_ID CLAUDE_CONFIG_DIR CODEX_HOME; "
+        if let home = sign.claudeHome { setup += "export CLAUDE_CONFIG_DIR=\"$HOME/\(home)\"; " }
+        if let home = sign.codexHome { setup += "export CODEX_HOME=\"$HOME/\(home)\"; " }
+        let name = sign.claudeHome == nil && sign.codexHome == nil ? "default" : account
+        let check = "\"$HOME/.tako/bin/\"\(status) >/dev/null 2>&1"
+        let remote = setup + "umask 077; mkdir -p /dev/shm/tako-signin || exit 1; "
+            + "exec 8>/dev/shm/tako-signin/login-\(kind.rawValue)-\(name); flock -w 90 8 || exit 1; "
+            + "\(check); case $? in 0) exit 0;; 1) echo '\(BoxSignIn.loginMarker)'; \"$HOME/.tako/bin/\"\(login) && \(check);; *) exit 1;; esac"
+        let ssh = shell.aliases.map { alias in
+            [shell.ssh, "-F", shell.configPath, "-tt", "-o", "BatchMode=yes", "-o", "ControlPath=none", alias, remote]
+                .map(shellQuote).joined(separator: " ")
+        }.reversed().reduce("") { next, command in
+            next.isEmpty ? command : command + " || { [ $? -eq 255 ] && " + next + "; }"
+        }
+        let hint = kind == .codex ? "Enter the device code in your browser." : "Paste the code from your browser into this pane."
+        let marker = "tako-login-\(id.uuidString)"
+        return "unset TAKO_CLOUD_LOGIN; clear; echo '\(kind.displayName) • Cloud sign-in'; "
+            + "echo '\(hint) You may need to sign in again after this box stops.'; echo 'If your browser does not open, follow the link below.'; "
+            + "if " + ssh + "; then printf '\\033]2;\(marker)-ok\\007'; echo 'Signed in. Choose Retry Move on the original session.'; "
+            + "else printf '\\033]2;\(marker)-failed\\007'; echo 'Sign-in incomplete. Choose Sign In on the original session to try again.'; fi; "
+            + "echo 'Press Return to close this pane.'; if [ -t 0 ]; then stty -echo; read -r reply; fi"
+    }
+}
+
 /// An agent's move as its card shows it.
 struct CloudMoveProgress: Equatable {
     var text: String
@@ -19,11 +93,9 @@ struct CloudMoveProgress: Equatable {
 extension SessionStore {
     private var moveJournal: MoveJournal { MoveJournal(directory: stateDirectory.appendingPathComponent("cloud")) }
 
-    /// Claude only: Codex asks which folder to use when a conversation comes from another one, and
-    /// agy hasn't been shown to find a copied conversation. Never a cloud agent's helper: it is there
-    /// for the Chrome on this Mac.
+    /// A Chrome helper belongs to the browser on this Mac.
     static func canMoveBetweenMachines(_ session: TerminalSession) -> Bool {
-        session.kind == .claude && !session.isSumi && !session.isChromeHelper && session.spec.agentSessionId.map(isSafeIdentifier) == true
+        !session.isSumi && !session.isChromeHelper && MoveConversation.supports(session.spec)
     }
 
     /// Waiting for an answer, on its way already, or gone.
@@ -34,15 +106,110 @@ extension SessionStore {
 
     // MARK: - Asking
 
-    func requestCloudMove(_ session: TerminalSession) {
-        guard Self.mayMoveNow(session), cloudMoves[session.id] == nil, !isMoveCutOff(session.id) else { NSSound.beep(); return }
-        Task { @MainActor [weak self, weak session] in
-            guard let self, let session else { return }
+    static func canOfferMove(_ session: TerminalSession, toCloud: Bool, connected: Bool) -> Bool {
+        connected && session.cloudMoveTarget == nil && session.spec.isCloud != toCloud && session.reachable && mayMoveNow(session)
+    }
+
+    func openMoveLogin(_ session: TerminalSession) {
+        guard let issue = session.cloudMoveIssue, let login = issue.login, let project = issue.project,
+              login.kind == session.kind, login.account == (session.spec.account ?? AgentAccount.defaultID),
+              !session.spec.isCloud, !isPhoneModeOn else { return }
+        if let id = issue.loginPane, let pane = sessions.first(where: { $0.id == id && $0.spec.cloudLoginScript != nil }) {
+            select(pane)
+            return
+        }
+        let loading = CloudMoveIssue(message: "Connecting for sign-in…", project: project, connecting: true)
+        session.cloudMoveIssue = loading
+        Task { @MainActor in
+            defer { if session.cloudMoveIssue == loading { session.cloudMoveIssue = issue } }
             do {
-                guard let (question, answer, yes) = try await self.askToMove(session) else { return }
+                let cloud = CloudSessions.shared
+                let endpoint = try await cloud.boxes.ensureRunning(project, .attach, fresh: true)
+                guard endpoint.boxID == login.box else { throw MoveFailure("the cloud box changed") }
+                let shell = try cloud.shellForLogin(endpoint)
+                let spec = try login.pane(shell)
+                guard !isPhoneModeOn, login.kind == session.kind, login.account == (session.spec.account ?? AgentAccount.defaultID),
+                      session.cloudMoveIssue == loading, sessions.contains(where: { $0 === session }) else { return }
+                session.cloudMoveIssue = issue
+                let pane = create(spec)
+                cloud.trackMoveLogin(pane.id, project: project)
+                session.cloudMoveIssue?.loginPane = pane.id
+                session.cloudMoveIssue?.message = "Finish signing in to \(login.kind.displayName) in the cloud sign-in pane."
+                watchMoveLogin(pane, for: session, login: login)
+            } catch {
+                if session.cloudMoveIssue == loading {
+                    session.cloudMoveIssue = CloudMoveIssue(message: "Sign-in unavailable. \(error). Retry Move to reconnect.")
+                }
+            }
+        }
+    }
+
+    private func watchMoveLogin(_ pane: TerminalSession, for session: TerminalSession, login: MoveLogin) {
+        Task { @MainActor [weak self, weak session, weak pane] in
+            var candidate: URL?
+            var opened = false
+            for _ in 0..<600 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, let pane, let session, session.cloudMoveIssue?.loginPane == pane.id,
+                      self.sessions.contains(where: { $0 === pane }) else { return }
+                guard !opened, !self.isPhoneModeOn, self.selected === pane else { continue }
+                let page = login.page(in: pane.surface.readViewport())
+                // Wait for wrapped links to finish rendering before opening one, once.
+                if let page, candidate == page {
+                    opened = true
+                    NSWorkspace.shared.open(page)
+                }
+                candidate = page
+            }
+        }
+    }
+
+    func finishMoveLogin(_ id: UUID, signedIn: Bool) {
+        for session in sessions where session.cloudMoveIssue?.loginPane == id {
+            guard var issue = session.cloudMoveIssue, let login = issue.login else { continue }
+            CloudSessions.shared.endMoveLogin(id)
+            issue.loginPane = nil
+            issue.signedIn = signedIn
+            issue.message = signedIn ? "\(login.kind.displayName) signed in. Retry Move to continue."
+                : "Sign-in incomplete. Choose Sign In to try again."
+            session.cloudMoveIssue = issue
+        }
+    }
+
+    func requestCloudMove(_ session: TerminalSession, toCloud: Bool) {
+        guard Self.canOfferMove(session, toCloud: toCloud, connected: CloudAvailability.shared.canMove) else { return }
+        guard Self.mayMoveNow(session), cloudMoves[session.id] == nil, !isMoveCutOff(session.id) else { NSSound.beep(); return }
+        let previous = session.cloudMoveIssue
+        let preferred = previous?.login?.kind == session.kind && previous?.login?.account == (session.spec.account ?? AgentAccount.defaultID)
+            ? previous?.project?.key : nil
+        session.cloudMoveIssue = nil
+        session.cloudMoveTarget = toCloud ? .toBox : .toMac
+        Task { @MainActor [weak self, weak session] in
+            guard let session else { return }
+            defer { if session.cloudMove == nil { session.cloudMoveTarget = nil } }
+            guard let self else { return }
+            let cloud = CloudAvailability.shared
+            await cloud.refresh()
+            guard cloud.canMove else {
+                session.cloudMoveIssue = CloudMoveIssue(message: "Cloud disconnected. Check Settings › Cloud, then retry.")
+                return
+            }
+            guard self.sessions.contains(where: { $0 === session }),
+                  session.spec.isCloud != toCloud, session.reachable, Self.mayMoveNow(session),
+                  self.cloudMoves[session.id] == nil else { return }
+            do {
+                guard let (question, answer, yes) = try await self.askToMove(session, preferred: preferred) else {
+                    session.cloudMoveIssue = previous
+                    return
+                }
+                guard self.sessions.contains(where: { $0 === session }), session.spec.isCloud != toCloud else {
+                    if toCloud { BoxPlaces.shared.givenUp(by: session.id) }
+                    return
+                }
                 self.startCloudMove(session, project: question.project, interrupting: answer == .interrupt, yes: yes)
             } catch {
                 let why = "\(error)"
+                session.cloudMoveIssue = CloudMoveIssue(message: MoveFailure.sentence(why))
                 self.report(UserFacingError(headline: "@\(session.label) can't move now.", detail: MoveFailure.sentence(why)))
             }
         }
@@ -50,18 +217,19 @@ extension SessionStore {
 
     /// Reads what would go, off the main thread, finds the box it would go to, and asks with that
     /// box's price. Nil at a no. `again`: why the user is asked once more.
-    func askToMove(_ session: TerminalSession, again: String? = nil) async throws -> (CloudMoveQuestion, CloudMoveQuestion.Answer, MoveYes)? {
+    func askToMove(_ session: TerminalSession, again: String? = nil, preferred: String? = nil) async throws -> (CloudMoveQuestion, CloudMoveQuestion.Answer, MoveYes)? {
         let spec = session.spec
         let sharing = sessions.filter { $0 !== session && $0.kind.isAgent && !$0.spec.isCloud && $0.spec.workPath == spec.workPath }.map { "@" + $0.label }
         var question = try await Task.detached { try CloudMoveQuestion.read(spec, sharing: sharing) }.value
         // The box a new agent would get, with the question a new one would ask when all are full.
         let placed = Date()
         if question.toBox {
-            guard let place = await place(spec) else { return nil }
+            guard let place = await place(spec, preferred: preferred) else { return nil }
             question.project.box = CloudProject.number(of: place.slot.key)
             if let note = place.note { session.record(.note, note) }
         }
         question.cost = await Self.cost(of: question.project)
+        question.movingKind = session.kind
         question.stops = Self.stoppedByMove(session)
         question.isWorking = session.state == .working
         question.losesChrome = question.toBox ? AgentBrowser.agentsMayUseOutsideChrome : chromeHelpers.isOn(session.id)
@@ -90,6 +258,8 @@ extension SessionStore {
                              places: places ?? CloudSessions.shared.movePlaces(mayStart: yes?.cost != nil, for: session.id), journal: moveJournal)
         move.usualMode = AppSettings.defaultMode
         cloudMoves[session.id] = move
+        session.cloudMoveIssue = nil
+        session.cloudMoveTarget = move.record.direction
         session.cloudMove = CloudMoveProgress(text: "Moving")
         session.record(.note, toBox ? "Moving to the cloud" : "Moving to this Mac")
         Task { @MainActor in
@@ -111,6 +281,7 @@ extension SessionStore {
                 if toBox { BoxPlaces.shared.givenUp(by: session.id) }
                 session.record(.note, "Not moved, it goes on \(place): \(why)" + (move.left.map { ". " + $0 } ?? ""))
                 if (error as? MoveFailure)?.isCancel != true {
+                    session.cloudMoveIssue = CloudMoveIssue(message: MoveFailure.sentence(why), login: (error as? MoveFailure)?.login, project: move.record.project)
                     self.report(UserFacingError(headline: "@\(session.label) is still \(place).", detail: MoveFailure.sentence(why)))
                 }
             }
@@ -138,8 +309,10 @@ extension SessionStore {
         guard let move = cloudMoves[session.id] else { return false }
         let isCopy = move.record.direction == .toBox ? overBridge : !overBridge
         // Under the same conversation: a CLI that didn't find it would have started a new one.
-        if isCopy, json["hook_event_name"] as? String == "SessionStart", json["session_id"] as? String == move.record.old.agentSessionId {
+        if isCopy, MoveConversation.resumed(move.record.old, event: json) {
             move.reportedIn()
+        } else if isCopy, overBridge, json["hook_event_name"] as? String == "SessionStart", json["agent_id"] == nil {
+            move.unmatchedStart()
         }
         return overBridge && !session.spec.isCloud
     }
@@ -154,6 +327,11 @@ extension SessionStore {
     func cloudMovesSettled(_ specs: [LaunchSpec]) -> [LaunchSpec] {
         let found = moveJournal.unfinished()
         found.unreadable.forEach { EventLog.record("error", "couldn't read the record of a move: \($0)") }
+        for record in found.records where record.direction == .toMac && (record.old.kind == .codex || record.old.kind == .agy) {
+            let root = AccountStore.shared.given(record.old.account, kind: record.old.kind).homeDirectory
+            do { try MoveHistoryLanding.recover(record, root: root) }
+            catch { EventLog.record("error", "Cloud move history needs recovery: \(error)") }
+        }
         movesCutOff = found.records
         guard !found.records.isEmpty else { return specs }
         let homes = Dictionary(found.records.map { ($0.session, $0.home) }, uniquingKeysWith: { $1 })
@@ -224,7 +402,7 @@ final class SessionMover: MovingAgent {
         var project = project
         if toBox, !yes.holdsPlace(now: Date()) {
             yes.placed = Date()
-            guard let place = await store.place(session.spec) else { throw MoveFailure("its project has no box for it any more") }
+            guard let place = await store.place(session.spec, preferred: project.key) else { throw MoveFailure("its project has no box for it any more") }
             project.box = CloudProject.number(of: place.slot.key)
         }
         guard let why = yes.lapsed(for: await SessionStore.cost(of: project), now: Date()) else {
@@ -236,7 +414,7 @@ final class SessionMover: MovingAgent {
             throw MoveFailure("\(why), and in Phone Mode nobody is at the Mac to say it again. Move it again when you are back")
         }
         show("Waiting for your answer: move it now?", holdsKeys: false)
-        guard let (question, answer, newYes) = try await store.askToMove(session, again: why) else {
+        guard let (question, answer, newYes) = try await store.askToMove(session, again: why, preferred: project.key) else {
             throw MoveFailure("you didn't want to move it any more", isCancel: true)
         }
         self.yes = newYes
@@ -297,6 +475,18 @@ final class SessionMover: MovingAgent {
         return PromptScreen.claudeMode(screen.split(separator: "\n").suffix(5).joined(separator: "\n"))
     }
 
+    func trustCloudFolder(_ folder: String, repository: Bool) async -> Bool {
+        guard !store.isPhoneModeOn, store.confirmHandler != nil else { return false }
+        if repository {
+            return await store.confirmedUnlessCancelled("Trust this cloud repository in \(session.kind.displayName)?",
+                "\(folder)\n\nThis applies to the entire repository, including its worktrees. Claude can read, edit and run files there. Project settings and hooks can run code automatically.",
+                buttons: (allow: "Trust Repository", deny: "Keep on Mac"))
+        }
+        return await store.confirmedUnlessCancelled("Trust this cloud folder in \(session.kind.displayName)?",
+            "\(folder)\n\nThe agent can read, edit and run files there. Project settings can run code automatically. Trust only a folder you recognize.",
+            buttons: (allow: "Trust Folder", deny: "Keep on Mac"))
+    }
+
     func mayRunHere(_ found: MoveTrust.Found) async -> Bool {
         await store.confirmedUnlessCancelled(CloudMoveQuestion.trustTitle(session.label), CloudMoveQuestion.trustText(found))
     }
@@ -334,6 +524,7 @@ struct CloudMoveQuestion: Sendable {
     var cost: CloudStart?
     var stops: [String] = []
     var isWorking = false
+    var movingKind: SessionKind = .claude
     /// It can use the user's own Chrome where it is now.
     var losesChrome = false
     /// Why a yes that was given doesn't count any more.
@@ -363,10 +554,13 @@ struct CloudMoveQuestion: Sendable {
                 + ", and the whole conversation, which can hold secrets the agent has read.")
             lines.append("Stays here: stashes, other branches and files git ignores" + (work.leftOut.isEmpty ? "" : ", and \(LeftOut.list(work.leftOut))") + ".")
         } else {
+            if movingKind == .agy {
+                lines.append("Antigravity sends a brief verification prompt to check the resumed conversation.")
+            }
             lines.append("Its commits, uncommitted changes and whole conversation come along, into a new folder and branch here, and so do its stashes and other unpushed branches, as branches. Files git ignores stay on the box.")
             lines.append("Code and a conversation from the box will then run on this Mac, with your files and sign-ins in reach. "
                 + "It may do no more without asking than it could here before, or than your own new agents can.")
-            lines.append("Tako asks again if files that Claude or git loads or runs by itself aren't what this Mac has, or if a command in your settings could run such a file. \(Self.notFollowed)")
+            lines.append("Tako asks again if files that the agent or git loads or runs by itself aren't what this Mac has, or if a command in your settings could run such a file. \(Self.notFollowed)")
         }
         lines.append("Commands and dev servers it has running, and subagents that haven't finished, end here and don't come along."
             + (stops.isEmpty ? "" : " Now that is \(stops.joined(separator: " and "))."))
@@ -379,7 +573,13 @@ struct CloudMoveQuestion: Sendable {
             lines.append(toBox ? "It can't use your own Chrome from the box, unless you let it there from its card."
                 : "Its helper in your own Chrome closes.")
         }
-        if toBox { lines.append("Its folder here stays as it is.") }
+        if toBox {
+            lines.append("Tako installs dependencies on the box for supported Node, Python, Go and Rust projects. Install scripts can run code and access credentials there. Only move projects you trust.")
+            lines.append("Its folder here stays as it is. Tako removes temporary env files when the tab closes and checks saved agent logins before stopping the box. Offline cleanup may fail. History and older snapshots can remain.")
+            if movingKind == .agy {
+                lines.append("Antigravity needs a sign-in on the box and sends a brief verification prompt to resume the conversation.")
+            }
+        }
         if let cost { lines.append(cost.note) }
         return lines.joined(separator: "\n\n")
     }
@@ -401,7 +601,7 @@ struct CloudMoveQuestion: Sendable {
         }
         var parts: [String] = []
         if !found.files.isEmpty {
-            parts.append("Claude or git follows, loads or runs these by itself, as you and without asking, and they aren't what this Mac has:\n\n" + list(MoveTrust.byRisk(found.files), "file"))
+            parts.append("Your agent or git follows, loads or runs these by itself, as you and without asking, and they aren't what this Mac has:\n\n" + list(MoveTrust.byRisk(found.files), "file"))
         }
         if !found.commands.isEmpty {
             // One of the user's own can have a key in it, which needn't be on the screen.
@@ -433,19 +633,17 @@ struct CloudMoveQuestion: Sendable {
 /// The card menu's items for moving an agent between this Mac and its project's box.
 struct CloudMoveItems: View {
     @ObservedObject var session: TerminalSession
+    @ObservedObject private var cloud = CloudAvailability.shared
 
     var body: some View {
-        if let store = session.store, SessionStore.canMoveBetweenMachines(session) {
+        if let store = session.store, session.kind.isAgent, !session.isSumi, !session.isChromeHelper {
+            Button("Move to Cloud…") { store.requestCloudMove(session, toCloud: true) }
+                .disabled(!SessionStore.canOfferMove(session, toCloud: true, connected: cloud.canMove))
+            Button("Move to This Mac…") { store.requestCloudMove(session, toCloud: false) }
+                .disabled(!SessionStore.canOfferMove(session, toCloud: false, connected: cloud.canMove))
             if session.cloudMove != nil {
                 Button("Stop Moving") { store.cloudMoves[session.id]?.cancel() }
                     .disabled(store.cloudMoves[session.id]?.canCancel != true)
-            } else if session.spec.isCloud {
-                Button("Move to This Mac…") { store.requestCloudMove(session) }
-                    .disabled(!SessionStore.mayMoveNow(session))
-            } else if CloudAvailability.shared.hasKey || CloudSettings.anyCloud {
-                Button("Move to Cloud…") { store.requestCloudMove(session) }
-                    .disabled(!SessionStore.mayMoveNow(session))
-                    .help("Continue this agent on the project's cloud box, with its conversation and its work")
             }
         }
     }

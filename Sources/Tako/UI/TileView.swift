@@ -381,24 +381,29 @@ struct TileHeaderSnapshot: Equatable {
     let delegation: String?
     /// Set on a cloud agent's browser.
     let cloudMark: String?
+    let cloudBadge: CloudSessionStatus?
+    let moveIssue: CloudMoveIssue?
 
     @MainActor init(session: TerminalSession) {
         overlap = session.overlapBadge
         delegation = session.delegation?.help
         cloudMark = session.cloudMark
+        cloudBadge = session.cloudBadge
+        moveIssue = session.cloudMoveTarget == nil ? session.cloudMoveIssue : nil
         label = session.label
         kind = session.kind
         state = session.state
         stateChangedAt = session.stateChangedAt
-        statusWord = session.statusWord
+        statusWord = session.state.needsAttention ? session.statusWord
+            : (session.cloudMoveStep ?? moveIssue?.message ?? session.statusWord)
         ports = session.ports
         boxPorts = session.boxPorts
         asleep = session.isAsleep
-        finished = session.finishedUnseen
+        finished = session.cloudMoveTarget == nil && moveIssue == nil && session.finishedUnseen
         if case .needsInput(let reason) = session.state {
             summary = session.pendingRequest ?? reason
         } else {
-            summary = session.kind.isAgent ? (session.agentStatus ?? session.summary) : session.foregroundProcess
+            summary = session.cloudMoveStep ?? moveIssue?.message ?? (session.kind.isAgent ? (session.agentStatus ?? session.summary) : session.foregroundProcess)
         }
     }
 }
@@ -448,10 +453,11 @@ struct TileHeader: View {
                 .truncationMode(.middle)
                 .layoutPriority(1)
                 .help(snapshot.label)
+            if let badge = snapshot.cloudBadge { CloudSessionBadge(status: badge, compact: compact) }
             if !compact, let summary = snapshot.summary {
                 Text(summary)
                     .font(Typeface.caption)
-                    .foregroundStyle(snapshot.state.needsAttention ? Palette.attention : Tone.faint)
+                    .foregroundStyle(snapshot.state.needsAttention ? Palette.attention : (snapshot.moveIssue?.signedIn == true ? Palette.running : (snapshot.moveIssue != nil ? Palette.attention : Tone.faint)))
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -459,6 +465,16 @@ struct TileHeader: View {
             // Narrow tiles keep the name: the pill shrinks to its glyph before the label truncates.
             if snapshot.state.needsAttention {
                 StatusPill(text: "Needs you", symbol: AgentState.needsInput("").glyph, tint: Palette.attention, iconOnly: compact)
+            } else if let issue = snapshot.moveIssue {
+                if issue.signedIn {
+                    StatusPill(text: "Signed in", symbol: "checkmark.circle.fill", tint: Palette.running, iconOnly: compact)
+                        .help(issue.message)
+                } else if issue.connecting {
+                    ProgressView().controlSize(.mini).help(issue.message)
+                } else {
+                    StatusPill(text: issue.login == nil ? "Move failed" : "Sign-in needed", symbol: "exclamationmark.triangle.fill", tint: Palette.attention, iconOnly: compact)
+                        .help(issue.message + " Open the session in the sidebar for options.")
+                }
             } else if snapshot.finished {
                 StatusPill(text: "Done", symbol: "checkmark.circle.fill", tint: Palette.running, iconOnly: compact)
             }
@@ -477,7 +493,7 @@ struct TileHeader: View {
                 BrowserDriverBadge(label: snapshot.label)
             } else if hovering || compact {
                 controls(compact: compact)
-            } else if !snapshot.state.needsAttention && !snapshot.finished {
+            } else if !snapshot.state.needsAttention && !snapshot.finished && snapshot.cloudBadge?.moving != true && snapshot.moveIssue == nil {
                 // The pill already says it; the glyph would repeat it.
                 StateGlyph(state: snapshot.state, done: snapshot.statusWord == "Done", asleep: snapshot.asleep)
                     .help(snapshot.asleep ? "Asleep · type or send a message to wake it" : snapshot.statusWord)
@@ -507,7 +523,7 @@ struct TileHeader: View {
         }
         .help("Drag to move · double-click to zoom")
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(snapshot.label), \(snapshot.cloudMark.map { $0 + ", " } ?? "")\(snapshot.statusWord)\(model.focused ? ", focused" : "")")
+        .accessibilityLabel("\(snapshot.label), \((snapshot.cloudMark ?? snapshot.cloudBadge?.label).map { $0 + ", " } ?? "")\(snapshot.statusWord)\(model.focused ? ", focused" : "")")
     }
 
     @ViewBuilder private func controls(compact: Bool) -> some View {

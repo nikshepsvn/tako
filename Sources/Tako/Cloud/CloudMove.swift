@@ -22,6 +22,7 @@ protocol MovingAgent: AnyObject {
     /// Asks the user whether an agent may start here with what `MoveTrust` found. The question goes away
     /// when the task is cancelled.
     func mayRunHere(_ found: MoveTrust.Found) async -> Bool
+    func trustCloudFolder(_ folder: String, repository: Bool) async -> Bool
     /// Ends the process in the pane, and returns once it is gone. For a cloud agent that is only
     /// the pane's connection: the agent stays on its box.
     func endPane() async
@@ -46,13 +47,16 @@ struct MovePlaces {
     var leave: (CloudProject) -> Void
     /// One command through the provider's API.
     var run: (CloudProject, String, [String: String]) async throws -> BoxCommandResult
+    /// A shared sign-in also requires the destination plan for the final consent check.
+    var preflight: (SessionKind, BoxSignIn?, CloudSessionPlan?) async throws -> Void
     /// The clone, the agent's folder, env files and `work` on the box, and no agent started. Throws
     /// when it isn't signed in there.
     var fill: (CloudSessionPlan, LocalWork, BoxSignIn?) async throws -> BoxCommandResult
     /// Starts the agent on the box, which may reach Tako from then on.
     var start: (CloudSessionPlan, BoxSignIn?) async throws -> Void
     /// Ends the box's copy, now or as soon as the box can be reached.
-    var end: (CloudSessionPlan) async -> Void
+    var end: (CloudSessionPlan, _ failedOutbound: Bool) async -> Void
+    var cancelSessionEnv: (UUID) -> Void
     /// Takes away what a move that failed had put or packed on the box, unless there is work in it. When
     /// the box can't be asked it is tried again once it is reached.
     var undo: (MoveRecord, [String: String]) async -> MoveBoxes.Left
@@ -67,9 +71,14 @@ struct MoveHistory: Sendable {
     var root: URL
     /// Paths under `root`, the transcript last; empty when there is none.
     var items: [String]
+    var database = false
 
     /// The transcript's hash right now. Blocking.
-    var talk: String? { items.last.flatMap { try? Data(contentsOf: root.appendingPathComponent($0)) }.map(CarryParcel.hex) }
+    var talk: String? {
+        guard let item = items.last else { return nil }
+        let url = root.appendingPathComponent(item)
+        return try? CarryParcel.hex(database ? MoveConversation.snapshot(url) : Data(contentsOf: url))
+    }
 }
 
 /// Takes one agent from this Mac to its project's box or back, with its conversation, its commits
@@ -96,6 +105,41 @@ final class CloudMove {
     /// The box is held up for this move, and it isn't there yet: boat can make a start wait.
     private var isAtBox = false, isReaching = false
     private var heard = false
+    private var unmatchedTrustPrompt = false
+    // Keep diagnostics bounded even when a command returns unexpected text.
+    private enum Startup: String {
+        case pending, missing, dead, trust, resume, onboarding, auth, channel, error, interaction
+        case paneUnavailable, captureUnavailable, noHook, queued, hookSeen, checkFailed, wrongConversation
+    }
+    private var startup: Startup?
+    private var startupChecks = 0
+    private var mismatchedStart = false
+
+    func unmatchedStart() {
+        guard record.step == .starting, !heard else { return }
+        mismatchedStart = true
+        recordStartup(.wrongConversation)
+    }
+
+    private func recordStartup(_ value: Startup) {
+        guard startup != value else { return }
+        startup = value
+        EventLog.record("cloud-move", session: record.session.uuidString, value.rawValue,
+                        fields: ["agent": record.old.kind.rawValue, "check": startupChecks])
+    }
+
+    private var startupDetail: String {
+        switch startup {
+        case .paneUnavailable: return "Tako couldn't locate the cloud terminal"
+        case .captureUnavailable: return "Tako couldn't inspect the cloud terminal"
+        case .checkFailed: return "The cloud startup check failed"
+        case .noHook: return "The terminal is open but no agent event was recorded on the box"
+        case .queued: return "Agent events are waiting on the box for delivery to this Mac"
+        case .hookSeen: return "The box recorded an event but this Mac hasn't confirmed the conversation"
+        case .wrongConversation: return "The cloud agent reported a different or missing conversation ID"
+        default: return "Waiting for \(record.old.kind.displayName) to confirm the conversation"
+        }
+    }
     /// The user's answer about the box's files, once there is one.
     private var mayRun: Bool?
     /// Whether a box can copy the project, once that is known.
@@ -123,6 +167,7 @@ final class CloudMove {
     func cancel() {
         guard canCancel else { return }
         isCancelled = true
+        places.cancelSessionEnv(record.session)
         // Nobody wants the box for this any more, so a start that waits its turn isn't made.
         if isReaching {
             agent.show("Stopping the move", holdsKeys: true)
@@ -236,12 +281,96 @@ final class CloudMove {
         return result.stdout
     }
 
-    private func waitForCopy() async throws {
+    private func checkCloudTrust(_ plan: CloudSessionPlan) async throws {
+        guard let path = plan.worktreePath else { throw MoveFailure("the cloud agent asked to trust an unknown folder") }
+        var env = ["TAKO_SESSION": plan.tmuxSession, "TAKO_MOVE_KIND": record.old.kind.rawValue,
+                   "TAKO_REPO_NAME": plan.projectName, "TAKO_WT_PATH": path]
+        guard let response = try? await command(MoveScripts.folderQuestion, env), !heard,
+              let parts = MoveScripts.answer("trust", in: response), let digest = parts.first,
+              parts.count == 2, let scope = parts.last,
+              scope == "folder" || (scope == "repository" && record.old.kind == .claude),
+              digest.count == 64, digest.allSatisfy(\.isHexDigit) else {
+            guard !heard else { return }
+            if unmatchedTrustPrompt {
+                throw MoveFailure("the cloud folder prompt didn't match this worktree. No approval was sent")
+            }
+            unmatchedTrustPrompt = true
+            agent.show("Checking the cloud folder approval prompt", holdsKeys: true)
+            return
+        }
+        unmatchedTrustPrompt = false
+        let repository = scope == "repository"
+        let root = "~/work/\(plan.projectName)"
+        let target = repository ? root : root + "/" + path
+        agent.show(repository ? "Waiting for repository approval" : "Waiting for folder approval", holdsKeys: true)
+        mayRun = nil
+        let question = Task { mayRun = await agent.trustCloudFolder(target, repository: repository) }
+        let began = now()
+        while mayRun == nil, !heard, now().timeIntervalSince(began) < MoveYes.lasts { await pause(0.5) }
+        defer { question.cancel() }
+        guard !heard else { return }
+        guard mayRun == true else {
+            throw MoveFailure(repository ? "the cloud repository wasn't approved" : "the cloud folder wasn't approved")
+        }
+        env["TAKO_CONFIRM"] = digest
+        let result = try await command(MoveScripts.folderQuestion, env)
+        if !heard && MoveScripts.answer("confirmed", in: result) != [scope] {
+            throw MoveFailure("the \(scope) prompt changed before Tako could confirm it. No approval was sent")
+        }
+        agent.show("Waiting for the cloud agent", holdsKeys: true)
+    }
+
+    private func inspectStartup(_ plan: CloudSessionPlan) async throws {
+        let env = ["TAKO_SESSION": plan.tmuxSession, "TAKO_PROBE_ID": plan.sessionID]
+        startupChecks += 1
+        guard let answer = try? await command(MoveScripts.startupStatus, env), !heard,
+              let raw = MoveScripts.answer("startup", in: answer)?.first, let status = Startup(rawValue: raw) else {
+            if !heard && !mismatchedStart { recordStartup(.checkFailed) }
+            return
+        }
+        if !mismatchedStart { recordStartup(status) }
+        let name = record.old.kind.displayName
+        switch status {
+        case .trust: try await checkCloudTrust(plan)
+        case .interaction: throw MoveFailure("\(name) is waiting for an unrecognized startup choice on the cloud box. Tako sent no input")
+        case .missing, .dead: throw MoveFailure("\(name) exited on the cloud box before resuming the conversation")
+        case .resume: throw MoveFailure("\(name) couldn't find the transferred conversation on the cloud box")
+        case .onboarding: throw MoveFailure("\(name) is waiting for initial setup. Complete setup in a cloud agent on this box, then retry")
+        case .channel: throw MoveFailure("Claude Code is waiting for channel approval on the cloud box. Turn off development channels or complete setup there before retrying")
+        case .error: throw MoveFailure("\(name) displayed a startup error on the cloud box before it could resume")
+        case .auth: throw MoveFailure("\(name) requested sign-in again during startup. Check the cloud account and retry")
+        default: break
+        }
+    }
+
+    private func waitForCopy(on plan: CloudSessionPlan? = nil) async throws {
+        var nextCheck = 3.0
         var waited = 0.0, asked: Date?
+        var lastUpdate = 0.0
         while !heard {
-            guard waited < patience else { throw MoveFailure("the agent didn't report in at its new place within \(Int(patience)) seconds") }
+            if waited >= patience {
+                let why = "the agent didn't report in at its new place within \(Int(patience)) seconds"
+                guard plan != nil else { throw MoveFailure(why) }
+                EventLog.record("cloud-move", session: record.session.uuidString, "timeout",
+                                fields: ["lastCheck": startup?.rawValue ?? "none", "checks": startupChecks])
+                throw MoveFailure(why + ". " + startupDetail)
+            }
+            let before = now()
             await pause(0.5)
-            guard agent.needsUser else { (waited, asked) = (waited + 0.5, nil); continue }
+            if let plan, !heard, waited >= nextCheck {
+                try await inspectStartup(plan)
+                nextCheck = min(nextCheck * 2, nextCheck + 20)
+            }
+            guard agent.needsUser else {
+                if !heard, waited - lastUpdate >= 5 {
+                    lastUpdate = waited
+                    agent.show("\(startupDetail) · \(Int(waited))s", holdsKeys: true)
+                }
+                // Include slow provider calls, while excluding time spent answering folder trust.
+                let elapsed = now().timeIntervalSince(before)
+                (waited, asked) = (waited + max(0.5, min(elapsed, 7)), nil)
+                continue
+            }
             let since = asked ?? now()
             asked = since
             // The box is paid for meanwhile. By the clock, so that a Mac that slept counts too.
@@ -270,16 +399,20 @@ final class CloudMove {
     /// Neither copy may have done anything since the conversation was packed: a background command
     /// that ends, say, wakes an agent that was at rest, and its turn would be lost.
     private func stillAsPacked(_ folder: String, _ parcel: MoveParcel, _ history: MoveHistory) async throws {
-        let now = try await Task.detached { (work: try MoveParcel.work(folder), talk: history.talk) }.value
-        guard now.work.commit == parcel.work.commit, now.work.tree == parcel.work.tree else {
+        let now = try await Task.detached {
+            let work = try MoveParcel.work(folder)
+            let index = try MoveGit.indexState(folder, commit: work.commit)
+            return (work: work, index: CarryParcel.hex(index), talk: history.talk)
+        }.value
+        guard now.work.commit == parcel.work.commit, now.work.tree == parcel.work.tree, now.index == parcel.localIndex else {
             throw MoveFailure("files in \(abbreviateHome(folder)) changed while it was moving. Stop what is writing there, then move it again")
         }
         guard now.talk == parcel.talk else { throw MoveFailure("the agent went on working while it was moving") }
     }
 
-    private func stillAsPacked(on env: [String: String], at: [String], talk: String) async throws {
+    private func stillAsPacked(on env: [String: String], at: [String], staged: String, talk: String) async throws {
         let now = try await command(MoveScripts.look, env)
-        guard MoveScripts.answer("at", in: now) == at else {
+        guard MoveScripts.answer("at", in: now) == at, MoveScripts.answer("staged", in: now) == [staged] else {
             throw MoveFailure("files on the box changed while it was moving. Stop what is writing there, then move it again")
         }
         guard MoveScripts.answer("talk", in: now) == [talk] else { throw MoveFailure("the agent went on working while it was moving") }
@@ -291,8 +424,8 @@ final class CloudMove {
     }
 
     private func conversation() throws -> String {
-        guard record.old.kind == .claude, let id = record.old.agentSessionId, isSafeIdentifier(id) else {
-            throw MoveFailure("only a Claude agent with a conversation can move")
+        guard MoveConversation.supports(record.old), let id = record.old.agentSessionId else {
+            throw MoveFailure("this agent needs a supported saved conversation to move")
         }
         return id
     }
@@ -301,41 +434,79 @@ final class CloudMove {
 
     private func toBox() async throws -> LaunchSpec {
         let old = record.old, folder = old.workPath, project = record.project
-        try enter(.packing, "Packing its work and conversation")
-        let id = try conversation(), history = await places.history(old)
-        let parcel = try await Task.detached { try MoveParcel.pack(folder: folder, id: id, items: history.items, root: history.root) }.value
-
-        try enter(.sending, "Reaching the cloud box")
+        let id = try conversation()
+        try enter(.packing, "Connecting to the cloud box")
         defer { leave() }
-        let shell = try await reach("Reaching the cloud box")
-        let taken = Set(try await command(MoveScripts.names, ["TAKO_REPO_NAME": project.name]).split(separator: "\n").map(String.init))
+        let shell = try await reach("Checking \(old.kind.displayName) sign-in")
+        try stillAtRest()
+        if isCancelled { throw MoveFailure("you stopped the move", isCancel: true) }
+        if signIn?.way != .sent { try await places.preflight(old.kind, signIn, nil) }
+        try enter(.packing, "Packing work and conversation")
+        // Folder discovery and packing have no dependency on each other.
+        async let names = command(MoveScripts.names, ["TAKO_REPO_NAME": project.name])
+        let history = await places.history(old)
+        let parcel = try await Task.detached { try MoveParcel.pack(folder: folder, id: id, items: history.items, root: history.root, database: history.database) }.value
+        let taken = Set(try await names.split(separator: "\n").map(String.init))
         let new = Self.onBox(old, project: project, branch: parcel.work.branch, taken: taken)
-        let plan = try await places.plan(new)
+        var plan = try await places.plan(new)
+        if signIn?.way == .sent {
+            try enter(.packing, "Checking the shared \(old.kind.displayName) sign-in")
+            try await places.preflight(old.kind, signIn, plan)
+        }
+        try enter(.sending, "Preparing the cloud workspace")
+        if old.kind == .claude {
+            // A move must never fall back to creating a fresh conversation with the old ID.
+            plan.firstCommand = RemoteAgentCommand.line(for: new, resume: true, task: nil, requireResume: true)
+        }
+        if old.kind == .agy {
+            // SessionStart fires on the first prompt. Only the initial launcher gets this.
+            plan.firstCommand = plan.command + " -i " + shellQuote(MoveConversation.verification)
+        }
         record.new = new
         record.notice = Self.notice(toBox: parcel, from: folder, plan: plan, continues: wasInterrupted)
         record.copied = plan.worktreePath.map {
             .init(path: $0, branch: plan.worktreeBranch ?? "", commit: parcel.work.commit, tree: parcel.work.tree, talk: parcel.talk, claudeHome: signIn?.claudeHome)
         }
         do {
-            try enter(.sending, "Sending its work and conversation")
-            let env = MoveScripts.environment(plan, signIn, talk: id, sum: CarryParcel.hex(parcel.data))
+            var env = MoveScripts.environment(plan, signIn, talk: id, sum: CarryParcel.hex(parcel.data))
+            if let previous = old.returnedConversation, previous.session == old.id, previous.conversation == id,
+               previous.kind == old.kind, previous.box == project.key {
+                env["TAKO_PREVIOUS_TALK"] = previous.talk
+                env["TAKO_PREVIOUS_ROLLOUT"] = previous.rollout
+            }
+            if old.kind == .codex, let item = history.items.last {
+                let name = (item as NSString).lastPathComponent
+                guard name.range(of: "^rollout-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-\(id)[.]jsonl$", options: .regularExpression) != nil else {
+                    throw MoveFailure("Codex's rollout filename wasn't recognized")
+                }
+                env["TAKO_ROLLOUT"] = name
+                record.copied?.rollout = name
+            }
+            try enter(.sending, "Syncing project files and approved settings")
             let filled = try await places.fill(plan, parcel.work, signIn)
             guard filled.succeeded, BoxBootstrap.said("carried-work", in: filled.stdout), BoxBootstrap.said("held", in: filled.stdout) else {
                 let why = BoxBootstrap.notes(in: filled.stdout).first { $0.contains("work isn't on the box") } ?? filled.stderr.split(separator: "\n").last.map(String.init)
                 throw MoveFailure(BoxText.printable(why ?? "its work didn't arrive on the box"))
             }
+            agent.show("Sending conversation and staged changes", holdsKeys: true)
             try await Task.detached { try shell.put(parcel.data, session: plan.tmuxSession) }.value
+            agent.show("Installing dependencies and checking the cloud copy", holdsKeys: true)
             let answer = try await command(MoveScripts.receive, env)
             guard MoveScripts.answer("at", in: answer) == [parcel.work.commit, parcel.work.tree], MoveScripts.answer("staged", in: answer) == [parcel.staged],
                   MoveScripts.answer("talk", in: answer) == [parcel.talk] else {
                 throw MoveFailure("what arrived on the box isn't what this Mac has")
             }
             try await stillAsPacked(folder, parcel, history)
-            try journal.remember(MoveLeft(commit: parcel.work.commit, mode: agent.mode ?? old.options?.mode), of: record.session)
+            try journal.remember(MoveLeft(commit: parcel.work.commit, mode: agent.mode ?? old.options?.mode, talk: parcel.talk), of: record.session)
             try stillAtRest()
             try enter(.starting, "Starting it on the box")
             try await places.start(plan, signIn)
-            try await waitForCopy()
+            try await waitForCopy(on: plan)
+            let live = try await command(MoveScripts.liveCopy, env)
+            guard MoveScripts.answer("at", in: live) == [parcel.work.commit, parcel.work.tree],
+                  MoveScripts.answer("staged", in: live) == [parcel.staged] else {
+                throw MoveFailure("the cloud checkout changed while the agent started")
+            }
             try await stillAsPacked(folder, parcel, history)
             try stillAtRest()
             try enter(.switched, "Ending it on this Mac")
@@ -343,7 +514,7 @@ final class CloudMove {
             throw error
         } catch {
             places.letGo(record.session)
-            await places.end(plan)
+            await places.end(plan, !isCancelled)
             left = record.words(for: await places.undo(record, MoveScripts.environment(plan, signIn, talk: id)))
             throw error
         }
@@ -357,7 +528,7 @@ final class CloudMove {
     // MARK: - Back to this Mac
 
     private func toMac() async throws -> LaunchSpec {
-        let old = record.old, project = record.project, id = try conversation()
+        let old = record.old, id = try conversation()
         try enter(.packing, "Packing its work and conversation on the box")
         defer { leave() }
         let shell = try await reach("Packing its work and conversation on the box")
@@ -399,7 +570,20 @@ final class CloudMove {
             try MoveLanding.fetchBase(of: at[0], scratch, root: project.root)
         }.value
         let mode = PermissionMode.home(from: agent.mode ?? old.options?.mode, left: left?.mode, usual: usualMode)
-        let new = await Task.detached { Self.onMac(old, root: project.root, mode: mode) }.value
+        let rollout = MoveScripts.answer("rollout", in: packed)?.first
+        var pinned = env
+        if old.kind == .codex {
+            guard let rollout else { throw MoveFailure("the box did not identify its Codex session file") }
+            pinned["TAKO_ROLLOUT"] = rollout
+        }
+        let new = await Task.detached {
+            var local = Self.onMac(old, root: project.root, mode: mode)
+            if old.kind != .claude {
+                local.returnedConversation = ReturnedConversation(session: old.id, conversation: id, kind: old.kind,
+                                                               box: project.key, talk: talk, rollout: rollout)
+            }
+            return local
+        }.value
         let history = await places.history(new), found = try MoveExtra.read(packed)
         let extras = await Task.detached { MoveExtra.placed(found, root: project.root, agent: new) }.value
         let landing = MoveLanding(root: project.root, path: new.workPath, branch: new.worktreeBranch ?? "", commit: at[0], tree: at[1], staged: staged, extras: extras, limits: limits)
@@ -411,21 +595,26 @@ final class CloudMove {
         try enter(.sending, "Bringing its work and conversation here")
         try await Task.detached { try landing.land(scratch) }.value
         var isOut = false
+        var placed: MoveHistoryLanding?
         do {
             let foreign = try await Task.detached { try MoveTrust.found(in: landing.aside, known: known, project: project.root, account: history.root) }.value
             if !foreign.isEmpty {
                 try await ask(foreign)
                 agent.show("Bringing its conversation here", holdsKeys: true)
             }
-            try await Task.detached {
+            placed = try await Task.detached { () throws -> MoveHistoryLanding? in
                 try landing.settle()
                 try GitPrograms(at: new.workPath).filter(new.workPath)
+                if new.kind != .claude {
+                    return try MoveHistoryLanding.place(scratch, spec: new, history: history, talk: talk, original: left?.talk, rollout: rollout)
+                }
                 for copy in MoveTalk.others(id: id, workFolder: new.workPath, root: history.root) { try MoveTalk.setAside(copy) }
                 guard try MoveTalk.place(scratch, id: id, workFolder: new.workPath, root: history.root) == talk else {
                     throw MoveFailure("the conversation that arrived isn't what the box has")
                 }
+                return nil
             }.value
-            try await stillAsPacked(on: env, at: at, talk: talk)
+            try await stillAsPacked(on: pinned, at: at, staged: staged, talk: talk)
             try stillAtRest()
             try enter(.starting, "Starting it on this Mac")
             isOut = true
@@ -433,7 +622,7 @@ final class CloudMove {
             places.letGo(record.session)
             agent.relaunch(as: new)
             try await waitForCopy()
-            try await stillAsPacked(on: env, at: at, talk: talk)
+            try await stillAsPacked(on: pinned, at: at, staged: staged, talk: talk)
             try enter(.switched, "Ending it on the box")
         } catch let error as Crash {
             throw error
@@ -443,14 +632,20 @@ final class CloudMove {
                 agent.relaunch(as: old)
             }
             // Nobody worked in it: what is there is still on the box. Its conversation is kept aside.
-            stays = await Task.detached {
+            stays = await Task.detached { [placed] in
                 let stays = landing.undo()
+                if new.kind != .claude {
+                    do { try placed?.rollback() }
+                    catch { return [stays, "Local conversation needs recovery: \(error)"].compactMap { $0 }.joined(separator: ". ") }
+                    return stays
+                }
                 for copy in MoveTalk.others(id: id, workFolder: "", root: history.root) { try? MoveTalk.setAside(copy) }
                 return stays
             }.value
             throw error
         }
-        await places.end(plan)
+        if let placed { await Task.detached { try? placed.commit() }.value }
+        await places.end(plan, false)
         journal.forgetLeft(record.session)
         return new
     }
@@ -469,7 +664,9 @@ final class CloudMove {
     /// The agent as it is on the box: in a worktree of its own, on its own branch if it had one.
     nonisolated static func onBox(_ old: LaunchSpec, project: CloudProject, branch: String?, taken: Set<String>) -> LaunchSpec {
         var new = old
+        new.returnedConversation = nil
         new.cloud = true
+        new.sessionEnv = true
         new.cloudBox = project.key
         new.asleep = nil
         new.cwd = project.root
@@ -497,6 +694,7 @@ final class CloudMove {
     nonisolated static func onMac(_ old: LaunchSpec, root: String, mode: PermissionMode) -> LaunchSpec {
         var new = old
         new.cloud = false
+        new.sessionEnv = nil
         new.cloudBox = nil
         new.options = old.options ?? AgentOptions()
         new.options?.mode = mode
@@ -521,7 +719,7 @@ final class CloudMove {
                          + "Commits, staged and unstaged changes and new files came along and were checked. Paths from before the move don't exist here."]
         if !parcel.work.leftOut.isEmpty { lines.append("Left on the Mac: \(LeftOut.list(parcel.work.leftOut, limit: 20)).") }
         lines.append("Also not here: files git ignores (node_modules, build output), stashes and other branches, commands and dev servers you had running, and subagents that hadn't finished. "
-            + "Install and start again what you need.")
+            + "Check installed dependencies and restart any servers you need.")
         return (lines + [ending(continues)]).joined(separator: " ")
     }
 

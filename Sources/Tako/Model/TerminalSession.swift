@@ -135,6 +135,9 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// Being taken to another account: its CLI is ending and nothing may be typed or reported.
     private(set) var isMoving = false
     /// On its way to a cloud box or back (SessionStore+CloudMove). Its messages wait meanwhile.
+    /// Includes the initial project check, before the move can hold input.
+    @Published var cloudMoveIssue: CloudMoveIssue?
+    @Published var cloudMoveTarget: MoveRecord.Direction?
     @Published var cloudMove: CloudMoveProgress?
 
     /// It is at work again, or somewhere else: what stopped it, and a scheduled continue, are past.
@@ -292,7 +295,11 @@ final class TerminalSession: ObservableObject, Identifiable {
         let generation = inputGeneration
         // A relaunch passes the model again, and would otherwise undo a /model since the launch.
         if resume { spec = relaunchSpec }
-        pendingInput = AgentIntegration.initialInput(for: spec, resume: resume, task: task)
+        var launch = spec
+        if resume, cloudMove != nil, !spec.isCloud, kind == .agy {
+            launch.command = (spec.command ?? "") + " -i " + shellQuote(MoveConversation.verification)
+        }
+        pendingInput = AgentIntegration.initialInput(for: launch, resume: resume, task: task)
         guard pendingInput != nil else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
             guard let self, self.inputGeneration == generation, !self.resumeAwaitsExit else { return }
@@ -531,6 +538,7 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// The move to or from a cloud box is over, wherever that left the agent: what waited goes in.
     func endCloudMove() {
         cloudMove = nil
+        cloudMoveTarget = nil
         draftFollowsQueue = !wakeDraft.isEmpty
         deliverWakeDraft()
         retryPendingMessages()
@@ -1239,6 +1247,13 @@ final class TerminalSession: ObservableObject, Identifiable {
 
 extension TerminalSession: TerminalSurfaceEvents {
     func surfaceTitleChanged(_ title: String) {
+        if spec.cloudLoginScript != nil {
+            let marker = "tako-login-\(id.uuidString)"
+            if title == marker + "-ok" || title == marker + "-failed" {
+                store?.finishMoveLogin(id, signedIn: title == marker + "-ok")
+            }
+            return
+        }
         let cleaned = cleanTitle(title)
         // Titles that are just a path (shells, Claude at rest) or the label say nothing new.
         let meaningless = cleaned.contains("/") || cleaned.hasPrefix("~") || cleaned.lowercased() == label
@@ -1280,6 +1295,7 @@ extension TerminalSession: TerminalSurfaceEvents {
     }
 
     func surfaceChildExited(code: Int) {
+        if spec.cloudLoginScript != nil { store?.finishMoveLogin(id, signedIn: false) }
         apply(.childExited(code), source: "process")
     }
 

@@ -50,7 +50,7 @@ enum CloudDoctor {
     }
 
     private static func signIns(_ facts: Facts) -> String {
-        line(true, "boxes get " + (facts.hasClaudeToken ? "your Claude token" : "no Claude sign-in: it signs in once on each box")
+        line(true, "boxes get " + (facts.hasClaudeToken ? "your Claude token" : "no Claude sign-in: it signs in on each box after it starts")
             + (facts.sharesCodex ? ", a short-lived Codex token" : "")
             + (facts.sharesGitHub ? " and your GitHub sign-in" : "; not your GitHub sign-in"))
     }

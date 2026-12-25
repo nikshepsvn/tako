@@ -156,6 +156,7 @@ struct BoxStart: Sendable {
     /// This agent's worktree and tmux session, in one command; and the box's own part, should it
     /// have lost it.
     private func setUp(_ request: Request, box: String, signIns: SignIns, carried: [String: String], home: String) async throws -> String {
+        if carried["TAKO_ENV_FAILED"] != nil { throw BoxError.command("the approved env files could not be sent. Try again") }
         let plan = request.plan, project = plan.project
         let record = await boxes.record(for: project)
         let known = record?.bootstrapVersion == BoxBootstrap.version

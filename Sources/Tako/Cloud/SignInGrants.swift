@@ -77,7 +77,7 @@ enum SignInWords {
 
         Any code that runs on a box can use the account with that token until it ends, on \(date(access.expires)) for this one. A box that is stopped may keep it in memory. \(stop)
 
-        If you don't allow it, Codex asks you to sign in once on each box.
+        If you don't allow it, Codex asks you to sign in on each box after it starts.
         """
     }
 
@@ -89,7 +89,7 @@ enum SignInWords {
 
         Any code that runs on a box can copy the key, and it works until you delete it at OpenAI. A box that is stopped may keep it in memory. \(stop)
 
-        If you don't allow it, Codex asks you to sign in once on each box.
+        If you don't allow it, Codex asks you to sign in on each box after it starts.
         """
     }
 
@@ -101,7 +101,7 @@ enum SignInWords {
 
         Any code that runs on a box can copy the token, and it works until it ends or you revoke it at claude.ai. \(stop)
 
-        If you don't allow it, Claude asks you to sign in once on each box.
+        If you don't allow it, Claude asks you to sign in on each box after it starts.
         """
     }
 

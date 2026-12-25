@@ -5,6 +5,149 @@ import XCTest
 /// What the card of a moving agent keeps: its messages, and after a crash its place.
 @MainActor
 final class CloudMoveCardTests: XCTestCase {
+    func testCloudLoginTargetsOneAccountAndUsesOnlyInteractiveCommands() throws {
+        let shell = BoxShell(configPath: "/tmp/config", socketPath: "/tmp/socket", aliases: ["primary", "fallback"])
+        for kind in [SessionKind.claude, .codex, .agy] {
+            let spec = try MoveLogin(box: "box", kind: kind, account: "work").pane(shell)
+            let command = try XCTUnwrap(AgentIntegration.surfaceLaunch(for: spec).environment["TAKO_CLOUD_LOGIN"])
+            let restored = try JSONDecoder().decode(LaunchSpec.self, from: JSONEncoder().encode(spec))
+            XCTAssertNil(AgentIntegration.initialInput(for: restored, resume: true))
+            let input = try XCTUnwrap(AgentIntegration.initialInput(for: spec, resume: false))
+            XCTAssertTrue(input.utf8.count < 256, "A long command can be truncated before the shell is ready")
+            XCTAssertTrue(command.contains("Retry Move"))
+            XCTAssertTrue(command.contains("fallback"))
+            XCTAssertFalse(command.contains("TOKEN"))
+            if kind != .agy { XCTAssertTrue(command.contains("-box/work")) }
+            XCTAssertFalse(command.contains("\n"))
+            XCTAssertThrowsError(try MoveLogin(box: "box", kind: kind, account: "../other").pane(shell))
+        }
+    }
+
+    func testLoginFallsBackOnlyForTransportFailureAndReusesTheBoxLogin() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root.appendingPathComponent(".tako/bin"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        func executable(_ name: String, _ script: String) throws {
+            let file = root.appendingPathComponent(name)
+            try ("#!/bin/sh\n" + script).write(to: file, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        }
+        try executable("ssh", #"""
+        while [ "$#" -gt 2 ]; do shift; done
+        echo "$1" >> "$HOME/routes"
+        [ "$1" = primary ] && exit 255
+        exec /bin/sh -c "$2"
+        """#)
+        try executable("flock", "exit 0")
+        let shell = BoxShell(configPath: "test", socketPath: "socket", aliases: ["primary", "fallback"], ssh: root.appendingPathComponent("ssh").path)
+        for kind in [SessionKind.claude, .codex, .agy] {
+            try executable(".tako/bin/" + kind.rawValue, #"""
+            case "$*" in
+              *status*) test -e "$0.done";;
+              *) echo login >> "$HOME/logins"; touch "$0.done";;
+            esac
+            """#)
+            let spec = try MoveLogin(box: "box", kind: kind, account: "work").pane(shell)
+            let command = try XCTUnwrap(AgentIntegration.initialInput(for: spec, resume: false))
+            let script = try XCTUnwrap(AgentIntegration.surfaceLaunch(for: spec).environment["TAKO_CLOUD_LOGIN"])
+                .replacingOccurrences(of: "/dev/shm", with: root.path)
+            for _ in 0..<2 {
+                let task = Process()
+                task.executableURL = URL(fileURLWithPath: "/bin/zsh")
+                task.arguments = ["-f", "-c", command]
+                task.environment = ["TAKO_CLOUD_LOGIN": script, "HOME": root.path, "PATH": root.path + ":/usr/bin:/bin", "TERM": "xterm"]
+                let pipe = Pipe()
+                task.standardInput = FileHandle.nullDevice
+                task.standardOutput = pipe
+                try task.run()
+                let reply = pipe.fileHandleForReading.readDataToEndOfFile()
+                task.waitUntilExit()
+                XCTAssertTrue(String(decoding: reply, as: UTF8.self).contains("Signed in."))
+            }
+        }
+        let logins = try String(contentsOf: root.appendingPathComponent("logins"), encoding: .utf8)
+        XCTAssertEqual(logins, String(repeating: "login\n", count: 3))
+        let routes = try String(contentsOf: root.appendingPathComponent("routes"), encoding: .utf8)
+        XCTAssertEqual(routes, String(repeating: "primary\nfallback\n", count: 6))
+    }
+
+    func testOnlyThisProvidersSignInPageOpens() {
+        let marker = BoxSignIn.loginMarker + "\n"
+        let providers: [(SessionKind, String)] = [
+            (.claude, "https://claude.ai/oauth/authorize?state=test"),
+            (.codex, "https://auth.openai.com/codex/device\nEnter this one-time code\nABCD-EF123"),
+            (.agy, "https://accounts.google.com/o/oauth2/auth?client_id=test")
+        ]
+        for (kind, link) in providers {
+            let login = MoveLogin(box: "test", kind: kind, account: "default")
+            XCTAssertNotNil(login.page(in: marker + link))
+            XCTAssertNil(login.page(in: link))
+            XCTAssertNil(login.page(in: marker + "https://docs.google.com/o/oauth2/auth"))
+            for (other, wrong) in providers where kind != other { XCTAssertNil(login.page(in: marker + wrong)) }
+        }
+    }
+
+    func testLoginCompletionOnlyUpdatesTheOriginalRow() {
+        let fixture = MessagingFixture([("alpha", .idle), ("bravo", .idle)])
+        let source = fixture["alpha"], pane = fixture["bravo"]
+        let login = MoveLogin(box: "test", kind: .claude, account: "default")
+        source.cloudMoveIssue = CloudMoveIssue(message: "Waiting", login: login, loginPane: pane.id)
+        pane.spec.cloudLoginScript = "test"
+        pane.surfaceTitleChanged("tako-login-\(UUID().uuidString)-ok")
+        XCTAssertEqual(source.cloudMoveIssue?.signedIn, false)
+        pane.surfaceTitleChanged("tako-login-\(pane.id.uuidString)-ok")
+        XCTAssertEqual(TileHeaderSnapshot(session: source).moveIssue?.signedIn, true)
+        XCTAssertNil(source.cloudMoveIssue?.loginPane)
+        XCTAssertFalse(source.spec.isCloud)
+        pane.surfaceTitleChanged("tako-login-\(pane.id.uuidString)-failed")
+        XCTAssertEqual(source.cloudMoveIssue?.signedIn, true)
+    }
+
+    func testCloudBadgeTracksPreparationTransferAndReturn() {
+        let fixture = MessagingFixture([("alpha", .idle), ("bravo", .idle)])
+        let session = fixture["alpha"]
+        XCTAssertNil(session.cloudBadge)
+        session.cloudMoveTarget = .toBox
+        XCTAssertEqual(session.cloudBadge, .toCloud)
+        XCTAssertNotNil(session.cloudMoveStep)
+        XCTAssertNil(fixture["bravo"].cloudBadge)
+        session.cloudMoveTarget = nil
+        XCTAssertNil(session.cloudBadge)
+        session.cloudMoveTarget = .toBox
+        session.cloudMove = CloudMoveProgress(text: "Sending work")
+        session.spec.cloud = true
+        let sending = TileHeaderSnapshot(session: session)
+        XCTAssertEqual(sending.cloudBadge, .toCloud)
+        XCTAssertEqual(sending.summary, "Sending work")
+        session.endCloudMove()
+        XCTAssertEqual(session.cloudBadge, .cloud)
+        XCTAssertNil(session.cloudMoveStep)
+        session.cloudMoveTarget = .toMac
+        XCTAssertEqual(session.cloudBadge, .toMac)
+        session.endCloudMove()
+        XCTAssertEqual(session.cloudBadge, .cloud, "failed return keeps the cloud badge")
+        session.cloudMoveTarget = .toMac
+        session.spec.cloud = false
+        session.endCloudMove()
+        XCTAssertNil(TileHeaderSnapshot(session: session).cloudBadge)
+    }
+
+    func testTerminalMenuIncludesCloudMoveBeforeOpeningSettings() throws {
+        let previous = NSApp.windowsMenu
+        defer { NSApp.windowsMenu = previous }
+        let delegate = AppDelegate()
+        let menu = MainMenu.build(target: delegate)
+        let terminal = try XCTUnwrap(menu.items.compactMap(\.submenu).first { $0.title == "Terminal" })
+        let item = try XCTUnwrap(terminal.item(withTitle: "Move to Cloud…"))
+        XCTAssertTrue(item.target === delegate)
+        XCTAssertEqual(item.action, #selector(AppDelegate.moveSelectedToCloud(_:)))
+        XCTAssertFalse(delegate.validateMenuItem(item), "no agent is selected")
+        let back = try XCTUnwrap(terminal.item(withTitle: "Move to This Mac…"))
+        XCTAssertEqual(back.action, #selector(AppDelegate.moveSelectedToMac(_:)))
+        XCTAssertFalse(delegate.validateMenuItem(back))
+    }
+
     func testMessagesWaitForTheMoveAndTheNoticeGoesFirst() async throws {
         let fixture = MessagingFixture([("alpha", .idle), ("bravo", .idle)])
         let alpha = fixture["alpha"], surface = fixture.surface("alpha")
@@ -260,11 +403,26 @@ final class CloudMoveCardTests: XCTestCase {
         let fixture = MessagingFixture([("alpha", .idle)]), alpha = fixture["alpha"]
         alpha.spec.agentSessionId = "11111111-2222-3333-4444-555555555555"
         XCTAssertTrue(SessionStore.mayMoveNow(alpha))
+        XCTAssertFalse(SessionStore.canOfferMove(alpha, toCloud: true, connected: false))
+        XCTAssertFalse(SessionStore.canOfferMove(alpha, toCloud: false, connected: false))
+        XCTAssertTrue(SessionStore.canOfferMove(alpha, toCloud: true, connected: true))
+        XCTAssertFalse(SessionStore.canOfferMove(alpha, toCloud: false, connected: true))
         alpha.apply(.processStarted, source: "test", force: .needsInput("Allow Bash?"))
         XCTAssertFalse(SessionStore.mayMoveNow(alpha), "it waits for an answer")
         let codex = MessagingFixture([("bravo", .idle)], kind: .codex)["bravo"]
         codex.spec.agentSessionId = "11111111-2222-3333-4444-555555555555"
-        XCTAssertFalse(SessionStore.canMoveBetweenMachines(codex))
+        XCTAssertTrue(SessionStore.canMoveBetweenMachines(codex))
+        let agy = MessagingFixture([("charlie", .idle)], kind: .agy)["charlie"]
+        agy.spec.agentSessionId = codex.spec.agentSessionId
+        XCTAssertTrue(SessionStore.canMoveBetweenMachines(agy))
+        for session in [codex, agy] {
+            session.spec.cloud = true
+            XCTAssertTrue(SessionStore.canMoveBetweenMachines(session))
+            session.spec.agentSessionId = nil
+            XCTAssertFalse(SessionStore.canMoveBetweenMachines(session))
+            session.spec.cloud = false
+            XCTAssertFalse(SessionStore.canMoveBetweenMachines(session))
+        }
         var spec = alpha.spec
         spec.id = UUID()
         spec.chromeHelperFor = alpha.id

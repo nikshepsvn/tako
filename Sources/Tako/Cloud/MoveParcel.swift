@@ -8,11 +8,13 @@ struct MoveParcel: Sendable {
     var data: Data
     /// The index's id once the staged part is in place, and the transcript's hash.
     var staged: String
+    /// Includes entries withheld from the upload. Used only to detect local staging races.
+    var localIndex: String
     var talk: String
 
     /// Blocking: git, and reads the conversation. Nothing in the repository or the history changes.
     /// `root` is the account's config folder, `items` the conversation in it, its transcript last.
-    static func pack(folder: String, id: String, items: [String], root: URL, limits: LocalWork.Limits = .init()) throws -> MoveParcel {
+    static func pack(folder: String, id: String, items: [String], root: URL, database: Bool = false, limits: LocalWork.Limits = .init()) throws -> MoveParcel {
         let work = try work(folder, limits: limits)
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("tako-move-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: scratch) }
@@ -20,8 +22,15 @@ struct MoveParcel: Sendable {
         try FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let index = try MoveGit.staged(folder, work: work, scratch: scratch)
         try index.diff.write(to: inside.appendingPathComponent("staged"))
-        let talk = try MoveTalk.collect(items, id: id, from: root, into: inside)
-        return MoveParcel(work: work, data: try MoveArchive.pack(inside), staged: index.tree, talk: talk)
+        let talk: String
+        if database, let item = items.last {
+            let data = try MoveConversation.snapshot(root.appendingPathComponent(item))
+            try data.write(to: inside.appendingPathComponent("conversation.db"))
+            talk = CarryParcel.hex(data)
+        } else {
+            talk = try MoveTalk.collect(items, id: id, from: root, into: inside)
+        }
+        return MoveParcel(work: work, data: try MoveArchive.pack(inside), staged: index.tree, localIndex: index.digest, talk: talk)
     }
 
     /// The folder's commits and changes, or why they can't go. A move takes all of it or nothing.
@@ -59,9 +68,13 @@ enum MoveGit {
         String(decoding: try run(arguments, at: folder, environment: environment, input: input, or: why), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    static func indexState(_ folder: String, commit: String) throws -> Data {
+        try run(["diff-index", "--cached", "-z", "--no-renames", "--abbrev=64", commit], at: folder, or: "git couldn't read what is staged")
+    }
+
     /// The staged part as a diff on top of the commit, and the index it makes. Files `work` leaves
     /// here are left out of it too, and so is one whose staged version holds a secret.
-    static func staged(_ folder: String, work: LocalWork, scratch: URL) throws -> (diff: Data, tree: String) {
+    static func staged(_ folder: String, work: LocalWork, scratch: URL) throws -> (diff: Data, tree: String, digest: String) {
         let root = try line(["rev-parse", "--show-toplevel"], at: folder, or: "git couldn't find the agent's checkout")
         let objects = try line(["rev-parse", "--path-format=absolute", "--git-path", "objects"], at: root, or: "git can't find its objects")
         let own = scratch.appendingPathComponent("objects")
@@ -71,8 +84,8 @@ enum MoveGit {
         let why = "git couldn't read what is staged"
         let stays = Set(work.leftOut.map(\.path))
         // ":<old mode> <new mode> <old id> <new id> <status>", then the path.
-        let fields = try run(["diff-index", "--cached", "-z", "--no-renames", "--abbrev=64", work.commit], at: root, or: why)
-            .split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
+        let state = try indexState(root, commit: work.commit)
+        let fields = state.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
         var update = ""
         for index in stride(from: 0, to: fields.count - 1, by: 2) {
             let info = fields[index].dropFirst().split(separator: " ").map(String.init), path = fields[index + 1]
@@ -88,7 +101,7 @@ enum MoveGit {
         _ = try run(["read-tree", work.commit], at: root, environment: aside, or: why)
         if !update.isEmpty { _ = try run(["update-index", "-z", "--index-info"], at: root, environment: aside, input: Data(update.utf8), or: why) }
         let tree = try line(["write-tree"], at: root, environment: aside, or: why)
-        return (try run(diff + [work.commit, tree], at: root, environment: aside, or: why), tree)
+        return (try run(diff + [work.commit, tree], at: root, environment: aside, or: why), tree, CarryParcel.hex(state))
     }
 
     /// Throws when something in the folder can't go (`MoveScripts.refusals`). Blocking.

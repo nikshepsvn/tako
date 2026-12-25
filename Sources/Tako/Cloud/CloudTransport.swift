@@ -38,6 +38,7 @@ struct CloudSessionPlan: Codable, Equatable {
     /// Set when the agent on the box must be ended and started again, on another account or
     /// sign-in; cleared once it has been.
     var replace: String?
+    var sessionEnv: Bool?
 
     var project: CloudProject { CloudProject(root: projectRoot, name: projectName, box: box ?? 1) }
 
@@ -300,6 +301,7 @@ enum CloudTransport {
         if let task, !task.isEmpty { plan.firstCommand = RemoteAgentCommand.line(for: spec, resume: resume, task: task) }
         if resume { plan.firstStart = false }
         plan.box = spec.cloudBox.map(CloudProject.number(of:)).flatMap { $0 > 1 ? $0 : nil }
+        plan.sessionEnv = spec.sessionEnv
         plan.localRoot = info.root
         plan.label = spec.label
         plan.kind = spec.kind
@@ -310,6 +312,7 @@ enum CloudTransport {
             // Where Claude would make it, but made before Claude starts, so that this Mac's work
             // and env files are in it. The command goes in there by itself.
             plan.worktreePath = ".claude/worktrees/\(name)"
+            if spec.kind != .claude { plan.remoteDir = ".claude/worktrees/\(name)" }
             plan.worktreeBranch = branch
             plan.worktreeBase = spec.baseBranch.flatMap { isSafeRef($0) ? $0 : nil }
         } else if spec.worktreeName == nil, let branch = spec.worktreeBranch {
@@ -374,7 +377,7 @@ enum RemoteAgentCommand {
 
     /// Resume is decided on the box, where the conversation lives: Claude resumes its session
     /// id if the box has that conversation, else starts it under that id.
-    static func line(for spec: LaunchSpec, resume: Bool, task: String?) -> String {
+    static func line(for spec: LaunchSpec, resume: Bool, task: String?, requireResume: Bool = false) -> String {
         guard let adapter = spec.kind.adapter else { return "exec ${SHELL:-sh} -l" }
         let cli = executable(for: adapter)
         let options = (spec.options?.arguments(for: spec.kind) ?? []).map { " " + shellQuote($0) }.joined()
@@ -382,6 +385,11 @@ enum RemoteAgentCommand {
         let prompt = task.flatMap { $0.isEmpty ? nil : " -- " + shellQuote($0) } ?? ""
         if adapter.assignsSessionID, let id = spec.agentSessionId, isSafeIdentifier(id) {
             let name = " --name \(shellQuote(spec.label))"
+            if requireResume {
+                guard let folder = spec.worktreeName, CloudTransport.isSafePathPart(folder) else { return "exit 1" }
+                return "cd .claude/worktrees/" + shellQuote(folder) + " || exit 1\n"
+                    + "exec \(cli)\(name) --resume \(shellQuote(id))\(options)\(extra)"
+            }
             // In the worktree Tako made for it; Claude makes its own where there is none.
             let worktree = spec.worktreeName.map { name in
                 let folder = ".claude/worktrees/\(shellQuote(name))"
@@ -405,7 +413,8 @@ enum RemoteAgentCommand {
             return "exec \(cli)\(options)\(extra)\(task)"
         }
         if resume, let thread = spec.agentSessionId, isSafeIdentifier(thread) {
-            return "exec \(cli) resume \(shellQuote(thread))\(options)\(extra)"
+            let directory = spec.worktreeName == nil ? "" : " --cd \"$PWD\""
+            return "exec \(cli) resume\(directory) \(shellQuote(thread))\(options)\(extra)"
         }
         return "exec \(cli)\(options)\(extra)\(prompt)"
     }

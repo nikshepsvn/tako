@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import Tako
 
@@ -7,6 +8,329 @@ import XCTest
 @MainActor
 final class CloudMoveTests: XCTestCase {
     // MARK: - There
+
+    func testMoveDependenciesUseLockfileAndKeepLocalOnFailure() async throws {
+        let scene = try MoveScene()
+        scene.mac.write(scene.folder, "package.json", "{}")
+        scene.mac.write(scene.folder, "pnpm-lock.yaml", "lockfileVersion: 9")
+        scene.box.stub("pnpm", #"echo "$*" >> "$ROOT/pnpm-args"; exit 1"#)
+        do {
+            _ = try await scene.move()
+            XCTFail("the install failed")
+        } catch { XCTAssertTrue("\(error)".contains("pnpm dependency installation failed"), "\(error)") }
+        XCTAssertEqual(try String(contentsOf: scene.box.root.appendingPathComponent("pnpm-args"), encoding: .utf8), "install --frozen-lockfile --prefer-offline\n")
+        XCTAssertFalse(scene.agent.did.contains("end"))
+    }
+
+    func testMoveDependenciesReinstallWithBoxCacheAndNetworkFallback() async throws {
+        let scene = try MoveScene()
+        let cases = [
+            ("npm", "package-lock.json", "", "ci --no-audit --no-fund --prefer-offline"),
+            ("npm", "npm-shrinkwrap.json", "", "ci --no-audit --no-fund --prefer-offline"),
+            ("pnpm", "pnpm-lock.yaml", "", "install --frozen-lockfile --prefer-offline"),
+            ("yarn", "yarn.lock", "1.22.22", "install --frozen-lockfile --prefer-offline"),
+            ("yarn", "yarn.lock", "4.7.0", "install --immutable"),
+            ("bun", "bun.lock", "", "install --frozen-lockfile")
+        ]
+        for (manager, lock, version, expected) in cases {
+            scene.box.stub(manager, #"""
+            if [ "$1" = --version ]; then echo "$VERSION"; exit 0; fi
+            [ "$CI" = 1 ] || exit 1
+            echo "$*" >> "$scratch/calls"
+            echo private-registry-output >&2
+            """#)
+            let script = #"""
+            fail() { echo "$*" >&2; exit 1; }
+            export scratch=$(mktemp -d "$HOME/work.XXXXXX")
+            cd "$scratch" || exit 1
+            touch package.json "$LOCK"
+            for attempt in 1 2; do
+              \#(MoveDependencies.install)
+            done
+            cat calls
+            """#
+            let result = try await scene.box.run("bx", command: script, env: ["LOCK": lock, "VERSION": version], stdin: nil, timeoutSeconds: 5)
+            XCTAssertTrue(result.succeeded, manager)
+            XCTAssertEqual(result.stdout, "\(expected)\n\(expected)\n", manager)
+            XCTAssertEqual(result.stderr, "", manager)
+        }
+    }
+
+    func testMoveRequiresSameAntigravityConversationAndPrompt() {
+        var spec = LaunchSpec(label: "agy", kind: .agy, cwd: "/repo")
+        spec.agentSessionId = MoveScene.id
+        var event = ["hook_event_name": "UserPromptSubmit", "session_id": MoveScene.id, "prompt": MoveConversation.verification]
+        XCTAssertTrue(MoveConversation.resumed(spec, event: event))
+        event["prompt"] = "other"
+        XCTAssertFalse(MoveConversation.resumed(spec, event: event))
+        event["hook_event_name"] = "SessionStart"
+        event["session_id"] = UUID().uuidString
+        XCTAssertFalse(MoveConversation.resumed(spec, event: event))
+    }
+
+    func testStartupOnlyReportsTheReasonWithoutPaneContents() async throws {
+        let scene = try MoveScene()
+        scene.box.stub("tmux", #"""
+        case "$1" in
+          has-session) exit 0 ;;
+          display-message) echo %1 ;;
+          capture-pane) echo "$SCREEN"; echo 'private output' ;;
+        esac
+        """#)
+        for (screen, result) in [("No conversation found", "resume"), ("Quick safety check:", "trust"),
+                                 ("Trust this repository?", "trust"),
+                                 ("Do you trust the contents of this project?", "trust"),
+                                 ("Trust this folder? Codex can read files", "trust"),
+                                 ("Sign in with Device Code", "auth"),
+                                 ("Select login method", "auth"),
+                                 ("› New option\nenter to confirm · esc to cancel", "interaction"),
+                                 ("Select a login method", "auth"), ("Loading development channels", "channel"),
+                                 ("Choose the text style", "onboarding"), ("", "pending")] {
+            let output = try await scene.box.run("bx", command: MoveScripts.startupStatus,
+                env: ["TAKO_SESSION": "test", "SCREEN": screen], stdin: nil, timeoutSeconds: 5)
+            XCTAssertEqual(output.stdout, "startup " + result + "\n")
+        }
+    }
+
+    func testStartupSeparatesMissingPaneFromMissingHook() async throws {
+        let scene = try MoveScene()
+        scene.box.stub("tmux", #"""
+        case "$1" in
+          has-session) exit 0 ;;
+          display-message) [ "$CASE" != pane ] || exit 1; echo %1 ;;
+          capture-pane) [ "$CASE" != capture ] || exit 1; echo "private text $CASE" ;;
+        esac
+        """#)
+        for (scenario, expected) in [("pane", "paneUnavailable"), ("capture", "captureUnavailable"),
+                                     ("working", "noHook"), ("queued", "queued"), ("delivered", "hookSeen")] {
+            let script = #"""
+            q="${TAKO_SHM_DIR:-/dev/shm}/tako-hooks/$TAKO_PROBE_ID"
+            if [ "$CASE" = queued ] || [ "$CASE" = delivered ]; then
+              mkdir -p "$q"
+              echo 1 > "$q/last"
+              if [ "$CASE" = queued ]; then echo secret > "$q/000000001.claude"; fi
+            fi
+            """# + "\n" + MoveScripts.startupStatus
+            let output = try await scene.box.run("bx", command: script,
+                env: ["TAKO_SESSION": "test", "TAKO_PROBE_ID": UUID().uuidString, "CASE": scenario], stdin: nil, timeoutSeconds: 5)
+            XCTAssertEqual(output.stdout, "startup " + expected + "\n")
+        }
+    }
+
+    func testMoveRequiresFreshTrustApproval() async throws {
+        let scene = try MoveScene()
+        scene.box.stub("readlink", #"echo "$HOME/work/repo/folder""#)
+        scene.box.stub("git", #"echo "$HOME/work/repo/.git""#)
+        scene.box.stub("tmux", #"""
+        case "$1" in
+          display-message) if [ "$5" = '#{pane_pid}' ]; then echo 123; else echo %1; fi ;;
+          capture-pane) echo "$SCREEN" ;;
+          send-keys) echo accepted ;;
+        esac
+        """#)
+        var env = ["TAKO_SESSION": "test", "TAKO_REPO_NAME": "repo", "TAKO_WT_PATH": "folder", "TAKO_MOVE_KIND": "codex",
+                   "SCREEN": "~/work/repo/folder\nTrust this folder?\n› 1. Trust and continue\n2. Quit"]
+        func run() async throws -> String {
+            try await scene.box.run("bx", command: MoveScripts.folderQuestion, env: env, stdin: nil, timeoutSeconds: 5).stdout
+        }
+        let correct = env["SCREEN"]!
+        env["SCREEN"] = correct.replacingOccurrences(of: "folder\n", with: "folder-other\n")
+        let other = try await run()
+        XCTAssertTrue(other.isEmpty)
+        env["SCREEN"] = correct
+        let prompt = try await run()
+        env["TAKO_CONFIRM"] = try XCTUnwrap(MoveScripts.answer("trust", in: prompt)?.first)
+        let accepted = try await run()
+        XCTAssertEqual(accepted, "accepted\nconfirmed folder\n")
+        env["SCREEN"] = env["SCREEN"]! + "\nchanged"
+        let stale = try await run()
+        XCTAssertTrue(stale.isEmpty)
+        env["TAKO_MOVE_KIND"] = "claude"
+        env["TAKO_CONFIRM"] = nil
+        env["SCREEN"] = "Accessing workspace: ~/work/repo/folder\nQuick safety check:\n❯ 1. Yes, I trust this folder\n  2. No, exit"
+        let claude = try await run()
+        XCTAssertTrue(claude.hasPrefix("trust "))
+        env["SCREEN"]! += "\n/other/path"
+        let ambiguous = try await run()
+        XCTAssertTrue(ambiguous.isEmpty)
+    }
+
+    func testFolderTrustForAllAgents() async throws {
+        let scene = try MoveScene()
+        scene.box.stub("readlink", #"echo "$HOME/work/repo/folder""#)
+        scene.box.stub("git", #"echo "$HOME/work/repo/.git""#)
+        scene.box.stub("tmux", #"""
+        case "$1" in
+          display-message) if [ "$5" = '#{pane_pid}' ]; then echo 123; else echo %1; fi ;;
+          capture-pane) if [ -f "$ROOT/changed" ]; then echo "$AFTER"; else echo "$SCREEN"; fi ;;
+          send-keys) echo "$4"; if [ "$4" != Enter ]; then touch "$ROOT/changed"; fi ;;
+        esac
+        """#)
+        for (kind, heading, cursor, yes, no) in [
+            ("codex", "Folder access\n~/work/repo/folder\nTrust this folder? Codex can read, edit, and run files here.", "› ", "1. Trust and continue", "2. Quit"),
+            ("agy", "Accessing workspace:\n~/work/repo/folder\nDo you trust the contents of this project?", "> ", "Yes, I trust this folder", "No, exit"),
+            ("claude", "Trust this folder?\n~/work/repo/folder", "❯ ", "Yes, I trust this folder", "No, exit")
+        ] {
+            let selected = heading + "\n" + cursor + yes + "\n  " + no
+            let other = heading + "\n  " + yes + "\n" + cursor + no
+            var env = ["TAKO_SESSION": "test", "TAKO_REPO_NAME": "repo", "TAKO_WT_PATH": "folder",
+                       "TAKO_MOVE_KIND": kind, "SCREEN": selected, "AFTER": selected]
+            func run() async throws -> String {
+                try await scene.box.run("bx", command: MoveScripts.folderQuestion, env: env, stdin: nil, timeoutSeconds: 5).stdout
+            }
+            for screen in [selected, other] {
+                env["SCREEN"] = screen
+                env["TAKO_CONFIRM"] = nil
+                let prompt = try await run()
+                XCTAssertTrue(prompt.hasSuffix(" folder\n"), kind)
+                env["TAKO_CONFIRM"] = try XCTUnwrap(MoveScripts.answer("trust", in: prompt)?.first)
+                env["SCREEN"] = screen.replacingOccurrences(of: "/folder", with: "/other")
+                let refused = try await run()
+                XCTAssertEqual(refused, "", kind)
+                env["SCREEN"] = screen
+                let result = try await run()
+                XCTAssertEqual(result, (screen == selected ? "" : "Up\n") + "Enter\nconfirmed folder\n", kind)
+                if screen == other { try FileManager.default.removeItem(at: scene.box.root.appendingPathComponent("changed")) }
+            }
+        }
+    }
+
+    func testRepositoryTrustChecksClaudeWorktreeAndSelection() async throws {
+        let scene = try MoveScene()
+        scene.box.stub("readlink", #"echo "$HOME/work/repo/${CWD:-folder}""#)
+        scene.box.stub("git", #"echo "$HOME/work/${COMMON:-repo}/.git""#)
+        scene.box.stub("tmux", #"""
+        case "$1" in
+          display-message) if [ "$5" = '#{pane_pid}' ]; then echo 123; else echo %1; fi ;;
+          capture-pane)
+            echo '────────────'
+            echo 'Trust this repository?'
+            echo "$HOME/work/${DISPLAYED:-repo}"
+            echo 'Files in this repository can run code.'
+            if [ -f "$ROOT/moved" ]; then
+              echo "No, exit"
+              echo "❯ ${CHOICE:-Yes, I trust this repository}"
+            else
+              echo "❯ No, exit"
+              echo "Yes, I trust this repository"
+            fi
+            echo "enter to confirm · esc to cancel${CHANGE:-}" ;;
+          send-keys) echo "$4"; if [ "$4" = Down ]; then touch "$ROOT/moved"; fi ;;
+        esac
+        """#)
+        var env = ["TAKO_SESSION": "test", "TAKO_REPO_NAME": "repo", "TAKO_WT_PATH": "folder", "TAKO_MOVE_KIND": "claude"]
+        func run(_ extra: [String: String]) async throws -> String {
+            try await scene.box.run("bx", command: MoveScripts.folderQuestion,
+                env: env.merging(extra) { $1 }, stdin: nil, timeoutSeconds: 5).stdout
+        }
+        let prompt = try await run([:])
+        let parts = try XCTUnwrap(MoveScripts.answer("trust", in: prompt))
+        XCTAssertEqual(parts.last, "repository")
+        XCTAssertFalse(prompt.contains("Down"))
+        env["TAKO_CONFIRM"] = parts.first
+        for field in ["CWD", "COMMON", "DISPLAYED", "CHANGE", "TAKO_MOVE_KIND"] {
+            let refused = try await run([field: "other"])
+            XCTAssertEqual(refused, "")
+        }
+        let changed = try await run(["CHOICE": "unexpected"])
+        XCTAssertEqual(changed, "Down\n")
+        try FileManager.default.removeItem(at: scene.box.root.appendingPathComponent("moved"))
+        let accepted = try await run([:])
+        XCTAssertEqual(accepted, "Down\nEnter\nconfirmed repository\n")
+    }
+
+    func testMoveRequiresResumableSession() {
+        for kind in [SessionKind.claude, .codex, .agy] {
+            var spec = LaunchSpec(label: "agent", kind: kind, cwd: "/repo")
+            XCTAssertFalse(MoveConversation.supports(spec))
+            spec.agentSessionId = MoveScene.id
+            XCTAssertTrue(MoveConversation.supports(spec))
+            spec.cloud = true
+            XCTAssertTrue(MoveConversation.supports(spec))
+            spec.agentSessionId = nil
+            XCTAssertFalse(MoveConversation.supports(spec))
+        }
+    }
+
+    private var rollout: String { "sessions/2026/12/24/rollout-2026-12-24T01-02-03-\(MoveScene.id).jsonl" }
+    private var codexTalk: String {
+        #"{"type":"session_meta","payload":{"id":"\#(MoveScene.id)"}}"# + "\n" + MoveScene.talk
+    }
+
+    private func codexScene() throws -> MoveScene {
+        let scene = try MoveScene()
+        scene.agent.spec.kind = .codex
+        scene.box.stub("codex", #"case "$*" in *"login status"*) exit 0 ;; *) exit 1 ;; esac"#)
+        scene.mac.write(scene.home.path, rollout, codexTalk)
+        return scene
+    }
+
+    func testSharedCodexProbeIsTemporaryAndPrecedesUpload() async throws {
+        let scene = try codexScene()
+        scene.agreedSignIn = BoxSignIn(kind: .codex, account: AgentAccount.defaultID, way: .sent, secret: Secret("test-only"))
+        scene.box.stub("codex", #"""
+        test -s "$CODEX_HOME/auth.json" && echo "$CODEX_HOME" > "$ROOT/probe-home"
+        exit 1
+        """#)
+        do { _ = try await scene.move(); XCTFail("signed out") }
+        catch { XCTAssertTrue("\(error)".contains("couldn't use this Mac's Codex sign-in"), "\(error)") }
+        let folder = try String(contentsOf: scene.box.root.appendingPathComponent("probe-home"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertTrue(folder.contains("tako-login-check."))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
+        XCTAssertFalse(scene.box.calls.contains { $0.command.contains("/tako-carry/") || $0.env["TAKO_HOLD"] != nil })
+    }
+
+    func testClaudeMoveDoesNotSubstituteAnEmptyConversation() {
+        var spec = LaunchSpec(label: "test", kind: .claude, cwd: "/repo")
+        spec.agentSessionId = MoveScene.id
+        spec.worktreeName = "test"
+        let line = RemoteAgentCommand.line(for: spec, resume: true, task: nil, requireResume: true)
+        XCTAssertTrue(line.contains("--resume"))
+        XCTAssertFalse(line.contains("--session-id"))
+        XCTAssertTrue(line.contains("|| exit 1"))
+    }
+
+    func testCodexRolloutMovesToDatedSessionFolder() async throws {
+        let scene = try codexScene()
+        let moved = try await scene.move()
+        let file = scene.box.home.appendingPathComponent(".codex/" + rollout)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), codexTalk)
+        XCTAssertEqual(moved.agentSessionId, MoveScene.id)
+        XCTAssertTrue(RemoteAgentCommand.line(for: moved, resume: true, task: nil).contains(#"resume --cd "$PWD""#))
+        XCTAssertTrue(scene.boxTalks().isEmpty)
+    }
+
+    func testAntigravityMovesCommittedWALPages() async throws {
+        let scene = try MoveScene()
+        scene.agent.spec.kind = .agy
+        scene.box.stub("agy", #"case "$*" in *"login --status"*) exit 0 ;; *) exit 1 ;; esac"#)
+        let path = "antigravity-cli/conversations/\(MoveScene.id).db"
+        let file = scene.home.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(file.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE turns(body); INSERT INTO turns VALUES('hello');", nil, nil, nil), SQLITE_OK)
+        let expected = try MoveConversation.snapshot(file)
+        let moved = try await scene.move()
+        XCTAssertEqual(try Data(contentsOf: scene.box.home.appendingPathComponent(".gemini/" + path)), expected)
+        XCTAssertEqual(moved.agentSessionId, MoveScene.id)
+        XCTAssertTrue(scene.boxTalks().isEmpty)
+        do {
+            _ = try await scene.move(from: moved)
+            XCTFail("an open database must be preserved")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("in use"), "\(error)")
+            XCTAssertTrue(scene.box.isRunning(scene.tmux))
+            XCTAssertEqual(try MoveConversation.snapshot(file), expected)
+        }
+        XCTAssertEqual(sqlite3_close(db), SQLITE_OK)
+        db = nil
+        let home = try await scene.move(from: moved)
+        XCTAssertFalse(home.isCloud)
+        XCTAssertEqual(try turns(file, after: ""), "hello")
+    }
 
     func testEverythingArrivesOnTheBoxAndNothingHereChanges() async throws {
         let scene = try MoveScene()
@@ -45,6 +369,148 @@ final class CloudMoveTests: XCTestCase {
     }
 
     // MARK: - And back
+
+    private func bringBack(_ scene: MoveScene, from cloud: LaunchSpec) async throws -> LaunchSpec {
+        scene.mac.write(scene.onBox(cloud), "from-cloud.txt", "edited on the box\n")
+        let home = try await scene.move(from: cloud)
+        XCTAssertFalse(home.isCloud)
+        XCTAssertNil(home.sessionEnv)
+        XCTAssertEqual(home.id, cloud.id)
+        XCTAssertEqual(home.kind, cloud.kind)
+        XCTAssertEqual(home.agentSessionId, MoveScene.id)
+        XCTAssertNotEqual(home.workPath, scene.folder)
+        XCTAssertEqual(try String(contentsOfFile: home.workPath + "/from-cloud.txt", encoding: .utf8), "edited on the box\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scene.folder + "/from-cloud.txt"))
+        XCTAssertFalse(scene.box.isRunning(scene.tmux))
+        XCTAssertEqual(scene.agent.did.suffix(3), ["end", "relaunch local", "save"])
+        XCTAssertTrue(scene.journal.unfinished().records.isEmpty)
+        return home
+    }
+
+    func testCodexRoundTripRestoresCloudTurns() async throws {
+        let scene = try codexScene()
+        let cloud = try await scene.move()
+        let local = scene.home.appendingPathComponent(rollout)
+        let remote = scene.box.home.appendingPathComponent(".codex/" + rollout)
+        let updated = codexTalk + #"{"type":"event_msg","payload":{"type":"user_message","message":"cloud"}}"# + "\n"
+        try updated.write(to: remote, atomically: true, encoding: .utf8)
+        let home = try await bringBack(scene, from: cloud)
+        XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), updated)
+        let continued = updated + #"{"type":"event_msg","payload":{"type":"user_message","message":"local"}}"# + "\n"
+        try continued.write(to: local, atomically: true, encoding: .utf8)
+        let again = try await scene.move(from: home)
+        XCTAssertEqual(again.agentSessionId, MoveScene.id)
+        XCTAssertEqual(try String(contentsOf: remote, encoding: .utf8), continued)
+    }
+
+    func testCodexReturnDoesNotOverwriteLocalChanges() async throws {
+        let scene = try codexScene()
+        let cloud = try await scene.move()
+        let local = scene.home.appendingPathComponent(rollout)
+        let unexpected = codexTalk + "{}\n"
+        try unexpected.write(to: local, atomically: true, encoding: .utf8)
+        do { _ = try await scene.move(from: cloud); XCTFail("changed local log was overwritten") }
+        catch { XCTAssertTrue(scene.box.isRunning(scene.tmux)) }
+        XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), unexpected)
+    }
+
+    func testCodexReturnRecoversAtLaunch() async throws {
+        let scene = try codexScene()
+        let cloud = try await scene.move()
+        let local = scene.home.appendingPathComponent(rollout)
+        let remote = scene.box.home.appendingPathComponent(".codex/" + rollout)
+        let updated = codexTalk + "{}\n"
+        try updated.write(to: remote, atomically: true, encoding: .utf8)
+        do { _ = try await scene.move(from: cloud, crashAt: .starting); XCTFail("did not simulate crash") }
+        catch is CloudMove.Crash {}
+        let interrupted = try XCTUnwrap(scene.journal.unfinished().records.first)
+        XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), updated)
+        try MoveHistoryLanding.recover(interrupted, root: scene.home)
+        try MoveHistoryLanding.recover(interrupted, root: scene.home)
+        XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), codexTalk)
+        XCTAssertEqual(try String(contentsOf: remote, encoding: .utf8), updated)
+        XCTAssertTrue(scene.box.isRunning(scene.tmux))
+    }
+
+    func testReturnedAgentLaunchAndTrust() throws {
+        for path in [".codex/config.toml", ".agents/skills/tool/SKILL.md", "AGENTS.override.md", "GEMINI.md", ".gemini/settings.json", ".agent/rules/start.md"] {
+            XCTAssertTrue(MoveTrust.isLoaded(path), path)
+        }
+        for kind in [SessionKind.codex, .agy] {
+            var spec = LaunchSpec(label: "test", kind: kind, cwd: "/tmp/a project")
+            spec.worktreeName = "landing"
+            spec.agentSessionId = MoveScene.id
+            spec.returnedConversation = ReturnedConversation(session: spec.id, conversation: MoveScene.id, kind: kind, box: "box", talk: "", rollout: nil)
+            let input = try XCTUnwrap(AgentIntegration.initialInput(for: spec, resume: true))
+            XCTAssertTrue(input.hasPrefix("cd " + shellQuote(spec.workPath) + " && "))
+            XCTAssertTrue(input.contains(MoveScene.id))
+            if kind == .codex { XCTAssertTrue(input.contains("--cd " + shellQuote(spec.workPath))) }
+        }
+    }
+
+    func testCodexReturnRollsBackIfLocalAgentNeverReports() async throws {
+        let scene = try codexScene()
+        let cloud = try await scene.move()
+        let remote = scene.box.home.appendingPathComponent(".codex/" + rollout)
+        let updated = codexTalk + "{}\n"
+        try updated.write(to: remote, atomically: true, encoding: .utf8)
+        scene.agent.reports = false
+        do { _ = try await scene.move(from: cloud); XCTFail("unverified session took over") }
+        catch { XCTAssertTrue(String(describing: error).contains("didn't report in"), "\(error)") }
+        XCTAssertTrue(scene.box.isRunning(scene.tmux))
+        XCTAssertTrue(scene.agent.spec.isCloud)
+        XCTAssertEqual(try String(contentsOf: scene.home.appendingPathComponent(rollout), encoding: .utf8), codexTalk)
+        XCTAssertEqual(try String(contentsOf: remote, encoding: .utf8), updated)
+    }
+
+    func testCodexReturnRejectsWrongThread() async throws {
+        let scene = try codexScene()
+        let cloud = try await scene.move()
+        let remote = scene.box.home.appendingPathComponent(".codex/" + rollout)
+        let different = codexTalk.replacingOccurrences(of: MoveScene.id, with: UUID().uuidString)
+        try different.write(to: remote, atomically: true, encoding: .utf8)
+        scene.agent.did = []
+        do {
+            _ = try await scene.move(from: cloud)
+            XCTFail("a rollout with another session id must not replace local history")
+        } catch {
+            XCTAssertTrue(scene.box.isRunning(scene.tmux))
+            XCTAssertFalse(scene.agent.did.contains("end"))
+            XCTAssertEqual(try String(contentsOf: scene.home.appendingPathComponent(rollout), encoding: .utf8), codexTalk)
+            XCTAssertEqual(try String(contentsOf: remote, encoding: .utf8), different)
+        }
+    }
+
+    /// Close each connection before the next handoff so the database can safely be replaced.
+    private func turns(_ file: URL, after sql: String) throws -> String {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(file.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        var query: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT group_concat(body, ',') FROM (SELECT body FROM turns ORDER BY rowid)", -1, &query, nil), SQLITE_OK)
+        defer { sqlite3_finalize(query) }
+        XCTAssertEqual(sqlite3_step(query), SQLITE_ROW)
+        return String(cString: try XCTUnwrap(sqlite3_column_text(query, 0)))
+    }
+
+    func testAntigravityRoundTripRestoresCloudTurns() async throws {
+        let scene = try MoveScene()
+        scene.agent.spec.kind = .agy
+        scene.box.stub("agy", #"case "$*" in *"login --status"*) exit 0 ;; *) exit 1 ;; esac"#)
+        let path = "antigravity-cli/conversations/\(MoveScene.id).db"
+        let local = scene.home.appendingPathComponent(path)
+        let remote = scene.box.home.appendingPathComponent(".gemini/" + path)
+        try FileManager.default.createDirectory(at: local.deletingLastPathComponent(), withIntermediateDirectories: true)
+        XCTAssertEqual(try turns(local, after: "CREATE TABLE turns(body); INSERT INTO turns VALUES('first')"), "first")
+        let cloud = try await scene.move()
+        XCTAssertEqual(try turns(remote, after: "INSERT INTO turns VALUES('cloud')"), "first,cloud")
+        let home = try await bringBack(scene, from: cloud)
+        XCTAssertEqual(try turns(local, after: "INSERT INTO turns VALUES('local')"), "first,cloud,local")
+        let again = try await scene.move(from: home)
+        XCTAssertEqual(again.agentSessionId, MoveScene.id)
+        XCTAssertEqual(try turns(remote, after: ""), "first,cloud,local")
+    }
 
     func testTheWorkOfBothSidesComesBackIntoANewFolder() async throws {
         let scene = try MoveScene()
@@ -96,6 +562,22 @@ final class CloudMoveTests: XCTestCase {
         XCTAssertFalse(scene.agent.saved.contains { $0 != nil }, "nobody is told of a move", file: file, line: line)
     }
 
+    func testStagingOnlyDuringHandoffKeepsTheLocalAgent() async throws {
+        let scene = try MoveScene()
+        scene.mac.write(scene.folder, "late.txt", "same bytes")
+        scene.onStart = { scene.mac.git(scene.folder, "add", "late.txt"); return true }
+        await assertStaysHere(scene, "changed while it was moving")
+        XCTAssertEqual(scene.mac.git(scene.folder, "diff", "--cached", "--name-only"), "late.txt")
+    }
+
+    func testCloudEditAfterReportingKeepsBothCopies() async throws {
+        let scene = try MoveScene()
+        var destination = ""
+        scene.afterFill = { destination = $0 }
+        scene.onStart = { scene.mac.write(destination, "late", "cloud edit"); return true }
+        await assertStaysHere(scene, "cloud checkout changed", keepsCopy: true)
+    }
+
     func testAnythingDifferentOnTheBoxStopsTheMove() async throws {
         let scene = try MoveScene()
         try scene.makeWork()
@@ -142,6 +624,15 @@ final class CloudMoveTests: XCTestCase {
         back.agent.isAtWork = true
         do { _ = try await back.move(from: cloud); XCTFail("it moved") } catch { XCTAssertTrue("\(error)".contains("went on working"), "\(error)") }
         XCTAssertEqual(back.agent.did, ["save"], "its pane was never touched")
+    }
+
+    func testWrongStartupIDIsDiagnosedWithoutSwitching() async throws {
+        let scene = try MoveScene()
+        scene.onStart = { [weak scene] in
+            scene?.current?.unmatchedStart()
+            return false
+        }
+        await assertStaysHere(scene, "different or missing conversation ID")
     }
 
     func testACopyThatNeverReportsInIsEnded() async throws {
@@ -406,6 +897,7 @@ final class FakeMovingAgent: MovingAgent {
     var onAsk: () -> Void = {}
     /// Nobody is there to answer.
     var isAway: () -> Bool = { false }
+    func trustCloudFolder(_ folder: String, repository: Bool) async -> Bool { false }
     func mayRunHere(_ found: MoveTrust.Found) async -> Bool {
         onAsk()
         askedAbout.append(found.files)
@@ -623,7 +1115,7 @@ final class MoveScene {
             forget: { [self] _ in log.append("forget") },
             note: { _, _ in },
             mayRead: { [self] in try await mayRead($1) },
-            signIn: { [self] in agreedSignIn ?? BoxSignIn(kind: .claude, account: $0.account ?? AgentAccount.defaultID, way: .box) },
+            signIn: { [self] in agreedSignIn ?? BoxSignIn(kind: $0.kind, account: $0.account ?? AgentAccount.defaultID, way: .box) },
             lastCheck: { [self] _, signIn, _ in lastCheck(signIn) },
             signedIn: { [self] _, _, _ in log.append("signed in") },
             isAttended: { true },
@@ -633,6 +1125,8 @@ final class MoveScene {
                 var plan = scene.plan(spec.id.uuidString)
                 plan.tmuxSession = CloudTransport.tmuxSession(for: spec.id)
                 plan.firstStart = false
+                plan.kind = spec.kind
+                plan.sessionEnv = spec.sessionEnv
                 plan.box = spec.cloudBox.map(CloudProject.number(of:))
                 plan.worktreePath = CloudTransport.worktreeFolder(for: spec)
                 plan.worktreeBranch = spec.worktreeBranch
@@ -640,6 +1134,7 @@ final class MoveScene {
                 return plan
             },
             history: { spec in
+                if spec.kind != .claude { return MoveConversation.history(spec, root: home, cwds: [spec.workPath]) }
                 let transcript = "projects/\(AgentTranscript.projectFolder(spec.workPath))/\(Self.id).jsonl"
                 guard FileManager.default.fileExists(atPath: home.appendingPathComponent(transcript).path) else { return MoveHistory(root: home, items: []) }
                 let beside = [(transcript as NSString).deletingPathExtension, "file-history/\(Self.id)", "tasks/\(Self.id)"]

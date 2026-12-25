@@ -6,6 +6,129 @@ import XCTest
 /// anybody's way there.
 @MainActor
 final class CarryEnvTests: XCTestCase {
+    func testSessionEnvTimeoutRejectsLateApproval() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        var plan = scene.plan("timed")
+        plan.firstStart = false
+        plan.sessionEnv = true
+        var answer: CheckedContinuation<Set<String>?, Never>?
+        scene.carry.ask = { _ in await withCheckedContinuation { answer = $0 } }
+        scene.carry.pause = { seconds in XCTAssertEqual(seconds, MoveYes.lasts) }
+        let sent = await scene.send(plan)
+        scene.fail(plan)
+        XCTAssertTrue(sent.sessionEnvFailed)
+        XCTAssertTrue(sent.parcels.isEmpty)
+        try XCTUnwrap(answer).resume(returning: [".env"])
+        await Task.yield()
+        XCTAssertTrue(try CarryRecord.read(scene.directory).env.isEmpty)
+    }
+
+    func testSessionEnvCancellationDismissesPendingQuestion() async throws {
+        let scene = try CarryScene(), id = UUID()
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        var plan = scene.plan(id.uuidString)
+        plan.firstStart = false
+        plan.sessionEnv = true
+        var answer: CheckedContinuation<Set<String>?, Never>?
+        scene.carry.ask = { _ in await withCheckedContinuation { answer = $0 } }
+        let task = Task { await scene.send(plan) }
+        try await waitFor { answer != nil }
+        scene.carry.cancelSessionEnv(id)
+        let sent = await task.value
+        scene.fail(plan)
+        XCTAssertTrue(sent.sessionEnvFailed)
+        XCTAssertTrue(sent.parcels.isEmpty)
+        try XCTUnwrap(answer).resume(returning: [".env"])
+        await Task.yield()
+        XCTAssertTrue(try CarryRecord.read(scene.directory).env.isEmpty)
+    }
+
+    func testSessionEnvRetryReusesPathsOnlyAndAsksForNewFiles() async throws {
+        let scene = try CarryScene()
+        var plan = scene.plan("retry")
+        plan.firstStart = false
+        plan.sessionEnv = true
+        scene.mac.write(scene.root, ".env", "A=old\n")
+        scene.mac.write(scene.root, ".env.production", "B=private\n")
+        var questions: [[String]] = []
+        scene.carry.ask = { question in
+            questions.append(question.files.map(\.path))
+            return [".env"]
+        }
+        _ = await scene.carry.gather(plan, attended: true, note: { _ in })
+        scene.fail(plan)
+        scene.carry.rememberSessionEnvForRetry(plan)
+        XCTAssertTrue(try CarryRecord.read(scene.directory).env.isEmpty)
+        scene.mac.write(scene.root, ".env", "A=new\n")
+        scene.mac.write(scene.root, ".env.local", "C=private\n")
+        try await scene.start(plan)
+        XCTAssertEqual(questions, [[".env", ".env.production"], [".env.local"]])
+        XCTAssertEqual(scene.onBox(".env", in: "retry"), "A=new\n")
+        XCTAssertNil(scene.onBox(".env.production", in: "retry"))
+        XCTAssertNil(scene.onBox(".env.local", in: "retry"))
+        XCTAssertNil(try CarryRecord.read(scene.directory).env[plan.project.key])
+    }
+
+    func testSessionEnvRetryExpiresAndHonorsRevocation() async throws {
+        let scene = try CarryScene()
+        var plan = scene.plan("retry")
+        plan.firstStart = false
+        plan.sessionEnv = true
+        scene.mac.write(scene.root, ".env", "A=1\n")
+        var now = Date(), questions = 0
+        scene.carry.now = { now }
+        scene.carry.ask = { _ in questions += 1; return [".env"] }
+        func retry() async {
+            _ = await scene.carry.gather(plan, attended: true, note: { _ in })
+            scene.fail(plan)
+            scene.carry.rememberSessionEnvForRetry(plan)
+        }
+        await retry()
+        now.addTimeInterval(MoveYes.lasts / 2)
+        await retry()
+        XCTAssertEqual(questions, 1)
+        now.addTimeInterval(MoveYes.lasts / 2)
+        await retry()
+        XCTAssertEqual(questions, 2, "a retry cannot extend the first yes")
+        var record = try CarryRecord.read(scene.directory)
+        record.env[plan.project.key] = EnvChoice(send: [], keep: [".env"])
+        try record.write(scene.directory)
+        let sent = await scene.send(plan)
+        scene.fail(plan)
+        XCTAssertFalse(sent.parcels.contains { $0.hasPrefix("env:") })
+        XCTAssertEqual(questions, 2)
+        scene.carry.forgetSessionEnv(plan)
+        XCTAssertEqual(try CarryRecord.read(scene.directory), record)
+    }
+
+    func testSessionEnvIsInMemoryAndRemovedWhenClosed() async throws {
+        let scene = try CarryScene()
+        scene.mac.write(scene.root, ".env", "KEY=fixture\n")
+        scene.carry.ask = { question in
+            XCTAssertTrue(question.sessionOnly)
+            return [".env"]
+        }
+        var plan = scene.plan("moved")
+        plan.sessionEnv = true
+        _ = try await scene.start(plan)
+        let file = scene.place("moved") + "/.env"
+        XCTAssertEqual(try String(contentsOfFile: file, encoding: .utf8), "KEY=fixture\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scene.clone + "/.env"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scene.box.home.path + "/.tako/carry/env-repo"))
+        let cleared = try await scene.box.run("bx", command: BoxSignIn.clearScript, env: [:], stdin: nil, timeoutSeconds: 5)
+        XCTAssertTrue(cleared.succeeded)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file))
+        plan.firstStart = false
+        scene.carry.ask = { _ in XCTFail("reconnect asked again"); return nil }
+        _ = try await scene.start(plan, attended: false)
+        XCTAssertEqual(try String(contentsOfFile: file, encoding: .utf8), "KEY=fixture\n")
+        _ = try await scene.box.run("bx", command: BoxSignIn.release(plan.tmuxSession), env: [:], stdin: nil, timeoutSeconds: 5)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file))
+        scene.carry.forgetSessionEnv(plan)
+        XCTAssertTrue(try CarryRecord.read(scene.directory).env.isEmpty)
+    }
+
     private func mode(_ path: String) -> Int? {
         (try? FileManager.default.attributesOfItem(atPath: path))?[.posixPermissions] as? Int
     }

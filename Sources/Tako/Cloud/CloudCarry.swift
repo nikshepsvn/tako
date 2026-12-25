@@ -8,15 +8,16 @@ struct EnvQuestion: Equatable, Sendable {
     var ticked: Set<String>
     /// The user opened it from the Run menu, to change what was answered before.
     var isReview = false
+    var sessionOnly = false
 }
 
 /// Decides what goes along when a cloud agent starts, sends it, and remembers what each box has:
 /// the user's own agent setup, this Mac's unpushed work, and the env files the user agreed to.
-/// BoxCarry is the box's side. Nothing here stops a start: whatever can't go is said in the pane.
+/// BoxCarry is the box's side. A move stops if its session env approval cannot be settled.
 ///
 /// Env files are the one thing that is asked about, once per project and again for a new file, and
 /// only of somebody who is there: the user who has just started the agent. A question nobody
-/// answers holds the first start for `patience` seconds; a yes after that still sends the files.
+/// answers holds a normal first start for `patience` seconds. Moves refuse late answers.
 @MainActor
 final class CloudCarry {
     typealias Note = @MainActor (String) -> Void
@@ -26,6 +27,7 @@ final class CloudCarry {
     /// Everything read on this Mac for one start.
     struct Load {
         var starts: Bool
+        var sessionEnvFailed = false
         var env: [EnvFile] = []
         var work: LocalWork?
         var setup: AgentSetup?
@@ -35,6 +37,7 @@ final class CloudCarry {
     struct Sent {
         var box = ""
         var parcels: [String] = []
+        var sessionEnvFailed = false
         var digests: [CarryParcel.Kind: String] = [:]
         /// Env files and setup, to send once more should the box say they weren't there.
         var again: [CarryParcel] = []
@@ -58,6 +61,18 @@ final class CloudCarry {
 
     /// Open questions, by project: agents started together wait for the same answer.
     private var asking: [String: Task<Void, Never>] = [:]
+    private var waiting: [String: [UUID: () -> Void]] = [:]
+    /// Only paths, scoped to this session and box. A retry never extends the original deadline.
+    private struct Retry {
+        let box: String
+        let at: Date
+        let choice: EnvChoice
+
+        func valid(at date: Date) -> Bool { date >= at && date.timeIntervalSince(at) < MoveYes.lasts }
+    }
+    private var retries: [String: Retry] = [:]
+    private var approvedAt: [String: Date] = [:]
+    var now: () -> Date = Date.init
     /// By project, then by box: the files follow to each.
     private var wentAhead: [String: [String: Ahead]] = [:]
     /// By box, from here on.
@@ -76,8 +91,56 @@ final class CloudCarry {
         self.directory = directory
     }
 
-    /// The answer is about the project, whichever of its boxes an agent goes to.
-    private func answerKey(_ plan: CloudSessionPlan) -> String { CloudProject(root: plan.projectRoot, name: plan.projectName).key }
+    /// Moved sessions have a separate grant. It must never authorize other agents on the project.
+    private func answerKey(_ plan: CloudSessionPlan) -> String {
+        let key = plan.project.projectKey
+        return plan.sessionEnv == true ? plan.project.key + "/session/" + plan.sessionID : key
+    }
+
+    func forgetSessionEnv(_ plan: CloudSessionPlan) {
+        guard plan.sessionEnv == true else { return }
+        let key = answerKey(plan)
+        retries[key] = nil
+        approvedAt[key] = nil
+        cancelQuestion(key)
+        guard var record = record(nil),
+              record.env.removeValue(forKey: key) != nil else { return }
+        _ = save(record) { EventLog.record("error", $0) }
+    }
+
+    func cancelSessionEnv(_ id: UUID) {
+        for key in asking.keys.filter({ $0.hasSuffix("/session/" + id.uuidString) }) {
+            cancelQuestion(key)
+        }
+    }
+
+    private func cancelQuestion(_ key: String) {
+        asking.removeValue(forKey: key)?.cancel()
+        waiting.removeValue(forKey: key)?.values.forEach { $0() }
+    }
+
+    func rememberSessionEnvForRetry(_ plan: CloudSessionPlan) {
+        guard plan.sessionEnv == true else { return }
+        let key = answerKey(plan)
+        let at = approvedAt[key], choice = record(nil)?.env[key]
+        forgetSessionEnv(plan)
+        if let at, let choice { retries[key] = Retry(box: plan.project.key, at: at, choice: choice) }
+        let date = now()
+        retries = retries.filter { $0.value.valid(at: date) }
+    }
+
+    private func restoreRetry(_ plan: CloudSessionPlan, files: [EnvFile], note: @escaping Note) {
+        let key = answerKey(plan)
+        guard let retry = retries.removeValue(forKey: key), retry.box == plan.project.key,
+              retry.valid(at: now()),
+              var record = record(note), record.env[key] == nil else { return }
+        let paths = Set(files.map(\.path))
+        let revoked = record.env[plan.project.projectKey]?.keep ?? []
+        let known = retry.choice.send.union(retry.choice.keep).intersection(paths)
+        let send = retry.choice.send.intersection(known).subtracting(revoked).subtracting(retry.choice.keep)
+        record.env[key] = EnvChoice(send: send, keep: known.subtracting(send))
+        if save(record, note) { approvedAt[key] = retry.at }
+    }
 
     // MARK: - Reading and asking, while the box starts
 
@@ -94,7 +157,14 @@ final class CloudCarry {
         if let found = await env.value {
             load.env = found.files
             if load.starts, !found.leftOut.isEmpty { note("Env files that stay on this Mac: \(LeftOut.list(found.leftOut)).") }
+            if plan.sessionEnv == true, attended { restoreRetry(plan, files: found.files, note: note) }
             await settle(found.files, plan: plan, attended: attended, note: note, doing: doing)
+            if plan.sessionEnv == true, attended,
+               Task.isCancelled || !EnvChoice.sort(found.files, by: record(nil)?.env[answerKey(plan)]).new.isEmpty {
+                load.sessionEnvFailed = true
+                load.env = []
+                note("The env file question wasn't answered in time or couldn't be saved. The cloud move stopped.")
+            }
         } else {
             note("Git couldn't list this project's env files, so none were sent.")
         }
@@ -173,11 +243,18 @@ final class CloudCarry {
             return
         }
         if asking[key] == nil {
-            let question = EnvQuestion(project: plan.projectName, files: new, ticked: Set(new.filter { !$0.looksLikeProduction }.map(\.path)))
+            let question = EnvQuestion(project: plan.projectName, files: new, ticked: Set(new.filter { !$0.looksLikeProduction }.map(\.path)), sessionOnly: plan.sessionEnv == true)
             asking[key] = Task { [weak self] in await self?.put(question, plan: plan, note: note) }
         }
         // A project that has its answer starts with what was agreed; the new file follows. An agent
         // that has run before did so without the files, and may still be running.
+        if plan.sessionEnv == true, let open = asking[key] {
+            doing(Self.waitsForAnswer)
+            if await !answered(open, session: key), asking[key] == open {
+                cancelQuestion(key)
+            }
+            return
+        }
         guard choice == nil, plan.firstStart != false, let open = asking[key] else { return }
         note("Tako's window asks which env files may go to the box. The agent waits up to \(Int(patience)) seconds for that.")
         doing(Self.waitsForAnswer)
@@ -190,29 +267,58 @@ final class CloudCarry {
 
     private func put(_ question: EnvQuestion, plan: CloudSessionPlan, note: @escaping Note) async {
         let key = answerKey(plan)
+        let began = now()
         let picked = await ask(question)
+        guard !Task.isCancelled else { return }
         asking[key] = nil
+        // A sleeping Mac can outlast the timer.
+        if plan.sessionEnv == true, now() < began || now().timeIntervalSince(began) >= MoveYes.lasts { return }
         let ahead = wentAhead.removeValue(forKey: key) ?? [:]
         guard let picked, var record = record(note) else { return }
         record.env[key] = (record.env[key] ?? EnvChoice()).answered(asked: question.files.map(\.path), picked: picked)
         // An answer that can't be kept isn't acted on: it would be asked for and sent again unseen.
         guard save(record, note) else { return }
+        if plan.sessionEnv == true {
+            if approvedAt[key] == nil { approvedAt[key] = now() }
+            return
+        }
         guard !picked.isEmpty else { return }
         late.merge(ahead) { $1 }
         for box in ahead.keys { await deliverLate(box) }
     }
 
-    /// False when `patience` ran out first. The question stays open.
-    private func answered(_ open: Task<Void, Never>) async -> Bool {
+    /// A project can answer late. A session must have its answer before launch.
+    private func answered(_ open: Task<Void, Never>, session: String? = nil) async -> Bool {
         @MainActor final class Once {
             var waiting: CheckedContinuation<Bool, Never>?
             func end(_ value: Bool) { waiting?.resume(returning: value); waiting = nil }
         }
-        let once = Once(), (pause, patience) = (pause, patience)
-        return await withCheckedContinuation { continuation in
-            once.waiting = continuation
-            Task { @MainActor in await open.value; once.end(true) }
-            Task { @MainActor in await pause(patience); once.end(false) }
+        let once = Once(), id = UUID(), (pause, limit) = (pause, session == nil ? patience : MoveYes.lasts)
+        if let session { waiting[session, default: [:]][id] = { once.end(false) } }
+        let timer = Task { @MainActor in
+            await pause(limit)
+            if !Task.isCancelled {
+                if session != nil { open.cancel() }
+                once.end(false)
+            }
+        }
+        defer {
+            timer.cancel()
+            if let session {
+                waiting[session]?[id] = nil
+                if waiting[session]?.isEmpty == true { waiting[session] = nil }
+            }
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                once.waiting = continuation
+                Task { @MainActor in await open.value; once.end(!open.isCancelled) }
+            }
+        } onCancel: {
+            if session != nil {
+                open.cancel()
+                Task { @MainActor in once.end(false) }
+            }
         }
     }
 
@@ -221,8 +327,12 @@ final class CloudCarry {
     func send(_ load: Load, plan: CloudSessionPlan, to box: String, note: @escaping Note, doing: Note = { _ in }) async -> Sent {
         let key = answerKey(plan)
         // From here on an answer comes too late for this start.
-        if asking[key] != nil { wentAhead[key, default: [:]][plan.project.key] = Ahead(plan: plan, box: box, note: note) }
+        if plan.sessionEnv != true, asking[key] != nil { wentAhead[key, default: [:]][plan.project.key] = Ahead(plan: plan, box: box, note: note) }
         var sent = Sent(box: box)
+        if plan.sessionEnv == true, load.sessionEnvFailed || Task.isCancelled {
+            sent.sessionEnvFailed = true
+            return sent
+        }
         guard let record = record(nil) else { return sent }
         var parcels: [CarryParcel] = []
         if let work = load.work {
@@ -230,9 +340,25 @@ final class CloudCarry {
             sent.notes[.work] = work.arrivedNote
         }
         if let setup = setupParcel(load.setup, box: box, record: record) { parcels.append(setup) }
-        if let env = envParcel(load.env, key: key, box: box, record: record) { parcels.append(env.parcel); sent.notes[.env] = env.note }
+        if plan.sessionEnv == true {
+            let selected = EnvChoice.sort(load.env, by: record.env[key]).send
+            if !selected.isEmpty {
+                parcels.append(CarryParcel(kind: .env, files: selected.map { CarryFile(path: $0.path, contents: $0.contents, mode: 0o600) }))
+            }
+        } else if let env = envParcel(load.env, key: key, box: box, record: record) { parcels.append(env.parcel); sent.notes[.env] = env.note }
         guard !parcels.isEmpty else { return sent }
-        if !load.starts, await runs(plan, on: box) { return Sent(box: box) }
+        if !load.starts, await runs(plan, on: box) {
+            // Quick resume can preserve tmux after beforeStop removed the session files.
+            // Only restore absent RAM files. Never reapply work or setup to a live agent.
+            if plan.sessionEnv == true, let env = parcels.first(where: { $0.kind == .env }) {
+                do { try await restoreSessionFiles(env, plan: plan, box: box) }
+                catch {
+                    sent.sessionEnvFailed = true
+                    note("Tako couldn't restore this tab's approved env files. Try reconnecting.")
+                }
+            }
+            return sent
+        }
 
         for parcel in parcels {
             doing("Sending \(Self.words(parcel.kind)) to the box (\(LocalWork.size(parcel.data.count)))")
@@ -242,10 +368,16 @@ final class CloudCarry {
                 if let text = setup.leftOutNote { note(text) }
             }
             do {
+                if parcel.kind == .env, plan.sessionEnv == true {
+                    // Do not cache this in the project store or share it with another launch.
+                    sent.parcels.append(try await CarryUpload(provider: provider, boxID: box).send(parcel, session: plan.tmuxSession))
+                    continue
+                }
                 sent.parcels.append(try await upload(parcel, plan: plan, box: box))
                 sent.digests[parcel.kind] = parcel.digest
                 if parcel.kind != .work { sent.again.append(parcel) }
             } catch {
+                if parcel.kind == .env, plan.sessionEnv == true { sent.sessionEnvFailed = true }
                 note("Tako couldn't send \(Self.words(parcel.kind)) to the box, so the agent starts without: \(error).")
             }
         }
@@ -322,6 +454,19 @@ final class CloudCarry {
     }
 
     /// An agent that is already running keeps the files it started with.
+    private func restoreSessionFiles(_ parcel: CarryParcel, plan: CloudSessionPlan, box: String) async throws {
+        guard let path = plan.worktreePath, !path.isEmpty else { throw BoxError.stopped }
+        var env = ["TAKO_SESSION": plan.tmuxSession, "TAKO_REPO_NAME": plan.projectName,
+                   "TAKO_SESSION_ENV": "1", "TAKO_WT_PATH": path]
+        let probe = #"test -d "${TAKO_SHM_DIR:-/dev/shm}/tako-env-$TAKO_SESSION""#
+        let result = try await provider.run(box, command: probe, env: env, stdin: nil, timeoutSeconds: 20)
+        if result.succeeded { return }
+        let token = try await CarryUpload(provider: provider, boxID: box).send(parcel, session: plan.tmuxSession)
+        env.merge(BoxCarry.environment([token])) { $1 }
+        let restored = try await provider.run(box, command: BoxCarry.late, env: env, stdin: nil, timeoutSeconds: 330)
+        guard restored.succeeded, BoxBootstrap.said("carried-env", in: restored.stdout) else { throw BoxError.stopped }
+    }
+
     private func runs(_ plan: CloudSessionPlan, on box: String) async -> Bool {
         let result = try? await provider.run(box, command: "tmux has-session -t =\(plan.tmuxSession)", env: [:], stdin: nil, timeoutSeconds: 20)
         return result?.succeeded == true

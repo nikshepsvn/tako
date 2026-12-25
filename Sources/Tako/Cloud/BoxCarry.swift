@@ -51,12 +51,14 @@ enum BoxCarry {
       # An agent that started a moment earlier brought the same.
       case "$kind" in
         setup) has setup "$sum" && { refill_setup; echo carried-setup; continue; } ;;
-        env) has "env-$name" "$sum" && { place_env; echo carried-env; continue; } ;;
+        env) [ -z "${TAKO_SESSION_ENV:-}" ] && has "env-$name" "$sum" && { place_env; echo carried-env; continue; } ;;
       esac
       unpack "$kind" "$sum" "$rest" || {
         case "$kind" in
           work) echo "note: This Mac's unpushed work arrived incomplete, so the agent starts from what is on GitHub." ;;
-          env) echo missing-env; [ -d "$HOME/.tako/carry/env-$name" ] && place_env ;;
+          env) echo missing-env
+               if [ -n "${TAKO_SESSION_ENV:-}" ]; then echo "the approved env files arrived incomplete" > "$carry.lacks"
+               elif [ -d "$HOME/.tako/carry/env-$name" ]; then place_env; fi ;;
           *) echo "missing-$kind" ;;
         esac
         continue
@@ -64,12 +66,14 @@ enum BoxCarry {
       case "$kind" in
         work) work ;;
         setup) place_setup "$sum" ;;
-        env) place_env "$sum" ;;
+        env) if [ -n "${TAKO_SESSION_ENV:-}" ]; then
+               session_env || { rm -rf "$shm/tako-env-$s"; echo "the approved env files could not be placed" > "$carry.lacks"; }
+             else place_env "$sum"; fi ;;
       esac
     done
     # Work stays for the agents still to come; env files and setup are in the store by now.
     find "$shm/tako-carry" -mindepth 1 -maxdepth 1 -name 'shared-*' -mmin +60 -exec rm -rf {} + 2>/dev/null
-    case " ${TAKO_CARRY:-}" in *" env:"*) ;; *) [ -d "$HOME/.tako/carry/env-$name" ] && place_env ;; esac
+    case " ${TAKO_CARRY:-}" in *" env:"*) ;; *) [ -z "${TAKO_SESSION_ENV:-}" ] && [ -d "$HOME/.tako/carry/env-$name" ] && place_env ;; esac
     case " ${TAKO_CARRY:-}" in *" setup:"*) ;; *) [ -d "$HOME/.tako/carry/setup" ] && refill_setup ;; esac
     rm -rf "$carry" "$carry.lists"
     ) </dev/null 8>&- 9>&-
@@ -84,6 +88,11 @@ enum BoxCarry {
     [ -d "$repo/.git" ] || { echo "the box has no clone yet" >&2; exit 1; }
     exec 9>"$shm/tako-setup.lock"
     flock -w 300 9 || { echo "the box is being set up" >&2; exit 1; }
+
+    if [ -n "${TAKO_SESSION_ENV:-}" ]; then
+      tmux has-session -t "=$s" 2>/dev/null || { rm -rf "$shm/tako-carry/$s"; exit 1; }
+      rm -f "$shm/tako-carry/$s.lacks"
+    fi
 
     """# + step
 
@@ -195,6 +204,26 @@ enum BoxCarry {
       printf '%s\n' "$2" | git -C "$1" check-ignore -q --stdin
     }
 
+    # The link may survive closing a tab, its contents live only in the session's RAM folder.
+    session_env() (
+      umask 077
+      top="$repo/$TAKO_WT_PATH"
+      ram="$shm/tako-env-$s"
+      [ -n "$TAKO_WT_PATH" ] && [ ! -L "$ram" ] && mkdir -p "$ram" || exit 1
+      case "$(cd "$top" && pwd -P)/" in "$(cd "$repo" && pwd -P)/"*) ;; *) exit 1 ;; esac
+      while IFS= read -r line; do
+        sum=${line%% *}; rest=${line#* }; path=${rest#* }
+        target="$top/$path"
+        parent=$(dirname "$target")
+        ignored "$top" "$path" && mkdir -p "$parent" || exit 1
+        case "$(cd "$parent" && pwd -P)/" in "$(cd "$top" && pwd -P)/"*) ;; *) exit 1 ;; esac
+        key=$(printf '%s\n%s' "$TAKO_WT_PATH" "$path" | sha256sum | cut -c1-64)
+        rm -f "$ram/$key.new" && cp "$carry/env/f/$sum" "$ram/$key.new" && mv -f "$ram/$key.new" "$ram/$key" || exit 1
+        [ "$(readlink "$target")" = "$ram/$key" ] || ln -s "$ram/$key" "$target" || exit 1
+      done < "$carry/env/index"
+      echo carried-env
+    )
+
     # The clone and every worktree of it, whoever made them. $1: the parcel, if one was unpacked.
     place_env() {
       rm -rf "$carry.lists"
@@ -207,6 +236,7 @@ enum BoxCarry {
       ( umask 077; git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p' > "$store/places" )
       while IFS= read -r place; do
         [ -d "$place" ] || continue
+        grep -Fqx -e "$place" "$repo/.git/tako-session-env" 2>/dev/null && continue
         take_back "$place"
         while IFS= read -r line; do
           sum=${line%% *}; rest=${line#* }; path=${rest#* }

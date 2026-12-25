@@ -112,9 +112,13 @@ enum BoxBootstrap {
         fi
 
         # Agents whose panes were closed while the box was stopped or out of reach.
+        \(BoxSignIn.prelude)
         for ended in ${TAKO_END:-}; do
           tmux kill-session -t "=$ended" 2>/dev/null
-          rm -rf "$HOME/.tako/sessions/$ended.sh" "$HOME/.tako/moves/$ended"
+          if [ -d "$sign_dir" ]; then sign_release "$ended" || fail "could not release the previous sign-in"; fi
+          # A move replaces an earlier copy under the same name. Its new upload is already here.
+          [ "$ended" = "$TAKO_SESSION" ] || rm -rf "$shm/tako-carry/$ended"
+          rm -rf "$HOME/.tako/sessions/$ended.sh" "$HOME/.tako/moves/$ended" "$shm/tako-env-$ended" "$shm/tako-$ended.env"
         done
 
         s="$TAKO_SESSION"
@@ -219,6 +223,11 @@ enum BoxBootstrap {
         wait "$firewall"
         \(took(.firewall))
         touch "$ready"
+        # Reserve the path under the same lock used for project-wide env distribution,
+        # before the new worktree can appear in git worktree list.
+        if [ -n "${TAKO_SESSION_ENV:-}" ] && [ -n "${TAKO_WT_PATH:-}" ]; then
+          printf '%s\\n' "$repo/$TAKO_WT_PATH" >> "$repo/.git/tako-session-env" || fail "can't reserve the agent's env folder"
+        fi
         exec 9>&-
         echo box-ready
         \(boxOnly ? "rm -f \"$shm/tako-step-$s\"; exit 0" : "")
@@ -488,6 +497,7 @@ enum BoxBootstrap {
     static func environment(for plan: CloudSessionPlan, secrets: [String: String], signIn: BoxSignIn? = nil, bridge: [String: String] = [:],
                             home: String? = nil, ended: [String] = []) -> [String: String] {
         var env = ["TAKO_REPO_NAME": plan.projectName, "TAKO_REPO_URL": plan.repoURL, "TAKO_SESSION": plan.tmuxSession]
+        if plan.sessionEnv == true { env["TAKO_SESSION_ENV"] = "1" }
         if let home { env["TAKO_HOME"] = home }
         if let signIn { env.merge(signIn.environment) { $1 } }
         if let replace = plan.replace { env["TAKO_REPLACE"] = replace }

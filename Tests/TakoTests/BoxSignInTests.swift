@@ -112,6 +112,49 @@ final class BoxSignInTests: XCTestCase {
         XCTAssertEqual(try run(BoxSignIn.clearScript, [:]).status, 0, "nothing there is fine")
     }
 
+    func testShutdownVerifiesPersistentLoginsAndPreservesWork() throws {
+        let credentials = [".claude/.credentials.json", ".codex/auth.json",
+                           ".tako/accounts/claude-box/second/.credentials.json",
+                           ".tako/accounts/codex-box/second/auth.json", ".gemini/antigravity-cli/token.json"]
+        let keep = [".claude/projects/chat.jsonl", ".codex/sessions/thread.jsonl",
+                    ".gemini/antigravity-cli/conversations/task.db", "work/repo/auth.json", ".claude/settings.json"]
+        for file in credentials + keep {
+            let url = home.appendingPathComponent(file)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "fixture".write(to: url, atomically: true, encoding: .utf8)
+        }
+        stub(bin.appendingPathComponent("timeout"), #"shift; exec "$@""#)
+        stub(bin.appendingPathComponent("agy"), #"""
+        case "$1" in
+          login) [ ! -e "$ROOT/out" ] ;;
+          logout) touch "$ROOT/out" ;;
+        esac
+        """#)
+        for _ in 1...2 {
+            let result = try run(BoxSignIn.clearScript, [:])
+            XCTAssertEqual(result.status, 0)
+            XCTAssertEqual(result.output, "tako-credentials-cleared\n")
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("out").path))
+        for file in credentials { XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent(file).path)) }
+        for file in keep { XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent(file).path)) }
+    }
+
+    func testShutdownRejectsRedirectedDirectoryAndUnconfirmedLogout() throws {
+        let file = root.appendingPathComponent(".credentials.json")
+        try "fixture".write(to: file, atomically: true, encoding: .utf8)
+        let link = home.appendingPathComponent(".claude")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: root)
+        let result = try run(BoxSignIn.clearScript, [:])
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertFalse(result.output.contains("tako-credentials-cleared"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        try FileManager.default.removeItem(at: link)
+        stub(bin.appendingPathComponent("timeout"), #"shift; exec "$@""#)
+        stub(bin.appendingPathComponent("agy"), "exit 0")
+        XCTAssertNotEqual(try run(BoxSignIn.clearScript, [:]).status, 0)
+    }
+
     func testWithoutASentSignInTheBoxAsksOnce() throws {
         stub(home.appendingPathComponent(".tako/bin/codex"), #"""
         echo "codex $*" >> "$ROOT/calls"

@@ -76,21 +76,25 @@ final class BoxPlaces {
     /// Keeps a place for one agent. With `atMost` 0 only on a box that runs. One at a time, so ten
     /// agents started together don't all take the last place. `agent` has one place at a time: asked
     /// again for it, this gives up the one from before.
-    func place(_ project: CloudProject, atMost boxes: Int, for agent: UUID? = nil) async -> Answer {
+    func place(_ project: CloudProject, atMost boxes: Int, for agent: UUID? = nil, preferred: String? = nil) async -> Answer {
         let before = last
         let task = Task { @MainActor in
             _ = await before?.value
             if let agent { self.givenUp(by: agent) }
-            return await self.choose(project.projectKey, atMost: boxes, for: agent)
+            return await self.choose(project.projectKey, atMost: boxes, for: agent, preferred: preferred)
         }
         last = task
         return await task.value
     }
 
-    private func choose(_ project: String, atMost: Int, for agent: UUID?) async -> Answer {
+    private func choose(_ project: String, atMost: Int, for agent: UUID?, preferred: String?) async -> Answer {
         let machines = await machines()
         claims.removeAll { now().timeIntervalSince($0.at) >= Self.claimLasts || ($0.isTaken && machines[$0.box]?.runs == true) }
         let boxes = spots(project, machines)
+        // A move retry can reuse the box the user just signed in to while it still has room.
+        if let preferred, let spot = boxes.first(where: { $0.key == preferred && $0.runs && $0.hasRoom }) {
+            return claim(spot, for: agent)
+        }
         if let spot = boxes.first(where: { ($0.runs || ($0.isClaimed && atMost > 0)) && $0.hasRoom }) { return claim(spot, for: agent) }
         let inUse = boxes.filter(\.isInUse).count
         guard inUse < min(atMost, CloudProject.mostBoxes) else { return .full(inUse) }

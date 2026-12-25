@@ -52,6 +52,10 @@ final class BoxListTests: XCTestCase {
         XCTAssertEqual(rows[1].workText, "2 unpushed commits")
         XCTAssertTrue(rows[1].mayDelete)
         XCTAssertTrue(rows[1].loss.isSerious)
+        XCTAssertNil(rows[0].recoveryWarning(at: now))
+        XCTAssertNil(rows[1].recoveryWarning(at: now))
+        XCTAssertTrue(rows[1].recoveryWarning(at: now.addingTimeInterval(12 * 86_400))?.contains("2 days") == true)
+        XCTAssertTrue(rows[1].recoveryWarning(at: now.addingTimeInterval(14 * 86_400))?.contains("may have removed") == true)
     }
 
     func testAnOpenAgentKeepsItsBox() {

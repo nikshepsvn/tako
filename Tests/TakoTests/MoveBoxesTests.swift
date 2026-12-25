@@ -218,10 +218,30 @@ final class MoveBoxesTests: XCTestCase {
     func testAnAccountThatIsntSignedInThereStaysHere() async throws {
         let scene = try MoveScene()
         scene.signsIn(false)
-        await refused(scene, "Claude isn't signed in on its cloud box yet")
+        await refused(scene, "Claude Code isn't signed in on its cloud box yet")
         XCTAssertEqual(scene.agent.did, ["save"], "before anything here ends")
         XCTAssertEqual(scene.boxTalks(), [], "and before the conversation goes")
+        XCTAssertEqual(scene.askedToSignIn(), ["default"])
+        XCTAssertFalse(scene.box.calls.contains { $0.command.contains("/tako-carry/") || $0.env["TAKO_HOLD"] != nil })
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: scene.box.home.path + "/.tako/bin/claude"))
         XCTAssertFalse(scene.log.contains { $0.hasPrefix("admit") })
+    }
+
+    func testSignedOutNamedAccountOnWarmBoxStopsBeforeUpload() async throws {
+        let scene = try MoveScene()
+        scene.agent.spec.account = "work"
+        scene.signsIn(false)
+        let box = try await scene.boxes.ensureRunning(scene.project, .start)
+        await scene.boxes.markBootstrapped(scene.project, version: BoxBootstrap.version)
+        do {
+            _ = try await scene.move()
+            XCTFail("it moved")
+        } catch let failure as MoveFailure {
+            XCTAssertEqual(failure.login, MoveLogin(box: box.boxID, kind: .claude, account: "work"))
+        }
+        XCTAssertEqual(scene.askedToSignIn(), [scene.box.home.path + "/.tako/accounts/claude-box/work"])
+        XCTAssertFalse(scene.box.calls.contains { $0.command.contains("/tako-carry/") || $0.env["TAKO_HOLD"] != nil })
+        XCTAssertEqual(scene.held, 0)
     }
 
     /// It was shared when the move began, and isn't any more.
@@ -367,7 +387,10 @@ final class MoveBoxesTests: XCTestCase {
         XCTAssertEqual(scene.journal.leftBehind().count, 1)
         XCTAssertEqual(scene.told, [])
         scene.box.refuses = nil
+        let marker = "tako-env-" + scene.tmux + "/fixture"
+        scene.mac.write(scene.box.shm.path, marker, "fixture")
         await scene.moves?.tidy(scene.project)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scene.box.shm.appendingPathComponent(marker).path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
         XCTAssertEqual(scene.boxTalks(), [])
         XCTAssertEqual(scene.journal.leftBehind(), [])
@@ -411,7 +434,10 @@ final class MoveBoxesTests: XCTestCase {
         XCTAssertNotEqual(scene.onBox(cloud), folder)
         scene.agent.spec = cloud
         scene.box.refuses = nil
+        let marker = "tako-env-" + scene.tmux + "/fixture"
+        scene.mac.write(scene.box.shm.path, marker, "fixture")
         await scene.moves?.tidy(scene.project)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scene.box.shm.appendingPathComponent(marker).path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
         XCTAssertTrue(FileManager.default.fileExists(atPath: scene.onBox(cloud)))
         XCTAssertTrue(scene.box.isRunning(scene.tmux))

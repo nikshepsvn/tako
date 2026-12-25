@@ -81,7 +81,8 @@ private struct InspectorContent: View {
                     .truncationMode(.head)
             }
             Spacer(minLength: Space.xs)
-            if session.kind != .browser { StateLabel(session: session) }
+            if let badge = session.cloudBadge { CloudSessionBadge(status: badge) }
+            if session.kind != .browser && session.cloudMoveTarget == nil { StateLabel(session: session) }
         }
         .padding(.horizontal, Space.m)
         .padding(.top, Space.m)

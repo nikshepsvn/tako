@@ -101,7 +101,7 @@ extension SessionStore {
             session.lastHookSentAt = sentAt
         }
         session.lastHookAt = Date()
-        if source == "claude" { _ = moveHeard(from: session, json: json, overBridge: false) }
+        if !session.spec.isCloud, source == session.kind.rawValue { _ = moveHeard(from: session, json: json, overBridge: false) }
         // Before the agent's first edit, so the edit hook can check it against others' claims.
         registerClaimWorkspace(session)
         switch source {

@@ -139,7 +139,7 @@ final class CloudSignIns: ObservableObject {
                 why = "you haven't agreed to send its token to boxes"
             }
         }
-        note("Claude signs in on the box itself, once: \(why). See Settings › Accounts.")
+        note("Claude signs in on the box itself: \(why). See Settings › Accounts.")
         return nil
     }
 
@@ -428,20 +428,25 @@ final class CloudSignIns: ObservableObject {
     // MARK: - A box stops
 
     /// Seconds a stop waits for its box to be cleared. It then goes on either way.
-    nonisolated static let clearing = 4.0
+    nonisolated static let clearing = 12.0
 
     /// Tako is about to stop `box`: what was sent goes first, since the box may keep its memory. An
     /// agent that outlives the stop gets the newest token when its pane attaches, or with the next renewal.
     /// Also without a link, which ends with the last pane, before the box does; and whatever Tako
     /// remembers of the box, since its list may be lost.
-    func beforeStop(_ box: String) async {
+    @discardableResult
+    func beforeStop(_ box: String) async -> Bool {
         let keys = grants.holding.filter { $0.value[box] != nil }.map(\.key)
         stopping[box] = sources.now()
         for (id, use) in uses where use.box == box && use.way == .sent { uses[id]?.secret = nil }
         let (send, pause) = (send, sources.pause)
         let cleared = Task { await send(box, BoxSignIn.clearScript, [:]) }
-        guard await Patience.value(of: cleared, orAfter: { await pause(Self.clearing) }) == true else { return }
+        guard await Patience.value(of: cleared, orAfter: { await pause(Self.clearing) }) == true else {
+            cleared.cancel()
+            return false
+        }
         for key in keys { grants.holding[key]?[box] = nil }
+        return true
     }
 
     private func isStopping(_ box: String) -> Bool {
@@ -485,14 +490,14 @@ final class CloudSignIns: ObservableObject {
     func status(_ account: AgentAccount) -> CloudSignInStatus {
         let name = account.kind.displayName
         guard account.kind != .agy else {
-            return CloudSignInStatus(title: "Signs in on each box", detail: "agy keeps its sign-in in the Mac's Keychain and has no way to pass it on. A box asks once, and keeps it.")
+            return CloudSignInStatus(title: "Signs in on each box", detail: "agy keeps its sign-in in the Mac's Keychain and has no way to pass it on. You may need to sign in again after a box stops.")
         }
         if account.kind == .claude, !sources.usesClaudeToken {
-            return CloudSignInStatus(title: "Signs in on each box", detail: "Its card opens the page, once per box, and the box keeps the sign-in."
+            return CloudSignInStatus(title: "Signs in on each box", detail: "Its card opens the login page. You may need to sign in again after a box stops."
                 + (claudeTokens.contains(account.key) ? " " + SignInWords.oldToken : ""))
         }
         if account.kind == .claude, !claudeTokens.contains(account.key) {
-            return CloudSignInStatus(title: "Signs in on each box", detail: "A box asks once, and keeps it. With a token from claude setup-token no box asks, for up to a year; it takes a Claude subscription.")
+            return CloudSignInStatus(title: "Signs in on each box", detail: "You may need to sign in again after a box stops. With a token from claude setup-token no box asks, for up to a year; it takes a Claude subscription.")
         }
         if let trouble = trouble[account.key] { return CloudSignInStatus(title: "Needs a sign-in on this Mac", detail: trouble, isTrouble: true) }
         switch grants[account] {
@@ -501,7 +506,7 @@ final class CloudSignIns: ObservableObject {
             return CloudSignInStatus(title: "Signed in on your boxes", detail: detail, isReady: true)
         case .declined?:
             let left = holders(account.key).count
-            return CloudSignInStatus(title: "Not sent", detail: "\(name) signs in on each box itself, once." + (left == 0 ? "" : " " + SignInWords.notTaken(from: left)))
+            return CloudSignInStatus(title: "Not sent", detail: "\(name) signs in on each box and may ask again after a stop." + (left == 0 ? "" : " " + SignInWords.notTaken(from: left)))
         case nil: return CloudSignInStatus(title: "Asks at the first start", detail: "Nothing has been sent. Tako asks when you first start a cloud agent on this account.")
         }
     }

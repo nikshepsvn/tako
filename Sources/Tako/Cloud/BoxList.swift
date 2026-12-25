@@ -63,6 +63,7 @@ struct BoxRow: Identifiable, Equatable {
     var agents: [String]
     var dollarsToday: Double
     var loss: BoxLoss
+    var credentialsCleared: Bool? = nil
 
     /// Deleting takes the disk away under an open agent, so those are closed first.
     var mayDelete: Bool { state != .running && agents.isEmpty }
@@ -72,6 +73,18 @@ struct BoxRow: Identifiable, Equatable {
     var isAtRisk: Bool {
         if case .partlySeen = loss, state == .running { return false }
         return loss.isSerious
+    }
+
+    /// Once the guaranteed period ends, only the provider knows if a disk still exists.
+    func recoveryWarning(at now: Date) -> String? {
+        guard isAtRisk, case .stopped(let date) = state else { return nil }
+        let action = "Resume \(project) and save any unpushed work."
+        guard let date else { return "Stop date unknown. " + action }
+        let seconds = date.addingTimeInterval(Double(BoxManager.diskKeptDays) * 86_400).timeIntervalSince(now)
+        guard seconds <= 5 * 86_400 else { return nil }
+        if seconds <= 0 { return "Boat may have removed this disk. " + action }
+        let days = Int(ceil(seconds / 86_400))
+        return "Disk retention may end within \(days) \(days == 1 ? "day" : "days"). " + action
     }
 
     var stateText: String {
@@ -105,7 +118,7 @@ struct BoxRow: Identifiable, Equatable {
         return records.map { key, record in
             BoxRow(id: key, project: name(key, names), boxID: record.boxID,
                    state: running.contains(key) ? .running : record.expired == true ? .gone : .stopped(record.stoppedAt),
-                   agents: agents[key] ?? [], dollarsToday: ledger.spent(box: record.boxID, since: midnight, now: now), loss: BoxLoss(record))
+                   agents: agents[key] ?? [], dollarsToday: ledger.spent(box: record.boxID, since: midnight, now: now), loss: BoxLoss(record), credentialsCleared: record.credentialsCleared)
         }
         .sorted { ($0.state == .running ? 0 : 1, $0.project, $0.boxID) < ($1.state == .running ? 0 : 1, $1.project, $1.boxID) }
     }

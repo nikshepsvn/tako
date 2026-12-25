@@ -139,6 +139,18 @@ final class ProjectBoxesTests: XCTestCase {
         XCTAssertTrue(ProjectBoxPlacing.refusal(full: 3, atMost: 3).contains("3 boxes are full"))
     }
 
+    func testRetryPrefersTheSignedInBoxWhenItStillHasRoom() async throws {
+        let manager = manager(), places = places(manager)
+        _ = try await manager.ensureRunning(box(1), .start)
+        _ = try await manager.ensureRunning(box(2), .start)
+        let id = UUID()
+        let chosen = await places.place(project, atMost: 2, for: id, preferred: box(2).key)
+        XCTAssertEqual(chosen, .box(BoxSlot(key: box(2).key, isRunning: true)))
+        agents[box(2).key] = 4
+        let other = await places.place(project, atMost: 2, for: id, preferred: box(2).key)
+        XCTAssertEqual(other, .box(BoxSlot(key: box(1).key, isRunning: true)))
+    }
+
     func testARunningBoxWithRoomComesBeforeAnotherOne() async throws {
         let manager = manager(), places = places(manager)
         _ = try await manager.ensureRunning(box(2), .start)

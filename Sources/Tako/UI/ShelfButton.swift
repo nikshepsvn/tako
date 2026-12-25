@@ -77,13 +77,14 @@ private struct ShelvedChip: View {
             HStack(spacing: Space.xs + 2) {
                 KindMark(kind: session.kind, font: Typeface.micro).foregroundStyle(session.kind.tint)
                 Text(session.label).lineLimit(1)
-                StatusDot(state: session.state, size: 5)
+                if let badge = session.cloudBadge { CloudSessionBadge(status: badge, compact: true) }
+                if session.cloudMoveTarget == nil { StatusDot(state: session.state, size: 5) }
             }
             .modifier(ChipChrome())
         }
         .buttonStyle(.plain)
         .help("Restore \(session.label) · \(session.statusWord)")
-        .accessibilityLabel("Restore \(session.label), \(session.statusWord)")
+        .accessibilityLabel("Restore \(session.label), \(session.cloudBadge?.label ?? session.statusWord)")
         .contextMenu { Button("Restore") { store.select(session) } }
     }
 }
