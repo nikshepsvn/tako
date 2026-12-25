@@ -72,6 +72,8 @@ enum MainMenu {
         accounts.delegate = AccountsController.shared
         move.submenu = accounts
         menu.addItem(move)
+        menu.addItem(item("Move to Cloud…", #selector(AppDelegate.moveSelectedToCloud(_:)), target: target))
+        menu.addItem(item("Move to This Mac…", #selector(AppDelegate.moveSelectedToMac(_:)), target: target))
         menu.addItem(item("Close", #selector(AppDelegate.closeSession(_:)), "w", target: target))
         menu.addItem(.separator())
         menu.addItem(item("Review Changes", #selector(AppDelegate.reviewSelected(_:)), "r", [.command, .option], target: target))

@@ -75,12 +75,12 @@ mkdir -p "$FRAMEWORKS"
 
 # Framework: copy only when the version changed (it is ~400 MB).
 DEST_FRAMEWORK="$FRAMEWORKS/$FRAMEWORK_NAME.framework"
-if [ "$(cat "$DEST_FRAMEWORK/.cef-version" 2>/dev/null)" != "$CEF_VERSION" ]; then
+if [ "$(cat "$DEST_FRAMEWORK/Versions/A/Resources/.cef-version" 2>/dev/null)" != "$CEF_VERSION" ]; then
   rm -rf "$DEST_FRAMEWORK"
   cp -R "$SOURCE_FRAMEWORK" "$DEST_FRAMEWORK"
+  # Strict verification rejects loose files at the framework root.
+  echo "$CEF_VERSION" > "$DEST_FRAMEWORK/Versions/A/Resources/.cef-version"
   codesign --force --timestamp=none --sign "$IDENTITY" "$DEST_FRAMEWORK"
-  # Written after signing, at the bundle root where codesign ignores it.
-  echo "$CEF_VERSION" > "$DEST_FRAMEWORK/.cef-version"
 fi
 
 # Five helpers, same binary. Names are load-bearing: CEF derives them from the main executable.

@@ -539,6 +539,7 @@ final class SessionStore: ObservableObject {
     }
 
     func close(_ session: TerminalSession) {
+        if session.spec.cloudLoginScript != nil { finishMoveLogin(session.id, signedIn: false) }
         // A move ends first: closed in the middle, it could leave its copy running.
         guard cloudMoves[session.id] == nil else { return closeAfterMove(session) }
         // An agent's browsers are its tools: left behind they'd become loose tiles, each holding

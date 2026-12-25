@@ -177,7 +177,7 @@ extension SessionStore {
         let sequence = restoration.sequence(first: restoration.firstOnScreen)
         // Asked for together, so the lookups for the rest run while the first is being made.
         let lookups = sequence.compactMap { id in
-            restoration.waiting[id].map { spec in (id, Task { await self.prepareRestore(spec) }) }
+            restoration.waiting[id].map { spec in (id, Task<PreparedSessionLaunch, Never> { await self.prepareRestore(spec) }) }
         }
         var held: [UUID] = []
         for (id, lookup) in lookups {

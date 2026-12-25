@@ -132,14 +132,14 @@ enum MoveTrust {
     /// By its name in git. This Mac's disk ignores case, so `.Claude` is `.claude` here.
     static func isLoaded(_ path: String) -> Bool {
         let parts = path.lowercased().split(separator: "/")
-        return parts.contains(".claude") || parts.last == ".mcp.json" || isInstructions(path)
+        return parts.contains(where: { [".claude", ".codex", ".agents", ".gemini", ".agent", ".antigravity"].contains($0) }) || parts.last == ".mcp.json" || isInstructions(path)
     }
 
     /// What Claude reads as its instructions, in any folder. AGENTS.md is read where there is no
     /// CLAUDE.md, so it counts either way (https://code.claude.com/docs/en/memory).
     private static func isInstructions(_ path: String) -> Bool {
         let path = "/" + path.lowercased()
-        return ["claude.md", "claude.local.md", "agents.md"].contains((path as NSString).lastPathComponent) || path.contains("/.claude/rules/")
+        return ["claude.md", "claude.local.md", "agents.md", "agents.override.md", "gemini.md"].contains((path as NSString).lastPathComponent) || path.contains("/.claude/rules/")
     }
 
     private static func loaded(in folder: String, _ off: [String: String], or why: String) throws -> Set<String> {
@@ -147,7 +147,7 @@ enum MoveTrust {
         // As the disk has them, whatever git calls them, and through links to other folders.
         let real = CloudTransport.realPath(folder)
         var seen: Set<String> = []
-        for path in paths.union([".claude", ".mcp.json"]) {
+        for path in paths.union([".claude", ".mcp.json", ".agents", ".agent", ".codex", ".gemini", ".antigravity"]) {
             paths.remove(path)
             walk(path, in: folder, real: real, seen: &seen, into: &paths)
         }
@@ -360,6 +360,7 @@ struct MoveLeft: Codable, Equatable {
     var commit: String
     /// As its screen showed it; nil when Tako has no name for it.
     var mode: PermissionMode?
+    var talk: String?
 }
 
 extension PermissionMode {

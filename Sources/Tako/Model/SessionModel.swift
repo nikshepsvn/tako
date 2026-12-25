@@ -121,6 +121,8 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     var cwd: String
     /// Server/shell: the command to run. Agents: extra CLI arguments.
     var command: String?
+    /// Only for an interactive cloud sign-in. Omitted from CodingKeys so restore never starts another login.
+    var cloudLoginScript: String?
     /// Claude session id or Codex thread id, learned from hooks; enables resume after restart.
     var agentSessionId: String?
     /// Last known one-line summary, so rows aren't blank after a restart.
@@ -169,6 +171,9 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     var cloud: Bool?
     /// Cloud agents: the box it was given (`BoxPlacing`), by its key in `boxes.json`. Nil: the project's first.
     var cloudBox: String?
+    /// Moved agents keep approved project env files in a per-session RAM folder.
+    var sessionEnv: Bool?
+    var returnedConversation: ReturnedConversation?
     /// A browser of an agent on a box, which opens only behind its fence (CloudBrowserPage). Not
     /// `cloud`: that is the folder's setting, and the user's own browsers in it get it too.
     var fenced: Bool?
@@ -184,7 +189,7 @@ struct LaunchSpec: Codable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, label, labelSource, previousLabels, kind, cwd, command, agentSessionId, summary
         case worktreeBranch, worktreeName, baseBranch, port, portSlot, url, owner, startedBy, minimized
-        case account, accountKind, options, forkOf, race, memory, asleep, cloud, cloudBox, fenced, delegatedBy, chromeHelperFor, resumeAt, createdAt
+        case account, accountKind, options, forkOf, race, memory, asleep, cloud, cloudBox, sessionEnv, returnedConversation, fenced, delegatedBy, chromeHelperFor, resumeAt, createdAt
         case sumi = "organizer"
     }
 

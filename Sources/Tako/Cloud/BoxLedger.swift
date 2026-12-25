@@ -113,9 +113,9 @@ enum BoxStop: Equatable, Sendable {
 
     var note: String {
         switch self {
-        case .idle(let minutes): return "This project's box stopped after \(minutes) idle minutes."
+        case .idle(let minutes): return "This project's box stopped after \(minutes) idle minutes. Cloud edits stay on the box until you bring them back or push them."
         case .silent(let minutes):
-            return "This project's box stopped: its agent was marked as working, but nothing on the box moved for \(minutes) minutes."
+            return "This project's box stopped: Tako saw no activity for \(minutes) minutes. Unsynced work stays on the box."
         case .dailyLimit(let dollars):
             return "This project's box stopped: today's limit for cloud boxes (\(CloudSettings.dollars(dollars))) is reached. " + CloudSettings.raiseTodayHint + CloudSettings.raiseLimitHint
         case .swarmLimit(let dollars):
@@ -130,7 +130,7 @@ enum BoxStop: Equatable, Sendable {
     func warning(minutesLeft: Int) -> String {
         let soon = "The cloud box stops in \(max(1, minutesLeft)) min"
         switch self {
-        case .idle: return soon + ": its agents are waiting. Answer one to keep it running; its files are kept either way."
+        case .idle: return soon + ": its agents are waiting. Answer one to keep it running. Unsynced work stays on the box."
         case .silent(let minutes): return soon + ": nothing on it will have moved for \(minutes) minutes. Send the agent a message to keep it running."
         case .dailyLimit(let dollars): return soon + ": today's limit (\(CloudSettings.dollars(dollars))) is nearly used. " + CloudSettings.raiseTodayHint + CloudSettings.raiseLimitHint
         case .swarmLimit(let dollars): return soon + ": the \(CloudSettings.dollars(dollars)) you allowed for its cloud helpers is nearly spent. Its files are kept."

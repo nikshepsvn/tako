@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let store = SessionStore()
     private var windowController: MainWindowController?
     private var controlServer: ControlServer?
@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        CloudAvailability.shared.watchConnection()
         Theme.load(from: GhosttyRuntime.shared.config)
         AppSettings.settleAutoSleepDefault(existingInstall: SessionStore.hasSavedState)
         FirstRun.settle(existingInstall: SessionStore.hasSavedState)
@@ -594,6 +595,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func restartSession(_ sender: Any?) {
         if let session = store.selected { windowController?.confirmRestart(session) }
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        let outbound = item.action == #selector(moveSelectedToCloud(_:))
+        guard outbound || item.action == #selector(moveSelectedToMac(_:)) else { return true }
+        guard let session = store.selected else { return false }
+        return SessionStore.canOfferMove(session, toCloud: outbound, connected: CloudAvailability.shared.canMove)
+    }
+
+    @objc func moveSelectedToCloud(_ sender: Any?) {
+        if let session = store.selected { store.requestCloudMove(session, toCloud: true) }
+    }
+
+    @objc func moveSelectedToMac(_ sender: Any?) {
+        if let session = store.selected { store.requestCloudMove(session, toCloud: false) }
     }
 
     @objc func renameSession(_ sender: Any?) {

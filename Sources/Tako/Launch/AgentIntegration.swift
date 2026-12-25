@@ -70,6 +70,9 @@ enum AgentIntegration {
             let kind = spec.kind.isAgent ? spec.kind : (spec.accountKind ?? .claude)
             environment.merge(MainActor.assumeIsolated { AccountStore.shared.launchEnvironment(id, kind: kind) }) { _, new in new }
         }
+        if spec.kind == .shell, let login = spec.cloudLoginScript {
+            environment["TAKO_CLOUD_LOGIN"] = login
+        }
         return SurfaceLaunch(workingDirectory: expandTilde(spec.cwd), command: nil, environment: environment)
     }
 
@@ -91,10 +94,20 @@ enum AgentIntegration {
         let prompt = task.flatMap { $0.isEmpty ? nil : " -- " + shellQuote($0) } ?? ""
         let options = (spec.options?.arguments(for: spec.kind) ?? []).map { " " + shellQuote($0) }.joined()
         if let adapter = spec.kind.adapter {
+            if resume, spec.isWorktree, spec.returnedConversation != nil, spec.kind == .codex || spec.kind == .agy {
+                // These CLIs remember the old cwd. Never fall back to the main checkout.
+                let directory = shellQuote(spec.workPath)
+                let flags = spec.kind == .codex ? " --cd " + directory : ""
+                return "cd " + directory + " && " + adapter.launchCommand(for: spec, resume: true, options: options + flags, extra: extra, prompt: prompt)
+            }
             return adapter.launchCommand(for: spec, resume: resume, options: options, extra: extra, prompt: prompt)
         }
         switch spec.kind {
         case .server, .shell:
+            // The PTY can truncate a long line before zsh has switched out of canonical mode.
+            if spec.kind == .shell, spec.cloudLoginScript != nil {
+                return #"exec /bin/sh -c "$TAKO_CLOUD_LOGIN""# + "\n"
+            }
             return spec.command.map { $0 + "\n" }
         case .browser, .claude, .codex, .agy:
             return nil

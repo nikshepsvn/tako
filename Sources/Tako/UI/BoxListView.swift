@@ -14,7 +14,7 @@ struct BoxListView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
             Text("Cloud Boxes").font(Typeface.title)
-            Text("A stopped box costs nothing, and boat keeps its files for \(BoxManager.diskKeptDays) days. Dollars are Tako's own count.")
+            Text("Boat keeps a stopped disk free for at least \(BoxManager.diskKeptDays) days. Tako checks saved agent sign-ins before stopping. Older snapshots may still contain credentials. Costs are estimates.")
                 .font(Typeface.callout).foregroundStyle(Tone.muted).fixedSize(horizontal: false, vertical: true)
             if loading {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 120)
@@ -23,6 +23,14 @@ struct BoxListView: View {
                                        description: Text("A project gets one when its first cloud agent starts.")).frame(minHeight: 140)
             } else {
                 table
+                if let row = rows.first(where: { if case .stopped = $0.state { return $0.credentialsCleared == false }; return false }) {
+                    Text("Couldn’t verify sign-out for \(row.project). The box stopped to limit costs. Review access before reusing it.")
+                        .font(Typeface.callout).foregroundStyle(Palette.attention).fixedSize(horizontal: false, vertical: true)
+                }
+                if let warning = rows.compactMap({ $0.recoveryWarning(at: Date()) }).first {
+                    Text(warning).font(Typeface.callout).foregroundStyle(Palette.attention)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             if let message { Text(message).font(Typeface.caption).foregroundStyle(Palette.failed).textSelection(.enabled) }
             HStack {
@@ -49,9 +57,16 @@ struct BoxListView: View {
             }
             .width(min: 110, ideal: 150)
             TableColumn("State") { row in
-                Tag(text: row.stateText, tint: row.state == .running ? Palette.running : Tone.muted).help(Self.since(row))
+                VStack(alignment: .leading, spacing: 2) {
+                    Tag(text: row.stateText, tint: row.state == .running ? Palette.running : Tone.muted).help(Self.since(row))
+                    if case .stopped = row.state, row.id != GoldenBox.project.key {
+                        Text(row.credentialsCleared == true ? "Logins cleared" : "Unverified")
+                            .font(Typeface.callout).foregroundStyle(row.credentialsCleared == true ? Tone.muted : Palette.attention)
+                            .help("Checks managed login files at shutdown. Earlier snapshots and conversations may remain.")
+                    }
+                }
             }
-            .width(min: 80, ideal: 90)
+            .width(min: 100, ideal: 115)
             TableColumn("Agents") { row in
                 Text(row.agents.isEmpty ? "None" : "\(row.agents.count)").foregroundStyle(row.agents.isEmpty ? Tone.muted : Tone.text)
                     .help(row.agents.map { "@" + $0 }.joined(separator: ", "))
@@ -60,7 +75,10 @@ struct BoxListView: View {
             TableColumn("Today") { Text(CloudSettings.dollars($0.dollarsToday)).font(Typeface.body.monospacedDigit()) }
                 .width(60)
             TableColumn("Not pushed") { row in
-                Text(row.workText).foregroundStyle(row.isAtRisk ? Palette.attention : Tone.muted).lineLimit(2).help(row.workText)
+                let warning = row.recoveryWarning(at: Date())
+                Text((warning == nil ? "" : "⚠︎ ") + row.workText)
+                    .foregroundStyle(row.isAtRisk ? Palette.attention : Tone.muted)
+                    .lineLimit(2).help(warning ?? row.workText)
             }
             .width(min: 130, ideal: 170)
             TableColumn("Action") { action($0) }

@@ -316,6 +316,8 @@ enum StandIn {
       shift
     done
     [ -n "$id" ] || { echo "LIVE_FAILED no conversation id"; sleep 600; exit 1; }
+    # One that never writes a turn or reaches its first hook.
+    [ ! -f "$live/$id.mute" ] || { echo "LIVE_MUTE"; sleep 600; exit 1; }
     talk=$(ls "$HOME"/.claude/projects/*/"$id".jsonl 2>/dev/null | head -n 1)
     if [ -z "$talk" ]; then
       talk="$HOME/.claude/projects/$(pwd | sed 's/[^A-Za-z0-9]/-/g')/$id.jsonl"
@@ -329,8 +331,6 @@ enum StandIn {
       echo "token=$(printf '%s' "${CLAUDE_CODE_OAUTH_TOKEN:-}" | sha256sum | cut -c1-64)"
     } > "$live/$id.report"
     ht="$HOME/.tako/bin/ht"
-    # One that never gets as far as its first hook.
-    [ ! -f "$live/$id.mute" ] || { echo "LIVE_MUTE"; sleep 600; exit 1; }
     rest() {
       [ -f "$live/rests" ] || return 0
       printf '{"hook_event_name":"Stop","session_id":"%s"}' "$id" | "$ht" hook claude

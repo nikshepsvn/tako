@@ -9,7 +9,7 @@ Status, 2026-12-22: **phases 1 and 2 are built, with limits on cost and loss (se
 | 3 | Signing agents in, golden box, syncing skills and `.env` | Built: the setup screen, sign-ins, env files, agent setup, unpushed work and the golden box ("Fast starts as built") |
 | 4 | Dev ports in the browser, machine popover, `ht doctor` | Dev ports and `ht doctor` built, the machine popover not (agy's hooks and wrapper came with phase 2) |
 | 5 | Local composer, cost in the sidebar | Not built |
-| 6 | Move an agent to the cloud and back | Built for Claude; never run against a real box yet. See "Moving an agent" |
+| 6 | Move an agent to the cloud and back | Implemented for Claude Code, Codex and Antigravity. Authenticated round trips still need testing. See "Moving an agent" |
 
 ## Goal
 
@@ -85,7 +85,7 @@ Idempotent script pushed and run on create, fork and Tako update:
 - Transcripts and usage: read over the control link on demand (`cat` the transcript path the hook reported).
 
 ### 6. Signed in without asking (`Cloud/Vault.swift`, Accounts view)
-- Claude: signs in once on each box with its own sign-in; see "Sign-ins as built".
+- Claude: signs in on each box after startup with its own sign-in; see "Sign-ins as built".
 - Codex and agy: see "Sign-ins as built". No sign-in is on a golden box, and none is inherited by a fork.
 - GitHub (built): `gh auth token` from the Mac, passed as `GH_TOKEN` at attach, so agents can push and open PRs. Only when "Let Cloud Agents Use My GitHub Sign-In" is on (Run menu, off by default).
 - Project secrets (`.env`): sent per project after the user agrees, since dev servers need them on disk (built, over standard input instead of `boat env set-file`, so boat's account doesn't keep them).
@@ -124,7 +124,7 @@ Parallel tracks now: phase 1 on `feat/cloud` (`~/Code/tako-cloud`), and the brid
 ## Risks
 - mosh needs UDP to the box's IPv6. If boat filters it, fall back to ssh plus the local composer, or a closer provider behind `BoxProvider`.
 - `setup-token` tokens cannot use Remote Control or claude.ai connectors.
-- Codex on a box runs on an access token this Mac renews. That uses `getAuthStatus`, which Codex marks as deprecated, and an `auth.json` without a refresh token, which works (0.178.0) but isn't documented. If either stops working, Codex signs in once on each box.
+- Codex on a box runs on an access token this Mac renews. That uses `getAuthStatus`, which Codex marks as deprecated, and an `auth.json` without a refresh token, which works (0.178.0) but isn't documented. If either stops working, Codex signs in on each box after startup.
 - boat is a young service in Europe only; the provider protocol keeps us portable.
 - Host keys change on resume; we pin by fetching the key from `boat info` rather than disabling checks.
 
@@ -237,10 +237,10 @@ yes nothing is sent, and the pane says so.
 
 | | What a box gets | Lasts | Renewed by | If not shared |
 |---|---|---|---|---|
-| Codex, ChatGPT plan | the access token, never the refresh token | as the token says | this Mac, with half its life or 4 hours left | device-code sign-in, once per box |
+| Codex, ChatGPT plan | the access token, never the refresh token | as the token says | this Mac, with half its life or 4 hours left | device-code sign-in, after a cold start |
 | Codex, API key | the key; the question says it is billed by use | until deleted at OpenAI | nobody | the same |
-| Claude | nothing: `claude auth login` on the box, once per box and account | until the login's end date | the box's Claude | |
-| agy | nothing: its sign-in is in the Mac's Keychain only | | | `agy login --no-browser`, once per box |
+| Claude | nothing: `claude auth login` on the box, per account until shutdown | until the login's end date | the box's Claude | |
+| agy | nothing: its sign-in is in the Mac's Keychain only | | | `agy login --no-browser`, after a cold start |
 
 - **Codex on this Mac.** Tako asks the account's own Codex (`getAuthStatus` on its app-server) and never
   opens the sign-in file; the answer has no refresh token. Only this Mac's Codex refreshes, under its own
@@ -255,7 +255,7 @@ yes nothing is sent, and the pane says so.
   token in the Keychain, passed in that agent's environment; without one it signs in on the box as below.
   The setup screen, Settings and the texts follow the constant. A token saved before stays removable.
 - **Claude** signs in with its own `claude auth login`: the card opens the page and the
-  user pastes the code it gives into the pane. The login stays on that box, in `~/.claude` or, for
+  user pastes the code it gives into the pane. The login lives on the running box, in `~/.claude` or, for
   other accounts, `~/.tako/accounts/claude-box/<account>`, whose conversations, skills and settings are
   `~/.claude`'s. That Claude renews it by itself until the login's end date (`claude auth status --text`).
 - **Many boxes, few clicks.** Agents that start together on one box wait for the first one's sign-in.
@@ -265,10 +265,16 @@ yes nothing is sent, and the pane says so.
   says developers "may not collect, store, or intermediate Claude.ai credentials or session tokens", and
   allows a user "signing in to the unmodified Claude Code binary with their own Claude subscription",
   also on a machine a platform hosts. Keeping a `setup-token` token for the user is close to that line.
-- **Where it is kept.** Per-command env to the box, then memory only. The file goes when the account's last
+- **Shutdown checks.** Before a Tako-initiated stop, Tako removes the managed Claude and
+  Codex credential files for default and named accounts, checks Antigravity login status and
+  requests logout when signed in. It checks the files again and requires a successful response.
+  A failure or timeout leaves the sign-in status unverified in Cloud Boxes. Shutdown still
+  proceeds to limit costs. A provider-initiated stop can bypass these checks. Older snapshots,
+  chat history, files in the repository and credentials outside the managed locations can remain.
+- **Shared tokens.** Per-command env to the box, then memory only. The file goes when the account's last
   agent on the box ends. Stopping a box doesn't erase it: boat keeps the machine for about 10 minutes, and
   a box started again in that time has its memory and its agents (seen on a real box). So Tako takes the
-  tokens off before it stops a box (idle, limit, the user's click, a stray), waiting 4 seconds at most; the
+  tokens off before it stops a box (idle, limit, the user's click, a stray), waiting 12 seconds at most; the
   stop goes on either way. An agent that outlives it gets the newest token before its pane attaches, or
   with a renewal: Codex 0.178.0 works on while the file is gone and picks up the new one (tried with the
   stub). Quitting Tako stops no box. One that boat stops at its time limit keeps the token for that time. `BoxSignIn.scrubScript` clears a box that is to be
@@ -623,7 +629,8 @@ real boxes by the features live check below.
 
 ## Moving an agent
 
-"Move to Cloud…" and "Move to This Mac…" on a Claude agent's card menu. Only a click starts a move. The
+Use **Move to Cloud…** and **Move to This Mac…** on the card of a Claude Code, Codex or Antigravity
+agent with a saved conversation. Only a click starts a move. The
 code is `CloudMove` (the order), `MoveRecord` (what a crash finds), `MoveParcel` and `MoveLanding` (this
 Mac's side), `MoveScripts` (the box's) and `SessionStore+CloudMove` (card, question, restart).
 
@@ -637,14 +644,16 @@ Mac's side), `MoveScripts` (the box's) and `SessionStore+CloudMove` (card, quest
    if the turn ends later, the box costs more or has stopped since, the same question comes again. In
    Phone Mode, where nobody can answer it, the move ends instead. The questions that come later, with the box up
    and paid for (its files, the CLI's own in the new pane), are a no after 10 minutes, and the card says so.
-3. **Pack.** `LocalWork` for commits and changes, plus what was staged, plus the transcript with its
-   subagent files, file history and tasks.
+3. **Pack.** Tako includes Git work and the index. Claude Code brings its transcript and related files.
+   Codex brings the dated rollout for the selected thread. Antigravity brings a SQLite snapshot
+   including committed WAL changes. Codex and Antigravity returns require Python 3 with SQLite on the box.
 4. **Send and prove.** The work goes the way a new agent's does (`BoxCarry`), with the setup script held
    before it starts anything (`TAKO_HOLD`); the conversation goes over ssh, never through boat's API.
    The box answers with its commit, the id of the tree on its disk, the id of its index and the hash of
    the transcript. All four must be this Mac's.
-5. **Start there, with nothing to do.** The copy must send its `SessionStart` for the same conversation.
-   Then both sides are compared again with what was packed.
+5. **Start there.** Check the conversation ID from the startup hook. Antigravity receives a
+   verification prompt and can also report that exact prompt with the same ID. Recheck the source
+   and the cloud worktree before switching.
 6. **Switch.** Writing `switched` to `cloud/moves/<session>.json` is the moment the agent lives there.
    Only after it does the old process end. Every earlier failure ends the copy instead.
 7. **Tell it.** One message with the new folder and branch and what was left out, ahead of the queue.
@@ -656,6 +665,17 @@ here under a name that is free (`MoveNames`: nothing git finds something else by
 one. Those of a branch that another folder on the box has checked out stay there and are named. The folder an agent
 left here is locked in git with the reason, so nothing cleans it up. An earlier copy of the conversation
 is renamed, not deleted: with two under one id, Claude resumes neither.
+
+**Repeat moves.** For Codex and Antigravity, Tako checks the local history against its departure
+fingerprint, preserves the original beside the returned file, and records how to undo an interrupted
+replacement. A later move back to the same box sets the last cloud copy aside only if its contents
+still match. If either side changed independently, preserve the copies and investigate before retrying.
+
+**Credentials and dependencies.** Moved tabs approve their own env files. A failed move remembers
+the selected paths for up to ten minutes for a retry in the same tab and box slot. Tako attempts
+to remove temporary copies on close and before a managed stop. Unexpected stops can retain memory.
+Other processes in the same box account, including package installation scripts, can access secrets.
+Only move trusted repositories. Separate CLI logins and history may persist.
 
 **The box's end** (`MoveBoxes`) decides what is started, filled, checked and ended there; `CloudSessions`
 only lends it connections, so the tests run it as it is, on the real `BoxManager`.
@@ -670,9 +690,29 @@ only lends it connections, so the tests run it as it is, on the real `BoxManager
 - *A clone under way.* The box's part of a new agent's setup may still clone in a script of its own. The
   move's setup waits for the same lock, so nothing is put into a clone that isn't whole.
 - *Sign-in.* An agent keeps its account; its file history goes to that account's folder on the box
-  (`BoxSignIn.claudeHome`). The box is asked whether the account is signed in there before the
-  conversation is sent. If not, the move ends and says where to sign in: nobody would see a sign-in
-  page during a move.
+  (`BoxSignIn.claudeHome`). After the local move preview and price confirmation, Tako checks a
+  box-owned login before packing the conversation or uploading project files. Shared Codex
+  credentials are checked after local packing and before upload, using a temporary RAM folder.
+  If the box needs its own login, the original session stays on the Mac.
+  Choose the provider's **Sign In** button on its row to open a terminal on that same running box.
+  **Show Sign-In** returns to the existing pane. While that pane is selected, Tako can open the
+  provider's recognized sign-in link once in the Mac's default browser. If it doesn't open, follow
+  the link printed in the pane. Enter the Codex device code in the browser. For Claude Code and
+  Antigravity, follow the provider's instructions to paste the result in the sign-in pane.
+  You may need to sign in again after a stop. A sign-in pane counts as an open pane for up to five
+  minutes, subject to the usual limits. The **Signed in** card is a UI hint. Choose **Retry Move**
+  on the original row to check the login again and resume the transfer.
+  Placement prefers that box while it is running and has room. If the box stopped, use **Retry Move**
+  to review the cost of starting it again.
+- *Progress.* The row and tile show the direction and current step while moving. The Cloud badge
+  stays on the session while remote. A failed move leaves the reason on the row until retry,
+  dismissal or app exit.
+- *Startup.* Local packing overlaps remote worktree discovery. The work and approved setup
+  uploads can run together. npm, pnpm and Yarn Classic prefer cached downloads on the Linux
+  box. The move still runs the locked install and verifies the checkout before switching.
+  Claude must resume its existing conversation. While waiting for the matching startup hook,
+  Tako checks for a missing agent, startup errors and common prompts. Only a status code
+  comes back from the diagnostic. A folder approval is tied to the exact pane and prompt.
 - *Whose start.* A move asks for its box under an id of its own, and only that keeps the start going:
   an idle pane on the same box doesn't, nor does the moving agent's own on the way home.
 - *Nothing left over.* What a move packs lies in `~/.tako/moves/<tmux session>` on the box. It goes once it
@@ -697,8 +737,9 @@ only after that (`MoveLanding.settle`); a crash meanwhile leaves it there, named
 they name are compared like a hook's, and a filter Tako doesn't know is asked about. Files that go through a filter, such as LFS, lie there as pointers until
 then; after it git makes them again with the filter on.
 
-**What may run on this Mac** (`MoveTrust`). On the way back, before anything starts, all of `.claude`,
-`.mcp.json`, every `CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md` with what they take in by `@path`, and the
+**What may run on this Mac** (`MoveTrust`). On the way back, before anything starts, all of `.claude`, `.codex`,
+`.agent`, `.agents`, `.gemini`, `.antigravity`, `.mcp.json`, every `CLAUDE.md`, `CLAUDE.local.md`,
+`AGENTS.md`, `AGENTS.override.md` and `GEMINI.md` with what they take in by `@path`, and the
 files that settings name, and the folder of git's hooks if `core.hooksPath` puts it in the project, are compared by content with GitHub's default
 branch as this Mac had it before the move, and with the commit the agent left with. Anything else is named
 and asked about, what can run something first and all of it at the end; a no leaves the agent on its box. Commands of hooks, helpers and MCP servers, in the project's
@@ -745,8 +786,25 @@ with changes or commits that aren't pushed, files under a git filter such as LFS
 Besides these a merge or rebase in progress, a secret in an unpushed commit, and work over the limits of
 `LocalWork`. A move to the box leaves stashes and other branches on this Mac, and says so.
 
-Tested offline with real repositories, scripts and files, ssh and tmux played by stand-ins. Open: a round
-trip with Claude itself, signed in, on a real box.
+The isolated tests exercise all three agents with real repositories and files and stand-ins for
+the agent processes, SSH and tmux. An authenticated round trip still needs checking for each CLI.
+
+### Trying a round trip
+
+1. Pick a small, trusted GitHub repository with no production keys. Use a fresh test tab and a
+   disposable marker such as `TAKO_TEST=ok` in a Git-ignored `.env`. Leave other env files unselected.
+2. Send a message with a unique phrase. After the agent replies, use **Move to Cloud…** on its
+   card. Leave the original checkout alone. The move may ask to sign in to the box once.
+3. In that same tab ask for the phrase, the current folder, and a new file `roundtrip.txt`.
+   Ask the agent to check the marker by comparing it with `ok` without printing any secret values.
+4. For an HTML preview, serve only a folder of public test files through a dev server. Click
+   the port on the agent card to open it in the Mac’s default browser. Stop the server when done.
+5. Use **Move to This Mac…**. Verify the phrase, the new file and the new branch in the same tab.
+   Confirm the original checkout is unchanged. Repeat once to check that a previous copy doesn’t
+   block the next trip. Run the same check with each CLI.
+
+If a move stops, read the card before retrying. Never delete a box that may hold the only copy of
+your work. A stopped disk is temporary and an idle stop does not push changes to GitHub.
 
 `LIVE_MOVE=1 Tests/CloudHarness/run.sh features <repo>` is that round trip with a stand-in for Claude on both
 sides, for at most one box and $0.25. An agent on this Mac with an unpushed commit and

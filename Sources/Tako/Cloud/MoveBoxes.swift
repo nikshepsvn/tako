@@ -89,13 +89,28 @@ final class MoveBoxes {
                 self.asking.remove(move)
                 self.leave(project)
             },
-            run: { try await self.provider.run(try stay.box(), command: $1, env: $2, stdin: nil, timeoutSeconds: 600) },
+            run: { _, script, env in
+                let check = script == MoveScripts.startupStatus || script == MoveScripts.folderQuestion
+                return try await self.provider.run(try stay.box(), command: script, env: env, stdin: nil, timeoutSeconds: check ? 6 : 600)
+            },
+            preflight: { kind, signIn, plan in
+                if signIn?.way == .sent {
+                    guard let plan else { throw MoveFailure("no destination for the shared sign-in") }
+                    let approved = self.host.lastCheck(plan, signIn, try stay.box())
+                    try await self.probe(kind, signIn: approved, at: stay)
+                } else {
+                    try await self.probe(kind, signIn: signIn, at: stay)
+                }
+            },
             fill: { try await self.fill($0, with: $1, signIn: $2, at: stay) },
             start: { try await self.start($0, signIn: $1, at: stay) },
-            end: { plan in
+            end: { plan, retry in
                 guard let id = UUID(uuidString: plan.sessionID) else { return }
+                if retry { self.carry.rememberSessionEnvForRetry(plan) }
+                else { self.carry.forgetSessionEnv(plan) }
                 await self.end(id, on: plan.project)
             },
+            cancelSessionEnv: { self.carry.cancelSessionEnv($0) },
             undo: { await self.undo($0, $1, at: stay) },
             letGo: host.forget, plan: host.plan, history: host.history)
     }
@@ -131,36 +146,78 @@ final class MoveBoxes {
         return (endpoint, try await host.link(endpoint, project))
     }
 
+    /// New boxes have the provider CLI but no Tako wrapper or per-account folder yet.
+    /// Prepare just those so the same login command works even when the first move stops here.
+    private func probe(_ kind: SessionKind, signIn: BoxSignIn?, at stay: Stay) async throws {
+        guard let endpoint = stay.at else { throw MoveFailure("the box isn't up") }
+        if let signIn, signIn.kind != kind || !CloudTransport.isSafePathPart(signIn.account) {
+            throw MoveFailure("the cloud account isn't valid for this agent")
+        }
+        let config = RemoteAgentConfig(port: ControlLink.boxPort, home: host.home(endpoint))
+        guard let wrapper = config.files().first(where: { $0.path == config.binDirectory + "/" + kind.rawValue }) else {
+            throw MoveFailure("there's no cloud launcher for \(kind.displayName)")
+        }
+        let sharedCodex = signIn?.way == .sent && kind == .codex
+        if sharedCodex, signIn?.environment["TAKO_CODEX_TOKEN"] == nil, signIn?.environment["TAKO_CODEX_KEY"] == nil {
+            throw MoveFailure("Codex needs a fresh sign-in on this Mac. Check Settings › Accounts, then retry")
+        }
+        let prepare = """
+        #!/bin/sh
+        fail() { echo "$*" >&2; exit 1; }
+        [ "$HOME" = \(shellQuote(config.home)) ] || fail "unexpected cloud home folder"
+        unset TAKO_REPLACE TAKO_SIGNIN
+        \(BoxBootstrap.install([wrapper]))
+        \(sharedCodex ? BoxSignIn.probeCodex : BoxSignIn.setup)
+        """
+        try await checkSignIn(signIn, kind: kind, on: endpoint.boxID, prepare: prepare)
+    }
+
     /// The clone, the agent's folder with `work` in it, the user's setup and env files as for a new
     /// agent, and nothing started. Throws when the agent couldn't sign in there.
     private func fill(_ plan: CloudSessionPlan, with work: LocalWork, signIn: BoxSignIn?, at stay: Stay) async throws -> BoxCommandResult {
         let box = try stay.box(), host = host
-        let signIn = host.lastCheck(plan, signIn, box)
+        let agreed = signIn
+        let signIn = host.lastCheck(plan, agreed, box)
+        if signIn?.way != agreed?.way {
+            try await probe(plan.kind ?? .claude, signIn: signIn, at: stay)
+        }
         let say: CloudCarry.Note = { host.note(plan, BoxText.printable($0)) }
         let load = await carry.gather(plan, attended: host.isAttended(), note: say)
         var sent: CloudCarry.Sent?, output: String?
         defer { carry.finish(plan, sent: sent, output: output, note: say) }
+        // Work and setup use separate upload folders. Avoid serializing their round trips.
+        async let upload = CarryUpload(provider: provider, boxID: box).send(work.parcel, session: plan.tmuxSession)
         let rest = await carry.send(load, plan: plan, to: box, note: say)
         sent = rest
-        let parcel = try await CarryUpload(provider: provider, boxID: box).send(work.parcel, session: plan.tmuxSession)
+        let parcel = try await upload
+        if rest.sessionEnvFailed { throw MoveFailure("the approved env files couldn't be sent") }
         // An earlier copy of this agent, from before it last moved back, ends first.
         let extra = BoxCarry.environment([parcel] + rest.parcels).merging(["TAKO_HOLD": "1"]) { $1 }
-        let result = try await setUp(plan, signIn: signIn, at: stay, extra: extra, ending: plan.tmuxSession)
+        let confirmed = host.lastCheck(plan, signIn, box)
+        guard confirmed?.way == signIn?.way else { throw MoveFailure("sign-in sharing changed during the move. Retry with the current account") }
+        let result = try await setUp(plan, signIn: confirmed, at: stay, extra: extra, ending: plan.tmuxSession)
         output = result.stdout
-        try await checkSignIn(signIn, on: box)
         return result
     }
 
     /// A box asks for a sign-in on the agent's own screen, which nobody would see during a move.
-    private func checkSignIn(_ signIn: BoxSignIn?, on box: String) async throws {
-        let said = try await provider.run(box, command: MoveScripts.signedIn, env: signIn?.environment ?? [:], stdin: nil, timeoutSeconds: 60)
+    private func checkSignIn(_ signIn: BoxSignIn?, kind: SessionKind, on box: String, prepare: String? = nil) async throws {
+        var env = signIn?.environment ?? [:]
+        env["TAKO_MOVE_KIND"] = kind.rawValue
+        let command = (prepare.map { $0 + "\n" } ?? "") + MoveScripts.signedIn
+        let said = try await provider.run(box, command: command, env: env, stdin: nil, timeoutSeconds: 60)
         switch MoveScripts.answer("signed", in: said.stdout)?.first {
         case "0": return
         case "1":
             let account = signIn.map { $0.account == AgentAccount.defaultID ? "" : " to the account “\($0.account)”" } ?? ""
-            throw MoveFailure("Claude isn't signed in\(account) on its cloud box yet. Start a new cloud agent of this project\(account.isEmpty ? "" : " on that account"), "
-                + "sign in there once, then move this one")
-        default: throw MoveFailure("the box couldn't say whether Claude is signed in there")
+            if signIn?.way != .sent {
+                var failure = MoveFailure("\(kind.displayName) isn't signed in\(account) on its cloud box yet. Choose Sign In on the session, then Retry Move")
+                failure.login = MoveLogin(box: box, kind: kind, account: signIn?.account ?? AgentAccount.defaultID)
+                throw failure
+            }
+            throw MoveFailure("the cloud box couldn't use this Mac's \(kind.displayName) sign-in. Sign in\(account) again on this Mac, then choose Retry Move")
+        case "127": throw MoveFailure("\(kind.displayName) isn't installed on the cloud box")
+        default: throw MoveFailure("the box couldn't say whether \(kind.displayName) is signed in there")
         }
     }
 
@@ -168,7 +225,7 @@ final class MoveBoxes {
         guard let id = UUID(uuidString: plan.sessionID) else { throw MoveFailure("there is no session to start") }
         let box = try stay.box(), agreed = signIn
         let signIn = host.lastCheck(plan, agreed, box)
-        if signIn?.way != agreed?.way { try await checkSignIn(signIn, on: box) }
+        if signIn?.way != agreed?.way { try await checkSignIn(signIn, kind: plan.kind ?? .claude, on: box) }
         host.admit(id, plan.project)
         _ = try await setUp(plan, signIn: signIn, at: stay)
         if let signIn { host.signedIn(plan, signIn, box) }
@@ -298,6 +355,8 @@ final class MoveBoxes {
         let project = record.project
         var env = ["TAKO_REPO_NAME": project.name, "TAKO_SESSION": CloudTransport.tmuxSession(for: record.session), "TAKO_TALK": talk,
                    "TAKO_WT_PATH": copied.path, "TAKO_WT_BRANCH": copied.branch, "TAKO_AT": "\(copied.commit) \(copied.tree)", "TAKO_TALK_SUM": copied.talk]
+        env["TAKO_MOVE_KIND"] = record.old.kind.rawValue
+        env["TAKO_ROLLOUT"] = copied.rollout
         env["TAKO_CLAUDE_HOME"] = copied.claudeHome
         if isAgentThere { env["TAKO_LIVES"] = "1" }
         let ran = try? await provider.run(box, command: MoveScripts.takeBack, env: env, stdin: nil, timeoutSeconds: 180)

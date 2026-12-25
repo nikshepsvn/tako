@@ -26,14 +26,14 @@ extension SessionStore {
     }
 
     /// Nil when the folder has no project; the pane then says what is wrong with it.
-    func place(_ spec: LaunchSpec) async -> (slot: BoxSlot, note: String?)? {
+    func place(_ spec: LaunchSpec, preferred: String? = nil) async -> (slot: BoxSlot, note: String?)? {
         let folder = expandTilde(spec.cwd)
         guard let root = await Task.detached(operation: { GitInspector.query(folder)?.mainRoot }).value else { return nil }
         let project = CloudProject(root: root, name: (root as NSString).lastPathComponent), places = BoxPlaces.shared
         // Settled before: nobody agreed to a box for this one, or the user did for several at once.
         let agreed = CloudSessions.isJoining(spec.id) ? 0 : places.takeAgreed(for: spec.id)
         while true {
-            switch await places.place(project, atMost: agreed ?? places.allowance(project), for: spec.id) {
+            switch await places.place(project, atMost: agreed ?? places.allowance(project), for: spec.id, preferred: preferred) {
             case .box(let slot): return (slot, nil)
             case .unavailable(let why):
                 return (await places.crowd(project, for: spec.id), Self.shares(because: why))

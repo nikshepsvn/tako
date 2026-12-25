@@ -84,6 +84,8 @@ final class CloudSessions {
     private var polls: [String: Int] = [:]
     /// Panes being set up, by project: a long clone is not an idle box.
     private var preparing: [String: Int] = [:]
+    /// A local SSH sign-in pane can be the only user of a box after a move was declined.
+    private var moveLogins: [UUID: (key: String, until: Date)] = [:]
     /// Starts under way, by agent: until they are over, one may still appear on its box.
     private var starting: [UUID: Int] = [:]
     /// Those among them whose user is there to be asked.
@@ -127,7 +129,12 @@ final class CloudSessions {
             Task { @MainActor in CloudSessions.active?.tellAll(key, progress) }
         }, beforeStop: { await CloudSignIns.shared.beforeStop($0) }, search: { await BoxSnapshot.searched($0, by: provider) })
         signIns.send = { box, script, env in
-            do { return try await provider.run(box, command: script, env: env, stdin: nil, timeoutSeconds: 60).succeeded } catch {
+            let clearing = script == BoxSignIn.clearScript
+            do {
+                let result = try await provider.run(box, command: script, env: env, stdin: nil, timeoutSeconds: clearing ? 10 : 60)
+                return result.succeeded && (!clearing || BoxBootstrap.said("tako-credentials-cleared", in: result.stdout))
+            } catch {
+                if clearing { return false }
                 // A box that is gone has no sign-in to take off, and no agent to renew one for.
                 return (error as? BoxError)?.isNotFound == true
             }
@@ -351,6 +358,7 @@ final class CloudSessions {
                 parcels.sent = sent
                 feed.showBeside(nil)
             }
+            if sent.sessionEnvFailed { return ["TAKO_ENV_FAILED": "1"] }
             return BoxCarry.environment(sent.parcels)
         }
         request.boxWaits = { Task { @MainActor in feed.boxWaits() } }
@@ -806,6 +814,15 @@ final class CloudSessions {
             let held = BoxActivity(hasPanes: true, working: false, lastSign: now)
             activity[key] = activity[key]?.merged(with: held) ?? held
         }
+        if !moveLogins.isEmpty {
+            moveLogins = moveLogins.filter { id, login in
+                guard now < login.until, let pane = sessions.first(where: { $0.id == id }) else { return false }
+                if case .exited = pane.state { return false }
+                let held = BoxActivity(hasPanes: true, working: false, lastSign: now)
+                activity[login.key] = activity[login.key]?.merged(with: held) ?? held
+                return true
+            }
+        }
         for key in preparing.keys { activity[key] = BoxActivity(hasPanes: true, working: true, lastSign: now) }
         workingProjects = Set(activity.filter(\.value.working).keys)
         finishStarts(now: now)
@@ -957,6 +974,7 @@ final class CloudSessions {
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.boxes.didWake(at: Date())
                 self?.routes.forgetAll()
                 self?.links.values.forEach { $0.reconnect() }
             }
@@ -1012,7 +1030,10 @@ final class CloudSessions {
         for suffix in [".json", ".stopped"] {
             try? FileManager.default.removeItem(at: sessionsDir.appendingPathComponent(spec.id.uuidString + suffix))
         }
-        if let plan { endOnBox(plan, mayStillStart: starting[spec.id] != nil) }
+        if let plan {
+            carry.forgetSessionEnv(plan)
+            endOnBox(plan, mayStillStart: starting[spec.id] != nil)
+        }
     }
 
     private func endOnBox(_ plan: CloudSessionPlan, mayStillStart: Bool) {
@@ -1062,7 +1083,7 @@ final class CloudSessions {
             let root = AccountStore.shared.given(spec.account, kind: spec.kind).homeDirectory
             return await Task.detached {
                 let cwd = expandTilde(spec.cwd), cwds = [spec.workPath, cwd] + (GitInspector.query(cwd).map { [$0.mainRoot] } ?? [])
-                return MoveHistory(root: root, items: spec.agentSessionId.flatMap { spec.kind.adapter?.conversationItems(id: $0, cwds: cwds, root: root) } ?? [])
+                return MoveConversation.history(spec, root: root, cwds: cwds)
             }.value
         },
         agent: { id in
@@ -1083,6 +1104,21 @@ final class CloudSessions {
     func clearMove(of id: UUID, project: CloudProject) async { await moves.clear(id, on: project) }
 
     private static func session(_ id: String) -> TerminalSession? { TerminalSessionFactory.store?.session(forEnvironmentID: id) }
+
+    /// Give a browser login five minutes, without extending a box's TTL or overriding cost limits.
+    func endMoveLogin(_ id: UUID) { moveLogins[id] = nil }
+
+    func trackMoveLogin(_ id: UUID, project: CloudProject) {
+        moveLogins[id] = (project.key, Date().addingTimeInterval(5 * 60))
+    }
+
+    /// Use a standalone SSH connection so a concurrent move releasing its link cannot end login.
+    func shellForLogin(_ endpoint: BoxEndpoint) throws -> BoxShell {
+        try install()
+        let config = configURL(endpoint)
+        try CloudTransport.sshConfig(for: endpoint).write(to: config, atomically: true, encoding: .utf8)
+        return BoxShell(endpoint: endpoint, configPath: config.path)
+    }
 
     private func linkForMove(_ endpoint: BoxEndpoint, project: CloudProject) async throws -> BoxShell {
         try install()

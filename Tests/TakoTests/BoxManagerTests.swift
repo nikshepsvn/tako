@@ -256,10 +256,22 @@ final class BoxManagerTests: XCTestCase {
         let provider = provider!
         let seen = LockedCalls()
         let manager = BoxManager(provider: provider, directory: directory, pause: { _ in }, publicKey: { "ssh-ed25519 AAAApub me@mac" }, macID: "mac1",
-                                 beforeStop: { box in seen.add(["clear \(box)"] + provider.calls.filter { $0.hasPrefix("stop") }) })
+                                 beforeStop: { box in seen.add(["clear \(box)"] + provider.calls.filter { $0.hasPrefix("stop") }); return true })
         _ = try await manager.ensureRunning(project, .start)
         try await manager.stop(project)
+        let record = await manager.record(for: project)
+        XCTAssertEqual(record?.credentialsCleared, true)
         XCTAssertEqual(seen.all, ["clear bx_newa2345"], "before boat was told")
+        XCTAssertTrue(provider.calls.contains("stop bx_newa2345"))
+    }
+
+    func testUnverifiedCredentialCleanupStillStopsAndWarns() async throws {
+        let boxes = BoxManager(provider: provider, directory: directory, pause: { _ in },
+                               publicKey: { "ssh-ed25519 AAAApub me@mac" }, macID: "mac1", beforeStop: { _ in false })
+        _ = try await boxes.ensureRunning(project, .start)
+        try await boxes.stop(project)
+        let record = await boxes.record(for: project)
+        XCTAssertEqual(record?.credentialsCleared, false)
         XCTAssertTrue(provider.calls.contains("stop bx_newa2345"))
     }
 
@@ -282,6 +294,30 @@ final class BoxManagerTests: XCTestCase {
         XCTAssertEqual(provider.calls.filter { $0.hasPrefix("create") }.count, 1, "never a second box")
         let knownHosts = try String(contentsOf: directory.appendingPathComponent("known_hosts"), encoding: .utf8)
         XCTAssertEqual(knownHosts, "tako-bx_newa2345 ssh-ed25519 AAAAnewhost\n", "the alias's line is replaced, not added to")
+    }
+
+    func testResumeRefreshesKeyInTheSameAppAtTheSameAddress() async throws {
+        let boxes = manager()
+        let first = try await boxes.ensureRunning(project, .start)
+        provider.boxes[first.boxID]?.state = .archived
+        provider.hostKey = "ssh-ed25519 AAAAnewhost"
+        let second = try await boxes.ensureRunning(project, .start, fresh: false)
+        XCTAssertEqual(first, second)
+        let saved = try String(contentsOf: directory.appendingPathComponent("known_hosts"), encoding: .utf8)
+        XCTAssertEqual(saved, "tako-bx_newa2345 ssh-ed25519 AAAAnewhost\n")
+    }
+
+    func testUnreadablePinsPreventConnectionAndArePreserved() async throws {
+        let boxes = manager()
+        let file = directory.appendingPathComponent("known_hosts")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let invalid = Data([0xff, 0xfe, 0xff])
+        try invalid.write(to: file)
+        do {
+            _ = try await boxes.ensureRunning(project, .start)
+            XCTFail("expected an SSH key storage failure")
+        } catch { XCTAssertTrue("\(error)".contains("known_hosts")) }
+        XCTAssertEqual(try Data(contentsOf: file), invalid)
     }
 
     func testRecreatesWhenTheRecordedBoxIsGone() async throws {
@@ -338,6 +374,53 @@ final class BoxManagerTests: XCTestCase {
         XCTAssertTrue(running.isEmpty)
     }
 
+    func testWakeGraceDefersIdleAndSilentStopsWithoutResettingActivity() async throws {
+        let manager = manager()
+        let other = CloudProject(root: "/Users/me/Code/api", name: "api")
+        _ = try await manager.ensureRunning(project, .start)
+        _ = try await manager.ensureRunning(other, .start)
+        _ = await manager.extend([project.key, other.key], ttlSeconds: BoxManager.maxTTL)
+        let stale = [project.key: BoxActivity(lastSign: clock.now), other.key: BoxActivity(working: true, lastSign: clock.now)]
+        clock.advance(minutes: 65)
+        manager.didWake(at: clock.now)
+        let first = await manager.heartbeat(stale)
+        XCTAssertTrue(first.stopped.isEmpty)
+        XCTAssertTrue(first.warnings.isEmpty)
+        clock.advance(minutes: 1)
+        let reconnecting = await manager.heartbeat(stale)
+        XCTAssertTrue(reconnecting.stopped.isEmpty)
+        clock.advance(minutes: 1)
+        let after = await manager.heartbeat(stale)
+        XCTAssertEqual(after.stopped, [project.key: .idle(minutes: 20), other.key: .silent(minutes: 60)])
+    }
+
+    func testWakeGraceKeepsDailyAndSwarmLimits() async throws {
+        for capped in [false, true] {
+            if capped { startOver() }
+            let time = clock!, limit = 0.012 // Twenty minutes of a default box.
+            let caps = capped ? [project.projectKey: SpendCap(dollars: limit, since: time.now)] : [:]
+            let manager = BoxManager(provider: provider, directory: directory, now: { time.now }, pause: { _ in },
+                                     limits: { BoxLimits(dailyDollars: capped ? 1 : limit, caps: caps) },
+                                     publicKey: { "ssh-ed25519 AAAApub me@mac" }, macID: "mac1")
+            _ = try await manager.ensureRunning(project, .start)
+            time.advance(minutes: 19.5)
+            manager.didWake(at: time.now)
+            let report = await manager.heartbeat(busy())
+            let reason: BoxStop = capped ? .swarmLimit(dollars: limit) : .dailyLimit(dollars: limit)
+            XCTAssertEqual(report.stopped, [project.key: reason])
+        }
+    }
+
+    func testWakeGraceDoesNotKeepAnAbandonedBox() async throws {
+        let manager = manager()
+        _ = try await manager.ensureRunning(project, .start)
+        _ = await manager.heartbeat([:])
+        clock.advance(minutes: 3)
+        manager.didWake(at: clock.now)
+        let report = await manager.heartbeat([:])
+        XCTAssertEqual(report.stopped, [project.key: .noPanes])
+    }
+
     func testActiveProjectsAreExtendedAndKeptRunning() async throws {
         let manager = manager(idle: 20)
         _ = try await manager.ensureRunning(project, .start)
@@ -361,7 +444,11 @@ final class BoxManagerTests: XCTestCase {
         let manager = manager()
         _ = try await manager.ensureRunning(project, .start)
         provider.boxes["bx_newa2345"]?.state = .archived
+        let stoppedAt = clock.now.addingTimeInterval(-12 * 86_400)
+        provider.boxes["bx_newa2345"]?.stoppedAt = stoppedAt
         let stopped = await manager.heartbeat(busy()).stopped
+        let record = await manager.record(for: project)
+        XCTAssertEqual(record?.stoppedAt, stoppedAt)
         XCTAssertEqual(stopped, [project.key: .itself])
         XCTAssertFalse(provider.calls.contains("stop bx_newa2345"), "already stopped; nothing to send")
     }

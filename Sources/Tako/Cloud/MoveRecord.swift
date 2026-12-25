@@ -47,6 +47,8 @@ struct MoveRecord: Codable, Equatable {
         var talk: String
         /// The account's folder on a box (`BoxSignIn.claudeHome`).
         var claudeHome: String?
+        /// Codex's exact rollout basename. Older records lack proof of which file to undo.
+        var rollout: String?
         /// Its other branches, and the commit of each.
         var others: [String: String] = [:]
     }
@@ -107,6 +109,8 @@ extension LaunchSpec {
     /// This session where `place` is. Everything else about it, such as a new name, stays its own.
     func living(at place: LaunchSpec) -> LaunchSpec {
         var spec = self
+        spec.sessionEnv = place.sessionEnv
+        spec.returnedConversation = place.returnedConversation
         (spec.cloud, spec.cloudBox, spec.cwd, spec.forkOf) = (place.cloud, place.cloudBox, place.cwd, place.forkOf)
         (spec.worktreeName, spec.worktreeBranch, spec.baseBranch) = (place.worktreeName, place.worktreeBranch, place.baseBranch)
         (spec.port, spec.portSlot, spec.options, spec.agentSessionId) = (place.port, place.portSlot, place.options, place.agentSessionId)
@@ -186,6 +190,7 @@ struct MoveJournal: Sendable {
 struct MoveFailure: Error, Equatable, CustomStringConvertible {
     var why: String
     /// The user said stop, so nobody has to be told.
+    var login: MoveLogin?
     var isCancel = false
     init(_ why: String, isCancel: Bool = false) { (self.why, self.isCancel) = (why, isCancel) }
     var description: String { why }

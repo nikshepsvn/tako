@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 /// A repository that runs on a box: its main checkout on the Mac, named for the box.
 struct CloudProject: Hashable, Sendable {
@@ -39,8 +40,11 @@ struct BoxRecord: Codable, Equatable {
     var bootstrapVersion: Int?
     /// Work on the box that exists nowhere else, as last seen.
     var work: BoxWork?
-    /// When Tako saw it stop. boat keeps a stopped box's disk for `BoxManager.diskKeptDays`.
+    /// When boat says it stopped, falling back to when Tako saw it stop. boat keeps a stopped box's disk for `BoxManager.diskKeptDays`.
     var stoppedAt: Date?
+    /// True only when the last stop verified removal of the managed credential files.
+    /// An older record or a provider-initiated stop has no verification.
+    var credentialsCleared: Bool?
     /// tmux sessions of panes closed while the box couldn't be told, to end on its next setup.
     var ended: [String]?
     /// boat refused to resume it because its disk is gone, which its state alone doesn't show.
@@ -149,6 +153,12 @@ actor BoxManager {
     static let diskKeptDays = 14
     /// How long a box outlives its last pane.
     static let noPaneGrace: TimeInterval = 120
+    /// Give reconnect and the next pane poll one heartbeat plus two polls.
+    static let wakeGrace: TimeInterval = 90
+    /// A heartbeat can already be waiting on boat when the Mac wakes. Publish the
+    /// wake synchronously so that heartbeat sees it too, before deciding to stop.
+    private nonisolated let lastWake = OSAllocatedUnfairLock(initialState: Date.distantPast)
+    nonisolated func didWake(at date: Date) { lastWake.withLock { $0 = date } }
     static let sweepEvery: TimeInterval = 600
     /// Today's limit stops boxes a minute early: the next heartbeat would be past it.
     static let limitMargin: TimeInterval = 60
@@ -198,7 +208,7 @@ actor BoxManager {
     private var kinds: [String: StartKind] = [:]
     private var stopping: [String: Task<Bool, Never>] = [:]
     /// Takes the user's sign-ins off a box; answers within seconds, whatever the box does.
-    private let beforeStop: @Sendable (String) async -> Void
+    private let beforeStop: @Sendable (String) async -> Bool
     /// Looks for everything on a running box that exists nowhere else.
     private let search: @Sendable (String) async -> BoxWork?
     /// Boxes Tako brought up and has not seen stop, by project key.
@@ -240,7 +250,7 @@ actor BoxManager {
          isWanted: @escaping @Sendable (UUID) async -> Bool = { _ in true },
          mayPay: @escaping @Sendable (CloudProject, ExtraStartOffer) async -> Bool? = { _, _ in nil },
          tell: @escaping @Sendable (String, BoxProgress) -> Void = { _, _ in },
-         beforeStop: @escaping @Sendable (String) async -> Void = { _ in },
+         beforeStop: @escaping @Sendable (String) async -> Bool = { _ in false },
          search: @escaping @Sendable (String) async -> BoxWork? = { _ in nil }) {
         self.beforeStop = beforeStop
         self.search = search
@@ -796,6 +806,10 @@ actor BoxManager {
 
     /// Notes a box that runs, whoever started it, so it is stopped and paid for by the same rules.
     private func watch(_ box: BoxInfo, project key: String) throws {
+        if records[key]?.credentialsCleared != nil {
+            records[key]?.credentialsCleared = nil
+            saveRecords()
+        }
         running.insert(key)
         if lastActive[key] == nil { lastActive[key] = now() }
         let known = ledger.openRun(box.id, at: now())
@@ -1284,7 +1298,6 @@ actor BoxManager {
         guard let hostKey = BoxText.hostKey(offered) else {
             throw BoxError.badResponse("boat gave a host key Tako can't read for \(box.id); refusing to connect unpinned")
         }
-        pinHostKey(alias: alias, key: hostKey)
         let ip = access.ip ?? box.ip
         let nat = (access.sshEndpoint ?? box.sshEndpoint).flatMap(Self.splitHostPort)
         // These become lines of an ssh config on this Mac, where one more line can run a program.
@@ -1292,6 +1305,7 @@ actor BoxManager {
         guard ip.map(BoxText.isHost) ?? true, nat.map({ BoxText.isHost($0.host) && (1...65_535).contains($0.port) }) ?? true else {
             throw BoxError.badResponse("boat gave an address Tako won't use for \(box.id)")
         }
+        try pinHostKey(alias: alias, key: hostKey)
         return BoxEndpoint(boxID: box.id, user: access.user,
                            ipv6: ip.flatMap { $0.contains(":") ? $0 : nil },
                            host4: nat?.host ?? ip.flatMap { $0.contains(":") ? nil : $0 },
@@ -1300,12 +1314,18 @@ actor BoxManager {
     }
 
     /// One line per box alias; the key changes on every resume, so the line is replaced.
-    private func pinHostKey(alias: String, key: String) {
-        try? FileManager.default.createDirectory(at: knownHostsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let existing = (try? String(contentsOf: knownHostsURL, encoding: .utf8)) ?? ""
-        var lines = existing.split(separator: "\n").map(String.init).filter { !$0.hasPrefix(alias + " ") }
-        lines.append("\(alias) \(key)")
-        try? (lines.joined(separator: "\n") + "\n").write(to: knownHostsURL, atomically: true, encoding: .utf8)
+    private func pinHostKey(alias: String, key: String) throws {
+        do {
+            try FileManager.default.createDirectory(at: knownHostsURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let existing: String
+            do { existing = try String(contentsOf: knownHostsURL, encoding: .utf8) }
+            catch CocoaError.fileReadNoSuchFile { existing = "" }
+            var lines = existing.split(separator: "\n").map(String.init).filter { !$0.hasPrefix(alias + " ") }
+            lines.append("\(alias) \(key)")
+            try (lines.joined(separator: "\n") + "\n").write(to: knownHostsURL, atomically: true, encoding: .utf8)
+        } catch {
+            throw BoxError.command("Tako couldn’t update the SSH host key for \(alias). Check access to ~/.tako/cloud/known_hosts and retry.")
+        }
     }
 
     static func splitHostPort(_ value: String) -> (host: String, port: Int)? {
@@ -1400,12 +1420,19 @@ actor BoxManager {
     /// The first limit this box will reach, and the seconds until then (0 or less: now).
     private func verdict(_ key: String, box: String, _ state: BoxActivity) -> (BoxStop, TimeInterval) {
         let limits = limits()
-        let quiet = now().timeIntervalSince(lastActive[key] ?? now())
         var candidates: [(BoxStop, TimeInterval)] = [
-            state.working ? (.silent(minutes: limits.silentMinutes), Double(limits.silentMinutes) * 60 - quiet)
-                : (.idle(minutes: limits.idleMinutes), Double(limits.idleMinutes) * 60 - quiet),
             (.dailyLimit(dollars: limits.dailyDollars), secondsUntilLimit(limits.dailyDollars) - Self.limitMargin),
         ]
+        // A wake is not agent activity. Keep the old quiet clock and resume using
+        // it after the grace period, even when the link never comes back.
+        let date = now()
+        let sinceWake = date.timeIntervalSince(lastWake.withLock { $0 })
+        if !state.hasPanes || !(0..<Self.wakeGrace).contains(sinceWake) {
+            let quiet = date.timeIntervalSince(lastActive[key] ?? date)
+            candidates.append(state.working
+                ? (.silent(minutes: limits.silentMinutes), Double(limits.silentMinutes) * 60 - quiet)
+                : (.idle(minutes: limits.idleMinutes), Double(limits.idleMinutes) * 60 - quiet))
+        }
         if let cap = limits.caps[CloudProject.projectKey(of: key)] {
             candidates.append((.swarmLimit(dollars: cap.dollars), ledger.secondsUntil(cap, project: CloudProject.projectKey(of: key), now: now()) - Self.limitMargin))
         }
@@ -1436,8 +1463,10 @@ actor BoxManager {
     /// Whether boat says the box is stopped. No answer is not a stop, and neither is a state that
     /// isn't documented as one: the box may still cost money, so it stays watched and counted.
     private func foundStopped(_ key: String, box: String) async -> Bool {
+        var providerStop: Date?
         do {
             let info = try await provider.info(box)
+            providerStop = info.stoppedAt
             if !info.hasStopped {
                 if !info.state.isUp, !info.state.isStarting {
                     NSLog("Tako cloud: box \(box) is in state \(info.state.rawValue), which isn't a stop; still watching it")
@@ -1450,7 +1479,7 @@ actor BoxManager {
             guard (error as? BoxError)?.isNotFound == true else { return false }
         }
         guard !isStarting(key) else { return false }
-        ended(key, box: box)
+        ended(key, box: box, stoppedAt: providerStop)
         return true
     }
 
@@ -1526,10 +1555,12 @@ actor BoxManager {
     private func stop(_ key: String, box: String) async -> Bool {
         if let task = stopping[key] { return await task.value }
         let task = Task { [provider, beforeStop, search, retry = BoxRetry(limit: 20, pause: pause)] in
-            async let cleared: Void = beforeStop(box)
+            async let cleared = beforeStop(box)
             // The last chance to look. Nobody ever works on the base box.
             if key != GoldenBox.project.key, let found = await search(box), self.records[key]?.boxID == box { self.note(found, project: key) }
-            await cleared
+            let verified = await cleared
+            // A failed cleanup must not keep a billable machine running.
+            if !verified { NSLog("Tako cloud: credential cleanup unverified for \(box)") }
             var done = true
             do {
                 try await retry { try await provider.stop(box) }
@@ -1538,7 +1569,7 @@ actor BoxManager {
                 if !done { NSLog("Tako cloud: stopping box \(box) failed: \(error)") }
             }
             // Before anyone waiting for this goes on: a launch then finds the box stopped.
-            if done { self.ended(key, box: box) }
+            if done { self.ended(key, box: box, credentialsCleared: verified) }
             self.stopping[key] = nil
             return done
         }
@@ -1546,13 +1577,15 @@ actor BoxManager {
         return await task.value
     }
 
-    private func ended(_ key: String, box: String) {
+    private func ended(_ key: String, box: String, stoppedAt: Date? = nil, credentialsCleared: Bool? = nil) {
         running.remove(key)
         lastUp[key] = nil
         forgetAddress(box)
         (lastActive[key], lastExtended[key], paneless[key], warned[key]) = (nil, nil, nil, nil)
         if records[key]?.boxID == box {
-            records[key]?.stoppedAt = now()
+            let detected = now()
+            records[key]?.credentialsCleared = credentialsCleared
+            records[key]?.stoppedAt = min(stoppedAt ?? detected, detected)
             saveRecords()
         }
         close(box)
@@ -1581,7 +1614,7 @@ actor BoxManager {
     }
 
     private func stopStray(_ box: BoxInfo) async {
-        await beforeStop(box.id)
+        if !(await beforeStop(box.id)) { NSLog("Tako cloud: stray box credential cleanup unverified for \(box.id)") }
         do {
             try await provider.stop(box.id)
             NSLog("Tako cloud: stopped box \(box.id), which no project uses")

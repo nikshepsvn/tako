@@ -9,17 +9,22 @@ enum EnvFileSheet {
     /// The paths that were ticked, or nil when there is no window to ask in. Never app-modal: an
     /// agent that starts must not freeze Tako.
     static func ask(_ question: EnvQuestion) async -> Set<String>? {
-        guard !TestHost.isActive, let window = window() else { return nil }
+        guard !Task.isCancelled, !TestHost.isActive, let window = window() else { return nil }
         let (alert, boxes) = make(question)
         if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
-        return await withCheckedContinuation { continuation in
-            alert.beginSheetModal(for: window) { response in
-                MainActor.assumeIsolated {
-                    let picked = response == .alertFirstButtonReturn ? boxes.filter { $0.state == .on }.compactMap { $0.identifier?.rawValue } : []
-                    // In a review, closing it with Cancel changes nothing.
-                    continuation.resume(returning: question.isReview && response != .alertFirstButtonReturn ? nil : Set(picked))
+        let sheet = alert.window
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                alert.beginSheetModal(for: window) { response in
+                    MainActor.assumeIsolated {
+                        let picked = response == .alertFirstButtonReturn ? boxes.filter { $0.state == .on }.compactMap { $0.identifier?.rawValue } : []
+                        // In a review, closing it with Cancel changes nothing.
+                        continuation.resume(returning: question.isReview && response != .alertFirstButtonReturn ? nil : Set(picked))
+                    }
                 }
             }
+        } onCancel: {
+            Task { @MainActor in window.endSheet(sheet, returnCode: .cancel) }
         }
     }
 
@@ -34,6 +39,10 @@ enum EnvFileSheet {
             : "Send \(question.files.count == 1 ? "this env file" : "these env files") to \(question.project)'s cloud boxes?"
         alert.informativeText = "Git doesn't have them, so agents there start without. The ticked ones go to this project's boxes only, now and "
             + "whenever they change. Any code that runs on the box can read them. You can change this in the Run menu."
+        if question.sessionOnly {
+            alert.messageText = "Send env files with this session?"
+            alert.informativeText = "Tako reads the selected files from the main checkout, keeps copies in memory on the box and removes those copies on close. Any code on the box can read or copy them. Your choice applies only to this session, including reconnects and retries on this box within 10 minutes. If you don't answer within 10 minutes, the move stops."
+        }
         let boxes = question.files.map { file -> NSButton in
             let title = file.summary + (file.looksLikeProduction ? ", looks like production" : "")
             let box = NSButton(checkboxWithTitle: title, target: nil, action: nil)

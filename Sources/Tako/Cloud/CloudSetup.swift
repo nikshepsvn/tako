@@ -75,18 +75,18 @@ struct CloudSetupRow: Equatable {
             return CloudSetupRow(item: item, state: facts.sshKey == .ready ? .done : .missing, title: "SSH key", detail: detail)
         case .claude where !facts.usesClaudeToken:
             return CloudSetupRow(item: item, state: .onBox, title: "Claude",
-                                 detail: "Nothing to set up. It signs in once on each box: its card opens the page, and the box keeps the sign-in.")
+                                 detail: "Its card opens the sign-in page. Tako clears saved logins before stopping a box.")
         case .claude:
             return CloudSetupRow(item: item, state: facts.hasClaudeToken ? .done : .optional, title: "Claude", detail: facts.hasClaudeToken
                 ? "Its token is in your Keychain and goes to each cloud agent as it starts. Code on a box can use it."
-                : "Without a token, Claude signs in once on each box: its card opens the page. A token spares you that. It takes a Claude subscription; code on a box can use the token.")
+                : "Without a token, Claude signs in on each box after it starts: its card opens the page. A token spares you that. It takes a Claude subscription; code on a box can use the token.")
         case .codex:
             return CloudSetupRow(item: item, state: facts.sharesCodex ? .done : .onBox, title: "Codex", detail: facts.sharesCodex
                 ? "Boxes get a short-lived access token, never the sign-in itself, and this Mac renews it. Code on a box can use it. Stop it in Accounts."
-                : "Nothing to set up. Your first cloud Codex asks whether boxes may use this Mac's sign-in; if not, it signs in once on each box.")
+                : "Nothing to set up. Your first cloud Codex asks whether boxes may use this Mac's sign-in; if not, it signs in on each box after it starts.")
         case .agy:
             return CloudSetupRow(item: item, state: .onBox, title: "agy",
-                                 detail: "Its sign-in can't leave the Mac's Keychain, so it signs in once on each box: its card opens the page. Tako doesn't install agy.")
+                                 detail: "Its sign-in can't leave the Mac's Keychain, so it signs in on each box after it starts: its card opens the page. Tako doesn't install agy.")
         }
     }
 }

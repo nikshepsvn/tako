@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// Whether cloud can be used on this Mac: a boat key is in the Keychain, and there is an SSH key
 /// to reach a box with. Looked up when the New Terminal sheet, the Run menu or Settings opens and
@@ -15,6 +16,23 @@ final class CloudAvailability: ObservableObject {
     private let lookup: @Sendable () -> Bool
     private let sshKey: @Sendable () -> Bool
     private var asked = 0
+    private var monitor: NWPathMonitor?
+    @Published private(set) var online = false
+    var canMove: Bool { isReady && online }
+
+    func watchConnection() {
+        guard monitor == nil else { return }
+        let path = NWPathMonitor()
+        monitor = path
+        path.pathUpdateHandler = { [weak self] update in
+            let connected = update.status == .satisfied
+            Task { @MainActor in
+                self?.online = connected
+                if connected { await self?.refresh() }
+            }
+        }
+        path.start(queue: .main)
+    }
 
     init(lookup: @escaping @Sendable () -> Bool = { Vault.hasBoatKey() },
          sshKey: @escaping @Sendable () -> Bool = { BoxSSHKey().state == .ready }) {

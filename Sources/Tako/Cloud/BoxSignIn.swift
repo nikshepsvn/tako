@@ -8,7 +8,7 @@ import Foundation
 ///
 /// Codex reads it from a file: `CODEX_HOME` is a folder per account whose `auth.json` points into memory and whose conversations and config are the box's
 /// own `~/.codex`, so an agent moved to another account finds its conversation. Claude's is in the
-/// agent's environment. What isn't sent, the CLI asks for once per box, and the box keeps it; for
+/// agent's environment. Box logins last until the box stops. For
 /// Claude and Codex in a folder per account, so one account never runs on another's sign-in.
 ///
 /// There is no field for a refresh token: with one, a box could outlive the Mac's sign-in, and the
@@ -76,12 +76,12 @@ struct BoxSignIn: Equatable, Sendable {
     // MARK: - On the box
 
     /// `sign_dir`, and one lock for it: agents start, end and get new tokens at the same time.
-    private static let prelude = #"""
+    static let prelude = #"""
     sign_dir="${TAKO_SHM_DIR:-/dev/shm}/tako-signin"
     sign_lock() { ( umask 077; mkdir -p "$sign_dir" ) || return 1; exec 7>"$sign_dir/lock"; flock -w 20 7; }
     # The last agent of an account to end takes the account's sign-in with it.
     sign_release() {
-      sign_lock
+      sign_lock || return 1
       for used in "$sign_dir"/*.used; do
         [ -e "$used/$1" ] || continue
         rm -f "$used/$1"
@@ -107,6 +107,19 @@ struct BoxSignIn: Equatable, Sendable {
         return 0
       fi && mv -f "$sign_new" "$sign_file"
     }
+    """#
+
+    /// Validate the approved Codex sign-in before project upload. A private RAM folder
+    /// keeps this probe independent of other sessions using the same account.
+    static let probeCodex = write + "\n" + #"""
+    umask 077
+    sign_dir=$(mktemp -d "${TAKO_SHM_DIR:-/dev/shm}/tako-login-check.XXXXXXXX") || exit 1
+    trap 'rm -rf "$sign_dir"' EXIT
+    trap 'exit 1' HUP INT TERM
+    TAKO_SIGNIN=auth
+    sign_write && [ -s "$sign_dir/auth.json" ] || exit 1
+    unset TAKO_CODEX_HOME TAKO_CODEX_TOKEN TAKO_CODEX_KEY TAKO_CODEX_WORKSPACE
+    export CODEX_HOME="$sign_dir"
     """#
 
     /// In the setup script, before it looks whether the agent runs: an agent already running gets
@@ -194,16 +207,107 @@ struct BoxSignIn: Equatable, Sendable {
     echo forgotten
     """
 
-    /// Before Tako stops a box: every account's. Who uses them stays noted, so an agent that
-    /// outlives the stop gets the next token.
-    static let clearScript = """
+    /// Only managed credentials, never the user's repo, settings or conversations. Keep the
+    /// Codex memory links and usage markers so reattaching agents can receive a fresh token.
+    /// A timeout or an unexpected storage layout must not be reported as a verified cleanup.
+    static let clearScript = #"""
     #!/bin/sh
-    rm -f "${TAKO_SHM_DIR:-/dev/shm}"/tako-signin/*.json "${TAKO_SHM_DIR:-/dev/shm}"/tako-signin/.codex-*
-    """
+    failed=0
+    # agy can store its profile in the OS keyring. Never erase a whole shared keyring.
+    unset HT_SESSION_ID HT_HOOK_TOKEN CLAUDE_CONFIG_DIR CODEX_HOME
+    if command -v agy >/dev/null 2>&1; then
+      agy_status() { timeout 2 agy login --status </dev/null >/dev/null 2>&1; }
+      status=0; agy_status || status=$?
+      case "$status" in
+        0) timeout 3 agy logout </dev/null >/dev/null 2>&1 || failed=1
+           status=0; agy_status || status=$?
+           [ "$status" -eq 1 ] || failed=1 ;;
+        1) ;;
+        *) failed=1 ;;
+      esac
+    elif [ -d "$HOME/.gemini/antigravity-cli" ]; then
+      failed=1
+    fi
+    python3 -I - <<'PY' || failed=1
+    import fnmatch, os, stat, sys
+    # Anchor each operation in the directory we checked. A symlink must never
+    # redirect cleanup into another account or the project.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    errors = []
+    def visit(fd, path, verify, recursive=False):
+        name, _, rest = path.partition("/")
+        names = fnmatch.filter(os.listdir(fd), name) if "*" in name else [name]
+        for entry in names:
+            try:
+                info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                if rest:
+                    child = os.open(entry, flags, dir_fd=fd)
+                    try:
+                        visit(child, rest, verify, recursive)
+                    finally:
+                        os.close(child)
+                elif entry == "auth.json" and stat.S_ISLNK(info.st_mode):
+                    # Only preserve a direct link to a removed token in memory.
+                    target = os.readlink(entry, dir_fd=fd)
+                    if os.path.dirname(target) == shm + "/tako-signin" and target.endswith(".json"):
+                        continue
+                    if verify:
+                        errors.append(True)
+                    else:
+                        os.unlink(entry, dir_fd=fd)
+                elif verify:
+                    errors.append(True)
+                elif recursive and stat.S_ISDIR(info.st_mode):
+                    child = os.open(entry, flags, dir_fd=fd)
+                    try:
+                        visit(child, "*", False, True)
+                    finally:
+                        os.close(child)
+                    os.rmdir(entry, dir_fd=fd)
+                else:
+                    os.unlink(entry, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                errors.append(True)
+    shm = os.environ.get("TAKO_SHM_DIR") or "/dev/shm"
+    targets = (".claude/.credentials.json", ".codex/auth.json", ".tako/accounts/codex/*/auth.json",
+               ".tako/accounts/claude-box/*/.credentials.json",
+               ".tako/accounts/codex-box/*/auth.json",
+               ".gemini/antigravity-cli/token.json", ".gemini/antigravity-cli/auth.json")
+    temporary = ("tako-signin/*.json", "tako-signin/.codex-*", "tako-*.env")
+    for base, paths, recursive in [(os.environ["HOME"], targets, False),
+                                   (shm, temporary, False),
+                                   (shm, ("tako-env-tako-*", "tako-carry/tako-*/env"), True)]:
+        try:
+            root = os.open(base, flags)
+            try:
+                for verify in (False, True):
+                    for path in paths:
+                        visit(root, path, verify, recursive)
+            finally:
+                os.close(root)
+        except OSError:
+            errors.append(True)
+    sys.exit(bool(errors))
+    PY
+    [ "$failed" = 0 ] || exit 1
+    echo tako-credentials-cleared
+    """#
+
+    static let releaseFiles = prelude + #"""
+
+    release_files() {
+      shm="${TAKO_SHM_DIR:-/dev/shm}"
+      rm -rf "$shm/tako-carry/$1" "$shm/tako-env-$1" "$shm/tako-$1.env" || return 1
+      if [ -d "$sign_dir" ]; then sign_release "$1" || return 1; fi
+    }
+
+    """#
 
     /// For a pane the user closed: its launcher may not have got to it.
     static func release(_ tmuxSession: String) -> String {
-        "\(prelude)\n[ -d \"$sign_dir\" ] && sign_release \(shellQuote(tmuxSession))\ntrue"
+        releaseFiles + "release_files " + shellQuote(tmuxSession)
     }
 
     /// Before a box is kept as the one others are made from: nothing of any sign-in may be on it.
@@ -228,7 +332,7 @@ struct BoxSignIn: Equatable, Sendable {
         }
         \(prelude)
         sign_in() {
-          echo; echo "\(loginMarker)"; echo "It is asked for once: this box keeps it, also while it is stopped."; echo
+          echo; echo "\(loginMarker)"; echo "Tako clears this sign-in before stopping the box. You may need to sign in after a restart."; echo
           "$@" || echo "[tako] That didn't sign you in."
         }
         # What the user's CLAUDE.md names came to the box after this account's folder was made.
